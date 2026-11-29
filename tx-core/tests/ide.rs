@@ -55,6 +55,7 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/kill.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/labels.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/nuke.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/picker.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/spawn.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/switch.tmux\"\n\
