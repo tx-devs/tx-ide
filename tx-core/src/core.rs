@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::{Agent, AgentId, DefinitionChoice, validate_name};
 use crate::config::{AGENTS_DIR, CoreConfig};
-use crate::definitions::Definitions;
 use crate::engine::{
     Conversation, EngineError, EngineKind, EngineRegistry, Input, LaunchRequest, LlmEngine,
     apply_workspace,
 };
 use crate::error::CoreError;
 use crate::events::{Event, EventLog, EventSink, EventType, now};
+use crate::harness::Harness;
 use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, Profiles, ResolvedProfile};
 use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
-use crate::tmux::{Live, Tmux, TmuxError, exact};
+use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
 use crate::worktree::WorktreeManager;
 
 pub const LOCKS_DIR: &str = "locks";
@@ -341,7 +341,7 @@ pub struct TxCore {
     events: EventLog,
     engines: EngineRegistry,
     profiles: Profiles,
-    definitions: Definitions,
+    harness: Harness,
     worktrees: WorktreeManager,
     locks: Locks,
     sinks: Vec<Box<dyn EventSink>>,
@@ -518,15 +518,15 @@ impl TxCore {
         }
         Ok(Self {
             store: AgentStore::new(directories.data.join(AGENTS_DIR)),
-            tmux: Tmux::new(TMUX_BINARY, config.socket_path(), conf),
+            tmux: Tmux::new(TMUX_BINARY, config.socket_path(), conf).withholding(&config.given),
             events: EventLog::new(directories.data.join(LOG_FILE)),
             engines: EngineRegistry::new(),
             profiles: Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone()),
-            definitions: Definitions::new(config.directories.definition_roots()),
+            harness: Harness::new(config.directories.harness_roots()),
             worktrees: WorktreeManager::new(config.worktrees_dir()),
             locks: Locks::new(directories.state.join(LOCKS_DIR)),
             sinks: Vec::new(),
-            host: crate::plugin::Host::with_shipped_roles(),
+            host: crate::plugin::Host::default(),
             config,
         })
     }
@@ -548,6 +548,13 @@ impl TxCore {
         self.tmux.socket()
     }
 
+    /// The view `pane` is in, when it is in one: a session marked [`VIEW_OPTION`].
+    pub fn view_of_pane(&self, pane: &str) -> Option<String> {
+        let session = self.tmux.pane_session(pane)?;
+        let marked = self.tmux.session_option(&session, VIEW_OPTION).as_deref() == Some("1");
+        marked.then_some(session)
+    }
+
     pub fn register_engine(&mut self, adapter: Box<dyn LlmEngine>) -> Result<(), CoreError> {
         self.engines.register(adapter)
     }
@@ -555,6 +562,11 @@ impl TxCore {
     /// The kinds with an adapter registered, sorted: every enabled engine plugin's.
     pub fn engine_kinds(&self) -> Vec<EngineKind> {
         self.engines.kinds()
+    }
+
+    /// The engine registered for `kind`; `None`: no active plugin provides it.
+    pub fn engine(&self, kind: EngineKind) -> Option<&dyn LlmEngine> {
+        self.engines.get(kind)
     }
 
     /// Registers an in-process listener for every event this core emits. See [`EventSink`].
@@ -1024,11 +1036,11 @@ impl TxCore {
         let resolved = match definition {
             Some(choice) if roles.is_empty() => self
                 .profiles
-                .resolve(&self.definitions.agent(&choice.agent)?.roles)?,
+                .resolve(&self.harness.agent(&choice.agent)?.roles)?,
             _ => self.profiles.resolve(roles)?,
         };
         Ok(match definition {
-            Some(choice) => self.definitions.apply(resolved, choice)?,
+            Some(choice) => self.harness.apply(resolved, choice)?,
             None => resolved,
         })
     }
@@ -1520,7 +1532,7 @@ mod tests {
         }
 
         fn kind(&self) -> EngineKind {
-            EngineKind::Claude
+            EngineKind::CLAUDE
         }
 
         fn ext_key(&self) -> &'static str {
@@ -1563,7 +1575,7 @@ mod tests {
             core.register_engine(Box::new(Stub)).unwrap_err(),
             CoreError::EngineTaken(_)
         ));
-        assert_eq!(core.engine_kinds(), [EngineKind::Claude]);
+        assert_eq!(core.engine_kinds(), [EngineKind::CLAUDE]);
     }
 
     #[test]
@@ -1614,7 +1626,7 @@ mod tests {
         let cwd = dir.path().to_path_buf();
         let opts = |launch: LaunchOptions| CreateOptions::new("n", cwd.clone(), launch);
         // No engine is registered on this core: every kind is "disabled".
-        let agent = || LaunchOptions::agent(EngineKind::Codex).initial_prompt("go");
+        let agent = || LaunchOptions::agent(EngineKind::CODEX).initial_prompt("go");
         let mut bad = opts(agent());
         bad.name = "no spaces".into();
         assert!(matches!(
@@ -1636,7 +1648,7 @@ mod tests {
         let bad = opts(agent());
         assert!(matches!(
             core.create_agent(bad).unwrap_err(),
-            CoreError::EngineDisabled(EngineKind::Codex)
+            CoreError::EngineDisabled(EngineKind::CODEX)
         ));
         assert!(
             std::fs::read_dir(directories.data.join("agents"))
@@ -1677,7 +1689,7 @@ mod tests {
         let session = |parent: Option<&str>, tags: &[&str], state| Agent {
             id: "i".parse().unwrap(),
             name: "n".into(),
-            engine: EngineKind::Claude,
+            engine: EngineKind::CLAUDE,
             working_directory: "/".into(),
             roles: vec![],
             definition: None,

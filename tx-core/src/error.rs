@@ -4,8 +4,8 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::agent::AgentId;
-use crate::definitions::DefinitionError;
 use crate::engine::{EngineError, EngineKind};
+use crate::harness::HarnessError;
 use crate::profile::RoleError;
 use crate::store::StoreError;
 use crate::tmux::TmuxError;
@@ -35,10 +35,12 @@ pub enum CoreError {
     StillRunning(AgentId),
     #[error("worktree {} is gone; a respawn never recreates one", .0.display())]
     WorktreeMissing(PathBuf),
-    /// The record's or request's engine kind has no adapter registered: its plugin is disabled.
-    #[error("engine {0} is disabled")]
+    /// The record's or request's engine kind has no engine registered: no active plugin
+    /// provides it.
+    #[error("engine {0} is not enabled")]
     EngineDisabled(EngineKind),
-    #[error("no engine named {0:?} (known: {known})", known = EngineKind::names())]
+    /// Not the name of an engine kind, whichever engines are installed.
+    #[error("engine kind {0:?} must match [a-z0-9-]{{1,31}}")]
     InvalidEngineKind(String),
     #[error("an agent needs an initial prompt")]
     PromptRequired,
@@ -55,7 +57,7 @@ pub enum CoreError {
     #[error(transparent)]
     Profile(#[from] RoleError),
     #[error(transparent)]
-    Definition(#[from] DefinitionError),
+    Harness(#[from] HarnessError),
     /// An MCP server names a secret the caller's environment does not hold; launching anyway
     /// would drop the server without a word (Codex) or send an empty secret.
     #[error("MCP server {server:?} needs ${variable}, which is not set")]

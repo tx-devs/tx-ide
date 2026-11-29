@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use tx_core::LlmEngineState;
@@ -24,6 +24,8 @@ pub struct AgentRow {
     /// The first tag, or empty.
     pub tag: String,
     pub state: LlmEngineState,
+    /// Idle on the operator: an approval, a question, a plan to accept.
+    pub waiting: bool,
     /// Last activity, else creation, epoch seconds.
     pub age_at: f64,
     pub branch: Option<String>,
@@ -95,6 +97,9 @@ pub struct Context {
     pub home_directory: PathBuf,
     /// The names `tx layout ls` lists; `None` when the `layout` verb is absent, which hides `w`.
     pub layouts: Option<Vec<String>>,
+    /// The modification time of `<config>/layouts` when `layouts` was listed, `None` without
+    /// the directory: the next context lists again only when it differs.
+    pub layouts_modified: Option<SystemTime>,
 }
 
 /// One line of the main list.
@@ -1005,6 +1010,7 @@ pub(crate) mod tests {
             name: name.into(),
             tag: "agent".into(),
             state,
+            waiting: false,
             age_at,
             branch: None,
             chats: 1,
@@ -1067,6 +1073,7 @@ pub(crate) mod tests {
             now: 1000.0,
             home_directory: PathBuf::from("/home/operator"),
             layouts: None,
+            layouts_modified: None,
         }
     }
 

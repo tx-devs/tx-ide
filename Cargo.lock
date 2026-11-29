@@ -709,6 +709,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1765,6 +1775,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-attention"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
+name = "tx-board"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-chat"
 version = "0.1.0"
 dependencies = [
@@ -1786,6 +1817,7 @@ dependencies = [
  "ratatui-core",
  "serde",
  "serde_json",
+ "serde_norway",
  "tempfile",
  "thiserror 2.0.21",
  "tx-core",
@@ -1801,41 +1833,10 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "tx-core-cli"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "serde_norway",
  "shlex",
  "tempfile",
  "thiserror 2.0.21",
- "tx-artifacts",
- "tx-assistant",
- "tx-chat",
- "tx-client",
- "tx-core",
- "tx-edit",
- "tx-engine-claude",
- "tx-engine-codex",
- "tx-graph",
- "tx-home",
- "tx-home-themes",
- "tx-kill",
- "tx-labels",
- "tx-layouts",
- "tx-mockup",
- "tx-picker",
- "tx-spawn",
- "tx-timeline",
- "tx-tour",
- "tx-tutor",
+ "uuid",
 ]
 
 [[package]]
@@ -1847,6 +1848,16 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
+]
+
+[[package]]
+name = "tx-engine-antigravity"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tx-core",
+ "uuid",
 ]
 
 [[package]]
@@ -1873,6 +1884,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-engine-cursor"
+version = "0.1.0"
+dependencies = [
+ "md-5",
+ "serde",
+ "serde_json",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-graph"
 version = "0.1.0"
 dependencies = [
@@ -1894,6 +1915,16 @@ dependencies = [
  "tx-chat",
  "tx-client",
  "tx-core",
+ "tx-home-backdrop",
+ "tx-home-themes",
+]
+
+[[package]]
+name = "tx-home-backdrop"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "tx-client",
 ]
 
 [[package]]
@@ -1906,7 +1937,25 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
- "tx-home",
+ "tx-home-backdrop",
+]
+
+[[package]]
+name = "tx-ide"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
+name = "tx-keymap"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "tx-client",
+ "tx-core",
 ]
 
 [[package]]
@@ -1952,12 +2001,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-nuke"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-picker"
 version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
  "tx-client",
+ "tx-core",
+]
+
+[[package]]
+name = "tx-setup"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
  "tx-core",
 ]
 
@@ -1969,6 +2040,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tx-client",
+ "tx-core",
+]
+
+[[package]]
+name = "tx-switch"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
  "tx-core",
 ]
 

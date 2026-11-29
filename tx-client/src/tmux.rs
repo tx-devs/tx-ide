@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tx_core::TxCore;
+use tx_core::plugin::external::PLUGIN_GIVEN_ENV;
 
-use crate::install::NVIM_RESOURCE;
-use crate::views::{KIND_OPTION, VIEW_OPTION, ViewKind};
+use crate::views::{HOME_FLOOR_OPTION, KIND_OPTION, VIEW_OPTION, ViewKind};
 
 const BINARY: &str = "tmux";
+/// The nvim runtime directory (`<data>/nvim`, `lua/` and `plugin/`), prepended to every nvim
+/// view's runtimepath by `views::open`.
+pub const NVIM_RESOURCE: &str = "nvim";
 const LABEL_REV_OPTION: &str = "@tx-label-rev";
 const STATUS_MILLISECONDS: &str = "5000";
 
@@ -59,6 +62,9 @@ pub struct Ui {
     conf: PathBuf,
     /// `<data>/nvim`, what `tx update` materialises the `nvim/` resources into.
     nvim_runtime: PathBuf,
+    /// The variables of this process's environment that no tmux call inherits, next to
+    /// [`PLUGIN_GIVEN_ENV`], which names them: the core's `given`.
+    withheld: Vec<String>,
 }
 
 /// An exact session target for pane-typed `-t` (`show-options`, `set-option`).
@@ -71,13 +77,20 @@ fn non_empty(value: &str) -> Option<String> {
 }
 
 impl Ui {
+    /// Bound to the core's server. Like core's own tmux calls, its calls are made without the
+    /// variables that were added to this process's environment on the way to it: the call that
+    /// starts the server gives it its environment, which every pane inherits, and a plugin
+    /// program's own variables are not the server's.
     pub fn from_core(core: &TxCore) -> Self {
         let config = core.config();
-        Self::new(
-            core.socket_path().to_path_buf(),
-            config.tmux_conf_path(),
-            config.directories.data.join(NVIM_RESOURCE),
-        )
+        Self {
+            withheld: config.given.clone(),
+            ..Self::new(
+                core.socket_path().to_path_buf(),
+                config.tmux_conf_path(),
+                config.directories.data.join(NVIM_RESOURCE),
+            )
+        }
     }
 
     /// Bound to a socket, config and nvim runtime of the caller's choosing (scratch servers in
@@ -87,10 +100,16 @@ impl Ui {
             socket,
             conf,
             nvim_runtime,
+            withheld: Vec::new(),
         }
     }
 
     /// The directory every nvim view puts first on its runtimepath.
+    /// The server's socket, as text for a shell command.
+    pub(crate) fn socket_text(&self) -> String {
+        self.socket.to_string_lossy().into_owned()
+    }
+
     pub fn nvim_runtime(&self) -> &Path {
         &self.nvim_runtime
     }
@@ -106,9 +125,17 @@ impl Ui {
         argv
     }
 
+    /// One tmux call, not yet made: this process's environment without the withheld variables
+    /// and without the one that lists them.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
-        command.args(self.argv(args)).stdin(Stdio::null());
+        command
+            .args(self.argv(args))
+            .stdin(Stdio::null())
+            .env_remove(PLUGIN_GIVEN_ENV);
+        for name in &self.withheld {
+            command.env_remove(name);
+        }
         command
     }
 
@@ -315,10 +342,11 @@ impl Ui {
     }
 
     /// `run-shell -b`, with `#` doubled so tmux runs `command` verbatim rather than
-    /// expanding it as a format.
+    /// expanding it as a format. Not before `[`: the expansion keeps `#[` (a style, as in a
+    /// popup title) as it is, but would keep a doubled `##[` doubled.
     pub fn run_shell_background(&self, command: &str) -> Result<(), UiError> {
-        self.run(&["run-shell", "-b", &command.replace('#', "##")])
-            .map(drop)
+        let escaped = command.replace('#', "##").replace("##[", "#[");
+        self.run(&["run-shell", "-b", &escaped]).map(drop)
     }
 
     /// Echo `msg` to stderr and show it on `client`'s status line (best effort).
@@ -379,6 +407,53 @@ impl Ui {
         format!("bash -c {}", shell_quote(&script))
     }
 
+    /// Focus the pane showing session `name` for the terminal `client` is shown on. `client` may
+    /// be a nested client, so the client to move is its outer one. A pane in the outer client's
+    /// session is selected in place; one in another plain session gets the outer client switched
+    /// to it; one in another view that hosts nested attaches (home, tutor) is reported, not
+    /// switched to. `Err` is the reason, for the user.
+    pub fn focus_session(&self, client: &str, name: &str) -> Result<(), String> {
+        let (outer, outer_session) = self
+            .outer_client(client)
+            .ok_or_else(|| "no terminal client to move".to_owned())?;
+        let pane = self
+            .pane_for_session(name, &outer_session)
+            .ok_or_else(|| "not attached to any pane".to_owned())?;
+        let host = pane.split(':').next().unwrap_or_default();
+        let focused = if host == outer_session {
+            self.select_window(&pane) && self.select_pane(&pane)
+        } else if self.hosts_nested_attaches(host) {
+            return Err(format!("attached in view {host}, not in {outer_session}"));
+        } else {
+            self.quiet(&["switch-client", "-c", &outer, "-t", &format!("={pane}")])
+                .0
+        };
+        if focused {
+            Ok(())
+        } else {
+            Err(format!("tmux could not focus {pane}"))
+        }
+    }
+
+    /// Re-host `pane` on a nested attach of session `name`; what ran there ends. Never an
+    /// agent's own pane (its session carries `@tx-id`): that would end the agent behind core's
+    /// back. The home's floor pane gets the attach alone, so its TUI comes back when the attach
+    /// ends; any other pane falls back to a shell. `Err` is the reason, for the user.
+    pub fn attach_into(&self, pane: &str, name: &str) -> Result<(), String> {
+        if self.display_message("#{@tx-id}", Some(pane)).is_some() {
+            let session = self.display_message("#S", Some(pane)).unwrap_or_default();
+            return Err(format!("{session} is an agent's own pane"));
+        }
+        let target = format!("={name}");
+        let command = if self.pane_option(pane, HOME_FLOOR_OPTION).is_some() {
+            self.nest_attach_only_command(&target)
+        } else {
+            self.nest_attach_command(&target)
+        };
+        self.respawn_pane(pane, &command)
+            .map_err(|error| error.to_string())
+    }
+
     /// Opens a `width`×`height` popup on `client` running `command`; returns when it closes.
     pub fn display_popup(
         &self,
@@ -392,39 +467,10 @@ impl Ui {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&args).map(drop)
     }
-
-    /// Nest-attaches `session` (an agent or a view) in a popup covering most of `client`'s
-    /// terminal. While it is open the session's status line shows `footer`; it is hidden again
-    /// when the popup closes.
-    pub fn popup_attach(
-        &self,
-        client: &str,
-        title: &str,
-        footer: &str,
-        session: &str,
-    ) -> Result<(), UiError> {
-        let status_style = format!("bg={BG_DEEP_HEX},fg={DIM_FG_HEX}");
-        self.set_session_option(session, "status", "on")?;
-        self.set_session_option(session, "status-style", &status_style)?;
-        self.set_session_option(session, "status-format[0]", footer)?;
-        let command = popup_attach_command(&self.socket.to_string_lossy(), session);
-        let shown = self.display_popup(client, "90%", "90%", title, &command);
-        // The whole `status-format` array: unsetting only `[0]` leaves an empty local array
-        // that blanks the global status line.
-        for option in ["status", "status-style", "status-format"] {
-            self.quiet(&[
-                "set-option",
-                "-u",
-                "-t",
-                &exact_session_pane(session),
-                option,
-            ]);
-        }
-        shown
-    }
 }
 
-/// The argv of a `width`×`height` popup centred on `client`, in the picker's palette.
+/// The argv of a `width`×`height` popup centred on `client`. Its border and colours are the
+/// server's popup options, which the theme sets.
 pub fn popup_args(
     client: &str,
     width: &str,
@@ -432,9 +478,7 @@ pub fn popup_args(
     title: &str,
     command: &str,
 ) -> Vec<String> {
-    let style = format!("bg={BG_DEEP_HEX},fg={DIM_FG_HEX}");
-    let border = format!("bg={BG_DEEP_HEX},fg={ACCENT_HEX}");
-    let title = format!("#[fg={ACCENT_HEX},bold]{title}#[default]");
+    let title = crate::theme::popup_title(title);
     [
         "display-popup",
         "-c",
@@ -448,12 +492,6 @@ pub fn popup_args(
         width,
         "-h",
         height,
-        "-b",
-        "rounded",
-        "-s",
-        &style,
-        "-S",
-        &border,
         "-T",
         &title,
         command,
@@ -620,11 +658,45 @@ mod tests {
     }
 
     fn ui() -> Ui {
-        Ui {
-            socket: PathBuf::from("/s/tmux.sock"),
-            conf: PathBuf::from("/s/tmux.conf"),
-            nvim_runtime: PathBuf::from("/s/data/nvim"),
-        }
+        Ui::new(
+            PathBuf::from("/s/tmux.sock"),
+            PathBuf::from("/s/tmux.conf"),
+            PathBuf::from("/s/data/nvim"),
+        )
+    }
+
+    /// The variables a call is made without.
+    fn removed(command: &Command) -> Vec<&str> {
+        let mut names: Vec<&str> = command
+            .get_envs()
+            .map(|(name, value)| {
+                assert_eq!(value, None, "{name:?} is set, not removed");
+                name.to_str().unwrap()
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn no_call_inherits_the_variables_given_to_this_process() {
+        // Nothing was given: only the variable that would list them is kept from tmux.
+        assert_eq!(
+            removed(&ui().command(&["list-sessions"])),
+            [PLUGIN_GIVEN_ENV]
+        );
+        // A Ui of a core holds what the core was told was given to this process.
+        let dir = tempfile::Builder::new()
+            .prefix("tx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config = tx_core::CoreConfig::new(tx_core::Directories::under(dir.path()))
+            .given(["TX_PLUGIN_ID", "TX_DATA_DIR"]);
+        let core = TxCore::open(config).unwrap();
+        assert_eq!(
+            removed(&Ui::from_core(&core).command(&["new-session"])),
+            ["TX_DATA_DIR", "TX_PLUGIN_GIVEN", "TX_PLUGIN_ID"]
+        );
     }
 
     fn loc(host: &str, window_index: &str, pane_id: &str, pane_index: &str) -> Location {
@@ -736,11 +808,7 @@ mod tests {
             .unwrap();
         let conf = dir.path().join("tmux.conf");
         std::fs::write(&conf, "").unwrap();
-        let ui = Ui {
-            socket: dir.path().join("tmux.sock"),
-            conf,
-            nvim_runtime: dir.path().join("nvim"),
-        };
+        let ui = Ui::new(dir.path().join("tmux.sock"), conf, dir.path().join("nvim"));
         if ui.run(&["new-session", "-d", "-s", "t"]).is_err() {
             eprintln!("tmux not available; skipping");
             return;
@@ -748,7 +816,7 @@ mod tests {
         let out = dir.path().join("out");
         let command = format!(
             "printf %s {} > {}",
-            shell_quote("a#S#{pane_id}##b"),
+            shell_quote("a#S#{pane_id}##b#[fg=red]c"),
             out.display()
         );
         let result = ui.run_shell_background(&command);
@@ -762,7 +830,7 @@ mod tests {
         }
         ui.quiet(&["kill-server"]);
         result.unwrap();
-        assert_eq!(text, "a#S#{pane_id}##b");
+        assert_eq!(text, "a#S#{pane_id}##b#[fg=red]c");
     }
 
     #[test]
