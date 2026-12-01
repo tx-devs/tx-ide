@@ -13,6 +13,8 @@
 pub mod diagnose;
 pub mod output;
 pub mod probe;
+pub mod screen;
+pub mod toggles;
 
 use std::sync::Arc;
 
@@ -51,6 +53,12 @@ impl Verb for Tune {
         match argv.split_first() {
             Some((subcommand, rest)) if subcommand == "probe" => probe::run(core, io, rest),
             Some((subcommand, rest)) if subcommand == "diagnose" => diagnose::run(core, io, rest),
+            Some((subcommand, rest)) if subcommand == "ui" => screen::run(core, io, rest),
+            Some((subcommand, rest))
+                if ["ls", "set", "apply", "discard"].contains(&subcommand.as_str()) =>
+            {
+                toggles::run(core, io, subcommand, rest)
+            }
             _ => {
                 let _ = io.stderr.write_all(USAGE.as_bytes());
                 Ok(2)

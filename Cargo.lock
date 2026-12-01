@@ -2080,10 +2080,12 @@ dependencies = [
 name = "tx-tune"
 version = "0.1.0"
 dependencies = [
+ "ratatui",
  "serde",
  "serde_json",
  "tempfile",
  "tx-chat",
+ "tx-client",
  "tx-core",
 ]
 
