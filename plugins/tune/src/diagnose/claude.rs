@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use serde_json::Value;
+use tx_chat::transcript::clock::parse_iso;
 
 use super::{Compaction, ParsedTranscript, Step};
 
@@ -18,9 +19,7 @@ pub fn parse_reader(reader: impl BufRead) -> io::Result<ParsedTranscript> {
     let mut builders: Vec<StepBuilder> = Vec::new();
     let mut index_by_message_id: HashMap<String, usize> = HashMap::new();
     let mut compactions = Vec::new();
-    let mut pending_user_timestamp = None;
-    let mut turn_duration_count = 0u64;
-    let mut user_prompt_count = 0u64;
+    let mut turns = 0u64;
     let mut latest_model = None;
     let mut skipped_lines = 0u64;
 
@@ -46,23 +45,13 @@ pub fn parse_reader(reader: impl BufRead) -> io::Result<ParsedTranscript> {
             Some("api-request") => {
                 if let (Some(request_id), Some(timestamp)) = (
                     entry["id"].as_str(),
-                    entry["timestamp"].as_str().and_then(parse_iso_milliseconds),
+                    entry["timestamp"].as_str().and_then(parse_milliseconds),
                 ) {
                     api_request_starts.insert(request_id.to_owned(), timestamp);
                 }
             }
-            Some("user") => {
-                if let Some(timestamp) =
-                    entry["timestamp"].as_str().and_then(parse_iso_milliseconds)
-                {
-                    pending_user_timestamp = Some(timestamp);
-                }
-                if is_user_prompt(&entry) {
-                    user_prompt_count += 1;
-                }
-            }
             Some("system") => match entry["subtype"].as_str() {
-                Some("turn_duration") => turn_duration_count += 1,
+                Some("turn_duration") => turns += 1,
                 Some("compact_boundary") => {
                     let metadata = &entry["compactMetadata"];
                     compactions.push(Compaction {
@@ -91,10 +80,7 @@ pub fn parse_reader(reader: impl BufRead) -> io::Result<ParsedTranscript> {
                     .entry(message_id.to_owned())
                     .or_insert_with(|| {
                         let next = builders.len();
-                        builders.push(StepBuilder {
-                            fallback_start_ms: pending_user_timestamp.take(),
-                            ..StepBuilder::default()
-                        });
+                        builders.push(StepBuilder::default());
                         next
                     });
                 builders[index].merge(&entry, message);
@@ -108,9 +94,6 @@ pub fn parse_reader(reader: impl BufRead) -> io::Result<ParsedTranscript> {
         .enumerate()
         .map(|(index, builder)| builder.finish((index + 1) as u64, &api_request_starts))
         .collect();
-    let turns = (turn_duration_count > 0)
-        .then_some(turn_duration_count)
-        .or((user_prompt_count > 0).then_some(user_prompt_count));
 
     Ok(ParsedTranscript {
         steps,
@@ -121,26 +104,13 @@ pub fn parse_reader(reader: impl BufRead) -> io::Result<ParsedTranscript> {
     })
 }
 
-fn is_user_prompt(entry: &Value) -> bool {
-    if entry["isMeta"].as_bool() == Some(true) {
-        return false;
-    }
-    match &entry["message"]["content"] {
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Array(blocks) => {
-            !blocks.is_empty()
-                && !blocks
-                    .iter()
-                    .any(|block| block["type"].as_str() == Some("tool_result"))
-        }
-        _ => false,
-    }
+fn parse_milliseconds(text: &str) -> Option<i64> {
+    parse_iso(text).map(|seconds| (seconds * 1000.0).round() as i64)
 }
 
 #[derive(Default)]
 struct StepBuilder {
     request_reference: Option<String>,
-    fallback_start_ms: Option<i64>,
     last_timestamp_ms: Option<i64>,
     uncached_tokens: u64,
     cache_creation_tokens: u64,
@@ -161,18 +131,14 @@ impl StepBuilder {
         if let Some(reference) = entry["requestRef"].as_str() {
             self.request_reference = Some(reference.to_owned());
         }
-        if let Some(milliseconds) = entry["timestamp"].as_str().and_then(parse_iso_milliseconds) {
+        if let Some(milliseconds) = entry["timestamp"].as_str().and_then(parse_milliseconds) {
             self.last_timestamp_ms = Some(milliseconds);
         }
         if let Some(reason) = message["stop_reason"].as_str() {
             self.stop_reason = Some(reason.to_owned());
         }
         if let Some(milliseconds) = entry["thinkingDurationMs"].as_u64() {
-            self.thinking_duration_ms = Some(
-                self.thinking_duration_ms
-                    .unwrap_or(0)
-                    .saturating_add(milliseconds),
-            );
+            self.thinking_duration_ms = Some(self.thinking_duration_ms.unwrap_or(0) + milliseconds);
         }
 
         let usage = &message["usage"];
@@ -193,9 +159,7 @@ impl StepBuilder {
                     Some("thinking") => {
                         self.has_thinking = true;
                         if let Some(text) = block["thinking"].as_str() {
-                            self.thinking_characters = self
-                                .thinking_characters
-                                .saturating_add(text.chars().count() as u64);
+                            self.thinking_characters += text.chars().count() as u64;
                             self.has_tool_call_in_thinking |= text.contains("<tool_call>");
                         }
                     }
@@ -214,15 +178,12 @@ impl StepBuilder {
     }
 
     fn finish(self, step: u64, api_request_starts: &HashMap<String, i64>) -> Step {
-        let prompt_tokens = self
-            .uncached_tokens
-            .saturating_add(self.cache_creation_tokens)
-            .saturating_add(self.cache_read_tokens);
+        let prompt_tokens =
+            self.uncached_tokens + self.cache_creation_tokens + self.cache_read_tokens;
         let start = self
             .request_reference
             .as_deref()
-            .and_then(|reference| api_request_starts.get(reference).copied())
-            .or(self.fallback_start_ms);
+            .and_then(|reference| api_request_starts.get(reference).copied());
         let duration_ms = match (start, self.last_timestamp_ms) {
             (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
             _ => None,
@@ -253,92 +214,6 @@ impl StepBuilder {
     }
 }
 
-/// Parses `YYYY-MM-DD[T| ]HH:MM:SS[.f…](Z|±HH[:]MM)` into Unix epoch milliseconds.
-fn parse_iso_milliseconds(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-    let year = digits(text, 0, 4)?;
-    let month = digits(text, 5, 2)?;
-    let day = digits(text, 8, 2)?;
-    let hour = digits(text, 11, 2)?;
-    let minute = digits(text, 14, 2)?;
-    let second = digits(text, 17, 2)?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-
-    let mut position = 19;
-    let mut milliseconds = 0i64;
-    if matches!(bytes.get(position), Some(b'.' | b',')) {
-        position += 1;
-        let start = position;
-        while position < bytes.len() && bytes[position].is_ascii_digit() {
-            position += 1;
-        }
-        let fraction = &text[start..position];
-        milliseconds = match fraction.len() {
-            0 => return None,
-            1 => fraction.parse::<i64>().ok()? * 100,
-            2 => fraction.parse::<i64>().ok()? * 10,
-            _ => fraction[..3].parse::<i64>().ok()?,
-        };
-    }
-
-    let offset_seconds = match &text[position..] {
-        "Z" | "z" => 0,
-        zone => {
-            let sign = match zone.as_bytes().first()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            let rest = &zone[1..];
-            let (hours, minutes) = match rest.len() {
-                4 => (digits(rest, 0, 2)?, digits(rest, 2, 2)?),
-                5 if rest.as_bytes()[2] == b':' => (digits(rest, 0, 2)?, digits(rest, 3, 2)?),
-                _ => return None,
-            };
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            sign * (hours * 3600 + minutes * 60)
-        }
-    };
-
-    // Howard Hinnant's civil-from-days formula (proleptic Gregorian).
-    let adjusted_year = if month <= 2 { year - 1 } else { year };
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100
-        + day_of_year
-        - 719_468;
-    Some(
-        (days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds) * 1000 + milliseconds,
-    )
-}
-
-fn digits(text: &str, start: usize, length: usize) -> Option<i64> {
-    let slice = text.get(start..start + length)?;
-    slice
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| slice.parse().ok())?
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -349,7 +224,6 @@ mod tests {
     fn groups_multiline_messages_durations_thinking_and_compaction() {
         let transcript = "\
 bad json\n\
-{\"type\":\"user\",\"timestamp\":\"2026-12-01T13:45:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"fix\"}}\n\
 {\"type\":\"api-request\",\"id\":\"r1\",\"timestamp\":\"2026-12-01T13:45:01.000Z\"}\n\
 {\"type\":\"assistant\",\"requestRef\":\"r1\",\"timestamp\":\"2026-12-01T13:45:05.000Z\",\"thinkingDurationMs\":3500,\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}],\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":7811,\"cache_read_input_tokens\":8050,\"output_tokens\":286,\"output_tokens_details\":{\"thinking_tokens\":22}}}}\n\
 {\"type\":\"assistant\",\"requestRef\":\"r1\",\"timestamp\":\"2026-12-01T13:45:06.200Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\"}],\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":7811,\"cache_read_input_tokens\":8050,\"output_tokens\":286,\"output_tokens_details\":{\"thinking_tokens\":22}}}}\n\
@@ -363,7 +237,7 @@ bad json\n\
         let parsed = parse_reader(Cursor::new(transcript)).unwrap();
         assert_eq!(parsed.skipped_lines, 1);
         assert_eq!(parsed.steps.len(), 2);
-        assert_eq!(parsed.turns, Some(1));
+        assert_eq!(parsed.turns, 1);
         assert_eq!(parsed.compactions[0].after_step, 1);
         assert_eq!(parsed.steps[0].prompt_tokens, 15_863);
         assert_eq!(parsed.steps[0].duration_ms, Some(5_200));

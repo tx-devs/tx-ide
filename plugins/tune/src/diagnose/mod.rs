@@ -13,8 +13,6 @@ use crate::output::{self, Align, Table, duration, percent, thousands};
 use server::ServerHealth;
 
 const USAGE: &str = "usage: tx tune diagnose <agent> [--json]\n";
-const LONG_STEP_FLOOR_MS: u64 = 30_000;
-const LONG_STEP_MEDIAN_MULTIPLIER: u64 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DiagnoseReport {
@@ -34,10 +32,18 @@ pub struct DiagnoseReport {
     pub note: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LongestStep {
+    pub step: u64,
+    pub duration_ms: u64,
+    pub output_tokens: u64,
+    pub thinking_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Summary {
     pub steps: u64,
-    pub turns: Option<u64>,
+    pub turns: u64,
     pub first_prompt_tokens: Option<u64>,
     pub largest_prompt_tokens: Option<u64>,
     pub last_prompt_tokens: Option<u64>,
@@ -51,13 +57,11 @@ pub struct Summary {
     pub full_cache_misses: u64,
     pub total_step_ms: Option<u64>,
     pub median_step_ms: Option<u64>,
-    pub longest_step_ms: Option<u64>,
-    pub longest_step: Option<u64>,
-    pub long_step_threshold_ms: Option<u64>,
+    pub longest_step: Option<LongestStep>,
     pub output_tokens: u64,
     pub thinking_tokens: Option<u64>,
     pub thinking_ms: Option<u64>,
-    pub thinking_chars: Option<u64>,
+    pub thinking_characters: Option<u64>,
     pub thinking_only_end_steps: u64,
     pub compactions: u64,
 }
@@ -73,13 +77,9 @@ pub enum Signal {
         step: u64,
         output_tokens: u64,
         thinking_ms: Option<u64>,
-        thinking_chars: Option<u64>,
+        thinking_characters: Option<u64>,
         stop_reason: Option<String>,
-    },
-    ToolCallInThinking {
-        step: u64,
-        output_tokens: u64,
-        thinking_chars: u64,
+        tool_call_in_thinking: bool,
     },
     Compaction {
         after_step: u64,
@@ -87,13 +87,6 @@ pub enum Signal {
         pre_tokens: Option<u64>,
         post_tokens: Option<u64>,
         duration_ms: Option<u64>,
-    },
-    LongStep {
-        step: u64,
-        duration_ms: u64,
-        threshold_ms: u64,
-        output_tokens: u64,
-        thinking_ms: Option<u64>,
     },
 }
 
@@ -123,7 +116,7 @@ pub(crate) struct Compaction {
 
 pub(crate) struct ParsedTranscript {
     pub steps: Vec<Step>,
-    pub turns: Option<u64>,
+    pub turns: u64,
     pub compactions: Vec<Compaction>,
     pub latest_model: Option<String>,
     pub skipped_lines: u64,
@@ -189,9 +182,6 @@ fn diagnose_agent(core: &TxCore, agent: &Agent) -> Result<DiagnoseReport, VerbEr
     let server = extension
         .and_then(|data| data["base_url"].as_str())
         .and_then(server::fetch_health);
-    let context_window = server
-        .as_ref()
-        .and_then(|health| health.effective_context_limit);
     let (transcript_source, transcript_path) = locate_transcript(core, agent)?;
 
     let mut skipped_lines = 0;
@@ -210,6 +200,11 @@ fn diagnose_agent(core: &TxCore, agent: &Agent) -> Result<DiagnoseReport, VerbEr
             if parsed.steps.is_empty() {
                 note = Some("transcript contains no recorded model steps yet".to_owned());
             }
+            // Only attribute the server's context limit when it holds this session's model.
+            let context_window = server
+                .as_ref()
+                .filter(|health| health.loaded_model.is_some() && health.loaded_model == model)
+                .and_then(|health| health.effective_context_limit);
             let (built_summary, built_signals) = summarize(&parsed, context_window);
             summary = Some(built_summary);
             signals = built_signals;
@@ -281,25 +276,27 @@ fn locate_transcript(
 
 fn summarize(parsed: &ParsedTranscript, context_window: Option<u64>) -> (Summary, Vec<Signal>) {
     let steps = &parsed.steps;
-    let total_prompt_tokens = sum(steps.iter().map(|step| step.prompt_tokens));
+    let total_prompt_tokens: u64 = steps.iter().map(|step| step.prompt_tokens).sum();
     let largest_prompt_tokens = steps.iter().map(|step| step.prompt_tokens).max();
-    let cache_read_tokens = sum(steps.iter().map(|step| step.cache_read_tokens));
-    let cache_creation_tokens = sum(steps.iter().map(|step| step.cache_creation_tokens));
-    let uncached_input_tokens = sum(steps.iter().map(|step| step.uncached_tokens));
-    let output_tokens = sum(steps.iter().map(|step| step.output_tokens));
+    let cache_read_tokens: u64 = steps.iter().map(|step| step.cache_read_tokens).sum();
+    let cache_creation_tokens: u64 = steps.iter().map(|step| step.cache_creation_tokens).sum();
+    let uncached_input_tokens: u64 = steps.iter().map(|step| step.uncached_tokens).sum();
+    let output_tokens: u64 = steps.iter().map(|step| step.output_tokens).sum();
 
     let mut durations: Vec<u64> = steps.iter().filter_map(|step| step.duration_ms).collect();
-    let total_step_ms = (!durations.is_empty()).then(|| sum(durations.iter().copied()));
+    let total_step_ms = (!durations.is_empty()).then(|| durations.iter().copied().sum());
     let median_step_ms = median(&mut durations);
-    let longest = steps
+    let longest_step = steps
         .iter()
-        .filter_map(|step| step.duration_ms.map(|ms| (ms, step.step)))
-        .max_by_key(|(ms, _)| *ms);
-    let long_step_threshold_ms = median_step_ms.map(|median_ms| {
-        median_ms
-            .saturating_mul(LONG_STEP_MEDIAN_MULTIPLIER)
-            .max(LONG_STEP_FLOOR_MS)
-    });
+        .filter_map(|step| {
+            step.duration_ms.map(|duration_ms| LongestStep {
+                step: step.step,
+                duration_ms,
+                output_tokens: step.output_tokens,
+                thinking_ms: step.thinking_duration_ms,
+            })
+        })
+        .max_by_key(|longest| longest.duration_ms);
 
     let mut full_cache_misses = 0u64;
     let mut thinking_only_end_steps = 0u64;
@@ -318,26 +315,9 @@ fn summarize(parsed: &ParsedTranscript, context_window: Option<u64>) -> (Summary
                 step: step.step,
                 output_tokens: step.output_tokens,
                 thinking_ms: step.thinking_duration_ms,
-                thinking_chars: step.thinking_characters,
+                thinking_characters: step.thinking_characters,
                 stop_reason: step.stop_reason.clone(),
-            });
-        }
-        if step.tool_call_in_thinking {
-            signals.push(Signal::ToolCallInThinking {
-                step: step.step,
-                output_tokens: step.output_tokens,
-                thinking_chars: step.thinking_characters.unwrap_or(0),
-            });
-        }
-        if let (Some(duration_ms), Some(threshold_ms)) = (step.duration_ms, long_step_threshold_ms)
-            && duration_ms > threshold_ms
-        {
-            signals.push(Signal::LongStep {
-                step: step.step,
-                duration_ms,
-                threshold_ms,
-                output_tokens: step.output_tokens,
-                thinking_ms: step.thinking_duration_ms,
+                tool_call_in_thinking: step.tool_call_in_thinking,
             });
         }
     }
@@ -371,27 +351,21 @@ fn summarize(parsed: &ParsedTranscript, context_window: Option<u64>) -> (Summary
         full_cache_misses,
         total_step_ms,
         median_step_ms,
-        longest_step_ms: longest.map(|(ms, _)| ms),
-        longest_step: longest.map(|(_, step)| step),
-        long_step_threshold_ms,
+        longest_step,
         output_tokens,
         thinking_tokens: sum_optional(steps.iter().map(|step| step.thinking_tokens)),
         thinking_ms: sum_optional(steps.iter().map(|step| step.thinking_duration_ms)),
-        thinking_chars: sum_optional(steps.iter().map(|step| step.thinking_characters)),
+        thinking_characters: sum_optional(steps.iter().map(|step| step.thinking_characters)),
         thinking_only_end_steps,
         compactions: parsed.compactions.len() as u64,
     };
     (summary, signals)
 }
 
-fn sum(values: impl Iterator<Item = u64>) -> u64 {
-    values.fold(0u64, u64::saturating_add)
-}
-
 fn sum_optional(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-    values.flatten().fold(None, |total, value| {
-        Some(total.unwrap_or(0).saturating_add(value))
-    })
+    values
+        .flatten()
+        .fold(None, |total, value| Some(total.unwrap_or(0) + value))
 }
 
 fn median(values: &mut [u64]) -> Option<u64> {
@@ -403,8 +377,7 @@ fn median(values: &mut [u64]) -> Option<u64> {
     if values.len() % 2 == 1 {
         Some(values[middle])
     } else {
-        let (left, right) = (values[middle - 1], values[middle]);
-        Some(left / 2 + right / 2 + (left % 2 + right % 2) / 2)
+        Some((values[middle - 1] + values[middle]) / 2)
     }
 }
 
@@ -421,31 +394,36 @@ fn plural<'a>(count: u64, singular: &'a str, plural: &'a str) -> &'a str {
 }
 
 fn render_text(report: &DiagnoseReport) -> String {
-    let mut out = String::new();
+    let mut text = String::new();
     let header = join_parts([
         Some(report.agent.clone()),
         Some(report.engine.clone()),
         report.model.clone(),
-        report.effort.as_deref().map(|e| format!("effort {e}")),
+        report
+            .effort
+            .as_deref()
+            .map(|effort| format!("effort {effort}")),
         Some(report.state.clone()),
     ]);
     let transcript = join_parts([
         Some(report.transcript_source.to_owned()),
-        report.summary.as_ref().map(|s| {
+        report.summary.as_ref().map(|summary| {
             format!(
                 "{} {}",
-                thousands(s.steps),
-                plural(s.steps, "step", "steps")
+                thousands(summary.steps),
+                plural(summary.steps, "step", "steps")
             )
         }),
-        report
-            .summary
-            .as_ref()
-            .and_then(|s| s.turns)
-            .map(|t| format!("{} {}", thousands(t), plural(t, "turn", "turns"))),
+        report.summary.as_ref().map(|summary| {
+            format!(
+                "{} {}",
+                thousands(summary.turns),
+                plural(summary.turns, "turn", "turns")
+            )
+        }),
         (report.skipped_lines > 0).then(|| format!("{} skipped", thousands(report.skipped_lines))),
     ]);
-    let _ = writeln!(out, "{header}\ntranscript  {transcript}");
+    let _ = writeln!(text, "{header}\ntranscript  {transcript}");
 
     if let Some(summary) = &report.summary {
         let mut table = Table::new([Align::Left, Align::Right, Align::Left]);
@@ -454,13 +432,11 @@ fn render_text(report: &DiagnoseReport) -> String {
         }
         if let Some(largest) = summary.largest_prompt_tokens {
             let detail = match summary.context_window {
-                Some(window) if window > 0 => {
-                    format!(
-                        "tokens ({} of {})",
-                        percent(largest, window),
-                        thousands(window)
-                    )
-                }
+                Some(window) if window > 0 => format!(
+                    "tokens ({} of {})",
+                    percent(largest, window),
+                    thousands(window)
+                ),
                 _ => "tokens".to_owned(),
             };
             table.row(["prompt largest", &thousands(largest), &detail]);
@@ -468,11 +444,6 @@ fn render_text(report: &DiagnoseReport) -> String {
         if let Some(last) = summary.last_prompt_tokens {
             table.row(["prompt last", &thousands(last), "tokens"]);
         }
-        table.row([
-            "prompt total",
-            &thousands(summary.total_prompt_tokens),
-            "tokens",
-        ]);
         let cache_note = if summary.total_prompt_tokens > 0 {
             format!(
                 "tokens ({})",
@@ -508,11 +479,17 @@ fn render_text(report: &DiagnoseReport) -> String {
             let detail = join_parts([
                 summary
                     .median_step_ms
-                    .map(|ms| format!("median {}", duration(ms))),
-                summary
-                    .longest_step_ms
-                    .zip(summary.longest_step)
-                    .map(|(ms, step)| format!("longest {} (step {step})", duration(ms))),
+                    .map(|milliseconds| format!("median {}", duration(milliseconds))),
+                summary.longest_step.as_ref().map(|longest| {
+                    let extras = join_parts([
+                        Some(format!("step {}", longest.step)),
+                        Some(format!("{} output", thousands(longest.output_tokens))),
+                        longest
+                            .thinking_ms
+                            .map(|milliseconds| format!("thinking {}", duration(milliseconds))),
+                    ]);
+                    format!("longest {} ({extras})", duration(longest.duration_ms))
+                }),
             ]);
             table.row(["step time", &duration(total_ms), &detail]);
         }
@@ -522,7 +499,7 @@ fn render_text(report: &DiagnoseReport) -> String {
         if let Some(milliseconds) = summary.thinking_ms {
             table.row(["thinking time", &duration(milliseconds), ""]);
         }
-        if let Some(characters) = summary.thinking_chars {
+        if let Some(characters) = summary.thinking_characters {
             table.row(["thinking text", &thousands(characters), "characters"]);
         }
         table.row([
@@ -537,8 +514,8 @@ fn render_text(report: &DiagnoseReport) -> String {
         if summary.compactions > 0 {
             table.row(["compactions", &thousands(summary.compactions), ""]);
         }
-        out.push('\n');
-        out.push_str(&table.render());
+        text.push('\n');
+        text.push_str(&table.render());
     }
 
     if let Some(server) = &report.server {
@@ -548,23 +525,23 @@ fn render_text(report: &DiagnoseReport) -> String {
                 .effective_context_limit
                 .map(|limit| format!("context {}", thousands(limit))),
         ]);
-        let _ = writeln!(out, "\nserver  {}  {info}", server.base_url);
+        let _ = writeln!(text, "\nserver  {}  {info}", server.base_url);
     }
 
     if !report.signals.is_empty() {
-        let _ = writeln!(out, "\nsignals ({})", report.signals.len());
+        let _ = writeln!(text, "\nsignals ({})", report.signals.len());
         let mut table = Table::new([Align::Left, Align::Left]);
         for signal in &report.signals {
             let (kind, detail) = format_signal(signal);
             table.row([format!("  {kind}"), detail]);
         }
-        out.push_str(&table.render());
+        text.push_str(&table.render());
     }
 
     if let Some(note) = &report.note {
-        let _ = writeln!(out, "\nnote: {note}");
+        let _ = writeln!(text, "\nnote: {note}");
     }
-    out
+    text
 }
 
 fn format_signal(signal: &Signal) -> (&'static str, String) {
@@ -580,29 +557,22 @@ fn format_signal(signal: &Signal) -> (&'static str, String) {
             step,
             output_tokens,
             thinking_ms,
-            thinking_chars,
+            thinking_characters,
             stop_reason,
+            tool_call_in_thinking,
         } => (
             "thinking_only_end",
             join_parts([
                 Some(format!("step {step}")),
+                tool_call_in_thinking.then(|| "<tool_call> in thinking".to_owned()),
                 Some(format!("{} output tokens", thousands(*output_tokens))),
-                thinking_ms.map(|ms| format!("thinking {}", duration(ms))),
-                thinking_chars.map(|chars| format!("{} chars", thousands(chars))),
-                stop_reason.as_deref().map(|r| format!("stop_reason {r}")),
+                thinking_ms.map(|milliseconds| format!("thinking {}", duration(milliseconds))),
+                thinking_characters
+                    .map(|characters| format!("{} characters", thousands(characters))),
+                stop_reason
+                    .as_deref()
+                    .map(|reason| format!("stop_reason {reason}")),
             ]),
-        ),
-        Signal::ToolCallInThinking {
-            step,
-            output_tokens,
-            thinking_chars,
-        } => (
-            "tool_call_in_thinking",
-            format!(
-                "step {step} · <tool_call> in thinking · {} output tokens · {} chars",
-                thousands(*output_tokens),
-                thousands(*thinking_chars)
-            ),
         ),
         Signal::Compaction {
             after_step,
@@ -619,25 +589,6 @@ fn format_signal(signal: &Signal) -> (&'static str, String) {
                     .zip(*post_tokens)
                     .map(|(pre, post)| format!("{} -> {} tokens", thousands(pre), thousands(post))),
                 duration_ms.map(duration),
-            ]),
-        ),
-        Signal::LongStep {
-            step,
-            duration_ms,
-            threshold_ms,
-            output_tokens,
-            thinking_ms,
-        } => (
-            "long_step",
-            join_parts([
-                Some(format!("step {step}")),
-                Some(format!(
-                    "{} (> {} threshold)",
-                    duration(*duration_ms),
-                    duration(*threshold_ms)
-                )),
-                Some(format!("{} output tokens", thousands(*output_tokens))),
-                thinking_ms.map(|ms| format!("thinking {}", duration(ms))),
             ]),
         ),
     }
@@ -666,8 +617,10 @@ mod tests {
     }
 
     #[test]
-    fn summarize_signals_and_long_step_floor() {
+    fn summarize_reports_longest_step_and_combined_thinking_only_signal() {
         let mut slow = step(3, 30_000, 0, 90_000);
+        slow.output_tokens = 2_000;
+        slow.thinking_duration_ms = Some(80_000);
         slow.thinking_only_end = true;
         slow.tool_call_in_thinking = true;
         slow.thinking_characters = Some(420);
@@ -677,7 +630,7 @@ mod tests {
                 step(2, 20_000, 15_000, 10_000),
                 slow,
             ],
-            turns: Some(1),
+            turns: 1,
             compactions: Vec::new(),
             latest_model: None,
             skipped_lines: 0,
@@ -685,17 +638,24 @@ mod tests {
         let (summary, signals) = summarize(&parsed, Some(100_000));
         assert_eq!(summary.peak_context_pct, Some(30.0));
         assert_eq!(summary.full_cache_misses, 1);
-        assert_eq!(summary.long_step_threshold_ms, Some(50_000));
+        assert_eq!(
+            summary.longest_step,
+            Some(LongestStep {
+                step: 3,
+                duration_ms: 90_000,
+                output_tokens: 2_000,
+                thinking_ms: Some(80_000),
+            })
+        );
         assert_eq!(summary.thinking_tokens, None);
-        assert_eq!(signals.len(), 4);
-
-        let fast = ParsedTranscript {
-            steps: vec![step(1, 10_000, 0, 300), step(2, 10_000, 9_000, 2_000)],
-            turns: Some(1),
-            compactions: Vec::new(),
-            latest_model: None,
-            skipped_lines: 0,
-        };
-        assert_eq!(summarize(&fast, None).1.len(), 0);
+        assert_eq!(signals.len(), 2);
+        assert!(matches!(
+            signals[1],
+            Signal::ThinkingOnlyEnd {
+                step: 3,
+                tool_call_in_thinking: true,
+                ..
+            }
+        ));
     }
 }
