@@ -20,7 +20,7 @@ use tx_core::{Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 pub const PLUGIN_ID: &str = "tune";
 
-const USAGE: &str = "usage: tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]\n       tx tune diagnose <agent> [--steps] [--json]\n";
+const USAGE: &str = "usage: tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]\n       tx tune diagnose <agent> [--json]\n";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TunePlugin;

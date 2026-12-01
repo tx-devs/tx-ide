@@ -8,7 +8,7 @@ neither changes an agent, a definition or a setting.
 
 ```text
 tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]
-tx tune diagnose <agent> [--steps] [--json]
+tx tune diagnose <agent> [--json]
 ```
 
 They answer different questions. `probe` says what a kind of agent sends before it has done
