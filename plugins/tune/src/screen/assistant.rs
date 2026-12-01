@@ -29,10 +29,10 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// Sends `question` (with the screen's context) via `tx assistant ask` on a background thread.
-    pub fn ask(core: &TxCore, listing: &Listing, diagnosis: Option<&str>, question: &str) -> Self {
+    /// Sends `question` (naming the screen's target) via `tx assistant ask` on a background thread.
+    pub fn ask(core: &TxCore, listing: &Listing, question: &str) -> Self {
         let asked_at = tx_core::events::now();
-        let prompt = build_prompt(listing, diagnosis, question);
+        let prompt = build_prompt(listing, question);
         let binary = tx_core::sdk::tx_bin();
         let arguments = core.config().cli_arguments();
         let (sender, receiver) = mpsc::channel();
@@ -128,52 +128,22 @@ impl Watch {
     }
 }
 
-/// Builds the fixed preamble naming the screen's target, toggles and limits before `question`.
-pub fn build_prompt(listing: &Listing, diagnosis: Option<&str>, question: &str) -> String {
-    let mut parts = vec![format!(
-        "Context from tx tune ui: target={} scope={} definition={} engine={}",
-        listing.target, listing.scope, listing.definition, listing.engine
-    )];
-    if let Some(model) = &listing.model {
-        parts.push(format!("model={model}"));
+/// Short one-line prompt keeping the target and question up front (safe under issue #108's ~1 KB
+/// tmux send-keys limit); the assistant reads current toggles itself with `tx tune ls --json`.
+pub fn build_prompt(listing: &Listing, question: &str) -> String {
+    if listing.scope == "definition" {
+        format!(
+            "From the tune screen of shared definition {}: {question} (use tx tune \
+             ls/probe/set --definition {} and leave any changes pending)",
+            listing.definition, listing.definition
+        )
+    } else {
+        format!(
+            "From the tune screen of agent {} (definition {}): {question} (use tx tune \
+             ls/probe/diagnose/set and leave any changes pending; do not run tx tune apply)",
+            listing.target, listing.definition
+        )
     }
-    if let Some(effort) = &listing.effort {
-        parts.push(format!("effort={effort}"));
-    }
-    if let Some(fixed) = listing.fixed {
-        parts.push(format!(
-            "fixed={} chars (~{} tokens)",
-            fixed.characters, fixed.tokens_estimate
-        ));
-    }
-    let toggles: Vec<String> = listing
-        .toggles
-        .iter()
-        .map(|toggle| {
-            let current = if toggle.on { "on" } else { "off" };
-            match &toggle.pending {
-                Some(pending) => format!(
-                    "{}={current}({:?})->pending:{}({})",
-                    toggle.name,
-                    toggle.source,
-                    if pending.on { "on" } else { "off" },
-                    pending.by
-                ),
-                None => format!("{}={current}({:?})", toggle.name, toggle.source),
-            }
-        })
-        .collect();
-    parts.push(format!("toggles: {}", toggles.join(", ")));
-    if let Some(summary) = diagnosis {
-        parts.push(format!("diagnosis: {}", summary.replace('\n', "; ")));
-    }
-    parts.push(
-        "Use tx tune ls/probe/diagnose/set. Leave any proposed toggle changes pending with \
-         `tx tune set` (do not run `tx tune apply`) so the operator accepts them in the screen."
-            .to_owned(),
-    );
-    parts.push(format!("Question: {question}"));
-    parts.join(" | ")
 }
 
 fn find_assistant(core: &TxCore) -> Option<AgentId> {
@@ -221,7 +191,7 @@ mod tests {
     use crate::toggles::{CATALOGUE, Pending, Source, ToggleState};
 
     #[test]
-    fn prompt_carries_target_toggles_and_pending_rule() {
+    fn prompt_puts_target_and_question_up_front_and_stays_short() {
         let listing = Listing {
             target: "issue-170".to_owned(),
             scope: "agent",
@@ -244,11 +214,12 @@ mod tests {
                 when_off: CATALOGUE[0].when_off,
             }],
         };
-        let prompt = build_prompt(&listing, Some("70 steps"), "make this leaner");
-        assert!(prompt.contains("target=issue-170"));
-        assert!(prompt.contains("subagents=on(Default)->pending:off(tx-assistant)"));
-        assert!(prompt.contains("do not run `tx tune apply`"));
-        assert!(prompt.contains("Question: make this leaner"));
+        let prompt = build_prompt(&listing, "make this leaner");
+        assert!(prompt.starts_with(
+            "From the tune screen of agent issue-170 (definition developer): make this leaner"
+        ));
+        assert!(prompt.contains("do not run tx tune apply"));
+        assert!(prompt.len() < 300, "{prompt}");
     }
 
     #[test]

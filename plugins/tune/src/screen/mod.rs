@@ -251,12 +251,7 @@ fn handle_key(
                 app.input_mode = false;
                 app.input.clear();
                 if !question.is_empty() {
-                    app.assistant = Some(assistant::Watch::ask(
-                        core,
-                        &app.listing,
-                        app.diagnosis.as_deref(),
-                        &question,
-                    ));
+                    app.assistant = Some(assistant::Watch::ask(core, &app.listing, &question));
                     app.status = None;
                 }
             }
@@ -425,14 +420,20 @@ fn draw(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn render_header(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App) {
-    let mut left_parts = vec![app.agent.name.clone(), app.listing.engine.clone()];
+    let title = match app.scope {
+        Scope::Agent => app.agent.name.clone(),
+        Scope::Definition => app.listing.definition.clone(),
+    };
+    let mut left_parts = vec![title, app.listing.engine.clone()];
     if let Some(model) = &app.listing.model {
         left_parts.push(model.clone());
     }
     if let Some(effort) = &app.listing.effort {
         left_parts.push(format!("effort {effort}"));
     }
-    left_parts.push(app.agent.state.as_str().to_owned());
+    if app.scope == Scope::Agent {
+        left_parts.push(app.agent.state.as_str().to_owned());
+    }
 
     let (agent_style, definition_style, definition_label) = match app.scope {
         Scope::Agent => (
@@ -835,6 +836,8 @@ mod tests {
         app.scope = Scope::Definition;
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let definition_view = buffer_text(&terminal);
+        assert!(definition_view.contains("developer · claude · opus · effort high"));
+        assert!(!definition_view.contains("issue-170 · claude"));
         assert!(definition_view.contains("shared definition"));
         assert!(definition_view.contains("[definition · shared]"));
     }
