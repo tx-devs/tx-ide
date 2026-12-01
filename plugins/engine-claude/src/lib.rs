@@ -105,6 +105,8 @@ pub fn definition_notes(agent: &AgentSummary) -> Vec<String> {
     let lists = |tool: &str| agent.tools.iter().any(|listed| listed == tool);
     let mut notes = Vec::new();
     let mut added = Vec::new();
+    // shortcut: a skill granted only by one of the agent's roles is not seen here, though the
+    // launch adds `Skill` for it; carry the roles' skills in the summary if a check must say so.
     if !agent.skills.is_empty() && !lists(SKILL_TOOL) {
         added.push(SKILL_TOOL);
     }
