@@ -148,7 +148,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
     .map_err(failed)?;
 
     // As core builds a session's environment, each layer over the one before: tx's own
-    // directories, `config.yaml`'s, what the definition's MCP servers name, the engine's plan.
+    // directories, `config.yaml`'s, the definition's, what its MCP servers name, the engine's plan.
     // The stand-in's redirect goes last, so nothing can point the engine at a real server.
     let configuration = core.config();
     let mut environment: Vec<(String, String)> = INHERITED
@@ -166,6 +166,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
     .map_err(failed)?;
     for (key, value) in [
         &configuration.env,
+        &launch.definition_environment,
         &launch.server_environment,
         &launch.plan.env,
         &redirect,

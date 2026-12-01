@@ -36,6 +36,8 @@ pub struct Launch {
     pub effort: Option<String>,
     /// The roles' text and the definition's prompt, as the engine was handed them.
     pub profile_text: String,
+    /// The definition's own `env`.
+    pub definition_environment: Vec<(String, String)>,
     /// The variables the definition's MCP servers name, from the caller's environment.
     pub server_environment: Vec<(String, String)>,
     pub working_directory: PathBuf,
@@ -140,6 +142,7 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         }
     }
 
+    let definition_environment = resolved.env.clone();
     let working_directory = repository(&scratch.join("work"))?;
     let mut session = Agent {
         id: AgentId::mint(),
@@ -154,6 +157,7 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         last_modified_at: 0.0,
         last_activity_at: None,
         tags: Vec::new(),
+        env: Vec::new(),
         parent_id: None,
         ext: BTreeMap::new(),
         other: serde_json::Map::new(),
@@ -175,6 +179,7 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         engine,
         effort: effort.map(|effort| effort_word(effort).unwrap_or(effort).to_owned()),
         profile_text: profile.text().to_owned(),
+        definition_environment,
         server_environment,
         working_directory,
         plan,
