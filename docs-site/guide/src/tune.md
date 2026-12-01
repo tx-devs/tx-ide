@@ -151,3 +151,24 @@ copy of the file under `<config>/harness/agents/` — and `tx tune discard` drop
 here restarts an agent: an applied change takes effect at its next launch (`tx respawn`).
 An agent may record a change to a definition, but `apply` refuses it there: a definition is
 shared, so that is the operator's to accept.
+
+## The screen
+
+`tx tune ui <agent>` — or `prefix+u` on any agent pane — opens an interactive screen showing the
+agent's toggles, their source (`agent`, `definition` or `default`), pending changes (`*` yours,
+`✦` proposed by `tx-assistant`), and measured costs.
+
+- `j`/`k` (or arrows) move selection; `space` stages a toggle flip as pending (flipping back to
+  the saved value clears it).
+- `Tab` switches between this agent and its shared definition (highlighted in yellow).
+- `m` measures the baseline and each toggle's cost with `probe`; `d` loads the `diagnose` summary
+  of this session into the detail pane.
+- `s` applies pending changes (they take effect at the agent's next launch); `R` applies and
+  respawns the agent (refused unless the agent is `idle` or `ended`); `x` discards pending changes;
+  `Esc` or `q` closes the screen.
+- `/` sends a one-line question to `tx-assistant` with the screen's context. The assistant's
+  answer is read from its live transcript into the bottom pane, and any toggles it changes with
+  `tx tune set` appear live as pending (`✦`) for you to accept or discard.
+
+The shipped `tx-tune` skill teaches `tx-assistant` the same verbs outside the screen (`prefix+/`),
+including probing variants and running fork experiments without touching the original agent.
