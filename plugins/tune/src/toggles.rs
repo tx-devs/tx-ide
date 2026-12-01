@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
+use tx_core::engine::EngineKind;
 use tx_core::harness::{AgentDefinition, Harness, read_agent};
 use tx_core::{Agent, AgentId, CoreError, TxCore, VerbError, VerbIo, effort_word};
 
@@ -274,6 +275,10 @@ pub fn list(core: &TxCore, target: &Target) -> Result<Listing, VerbError> {
     let mut pending = read_pending(core, target);
     let toggles = CATALOGUE
         .iter()
+        // A tool is named the same for every engine; a variable is Claude Code's own.
+        .filter(|toggle| {
+            engine == EngineKind::CLAUDE || matches!(toggle.mechanism, Mechanism::Tools(_))
+        })
         .map(|toggle| {
             let off_in_agent = match target {
                 Target::Agent(agent) => toggle.mechanism.off_in(
@@ -330,10 +335,14 @@ pub fn measure(core: &TxCore, target: &Target, listing: &mut Listing) -> Result<
     }
     let fixed = crate::probe::probe(core, &choice)?.fixed;
     listing.fixed = Some(fixed);
-    for (toggle, state) in CATALOGUE.iter().zip(&mut listing.toggles) {
+    for state in &mut listing.toggles {
         if state.source == Source::Definition {
             continue;
         }
+        let toggle = CATALOGUE
+            .iter()
+            .find(|toggle| toggle.name == state.name)
+            .unwrap();
         let mut other = choice.clone();
         toggle.mechanism.switch(
             !state.on,
@@ -356,9 +365,10 @@ pub fn measure(core: &TxCore, target: &Target, listing: &mut Listing) -> Result<
 pub fn set(core: &TxCore, target: &Target, toggle: &str, on: bool) -> Result<(), VerbError> {
     let listing = list(core, target)?;
     let Some(state) = listing.toggles.iter().find(|state| state.name == toggle) else {
-        let names: Vec<&str> = CATALOGUE.iter().map(|toggle| toggle.name).collect();
+        let names: Vec<&str> = listing.toggles.iter().map(|state| state.name).collect();
         return Err(failed(format!(
-            "no toggle {toggle}; the toggles are {}",
+            "no toggle {toggle} for the engine {}; its toggles are {}",
+            listing.engine,
             names.join(", ")
         )));
     };

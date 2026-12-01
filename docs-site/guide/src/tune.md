@@ -120,6 +120,9 @@ toggle is in it only when `probe` shows what it changes.
 | `web` | web search and fetch | `WebFetch`, `WebSearch` disallowed | it cannot look anything up |
 | `git-context` | the git status snapshot and commit instructions | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | it runs git itself to see the state |
 
+The three tool toggles are listed for every engine, since tx names tools the same for all of
+them; `git-context` is a Claude Code variable and is listed only for the `claude` engine.
+
 There are two scopes. **A definition** is shared by every agent of it: off there is its own
 `disallowedTools` or `env`. **An agent** adds to its definition: off there is what `tx create
 --no-tool` and `--env` would have given it. So a toggle's value and where it comes from (`agent`,
