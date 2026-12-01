@@ -15,6 +15,7 @@ use crate::harness::Harness;
 use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, Profiles, ResolvedProfile};
+use crate::program;
 use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
 use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
@@ -848,7 +849,7 @@ impl TxCore {
     /// `Running` (and `Starting`), under a free name, in its `cwd`. The profile is written,
     /// the engine's plan taken and its workspace applied; then tmux starts the program with
     /// `extra_env` on top of core's environment, `@tx-id` links the session, and the record is
-    /// saved. A program that exits at once takes its session (and, if it was the
+    /// saved. A program that is not there is refused before tmux is asked. A program that exits at once takes its session (and, if it was the
     /// last one, the server) with it before `@tx-id` can be set: that is a session that ran and
     /// exited, not a failure to start one; the record says so and `true` comes back. A failure
     /// leaves no tmux session and no profile behind.
@@ -918,6 +919,13 @@ impl TxCore {
         if plan.program.is_empty() {
             cleanup_profile();
             return Err(CoreError::InvalidName(plan.program));
+        }
+        if !program::resolves(&plan.program, &session.working_directory) {
+            cleanup_profile();
+            return Err(CoreError::ProgramNotFound {
+                engine: session.engine,
+                program: plan.program,
+            });
         }
         if let Some(engine_data) = plan.engine_data {
             session
