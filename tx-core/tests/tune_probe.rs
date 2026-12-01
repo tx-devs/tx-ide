@@ -203,6 +203,6 @@ fn an_unknown_definition_and_an_engine_without_a_stand_in_are_refused() {
     assert!(unknown.contains("nobody"), "{unknown}");
     assert_eq!(
         cli.fails(&["tune", "probe", "developer", "--engine", "codex"], 1),
-        "tune probe: no stand-in for engine codex yet\n"
+        "tx: tune probe: no stand-in for engine codex yet\n"
     );
 }

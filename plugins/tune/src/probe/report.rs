@@ -17,7 +17,7 @@ use crate::output::{Align, Table, percent, thousands};
 pub const CHARACTERS_PER_TOKEN: f64 = 4.0;
 const LABEL_CHARACTERS: usize = 60;
 
-fn estimate(characters: u64) -> u64 {
+pub fn estimate(characters: u64) -> u64 {
     (characters as f64 / CHARACTERS_PER_TOKEN).round() as u64
 }
 

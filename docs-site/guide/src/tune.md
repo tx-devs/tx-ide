@@ -3,15 +3,19 @@
 What an agent's engine sends to the model, and how the agent behaves because of it, is decided
 by things the operator does not see from tx: which tools are offered, what tx and the engine add
 on their own, the engine's own system prompt, side requests, thinking. The plugin `tune` shows
-them. It has two read-only subcommands, each with `--json` so the tx-assistant can call it;
-neither changes an agent, a definition or a setting.
+them, and lets named things be switched on and off. Every subcommand but the screen has `--json`,
+so the tx-assistant can call it.
 
 ```text
 tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]
 tx tune diagnose <agent> [--json]
+tx tune ls <agent> | --definition <name> [--measure] [--json]
+tx tune set <agent> | --definition <name> <toggle> on|off [--json]
+tx tune apply | discard <agent> | --definition <name> [--json]
+tx tune ui <agent>
 ```
 
-They answer different questions. `probe` says what a kind of agent sends before it has done
+The first two measure and change nothing. They answer different questions. `probe` says what a kind of agent sends before it has done
 anything; `diagnose` says what happened in a session that ran. A session can be slow for a
 reason no prompt size shows — one step that thinks for nine minutes — so a question such as "why
 is this agent slow" needs the second.
@@ -103,3 +107,47 @@ happened in the session:
 
 Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
 `summary: null` and a note stating there is no reader for that engine yet.
+
+## Toggles
+
+A toggle is a named switch over one thing an agent gets. The catalogue is short on purpose: a
+toggle is in it only when `probe` shows what it changes.
+
+| Toggle | On: the agent has | Off is | When off |
+|---|---|---|---|
+| `subagents` | subagents of its own | `Agent` disallowed | it cannot delegate |
+| `ask-user` | structured questions to the operator | `AskUserQuestion` disallowed | it asks in plain chat |
+| `web` | web search and fetch | `WebFetch`, `WebSearch` disallowed | it cannot look anything up |
+| `git-context` | the git status snapshot and commit instructions | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | it runs git itself to see the state |
+
+There are two scopes. **A definition** is shared by every agent of it: off there is its own
+`disallowedTools` or `env`. **An agent** adds to its definition: off there is what `tx create
+--no-tool` and `--env` would have given it. So a toggle's value and where it comes from (`agent`,
+`definition`, or `default` when nothing switched it off) are read from those two places; tune
+keeps no state of its own about them. An agent can switch off what its definition has on, and
+back on; what the definition has off is changed in the definition.
+
+```text
+$ tx tune ls --definition developer --measure
+developer · definition · claude · claude-opus-5-5 · effort high
+tools: Agent, AskUserQuestion, Bash, Edit, Read, WebFetch, WebSearch, Write
+every step carries 37,956 characters (~9,489 tokens, an estimate)
+
+toggle       value  from              costs  pending
+subagents    on     default  7,378 (~1,845)
+ask-user     on     default  5,196 (~1,299)
+web          on     default    1,941 (~485)
+git-context  on     default    2,029 (~507)
+```
+
+`--measure` runs `probe` once as things are and once per toggle switched the other way (a few
+seconds each) and shows what having each toggle on adds to every step. Without it the column
+says `not measured`: no cost is shipped or remembered, since it depends on the engine's version.
+
+**A change is pending until it is applied.** `tx tune set <agent> subagents off` only records
+the change, with who asked: the agent in whose session the command ran, else `operator`. `tx tune
+apply` writes the pending changes — an agent's to its record, a definition's to the operator's
+copy of the file under `<config>/harness/agents/` — and `tx tune discard` drops them. Nothing
+here restarts an agent: an applied change takes effect at its next launch (`tx respawn`).
+An agent may record a change to a definition, but `apply` refuses it there: a definition is
+shared, so that is the operator's to accept.

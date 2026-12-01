@@ -1256,6 +1256,24 @@ impl TxCore {
         Ok(session)
     }
 
+    /// Replaces what the agent's next launch is given on top of its definition: its environment,
+    /// and its definition choice with the extras and the tools it does not get. The running
+    /// process is not touched: a respawn picks the change up.
+    pub fn set_launch_overrides(
+        &self,
+        id: &AgentId,
+        env: Vec<(String, String)>,
+        definition: Option<DefinitionChoice>,
+    ) -> Result<Agent, CoreError> {
+        validate_env(&env)?;
+        let _session = self.locks.agent(id).map_err(CoreError::Lock)?;
+        let mut session = self.get_agent(id)?;
+        session.env = env;
+        session.definition = definition;
+        self.save(&mut session)?;
+        Ok(session)
+    }
+
     /// One `list-sessions`; a `Running` record without a live `@tx-id` becomes `Exited`.
     pub fn refresh_agent(&self, id: &AgentId) -> Result<RefreshResult, CoreError> {
         let (result, exited) = {

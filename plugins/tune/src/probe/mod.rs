@@ -24,6 +24,7 @@ use tx_core::{CoreError, TxCore, VerbError, VerbIo};
 use crate::output;
 use launch::{Choice, READABLE_FILE};
 use recorder::Recorder;
+use report::Report;
 use session::Session;
 
 const USAGE: &str = "usage: tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]\n";
@@ -120,17 +121,27 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
             return Ok(2);
         }
     };
+    let report = probe(core, &choice)?;
+    if json {
+        output::json(io, &report)?;
+    } else {
+        output::text(io, &report::render(&report))?;
+    }
+    Ok(0)
+}
+
+/// Probes `choice`: what its engine sends, as a report.
+pub fn probe(core: &TxCore, choice: &Choice) -> Result<Report, VerbError> {
     // Before anything is started: the engine is asked for its plan only if it can be probed.
     let engine = choice.engine.unwrap_or(core.config().agent_defaults.engine);
     if engine != EngineKind::CLAUDE {
-        let _ = writeln!(io.stderr, "tune probe: no stand-in for engine {engine} yet");
-        return Ok(1);
+        return Err(failed(format!("no stand-in for engine {engine} yet")));
     }
     let scratch = tempfile::Builder::new()
         .prefix("tx-tune-probe")
         .tempdir()
         .map_err(failed)?;
-    let launch = launch::plan(core, &choice, scratch.path())?;
+    let launch = launch::plan(core, choice, scratch.path())?;
     if !tx_core::program::resolves(&launch.plan.program, &launch.working_directory) {
         return Err(CoreError::ProgramNotFound {
             engine: launch.engine,
@@ -206,7 +217,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
         );
     }
     let served = recorder.served();
-    let report = report::build(
+    Ok(report::build(
         &choice.definition,
         launch.engine.as_str(),
         launch.effort,
@@ -215,13 +226,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
             (request, *status, split)
         }),
         notes,
-    );
-    if json {
-        output::json(io, &report)?;
-    } else {
-        output::text(io, &report::render(&report))?;
-    }
-    Ok(0)
+    ))
 }
 
 #[cfg(test)]
@@ -240,6 +245,7 @@ mod tests {
             engine: Some(EngineKind::CLAUDE),
             model: Some("fable".to_owned()),
             effort: Some("2".to_owned()),
+            ..Choice::default()
         };
         assert_eq!(
             parsed("developer --engine claude --model fable --effort 2 --json"),

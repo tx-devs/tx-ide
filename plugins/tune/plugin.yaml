@@ -1,10 +1,10 @@
 api: 1
 id: tune
-description: What an agent's engine sends to the model, and how a real session went.
+description: What shapes an agent — measured, and switched on and off by name.
 tier: ide
 
 verbs:
   - name: tune
-    usage: "tune probe <definition> | diagnose <agent>   what an agent's engine sends, and how its session went"
+    usage: "tune probe <definition> | diagnose <agent> | ls | set | apply | discard | ui   what shapes an agent: measure it, and switch named things on and off"
     bin: tx-tune
     args: [tune]

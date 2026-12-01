@@ -26,6 +26,9 @@ pub struct Choice {
     pub engine: Option<EngineKind>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// As `tx create --no-tool` and `--env` would give one agent.
+    pub disallowed_tools: Vec<String>,
+    pub environment: Vec<(String, String)>,
 }
 
 /// A launch that has not happened: the plan and what it was made from.
@@ -36,7 +39,7 @@ pub struct Launch {
     pub effort: Option<String>,
     /// The roles' text and the definition's prompt, as the engine was handed them.
     pub profile_text: String,
-    /// The definition's own `env`.
+    /// The definition's own `env`, then the agent's.
     pub definition_environment: Vec<(String, String)>,
     /// The variables the definition's MCP servers name, from the caller's environment.
     pub server_environment: Vec<(String, String)>,
@@ -94,7 +97,10 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
     let options = [("model", &choice.model), ("effort", &choice.effort)]
         .into_iter()
         .filter_map(|(key, value)| value.clone().map(|value| (key.to_owned(), value)));
-    let definition = DefinitionChoice::new(&choice.definition);
+    let definition = DefinitionChoice {
+        disallowed_tools: choice.disallowed_tools.clone(),
+        ..DefinitionChoice::new(&choice.definition)
+    };
     let LaunchOptions::Agent {
         engine, options, ..
     } = configuration.agent_defaults.launch(
@@ -142,7 +148,8 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         }
     }
 
-    let definition_environment = resolved.env.clone();
+    let mut definition_environment = resolved.env.clone();
+    definition_environment.extend(choice.environment.iter().cloned());
     let working_directory = repository(&scratch.join("work"))?;
     let mut session = Agent {
         id: AgentId::mint(),

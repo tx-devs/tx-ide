@@ -1,5 +1,5 @@
-//! tx-core plugin `tune`: see what shapes an agent. Two read-only subcommands of one verb, each
-//! with `--json` for the tx-assistant:
+//! tx-core plugin `tune`: see what shapes an agent, and switch named things on and off. One
+//! verb; every subcommand but the screen has `--json`, for the tx-assistant:
 //!
 //! - `tx tune probe <definition>` ([`probe`]): starts the engine as tx would for that definition,
 //!   against a stand-in endpoint that records the requests and answers with a stub, and prints
@@ -7,8 +7,9 @@
 //! - `tx tune diagnose <agent>` ([`diagnose`]): reads a real agent's session and says how large
 //!   its prompts grew, how much came from cache, how long steps took, how much was thinking, and
 //!   whether a step ended with nothing done.
-//!
-//! Neither changes anything: toggles, their catalogue and the screen come later (issue #178).
+//! - `tx tune ls | set | apply | discard` ([`toggles`]): the named toggles of one agent or one
+//!   definition, with where each value comes from and, measured on request, what it costs.
+//! - `tx tune ui <agent>` ([`screen`]): the same as a screen.
 
 pub mod diagnose;
 pub mod output;
@@ -22,7 +23,7 @@ use tx_core::{Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 pub const PLUGIN_ID: &str = "tune";
 
-const USAGE: &str = "usage: tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]\n       tx tune diagnose <agent> [--json]\n";
+const USAGE: &str = "usage: tx tune probe <definition> [--engine KIND] [--model MODEL] [--effort EFFORT] [--json]\n       tx tune diagnose <agent> [--json]\n       tx tune ls <agent> | --definition <name> [--measure] [--json]\n       tx tune set <agent> | --definition <name> <toggle> on|off [--json]\n       tx tune apply | discard <agent> | --definition <name> [--json]\n       tx tune ui <agent>\n";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TunePlugin;
@@ -46,7 +47,7 @@ impl Verb for Tune {
     }
 
     fn usage(&self) -> &'static str {
-        "tune probe <definition> | diagnose <agent>   what an agent's engine sends, and how its session went"
+        "tune probe <definition> | diagnose <agent> | ls | set | apply | discard | ui   what shapes an agent: measure it, and switch named things on and off"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
