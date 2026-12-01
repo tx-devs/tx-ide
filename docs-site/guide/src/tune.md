@@ -20,3 +20,24 @@ is this agent slow" needs the second.
 ## probe
 
 ## diagnose
+
+`tx tune diagnose <agent> [--json]` reads a running or ended agent's session transcript (live, or
+tx's archive when the live file is gone or its engine plugin is disabled) and reports what
+happened in the session:
+
+- **Prompt and cache:** first, largest, last and total prompt tokens (`input + cache_creation +
+  cache_read`), tokens served from cache and their share, cache creation tokens, uncached tokens,
+  and full cache misses after step 1.
+- **Steps and thinking:** total, median and longest wall-clock step time (from each `api-request`
+  to the message's final block), output tokens, and thinking tokens, thinking time and thinking
+  text length — each shown only when the transcript recorded it, never fabricated or zeroed.
+- **Signals:** `full_cache_miss`, `thinking_only_end` (a step whose only content was thinking and
+  that ended the turn with nothing done), `tool_call_in_thinking` (`<tool_call>` inside thinking
+  with no emitted tool call), `compaction`, and `long_step` (slower than both five times the
+  median and 30 seconds).
+- **Local server:** when engine data names a `base_url` (as `neywa` does), a read-only
+  `GET /health` (1 s timeout) reads `loaded_model` and `effective_context_limit` to show peak
+  context utilization, and is omitted quietly when unreachable.
+
+Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
+`summary: null` and a note stating there is no reader for that engine yet.
