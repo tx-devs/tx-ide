@@ -170,7 +170,7 @@ fn parse_arguments(argv: &[String]) -> Result<(String, bool), String> {
     ))
 }
 
-fn diagnose_agent(core: &TxCore, agent: &Agent) -> Result<DiagnoseReport, VerbError> {
+pub fn diagnose_agent(core: &TxCore, agent: &Agent) -> Result<DiagnoseReport, VerbError> {
     let engine = agent.engine.as_str();
     let extension = agent.ext.get(engine);
     let mut model = extension
