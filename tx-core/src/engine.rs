@@ -532,6 +532,13 @@ pub trait LlmEngine: Send + Sync {
         Vec::new()
     }
 
+    /// The programs this engine's agents run (its CLI), as the plugin's manifest names them
+    /// under `needs`: one missing from `PATH` means the engine is not installed. Pure. The
+    /// default names none.
+    fn needs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What this engine would do with the agents that the agents' files do not let one
     /// expect, printed as warnings by `tx harness check` and `tx create --agent`. The default warns of
     /// nothing.

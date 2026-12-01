@@ -66,7 +66,8 @@ verbs:
                                                                     minutes); size freed per worktree, then the total.
                                                                     Worktree, branch, record and conversation stay, so
                                                                     respawn works. --dry-run: the same, nothing deleted
-  engines                                                           the kinds of the active engines, one per line
+  engines                                                           the kinds of the active engines, one per line;
+                                                                    `(not installed)` after one whose CLI is not on PATH
   harness ls [agents|skills|mcp|tools]                              name and description of each agent, skill and MCP
                                                                     server of the harness, every kind or one; yours
                                                                     (<config>/harness) win by name over the shipped ones

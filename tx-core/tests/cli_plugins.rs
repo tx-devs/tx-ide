@@ -7,7 +7,7 @@ mod common_cli;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common_cli::{lists_verb, write_plugin};
+use common_cli::{engine_clis_path, lists_verb, write_plugin};
 
 struct Cli {
     dir: tempfile::TempDir,
@@ -100,6 +100,20 @@ impl Cli {
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
+    /// [`Self::ok`] with every shipped engine's CLI on `PATH`.
+    fn ok_with_engine_clis(&self, args: &[&str]) -> String {
+        let output = self
+            .command(args)
+            .env("PATH", engine_clis_path(self.dir.path()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "tx {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
     fn fails(&self, args: &[&str], code: i32) -> String {
         let output = self.run(args);
         assert_eq!(
@@ -181,7 +195,10 @@ fn without_a_yaml_every_plugin_is_active() {
         !rows.iter().any(|row| row.starts_with("views\t")),
         "{rows:?}"
     );
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
 }
 
 #[test]
@@ -193,7 +210,10 @@ fn a_disabled_engine_disappears() {
     position(&rows, "engine-codex\tdisabled");
     position(&rows, "engine-claude\tactive");
     position(&rows, "kill\tactive");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncursor\n"
+    );
 }
 
 /// An entry for a plugin that is not there (a typo, a plugin of another install, a retired one)
@@ -222,7 +242,10 @@ fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() 
             "verbs": [], "engine": null,
         })
     );
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);
     cli.ok(&["layout", "ls"]);
@@ -245,7 +268,7 @@ fn config_flag_overrides_the_default_file() {
     let other = cli.dir.path().join("other.yaml");
     std::fs::write(&other, "plugins:\n  engine-claude: { enabled: false }\n").unwrap();
     assert_eq!(
-        cli.ok(&["--config", other.to_str().unwrap(), "engines"]),
+        cli.ok_with_engine_clis(&["--config", other.to_str().unwrap(), "engines"]),
         "antigravity\ncodex\ncursor\n"
     );
     // The variable stands for the flag, and the flag beats it.
@@ -253,6 +276,7 @@ fn config_flag_overrides_the_default_file() {
         let output = cli
             .command(args)
             .env("TX_CONFIG_FILE", &other)
+            .env("PATH", engine_clis_path(cli.dir.path()))
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -679,7 +703,7 @@ fn a_command_the_core_refuses_keeps_no_index() {
     let stderr = cli.fails(&["--run-dir", run.to_str().unwrap(), "engines"], 1);
     assert!(stderr.contains("tmux socket path is"), "{stderr}");
     assert!(!cli.state().exists(), "the refused command left files");
-    cli.ok(&["engines"]);
+    cli.ok_with_engine_clis(&["engines"]);
     assert!(cli.state().join("plugins-index.json").is_file());
 }
 

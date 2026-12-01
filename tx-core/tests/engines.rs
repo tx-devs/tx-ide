@@ -146,7 +146,7 @@ fn alive(pid: &str) -> bool {
 fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
     let cli = Cli::with_the_stand_in();
     assert_eq!(
-        cli.ok(&["engines"]),
+        cli.ok_with_engine_clis(&["engines"]),
         "antigravity\nclaude\ncodex\ncursor\nfake\n"
     );
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
@@ -164,7 +164,10 @@ fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
     assert!(!cli.fake_data("pid").exists());
     // Switched off, its kind is gone.
     cli.write_yaml("plugins:\n  engine-fake: { enabled: false }\n");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
 }
 
 /// Acceptance 1 and the calls behind it: create, hook, send, interrupt, fork, stop, respawn.
@@ -619,7 +622,7 @@ fn of_two_plugins_with_one_kind_or_one_ext_key_the_first_keeps_it() {
     engine("engine-key", "  kind: other\n  ext_key: fake\n");
     engine("engine-twin", "  kind: fake\n  ext_key: twin\n");
     assert_eq!(
-        cli.ok(&["engines"]),
+        cli.ok_with_engine_clis(&["engines"]),
         "antigravity\nclaude\ncodex\ncursor\nfake\n"
     );
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();

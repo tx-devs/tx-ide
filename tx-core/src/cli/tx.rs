@@ -11,6 +11,7 @@ use crate::cli::harness::Engines;
 use crate::host::args::{Global, UsageError};
 use crate::plugin::Index;
 use crate::plugin::external::TRACE_VERB;
+use crate::program::on_path;
 use crate::{
     AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, SendOptions, Sender,
     TxCore,
@@ -307,7 +308,12 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         }
         Verb::Engines => {
             for kind in core.engine_kinds() {
-                writeln!(out, "{kind}").ok();
+                let engine = core.engine(kind).expect("a registered kind");
+                let installed = engine.needs().iter().all(|program| on_path(program));
+                match installed {
+                    true => writeln!(out, "{kind}").ok(),
+                    false => writeln!(out, "{kind} (not installed)").ok(),
+                };
             }
         }
         Verb::Create {

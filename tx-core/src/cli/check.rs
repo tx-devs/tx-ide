@@ -13,6 +13,7 @@ use crate::host::setup::{Failure, Installation};
 use crate::host::user_config::RETIRED;
 use crate::plugin::manifest::{BIN_DIR, MANIFEST_FILE};
 use crate::plugin::{Manifest, PluginStatus};
+use crate::program::on_path;
 use crate::{roles, updates};
 
 /// What a plugin check found.
@@ -242,28 +243,9 @@ fn retirement(id: &str) -> &'static str {
     }
 }
 
-/// Whether `program` is an executable file in a directory of `PATH`.
-fn on_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| is_executable(&directory.join(program)))
-}
-
-fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_program_is_on_the_path_when_an_executable_file_of_that_name_is() {
-        assert!(on_path("sh"));
-        assert!(!on_path("no-such-program-anywhere"));
-    }
 
     #[test]
     fn a_retired_id_has_a_reason() {
