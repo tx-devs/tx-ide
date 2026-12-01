@@ -1381,10 +1381,9 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
 
 /// `tx _show <client> attach-to <session> <pane>` from a terminal attached through an outer
 /// tmux: the `tx-attach-to` table takes the terminal's keys under a gold border, a pane number
-/// selects (one with no pane, and a stray key, stay in the mode), Enter attaches the session in
-/// the selected pane and leaves the mode.
+/// attaches directly (one with no pane, and a stray key, stay in the mode).
 #[test]
-fn attach_to_picks_a_pane_by_number_and_enter_attaches_there() {
+fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
     require_tmux!();
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  assistant: { enabled: false }\n  home: { enabled: false }\n");
@@ -1471,27 +1470,27 @@ fn attach_to_picks_a_pane_by_number_and_enter_attaches_there() {
     let signal = cli.tmux_out(&["show-option", "-gv", "@tx-picking-style"]);
     assert!(!signal.is_empty(), "theme never set @tx-picking-style");
     assert_eq!(border(), signal);
-    press(second_index);
+
+    // A number for a pane that does not exist stays in the picker.
     press("9");
-    press("x");
-    assert!(
-        cli.wait_for(5, || cli.tmux_out(&[
-            "display-message",
-            "-p",
-            "-t",
-            "=host:",
-            "#{pane_id}"
-        ]) == second),
-        "the number never selected {second}"
+    assert_eq!(
+        table(),
+        "tx-attach-to",
+        "a missing pane number left the mode"
     );
+
+    // A stray key stays in the picker.
+    press("x");
     assert_eq!(table(), "tx-attach-to", "a stray key left the mode");
-    press("Enter");
+
+    // A number for an existing pane attaches directly (no Enter needed).
+    press(second_index);
     assert!(
         cli.wait_for(10, || cli
             .tmux_out(&["list-clients", "-F", "#{client_session}"])
             .lines()
             .any(|session| session == "target")),
-        "Enter never attached target"
+        "the pane number never attached target"
     );
     assert_eq!(
         cli.tmux_out(&[

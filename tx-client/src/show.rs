@@ -7,9 +7,8 @@
 //! background `run-shell` that first closes the caller's popup: a client shows one popup at a
 //! time, and tmux silently drops a popup asked for while another is up.
 //!
-//! Attach-to is the key table [`TABLE`] (`plugins/ide/keys/ide.tmux`): h/j/k/l, the arrows, a pane number
-//! or a click select a pane under a gold active border, Enter runs `tx _attach-into`, Esc / q
-//! leave; any other key stays in it.
+//! Attach-to is the key table [`TABLE`] (`plugins/ide/keys/ide.tmux`): h/j/k/l, the arrows, and a click
+//! pick a pane, Enter or a pane number attaches there; Esc / q leave.
 
 use crate::tmux::{Ui, popup_args, shell_quote};
 
@@ -20,7 +19,7 @@ pub const TABLE: &str = "tx-attach-to";
 /// Global option: the session attach-to attaches; the table's Enter reads it.
 pub const SESSION_OPTION: &str = "@tx-attach-to-session";
 /// Attach-to's message, a format; `plugins/ide/keys/ide.tmux` shows the same text after every key.
-pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number or a click picks a pane, Enter attaches here, Esc cancels";
+pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels";
 /// Seconds [`Ui::show_popup`] gives a caller running in a popup to exit before closing it.
 const CALLER_EXIT: &str = "0.05";
 /// A session popup covers the whole terminal.

@@ -110,13 +110,14 @@ done
 # `tx _show <client> attach-to <session>` enters the table on the terminal client, preselects a
 # pane, turns the window's active border gold and keeps @tx-attach-to-session (tx-client's show.rs).
 # Sticky: every bind switches back into the table; Any swallows the rest (stray keys, mouse
-# release and wheel). A pane number with no pane fails select-pane, which ends a command list, so
-# the number binds stay first. Enter runs `tx _attach-into`; Enter, Esc and q leave, undoing the
-# option and the border. MESSAGE is `show::MESSAGE`, kept in LOCKSTEP (a test there checks it).
+# release and wheel). A pane number attaches directly — a non-existent pane fails select-pane,
+# which ends the command list, so the picker stays. Enter runs
+# `tx _attach-into`; Enter, Esc and q leave, undoing the option and the border. MESSAGE is
+# `show::MESSAGE`, kept in LOCKSTEP (a test there checks it).
 TX_BIN=$(tmux show-option -gv @tx-bin 2>/dev/null)
 ARGUMENTS=$(tmux show-option -gv @tx-arguments 2>/dev/null)
 if [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
-  MESSAGE='attach #{@tx-attach-to-session}: h/j/k/l, a number or a click picks a pane, Enter attaches here, Esc cancels'
+  MESSAGE='attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels'
   STAY="switch-client -T tx-attach-to ; display-message -d 0 \"$MESSAGE\""
   LEAVE="set -gu @tx-attach-to-session ; set -wu pane-active-border-style"
   cat >>"$CONF" <<EOF2
@@ -135,7 +136,9 @@ bind -T tx-attach-to Escape { $LEAVE }
 bind -T tx-attach-to q { $LEAVE }
 EOF2
   for n in 0 1 2 3 4 5 6 7 8 9; do
-    printf 'bind -T tx-attach-to %s { %s ; select-pane -t :.%s }\n' "$n" "$STAY" "$n" >>"$CONF"
+    cat >>"$CONF" <<EOF2
+bind -T tx-attach-to $n { $STAY ; select-pane -t :.$n ; display-message "attached #{@tx-attach-to-session} to #{pane_id}" ; run-shell -b "$TX_BIN $ARGUMENTS _attach-into '#{client_name}' '#{@tx-attach-to-session}' '#{pane_id}' >/dev/null 2>&1 || true" ; $LEAVE ; switch-client -T root }
+EOF2
   done
   cat >>"$CONF" <<EOF2
 set-hook -g client-dark-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply dark >/dev/null 2>&1 || true\""
