@@ -56,15 +56,16 @@ sections of the first engine that can list MCP tools (`tools`; here Codex, throu
 
 **`engine-claude`** registers the Claude Code adapter. It launches a minimal session,
 `claude --session-id <tx id> --strict-mcp-config --setting-sources "" --tools
-Bash,Read,Edit,Write,Skill,ToolSearch --append-system-prompt <profile> --dangerously-skip-permissions …`
+Bash,Read,Edit,Write --append-system-prompt <profile> --dangerously-skip-permissions …`
 (or `--resume`, or `--resume … --fork-session` for a fork): the profile is appended to Claude
 Code's own system prompt, and no setting source is read, so no user or project settings, CLAUDE.md,
 auto-memory, MCP servers, claude.ai connectors, or synced or bundled skills reach the session.
 Granted skills are delivered as a per-agent plugin named `tx` (`tx:<skill>`) under
 `.claude/tx-plugin/`, passed with `--plugin-dir`. An agent created with `--agent` gets its
-definition's `tools` instead of Bash, Read, Edit and Write. Every agent also gets the one baseline,
-`BASELINE_TOOLS`: `Skill` (so granted skills are listed) and `ToolSearch` (so MCP schemas stay
-deferred); `tx harness ls` and `tx harness check` show it, and nothing else is ever added. The definition's
+definition's `tools` instead of Bash, Read, Edit and Write. Claude adds `Skill` only when the
+launch has granted skills and `ToolSearch` only when it has MCP servers (without stripping either
+if the definition lists it); `tx harness ls` and `tx harness check` show what is added, and
+nothing else is ever added. The definition's
 `disallowedTools` go as `--disallowedTools`, and its MCP servers as inline `--mcp-config` JSON.
 `tx harness check --engine claude` lists what every launch carries that no flag removes. The plugin's
 own settings (`plugins.engine-claude.settings.claude_settings` in `config.yaml`) are Claude
