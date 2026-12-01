@@ -33,6 +33,7 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `picker` | ide | `tx-picker` |
 | `spawn` | ide | `tx-spawn` |
 | `timeline` | ide | `tx-timeline` |
+| `tune` | ide | `tx-tune` |
 | `mockup` | extra | `tx-mockup` |
 | `tour` | extra | `tx-tour` |
 | `tutor` | extra | `tx-tutor` |
@@ -245,6 +246,14 @@ a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a cli
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup.
 Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
+
+**`tune`**: `tune probe <definition>` starts the engine as tx would for that agent definition,
+against a stand-in endpoint that records the requests and answers with a stub, and prints what is
+sent, part by part: no model, no cost. `tune diagnose <agent>` reads a real agent's session: how
+large its prompts grew, how much came from cache, how long steps took, how much was thinking,
+whether a step ended with nothing done. Both are read-only and take `--json`; see
+[Tune](tune.md). No key. Tier `ide`. Its verb runs as the program `tx-tune`
+(`plugins/tune/plugin.yaml`).
 
 **`board`**: `board` draws the GitHub issue board of the checkout you are in, through `gh`. The
 repository is `--repo OWNER/NAME`, else the checkout's `git config tx.board.repository` (for a

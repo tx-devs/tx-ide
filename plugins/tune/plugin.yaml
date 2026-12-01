@@ -1,0 +1,10 @@
+api: 1
+id: tune
+description: What an agent's engine sends to the model, and how a real session went.
+tier: ide
+
+verbs:
+  - name: tune
+    usage: "tune probe <definition> | diagnose <agent>   what an agent's engine sends, and how its session went"
+    bin: tx-tune
+    args: [tune]

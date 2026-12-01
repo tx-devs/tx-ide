@@ -9,6 +9,7 @@
 - [Startup and the home](home.md)
 - [The look and the theme](theme.md)
 - [Plugins catalogue](plugins.md)
+- [Tune: what shapes an agent](tune.md)
 - [Writing plugins](writing-plugins.md)
 - [Files and directories](files.md)
 - [Developing](developing.md)
