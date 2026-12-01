@@ -367,18 +367,33 @@ pub fn set(core: &TxCore, target: &Target, toggle: &str, on: bool) -> Result<(),
         pending.remove(toggle);
     } else {
         if on && state.source == Source::Definition {
-            // Nothing an agent adds, and no change to `disallowedTools` or `env`, switches on
-            // what the definition does not list or has switched off itself.
-            return Err(failed(match target {
-                Target::Agent(_) => format!(
+            // An agent adds to its definition and cannot undo it; a definition can undo what its
+            // `disallowedTools` or `env` switched off, not a tool it does not list.
+            let refusal = match target {
+                Target::Agent(_) => Some(format!(
                     "{toggle} is off in the definition {0}: change it there (--definition {0})",
                     listing.definition
-                ),
-                Target::Definition(_) => format!(
-                    "{toggle} is off in {}.md itself: edit its tools or env",
-                    listing.definition
-                ),
-            }));
+                )),
+                Target::Definition(name) => {
+                    let mut definition = read_definition(core, name)?;
+                    let mut environment = definition.env.clone().into_iter().collect();
+                    let mechanism = CATALOGUE
+                        .iter()
+                        .find(|listed| listed.name == toggle)
+                        .unwrap()
+                        .mechanism;
+                    mechanism.switch(true, &mut definition.disallowed_tools, &mut environment);
+                    definition.env = environment.into_iter().collect();
+                    mechanism.off_in_definition(&definition).then(|| {
+                        format!(
+                            "{name}.md does not list the tools of {toggle}: add them to its tools"
+                        )
+                    })
+                }
+            };
+            if let Some(refusal) = refusal {
+                return Err(failed(refusal));
+            }
         }
         let by = calling_agent(core).unwrap_or_else(|| "operator".to_owned());
         pending.insert(toggle.to_owned(), Pending { on, by });
@@ -413,6 +428,9 @@ fn with_key(text: &str, key: &str, value: &str) -> String {
 /// an agent. Called by an agent, it refuses a definition's changes.
 pub fn apply(core: &TxCore, target: &Target) -> Result<Vec<String>, VerbError> {
     let pending = read_pending(core, target);
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
     let mechanism = |name: &str| {
         CATALOGUE
             .iter()

@@ -154,6 +154,23 @@ fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
         json!(["git-context", false, "definition", null])
     );
 
+    // The definition switches back on what it switched off, not a tool it never listed; and
+    // an apply with nothing pending writes nothing.
+    cli.ok(&["tune", "set", "--definition", "lean", "git-context", "on"]);
+    cli.ok(&["tune", "apply", "--definition", "lean"]);
+    let text = std::fs::read_to_string(&definition).unwrap();
+    assert!(text.contains("\nenv: {}\n"), "{text}");
+    let refused = cli.fails(
+        &["tune", "set", "--definition", "lean", "ask-user", "on"],
+        1,
+    );
+    assert!(
+        refused.contains("lean.md does not list the tools of ask-user"),
+        "{refused}"
+    );
+    cli.ok(&["tune", "apply", "--definition", "lean"]);
+    assert_eq!(std::fs::read_to_string(&definition).unwrap(), text);
+
     cli.ok(&["tune", "set", "--definition", "lean", "subagents", "off"]);
     cli.ok(&["tune", "discard", "--definition", "lean"]);
     assert_eq!(
