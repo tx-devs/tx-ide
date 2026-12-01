@@ -955,6 +955,7 @@ mod tests {
             last_modified_at: 0.0,
             last_activity_at: None,
             tags: Vec::new(),
+            env: Vec::new(),
             parent_id: None,
             ext: BTreeMap::new(),
             other: serde_json::Map::new(),
