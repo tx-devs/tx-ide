@@ -326,6 +326,8 @@ pub struct ProcessEngine {
     /// What the new-agent form offers: the manifest's `models` and `efforts`.
     models: Vec<String>,
     efforts: Vec<String>,
+    /// The programs the engine's agents run: the manifest's `needs`.
+    needs: Vec<String>,
     /// The engine's own hook entry, `[<plugin>/bin/<hook.bin>, hook.args…]`, sent in every
     /// launch request instead of core's; `None`: the engine has none, and core's stands.
     hook_command: Option<Vec<String>>,
@@ -334,8 +336,9 @@ pub struct ProcessEngine {
 }
 
 impl ProcessEngine {
-    /// The proxy of the plugin behind `launcher`, for the `engine` section of its manifest.
-    pub fn new(launcher: Launcher, engine: &ManifestEngine) -> Self {
+    /// The proxy of the plugin behind `launcher`, for the `engine` section of its manifest and
+    /// the programs the manifest `needs`.
+    pub fn new(launcher: Launcher, engine: &ManifestEngine, needs: Vec<String>) -> Self {
         Self {
             kind: engine
                 .kind
@@ -349,6 +352,7 @@ impl ProcessEngine {
             notes: engine.notes.clone(),
             models: engine.models.clone(),
             efforts: engine.efforts.clone(),
+            needs,
             hook_command: engine.hook.as_ref().map(|hook| {
                 std::iter::once(launcher.program(&hook.bin).to_string_lossy().into_owned())
                     .chain(hook.args.iter().cloned())
@@ -607,6 +611,10 @@ impl LlmEngine for ProcessEngine {
         self.efforts.clone()
     }
 
+    fn needs(&self) -> Vec<String> {
+        self.needs.clone()
+    }
+
     fn warnings(&self, request: &DefinitionsRequest<'_>) -> Vec<Finding> {
         if !self.implements(EngineMethod::Warnings) {
             return Vec::new();
@@ -690,7 +698,10 @@ pub fn engine_proxies(
                 return None;
             }
             let launcher = Launcher::new(context, config, state, installed);
-            Some((state.id.clone(), ProcessEngine::new(launcher, engine)))
+            Some((
+                state.id.clone(),
+                ProcessEngine::new(launcher, engine, manifest.needs.clone()),
+            ))
         })
         .collect()
 }
@@ -850,6 +861,7 @@ done"#;
             ProcessEngine::new(
                 Launcher::new(&context, &config, &state, &installed),
                 &section,
+                Vec::new(),
             )
         }
 

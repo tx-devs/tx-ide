@@ -65,7 +65,10 @@ fn usage_errors_exit_2_without_touching_state() {
 #[test]
 fn engines_are_registered() {
     let cli = Cli::new();
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     assert!(cli.state().join("tmux.conf").is_file());
 }
 
@@ -129,7 +132,10 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     let id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2";
     common_cli::plant_record(&cli, id, "old-codex", "codex");
     cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncursor\n"
+    );
     assert!(cli.ok(&["plugins"]).contains("engine-codex\tdisabled"));
     let listed = cli.ok(&["ls", "--ended"]);
     assert!(listed.contains("old-codex"), "{listed}");
@@ -141,7 +147,10 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     // Re-enabled, the engine check passes and the Codex adapter itself answers: this record
     // never got a conversation to resume.
     cli.write_yaml("plugins:\n  engine-codex: { enabled: true }\n");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     let stderr = cli.fails(&["respawn", "old-codex"], 1);
     assert!(stderr.contains("codex cannot resume old-codex"), "{stderr}");
 }
@@ -606,7 +615,7 @@ fn without_a_plugin_tx_has_its_built_ins_and_no_engine() {
     std::fs::create_dir_all(&empty).unwrap();
     cli.plugin_dirs = vec![empty];
     assert_eq!(cli.ok(&["plugins"]), "");
-    assert_eq!(cli.ok(&["engines"]), "");
+    assert_eq!(cli.ok_with_engine_clis(&["engines"]), "");
     assert_eq!(cli.ok(&["ls"]), "");
     assert!(!cli.ok(&["help"]).contains("plugin verbs:"));
     let stderr = cli.fails(&["home"], 2);

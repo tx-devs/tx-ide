@@ -368,6 +368,18 @@ impl Cli {
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
+    /// [`Self::ok`] with [`engine_clis_path`] as `PATH`: what `tx engines` says when every
+    /// shipped engine's CLI is installed, whatever this machine has.
+    pub fn ok_with_engine_clis(&self, args: &[&str]) -> String {
+        let path = engine_clis_path(self.dir.path());
+        let output = self.run(args, &[("PATH", path.as_str())], "");
+        assert!(
+            output.status.success(),
+            "tx {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
     pub fn fails(&self, args: &[&str], code: i32) -> String {
         let output = self.run(args, &[], "");
         assert_eq!(
@@ -494,6 +506,19 @@ impl Cli {
         );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
+}
+
+/// The CLIs the shipped engine plugins `need`.
+const ENGINE_CLIS: [&str; 4] = ["agy", "claude", "codex", "cursor-agent"];
+
+/// A stand-in for every shipped engine's CLI under `<dir>/engine-clis`, as a PATH value that puts
+/// them first.
+pub fn engine_clis_path(dir: &std::path::Path) -> String {
+    let shims: Vec<(&str, &str)> = ENGINE_CLIS
+        .iter()
+        .map(|program| (*program, "exec sleep 60"))
+        .collect();
+    shim_path_in(&dir.join("engine-clis"), &shims)
 }
 
 /// Stand-in executables (`#!/bin/sh` scripts with the given bodies) written into `dir`, returned
