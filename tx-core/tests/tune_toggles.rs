@@ -178,3 +178,107 @@ fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
         json!(["subagents", true, "default", null])
     );
 }
+
+/// The screen's `R` on an idle agent: its pending change is applied, and the agent runs again
+/// under the same record — running in the record too, not only in tmux.
+#[test]
+fn the_screen_applies_and_respawns_an_idle_agent() {
+    if !(common_cli::tmux_available() && common_cli::python3_available()) {
+        return;
+    }
+    let cli = Cli::new();
+    let repository = cli.repository("w");
+    // Like Claude Code, the stand-in runs its `SessionEnd` hook when its session is killed, a
+    // while after the signal: by then a quick respawn has already started the next process.
+    let path = cli.shim_path(&[(
+        "claude",
+        r#"previous=; for word; do [ "$previous" = --settings ] && settings=$word; previous=$word; done
+hook=$(printf '%s' "$settings" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hooks"]["SessionEnd"][0]["hooks"][0]["command"])')
+trap 'sleep 0.7; echo "{\"hook_event_name\": \"SessionEnd\", \"reason\": \"other\"}" | sh -c "$hook"; exit 0' HUP
+echo "$@" > launched.txt
+while :; do sleep 0.1; done"#,
+    )]);
+    std::fs::write(
+        cli.state().join("harness/agents/lean.md"),
+        "---\nname: lean\ndescription: d\ntools: Bash, Agent\nroles: [COMMON]\n---\n",
+    )
+    .unwrap();
+    let created = cli.run(
+        &[
+            "create",
+            "a",
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--prompt",
+            "go",
+            "--agent",
+            "lean",
+        ],
+        &[("PATH", path.as_str())],
+        "",
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let id = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+    // Idle, as its engine's hook would have said.
+    let record = common_cli::record_path(&cli, &id);
+    let idle = std::fs::read_to_string(&record)
+        .unwrap()
+        .replace("\"starting\"", "\"idle\"");
+    std::fs::write(&record, idle).unwrap();
+    cli.ok(&["tune", "set", "a", "subagents", "off"]);
+
+    let screen = format!(
+        "PATH='{path}' '{}' {} {} tune ui a",
+        env!("CARGO_BIN_EXE_tx"),
+        cli.arguments(),
+        cli.role_flags()
+            .iter()
+            .map(|word| word.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let started = cli.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "ui",
+        "-x",
+        "110",
+        "-y",
+        "34",
+        &screen,
+    ]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(cli.wait_for(5, || {
+        cli.tmux_out(&["capture-pane", "-p", "-t", "ui"])
+            .contains("subagents")
+    }));
+    let launched = common_cli::cwd_of(&cli, "a").join("launched.txt");
+    std::fs::remove_file(&launched).unwrap();
+    cli.tmux(&["send-keys", "-t", "ui", "R"]);
+
+    assert!(
+        cli.wait_for(10, || launched.is_file()),
+        "{}",
+        cli.tmux_out(&["capture-pane", "-p", "-t", "ui"])
+    );
+    assert!(
+        std::fs::read_to_string(&launched)
+            .unwrap()
+            .contains("--disallowedTools Agent"),
+        "the respawned agent has the applied change"
+    );
+    // Long enough for the first process's hook to have arrived.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(common_cli::state_of(&cli, "a"), "starting");
+    assert!(cli.tmux(&["has-session", "-t", "=a"]).status.success());
+    cli.tmux(&["kill-session", "-t", "ui"]);
+}

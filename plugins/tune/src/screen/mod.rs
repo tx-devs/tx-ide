@@ -372,12 +372,18 @@ fn apply_and_respawn(core: &TxCore, app: &mut App) {
         app.status = Some(error.to_string());
         return;
     }
-    // Core respawns an ended agent only: an idle one is stopped first.
-    if app.agent.state == LlmEngineState::Idle
-        && let Err(error) = core.stop_agent(&app.agent.id)
-    {
-        app.status = Some(error.to_string());
-        return;
+    // Core respawns an ended agent only: an idle one is stopped first, and its process waited
+    // for. A killed engine still runs its end-of-session hook, and one that arrives after the
+    // respawn marks the new run ended.
+    if app.agent.state == LlmEngineState::Idle {
+        let process = engine_process(core, &app.agent);
+        if let Err(error) = core.stop_agent(&app.agent.id) {
+            app.status = Some(error.to_string());
+            return;
+        }
+        if let Some(process) = process {
+            wait_for_exit(&process);
+        }
     }
     match core.respawn_agent(&app.agent.id) {
         Ok(respawned) => {
@@ -386,6 +392,40 @@ fn apply_and_respawn(core: &TxCore, app: &mut App) {
             app.reload(core, true);
         }
         Err(error) => app.status = Some(error.to_string()),
+    }
+}
+
+/// The process id of the engine in the agent's pane.
+fn engine_process(core: &TxCore, agent: &Agent) -> Option<String> {
+    let location = core.get_execution_location(&agent.id).ok()?;
+    let output = std::process::Command::new("tmux")
+        .arg("-S")
+        .arg(location.socket)
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &location.pane_target,
+            "#{pane_pid}",
+        ])
+        .output()
+        .ok()?;
+    let process = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!process.is_empty()).then_some(process)
+}
+
+/// Waits until `process` is gone, at most as long as an engine's hooks may take.
+fn wait_for_exit(process: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", process])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
