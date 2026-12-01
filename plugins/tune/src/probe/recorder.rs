@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How long a connection may take to send its request or accept its response.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest body kept: the port is open to every local process while the probe runs.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// How often the accept loop looks for a connection, and for the end of the recording.
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -158,6 +160,8 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
 }
 
 /// One request off the wire; `None` for a connection closed before it sent one.
+// shortcut: one request per connection with a `Content-Length` body, which is what Claude Code
+// sends; an engine whose client sends chunked bodies needs them read here.
 fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Recorded>> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
@@ -184,6 +188,7 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Recorded>> 
         .iter()
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_BODY_BYTES)
         .unwrap_or(0);
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;

@@ -120,19 +120,17 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
             return Ok(2);
         }
     };
+    // Before anything is started: the engine is asked for its plan only if it can be probed.
+    let engine = choice.engine.unwrap_or(core.config().agent_defaults.engine);
+    if engine != EngineKind::CLAUDE {
+        let _ = writeln!(io.stderr, "tune probe: no stand-in for engine {engine} yet");
+        return Ok(1);
+    }
     let scratch = tempfile::Builder::new()
         .prefix("tx-tune-probe")
         .tempdir()
         .map_err(failed)?;
     let launch = launch::plan(core, &choice, scratch.path())?;
-    if launch.engine != EngineKind::CLAUDE {
-        let _ = writeln!(
-            io.stderr,
-            "tune probe: no stand-in for engine {} yet",
-            launch.engine
-        );
-        return Ok(1);
-    }
     if !tx_core::program::resolves(&launch.plan.program, &launch.working_directory) {
         return Err(CoreError::ProgramNotFound {
             engine: launch.engine,

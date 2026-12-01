@@ -41,6 +41,8 @@ pub fn redirect(
         ),
         ("ANTHROPIC_BASE_URL".to_owned(), endpoint.to_owned()),
         ("ANTHROPIC_AUTH_TOKEN".to_owned(), TOKEN.to_owned()),
+        // A key from `config.yaml` or the engine's plan would be a second, real credential.
+        ("ANTHROPIC_API_KEY".to_owned(), String::new()),
     ])
 }
 

@@ -203,18 +203,8 @@ fn an_unknown_definition_and_an_engine_without_a_stand_in_are_refused() {
     let cli = Cli::new();
     let unknown = cli.fails(&["tune", "probe", "nobody"], 1);
     assert!(unknown.contains("nobody"), "{unknown}");
-    if !tmux_available() {
-        return;
-    }
-    let path = common_cli::engine_clis_path(cli.dir.path());
-    let output = cli.run(
-        &["tune", "probe", "developer", "--engine", "codex"],
-        &[("PATH", &path)],
-        "",
-    );
-    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
+        cli.fails(&["tune", "probe", "developer", "--engine", "codex"], 1),
         "tune probe: no stand-in for engine codex yet\n"
     );
 }
