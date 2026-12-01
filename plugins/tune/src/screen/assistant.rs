@@ -181,7 +181,7 @@ fn read_reply(path: &Path, since: f64) -> (Option<String>, Option<String>) {
             _ => {}
         }
     }
-    let reply = (!reply_blocks.is_empty()).then(|| reply_blocks.join("\n"));
+    let reply = (!reply_blocks.is_empty()).then(|| reply_blocks.join("\n\n"));
     (reply, last_tool)
 }
 

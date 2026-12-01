@@ -151,7 +151,8 @@ says `not measured`: no cost is shipped or remembered, since it depends on the e
 the change, with who asked: the agent in whose session the command ran, else `operator`. `tx tune
 apply` writes the pending changes — an agent's to its record, a definition's to the operator's
 copy of the file under `<config>/harness/agents/` — and `tx tune discard` drops them. Nothing
-here restarts an agent: an applied change takes effect at its next launch (`tx respawn`).
+here restarts an agent: an applied change takes effect at its next launch (`tx stop` then
+`tx respawn`, which keeps the conversation; or `R` in the screen).
 An agent may record a change to a definition, but `apply` refuses it there: a definition is
 shared, so that is the operator's to accept.
 
@@ -167,7 +168,7 @@ agent's toggles, their source (`agent`, `definition` or `default`), pending chan
 - `m` measures the baseline and each toggle's cost with `probe`; `d` loads the `diagnose` summary
   of this session into the detail pane.
 - `s` applies pending changes (they take effect at the agent's next launch); `R` applies and
-  respawns the agent (refused unless the agent is `idle` or `ended`); `x` discards pending changes;
+  respawns the agent, stopping an idle one first (refused unless the agent is `idle` or `ended`); `x` discards pending changes;
   `Esc` or `q` closes the screen.
 - `/` sends a one-line question to `tx-assistant` with the screen's context. The assistant's
   answer is read from its live transcript into the bottom pane, and any toggles it changes with

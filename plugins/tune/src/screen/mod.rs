@@ -372,6 +372,13 @@ fn apply_and_respawn(core: &TxCore, app: &mut App) {
         app.status = Some(error.to_string());
         return;
     }
+    // Core respawns an ended agent only: an idle one is stopped first.
+    if app.agent.state == LlmEngineState::Idle
+        && let Err(error) = core.stop_agent(&app.agent.id)
+    {
+        app.status = Some(error.to_string());
+        return;
+    }
     match core.respawn_agent(&app.agent.id) {
         Ok(respawned) => {
             app.agent = respawned;

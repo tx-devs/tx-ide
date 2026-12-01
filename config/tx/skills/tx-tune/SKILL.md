@@ -42,8 +42,9 @@ session, and propose toggle changes:
 When the operator agrees to test a lighter setup before changing a live agent:
 
 1. `tx fork <agent> --prompt "<the same task>" --name <agent>-exp` (a fork needs a prompt; it
-   keeps the agent's toggles), then `tx tune set` and `tx tune apply` on the fork and `tx respawn`
-   it; or pass `--no-tool` / `--env` to a fresh `tx create` to test from the first turn.
+   keeps the agent's toggles), then `tx tune set` and `tx tune apply` on the fork, and `tx stop`
+   then `tx respawn` it (a respawn needs an ended agent); or pass `--no-tool` / `--env` to a
+   fresh `tx create` to test from the first turn.
 2. When the fork has done the task, run `tx tune diagnose` on both and compare prompt size,
    cache share, step times and signals.
 
