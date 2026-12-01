@@ -81,3 +81,25 @@ what its screen last said.
 `owner`, `characters`, `tokens_estimate`); then `other_requests[]` and `notes[]`.
 
 ## diagnose
+
+`tx tune diagnose <agent> [--json]` reads a running or ended agent's session transcript (live, or
+tx's archive when the live file is gone or its engine plugin is disabled) and reports what
+happened in the session:
+
+- **Prompt and cache:** first, largest and last prompt tokens (`input + cache_creation +
+  cache_read`), tokens served from cache and their share, cache creation tokens, uncached tokens,
+  and full cache misses after step 1.
+- **Steps and thinking:** total, median and longest wall-clock step time (from each `api-request`
+  to the message's final block, with the longest step's output tokens and thinking time), total
+  output tokens, and thinking tokens, thinking time and thinking text length — each shown only
+  when the transcript recorded it, never fabricated or zeroed.
+- **Signals:** `full_cache_miss`, `thinking_only_end` (a step whose only content was thinking and
+  that ended the turn with nothing done, noting whether `<tool_call>` appeared inside thinking),
+  and `compaction`.
+- **Local server:** when engine data names a `base_url` (as `neywa` does), a read-only
+  `GET /health` (1 s timeout) reads `loaded_model` and `effective_context_limit`. The context
+  limit is applied to peak utilization only when the server currently holds the session's model;
+  the section is omitted quietly when the server is unreachable.
+
+Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
+`summary: null` and a note stating there is no reader for that engine yet.
