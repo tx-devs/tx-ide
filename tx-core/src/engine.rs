@@ -241,6 +241,8 @@ pub struct AgentSummary {
     pub tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
     /// The 1-based line of the file on which each frontmatter key starts.
     pub lines: BTreeMap<String, usize>,
 }

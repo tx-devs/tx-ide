@@ -151,6 +151,7 @@ impl AgentDefinition {
             tools: self.tools.clone(),
             disallowed_tools: self.disallowed_tools.clone(),
             skills: self.skills.clone(),
+            mcp_servers: self.mcp_servers.clone(),
             lines,
         }
     }
@@ -906,6 +907,7 @@ mod tests {
                 tools: vec!["Bash".into(), "Read".into()],
                 disallowed_tools: vec!["WebFetch".into()],
                 skills: vec!["pdf".into()],
+                mcp_servers: Vec::new(),
                 lines: [
                     ("name", 2),
                     ("description", 3),

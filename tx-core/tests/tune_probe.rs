@@ -145,8 +145,6 @@ fn probe_reports_what_the_engine_sends_for_a_definition() {
         ["tools[Read]", "Read", "engine"],
         ["tools[Edit]", "Edit", "engine"],
         ["tools[Write]", "Write", "engine"],
-        ["tools[Skill]", "Skill", "engine"],
-        ["tools[ToolSearch]", "ToolSearch", "engine"],
         [
             "messages[0].content[0]",
             "A reminder of the engine's.",
@@ -161,7 +159,7 @@ fn probe_reports_what_the_engine_sends_for_a_definition() {
         ["messages[2].content[0]", "tool result", "probe"],
     ]);
     assert_eq!(Value::Array(parts), expected);
-    assert_eq!(requests[1]["parts"][11]["characters"], "probe\n".len());
+    assert_eq!(requests[1]["parts"][9]["characters"], "probe\n".len());
 
     // What every step carries is the first request without the task.
     let characters = |value: &Value| value["characters"].as_u64().unwrap();
