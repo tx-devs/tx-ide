@@ -313,6 +313,8 @@ impl EngineKind {
     pub const CODEX: EngineKind = EngineKind::constant("codex");
     /// The kind the Cursor engine provides.
     pub const CURSOR: EngineKind = EngineKind::constant("cursor");
+    /// The kind the Neywa engine provides.
+    pub const NEYWA: EngineKind = EngineKind::constant("neywa");
 
     /// `None` unless `name` is `[a-z0-9-]{1,31}`.
     const fn new(name: &str) -> Option<Self> {

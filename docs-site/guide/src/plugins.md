@@ -13,6 +13,7 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `engine-codex` | core | `tx-engine-codex` |
 | `engine-cursor` | core | `tx-engine-cursor` |
 | `engine-antigravity` | core | `tx-engine-antigravity` |
+| `engine-neywa` | extra | `tx-engine-neywa` |
 | `artifacts` | core | `tx-artifacts` |
 | `chat` | core | `tx-chat` |
 | `kill` | core | `tx-kill` |
@@ -134,6 +135,38 @@ together with your global `~/.gemini/config` servers, so those load too, along w
 hooks, skills and rules and `~/.agents/skills`. agy expands no `${VAR}`: a stdio server's `env`
 may pass a variable only under its own name, and a header naming one is refused. `tx harness
 check --engine antigravity` lists all of this.
+
+**`engine-neywa`** runs local MLX models served by [Neywa Labs](https://github.com/Neywa-Labs)'
+Nativ app or its `mlx_vlm server`. Neywa ships a model server and no terminal agent; the server
+speaks the Anthropic Messages API, so the agent is Claude Code pointed at it. The launch is
+`engine-claude`'s, flag for flag, with the environment that keeps the session local:
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, an empty `ANTHROPIC_API_KEY`, and the model under
+every name Claude Code reads one from (`ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`,
+`ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`),
+so no request of the session asks the server for a Claude model.
+
+```sh
+tx create local --cwd . --engine neywa --model mlx-community/Qwen3.5-4B-MLX-4bit --prompt "…"
+```
+
+- The server must be running; tx does not start it. Its address is the plugin's `base_url`
+  setting (`http://127.0.0.1:8080` unless set), or `--option base_url=URL` for one agent. The
+  address is recorded with the agent, so a respawn and a fork reach the same server. `api_key`
+  (`nativ` unless set) is sent as the bearer token.
+- `--model` is required and names a model the server lists (`curl <base_url>/v1/models`). Before
+  every launch the engine asks the server for that list, with `curl`, and refuses when the server
+  does not answer or does not list the model: the server answers a request for an unknown model
+  by unloading the one it holds. Set `--model` when `agent.model` names a Claude one.
+- The server holds one text model at a time: agents on different models make it reload on every
+  turn.
+- The new-agent form (prefix+n) offers no models for this engine, since they differ per machine;
+  create the agent from the command line.
+- Claude Code does not know the model, so it assumes a context of one million tokens whatever the
+  model's own is, and says so at the top of the session.
+
+Conversations, hooks, interrupt, fork, `archive` and `restore` are `engine-claude`'s: the
+transcripts live under `~/.claude/projects`, next to those of your Claude agents. What Claude Code
+adds to an agent and carries is the same too; `tx harness check --engine claude` lists it.
 
 ## The IDE
 

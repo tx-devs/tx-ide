@@ -331,6 +331,10 @@ fn what_the_engines_add_is_what_their_programs_report() {
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds to every agent's tools: Skill, ToolSearch\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
+             # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`), which must be running: its address is plugins.engine-neywa.settings.base_url, or --option base_url=URL for one agent\n\
+             # neywa: --model is required and names a model the server lists (curl <base_url>/v1/models), such as mlx-community/Qwen3.5-4B-MLX-4bit; set it when agent.model names a Claude one\n\
+             # neywa: the server holds one text model at a time, so agents on different models make it reload on every turn\n\
+             # neywa agents are Claude Code agents: `tx harness check --engine claude` says what they add and carry\n\
              \nskills:"
         ),
         "{out}"
@@ -356,7 +360,12 @@ fn what_the_engines_add_is_what_their_programs_report() {
     );
     assert!(
         out.ends_with(
-            "ScheduleWakeup\t--disable sleep_tool\n\nmcp docs:\nmcp__docs__find\tFinds a page.\n"
+            "ScheduleWakeup\t--disable sleep_tool\n\n\
+             neywa (Claude Code 2.1.999):\nAgent\tbuilt-in\nAskUserQuestion\tbuilt-in, interactive only\n\
+             Bash\tbuilt-in\nEnterPlanMode\tbuilt-in, interactive only\n\
+             ExitPlanMode\tbuilt-in, interactive only\nRead\tbuilt-in\nWrite\tbuilt-in\n\
+             # claude adds to every agent's tools: Skill, ToolSearch\n\n\
+             mcp docs:\nmcp__docs__find\tFinds a page.\n"
         ),
         "{out}"
     );
@@ -379,6 +388,10 @@ fn what_the_engines_add_is_what_their_programs_report() {
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds to every agent's tools: Skill, ToolSearch\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
+             # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`), which must be running: its address is plugins.engine-neywa.settings.base_url, or --option base_url=URL for one agent\n\
+             # neywa: --model is required and names a model the server lists (curl <base_url>/v1/models), such as mlx-community/Qwen3.5-4B-MLX-4bit; set it when agent.model names a Claude one\n\
+             # neywa: the server holds one text model at a time, so agents on different models make it reload on every turn\n\
+             # neywa agents are Claude Code agents: `tx harness check --engine claude` says what they add and carry\n\
              {mine}:5: warning: bundled skill pdf brings in all bundled skills: pdf, and any \
              others this Claude version ships\nok: 1 agents, 0 skills, 0 MCP servers\n"
         )
@@ -483,12 +496,13 @@ fn without_codex_no_engine_lists_mcp_tools_and_codex_cannot_be_checked() {
         (
             1,
             String::new(),
-            "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n".to_owned()
+            "tx: engine codex is not enabled (enabled: antigravity, claude, cursor, neywa)\n"
+                .to_owned()
         )
     );
 }
 
-/// The QA machine's stand-in `codex` refuses `app-server`: both engines' sections are printed,
+/// The QA machine's stand-in `codex` refuses `app-server`: every engine's section is printed,
 /// then the listing fails as a whole.
 #[test]
 fn an_mcp_listing_that_fails_as_a_whole_fails_after_every_engines_section() {
@@ -497,7 +511,13 @@ fn an_mcp_listing_that_fails_as_a_whole_fails_after_every_engines_section() {
     let (code, out, err) = reported(&cli, &["harness", "ls", "tools"], REFUSING_CODEX, &[]);
     assert_eq!(code, 1);
     assert!(
-        out.ends_with("ScheduleWakeup\t--disable sleep_tool\n"),
+        out.ends_with(
+            "ScheduleWakeup\t--disable sleep_tool\n\nneywa (Claude Code 2.1.999):\n\
+             Agent\tbuilt-in\nAskUserQuestion\tbuilt-in, interactive only\nBash\tbuilt-in\n\
+             EnterPlanMode\tbuilt-in, interactive only\nExitPlanMode\tbuilt-in, interactive only\n\
+             Read\tbuilt-in\nWrite\tbuilt-in\n\
+             # claude adds to every agent's tools: Skill, ToolSearch\n"
+        ),
         "{out}"
     );
     assert_eq!(err, "tx: <sandbox>/state: codex app-server: no answer\n");

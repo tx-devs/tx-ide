@@ -1,0 +1,20 @@
+api: 1
+id: engine-neywa
+description: The Neywa Labs engine, for local MLX models served by Nativ or mlx-vlm, through Claude Code.
+tier: extra
+needs: [claude, curl]
+settings: { base_url: "http://127.0.0.1:8080", api_key: nativ }
+engine:
+  kind: neywa
+  ext_key: neywa
+  bin: tx-engine-neywa
+  args: [--tx-engine]
+  hook: { bin: tx-engine-neywa, args: [--tx-hook] }
+  methods: [prepare, archive, restore, tools]
+  interrupt: { key: Escape, state: idle }
+  notes:
+    - "neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`), which must be running: its address is plugins.engine-neywa.settings.base_url, or --option base_url=URL for one agent"
+    - "neywa: --model is required and names a model the server lists (curl <base_url>/v1/models), such as mlx-community/Qwen3.5-4B-MLX-4bit; set it when agent.model names a Claude one"
+    - "neywa: the server holds one text model at a time, so agents on different models make it reload on every turn"
+    - "neywa agents are Claude Code agents: `tx harness check --engine claude` says what they add and carry"
+  efforts: [low, medium, high, xhigh, max]

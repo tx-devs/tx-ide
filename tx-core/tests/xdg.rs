@@ -367,7 +367,7 @@ fn the_config_file_lives_in_the_config_directory() {
     write(&sandbox.home().join(".config/tx-ide"));
     assert_eq!(
         sandbox.ok(&["engines"], &[("PATH", path.as_str())]),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
     let xdg = sandbox.path().join("xdg-config");
     assert_eq!(
@@ -378,7 +378,7 @@ fn the_config_file_lives_in_the_config_directory() {
                 ("PATH", path.as_str())
             ],
         ),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     write(&xdg.join("tx-ide"));
     assert_eq!(
@@ -389,7 +389,7 @@ fn the_config_file_lives_in_the_config_directory() {
                 ("PATH", path.as_str())
             ],
         ),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
 }
 
