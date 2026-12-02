@@ -285,7 +285,8 @@ impl Verb for TimelineOpen {
             return Ok(2);
         };
         let command = tx_command(core, &[ATTACH_VERB, pane, client]);
-        let title = tx_client::theme::popup_title("timeline");
+        // the mark, then the name without the `·` the shared popup title puts between them
+        let title = "#[#{@tx-accent-style}] #{@tx-mark}#[default] Timeline ";
         Ui::from_core(core)
             .run(&[
                 "display-popup",
@@ -301,7 +302,7 @@ impl Verb for TimelineOpen {
                 "-y",
                 "1",
                 "-T",
-                &title,
+                title,
                 &command,
             ])
             .map_err(failed)?;
