@@ -8,7 +8,7 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use tx_client::theme::{Role, active};
 
 use super::app::{App, Geometry, RowItem};
@@ -17,6 +17,8 @@ use super::clock;
 const AXIS_ROWS: u16 = 3;
 const FOOTER_ROWS: u16 = 2;
 const MAX_LABEL_WIDTH: u16 = 28;
+/// The cursor lane's fill where the theme has no quiet selection colour.
+const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
 fn put(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -31,14 +33,28 @@ fn symbol_at(buffer: &Buffer, x: u16, y: u16) -> &str {
 
 /// Lay the frame out, remember the geometry for mouse hits, then draw every panel.
 pub fn render(app: &mut App, frame: &mut Frame) {
-    let area = frame.area();
+    let screen = frame.area();
+    // the `C` panel takes the bottom of the screen (at most half); the timeline keeps the rest
+    let drawer_height = app.panel.as_ref().map_or(0, |panel| {
+        panel
+            .height(&app.declarations(), &app.saved, &app.run_notes())
+            .min(screen.height / 2)
+    });
+    let area = Rect::new(
+        screen.x,
+        screen.y,
+        screen.width,
+        screen.height - drawer_height,
+    );
+    // with the drawer open, its own description and hint replace the footer
+    let footer_rows = if app.panel.is_some() { 0 } else { FOOTER_ROWS };
     let footer = Rect::new(
         area.x,
-        area.y + area.height.saturating_sub(FOOTER_ROWS),
+        area.y + area.height.saturating_sub(footer_rows),
         area.width,
-        FOOTER_ROWS.min(area.height),
+        footer_rows.min(area.height),
     );
-    let body_height = area.height.saturating_sub(FOOTER_ROWS);
+    let body_height = area.height.saturating_sub(footer_rows);
     let axis = Rect::new(area.x, area.y, area.width, AXIS_ROWS.min(body_height));
     let lanes = Rect::new(
         area.x,
@@ -67,6 +83,16 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     draw_axis(app, buffer);
     draw_rows(app, buffer);
     draw_footer(app, buffer, footer);
+    if let Some(panel) = &app.panel {
+        panel.render(
+            buffer,
+            Rect::new(screen.x, area.y + area.height, screen.width, drawer_height),
+            "Settings",
+            &app.declarations(),
+            &app.saved,
+            &app.run_notes(),
+        );
+    }
 }
 
 fn canvas_columns(app: &App) -> impl Iterator<Item = (u16, f64)> + '_ {
@@ -345,13 +371,20 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         );
     }
     if selected {
+        // the theme's quiet fill; where it would fall back to reverse video (an unknown
+        // background), the timeline's own dark grey, as before the theme; reverse video only
+        // without colour
         let highlight = theme.selection_style();
+        let fill = highlight.bg.or_else(|| theme.map_color(CURSOR_FALLBACK));
         for x in app.geometry.lanes.x..app.geometry.lanes.x + app.geometry.lanes.width {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                if let Some(bg) = highlight.bg {
-                    cell.set_bg(bg);
-                } else {
-                    cell.set_style(Style::new().add_modifier(highlight.add_modifier));
+                match fill {
+                    Some(bg) => {
+                        cell.set_bg(bg);
+                    }
+                    None => {
+                        cell.set_style(Style::new().add_modifier(highlight.add_modifier));
+                    }
                 }
             }
         }
@@ -366,6 +399,9 @@ fn draw_message_arrows(app: &App, buffer: &mut Buffer, lane_row: &[Option<u16>])
     let theme = active();
     let canvas = app.geometry.canvas;
     let mut ordered = app.messages();
+    if !app.settings.arrows {
+        ordered.retain(|index| app.message == Some(*index));
+    }
     // the selected message draws last so nothing covers it
     ordered.sort_by_key(|index| app.message == Some(*index));
     for index in ordered {
