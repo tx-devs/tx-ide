@@ -8,7 +8,7 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use tx_client::theme::{Role, active};
 
 use super::app::{App, Geometry, RowItem};
@@ -17,6 +17,8 @@ use super::clock;
 const AXIS_ROWS: u16 = 3;
 const FOOTER_ROWS: u16 = 2;
 const MAX_LABEL_WIDTH: u16 = 28;
+/// The cursor lane's fill where the theme has no quiet selection colour.
+const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
 fn put(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -369,13 +371,20 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         );
     }
     if selected {
+        // the theme's quiet fill; where it would fall back to reverse video (an unknown
+        // background), the timeline's own dark grey, as before the theme; reverse video only
+        // without colour
         let highlight = theme.selection_style();
+        let fill = highlight.bg.or_else(|| theme.map_color(CURSOR_FALLBACK));
         for x in app.geometry.lanes.x..app.geometry.lanes.x + app.geometry.lanes.width {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                if let Some(bg) = highlight.bg {
-                    cell.set_bg(bg);
-                } else {
-                    cell.set_style(Style::new().add_modifier(highlight.add_modifier));
+                match fill {
+                    Some(bg) => {
+                        cell.set_bg(bg);
+                    }
+                    None => {
+                        cell.set_style(Style::new().add_modifier(highlight.add_modifier));
+                    }
                 }
             }
         }
