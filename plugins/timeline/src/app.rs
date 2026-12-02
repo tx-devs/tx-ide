@@ -287,6 +287,7 @@ impl App {
                 .filter(|(_, lane)| lane.b >= self.observation_start() && lane.a <= self.now)
                 .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
                 .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
+                .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
                 .map(|(index, _)| index)
                 .collect();
             if lanes.is_empty() {
@@ -1045,5 +1046,15 @@ mod tests {
         app.reloaded(saved, &["arrows".to_owned()]);
         assert!(app.settings.arrows);
         assert!(app.notice.as_deref().unwrap().contains("arrows"));
+    }
+
+    #[test]
+    fn hide_ended_keeps_lanes_with_a_live_record() {
+        let mut app = app();
+        app.payload.lanes[0].live = false;
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(app.visible_lanes(), vec![1]);
+        assert_eq!(app.cursor, Some(1));
     }
 }
