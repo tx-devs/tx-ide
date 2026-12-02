@@ -17,6 +17,7 @@ pub const DEFAULT_WINDOW: &str = "30m";
 pub struct Settings {
     /// Minutes.
     pub window: f64,
+    pub hide_ended: bool,
     pub arrows: bool,
 }
 
@@ -34,6 +35,14 @@ pub fn declarations() -> Vec<Setting> {
             description: "How far back the view reaches from now (--last overrides it for a run).",
             kind: Kind::Choice(names(&WINDOWS)),
             default: json!(DEFAULT_WINDOW),
+        },
+        Setting {
+            key: "hide_ended",
+            section: "lanes",
+            label: "Hide ended lanes",
+            description: "Hide lanes whose agents have all ended (the × lanes).",
+            kind: Kind::Toggle,
+            default: json!(false),
         },
         Setting {
             key: "arrows",
@@ -75,6 +84,7 @@ impl Settings {
             .ok_or_else(|| bad("window", "a duration like 30m, 2h or 1d", get("window")))?;
         Ok(Self {
             window,
+            hide_ended: toggle("hide_ended")?,
             arrows: toggle("arrows")?,
         })
     }
