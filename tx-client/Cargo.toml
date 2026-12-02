@@ -13,6 +13,8 @@ serde_json.workspace = true
 serde_norway.workspace = true
 libc = "0.2"
 ratatui-core = "0.1"
+crossterm = "0.29"
+yaml-edit = "0.3.6"
 thiserror.workspace = true
 
 [dev-dependencies]

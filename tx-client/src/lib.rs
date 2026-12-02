@@ -8,6 +8,8 @@ pub mod editor;
 pub mod palette;
 pub mod prompt;
 pub mod render;
+pub mod settings;
+pub mod settings_panel;
 pub mod show;
 pub mod theme;
 pub mod tmux;

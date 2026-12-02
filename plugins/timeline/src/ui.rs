@@ -31,14 +31,28 @@ fn symbol_at(buffer: &Buffer, x: u16, y: u16) -> &str {
 
 /// Lay the frame out, remember the geometry for mouse hits, then draw every panel.
 pub fn render(app: &mut App, frame: &mut Frame) {
-    let area = frame.area();
+    let screen = frame.area();
+    // the `C` panel takes the bottom of the screen (at most half); the timeline keeps the rest
+    let drawer_height = app.panel.as_ref().map_or(0, |panel| {
+        panel
+            .height(&app.declarations(), &app.saved, &app.run_notes())
+            .min(screen.height / 2)
+    });
+    let area = Rect::new(
+        screen.x,
+        screen.y,
+        screen.width,
+        screen.height - drawer_height,
+    );
+    // with the drawer open, its own description and hint replace the footer
+    let footer_rows = if app.panel.is_some() { 0 } else { FOOTER_ROWS };
     let footer = Rect::new(
         area.x,
-        area.y + area.height.saturating_sub(FOOTER_ROWS),
+        area.y + area.height.saturating_sub(footer_rows),
         area.width,
-        FOOTER_ROWS.min(area.height),
+        footer_rows.min(area.height),
     );
-    let body_height = area.height.saturating_sub(FOOTER_ROWS);
+    let body_height = area.height.saturating_sub(footer_rows);
     let axis = Rect::new(area.x, area.y, area.width, AXIS_ROWS.min(body_height));
     let lanes = Rect::new(
         area.x,
@@ -67,6 +81,16 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     draw_axis(app, buffer);
     draw_rows(app, buffer);
     draw_footer(app, buffer, footer);
+    if let Some(panel) = &app.panel {
+        panel.render(
+            buffer,
+            Rect::new(screen.x, area.y + area.height, screen.width, drawer_height),
+            "Settings",
+            &app.declarations(),
+            &app.saved,
+            &app.run_notes(),
+        );
+    }
 }
 
 fn canvas_columns(app: &App) -> impl Iterator<Item = (u16, f64)> + '_ {
@@ -366,6 +390,9 @@ fn draw_message_arrows(app: &App, buffer: &mut Buffer, lane_row: &[Option<u16>])
     let theme = active();
     let canvas = app.geometry.canvas;
     let mut ordered = app.messages();
+    if !app.settings.arrows {
+        ordered.retain(|index| app.message == Some(*index));
+    }
     // the selected message draws last so nothing covers it
     ordered.sort_by_key(|index| app.message == Some(*index));
     for index in ordered {

@@ -1,6 +1,9 @@
 //! The terminal and the event loop: raw mode + alternate screen + mouse capture (restored on
 //! exit and on panic), keys / mouse / resize multiplexed with the refresh tick.
 //!
+//! `C` opens the settings panel; its changes are saved to `config.yaml` here ([`Store`]), and a
+//! hand edit of the file (the panel's `e`, or any editor) is picked up on the refresh tick.
+//!
 //! Enter, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
 //! Enter focuses it (the pane already showing it, else opened from the pane the timeline was
 //! opened in), a lets the operator pick a pane to attach it into (attach-to), p nest-attaches it
@@ -21,13 +24,15 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
+use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
 use super::app::App;
 use super::model::{Builder, Payload, load_sessions, transcripts};
-use super::ui;
+use super::settings::{Settings, declarations};
+use super::{PLUGIN_ID, ui};
 
 /// How often the store and transcripts are re-read while idle.
 pub const TICK: Duration = Duration::from_secs(3);
@@ -50,19 +55,41 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     Ok(builder.build(&sessions, &transcripts, days, now))
 }
 
-/// `resident` is the tmux session name of a popup-hosted timeline: q and Enter detach it
-/// instead of quitting.
+/// The minimum `days` of history the payload needs for a window of `window` minutes.
+fn days_for(days: f64, window: f64) -> f64 {
+    days.max(window / 1440.0)
+}
+
+/// The timeline's block of `config.yaml`.
+pub fn store(core: &TxCore) -> io::Result<Store> {
+    Store::open(core, PLUGIN_ID).map_err(io::Error::other)
+}
+
+/// The window `saved` and the flags (`run`) ask for, so the first payload reaches back far
+/// enough; a bad value falls back to the default here and is reported by the app.
+pub fn initial_window(saved: &Values, run: &Values) -> f64 {
+    let mut values = saved.clone();
+    values.extend(run.clone());
+    Settings::parse(&declarations(), &values)
+        .unwrap_or_else(|_| Settings::defaults())
+        .window
+}
+
+/// `run` holds the values the flags give for this run. `resident` is the tmux session name of
+/// a popup-hosted timeline: q and Enter detach it instead of quitting.
 pub fn run(
     core: &TxCore,
     mut builder: Builder,
     days: f64,
-    window: f64,
+    run: Values,
     resident: Option<&str>,
 ) -> io::Result<()> {
     let tmux = Ui::from_core(core);
-    let days = days.max(window / 1440.0);
+    let mut store = store(core)?;
+    let saved = store.saved().clone();
     let now = tx_core::events::now();
-    let mut app = App::new(payload(core, &mut builder, days, now)?, now, window);
+    let first = days_for(days, initial_window(&saved, &run));
+    let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture)?;
     let result = event_loop(
@@ -73,6 +100,7 @@ pub fn run(
             builder: &mut builder,
             days,
             tmux: &tmux,
+            store: &mut store,
             resident,
         },
     );
@@ -86,6 +114,7 @@ struct Context<'a> {
     builder: &'a mut Builder,
     days: f64,
     tmux: &'a Ui,
+    store: &'a mut Store,
     resident: Option<&'a str>,
 }
 
@@ -99,6 +128,7 @@ fn event_loop(
         builder,
         days,
         tmux,
+        store,
         resident,
     } = context;
     terminal.draw(|frame| ui::render(app, frame))?;
@@ -115,13 +145,25 @@ fn event_loop(
                 dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
             }
         }
+        if let Some((key, value)) = app.save.take() {
+            match store.save(key, &value) {
+                Ok(()) => app.saved_setting(key, value),
+                Err(error) => app.notice = Some(error.to_string()),
+            }
+        }
+        if app.edit_config {
+            app.edit_config = false;
+            edit_config(terminal, store.path())?;
+            reload(app, store);
+        }
         if let Some(pick) = app.goto.take() {
             jump(app, pick, tmux, resident)?;
         }
         if Instant::now() >= next_tick {
+            reload(app, store);
             let now = tx_core::events::now();
             // A store hiccup keeps the last frame; the next tick retries.
-            if let Ok(payload) = payload(core, builder, days, now) {
+            if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
             }
             next_tick = Instant::now() + TICK;
@@ -134,6 +176,35 @@ fn event_loop(
         }
     }
     Ok(())
+}
+
+/// Pick up a change to `config.yaml` made outside the panel.
+fn reload(app: &mut App, store: &mut Store) {
+    match store.reload() {
+        Ok(changed) if changed.is_empty() => {}
+        Ok(changed) => app.reloaded(store.saved().clone(), &changed),
+        Err(error) => app.notice = Some(error.to_string()),
+    }
+}
+
+/// Hand the terminal to `$VISUAL` / `$EDITOR` (else nvim) on the config file, then take it back.
+fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) -> io::Result<()> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "nvim".to_owned());
+    execute!(io::stdout(), DisableMouseCapture)?;
+    ratatui::restore();
+    // through the shell, so an editor given with its flags (`code -w`) runs as written
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(path)
+        .status();
+    *terminal = ratatui::try_init()?;
+    execute!(io::stdout(), EnableMouseCapture)?;
+    terminal.clear()?;
+    status.map(drop)
 }
 
 /// A pick on lane `index`: show its session that way, or tell the user why not. A focus on a
@@ -211,8 +282,15 @@ fn dispatch(
 }
 
 /// One frame at `columns` × `rows`, as plain text: no terminal needed.
-pub fn snapshot(payload: Payload, now: f64, window: f64, columns: u16, rows: u16) -> String {
-    let mut app = App::new(payload, now, window);
+pub fn snapshot(
+    payload: Payload,
+    now: f64,
+    saved: Values,
+    run: Values,
+    columns: u16,
+    rows: u16,
+) -> String {
+    let mut app = App::new(payload, now, saved, run);
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
         .draw(|frame| ui::render(&mut app, frame))

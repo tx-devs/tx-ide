@@ -49,8 +49,9 @@ line for every plugin program started.
 
 **config** holds what you write by hand: `config.yaml` (the defaults for `tx create` in its
 `agent:` block, the build output `tx gc` may delete in `worktree:`, the colours in `theme:`,
-and which plugins are on, with their settings, in `plugins:`; `tx setup` writes it once, when there is none, and nothing
-writes it after that), `roles/` (your own
+and which plugins are on, with their settings, in `plugins:`; `tx setup` writes it once, when there is none; after that only a
+settings panel writes it, rewriting just the setting it changed, such as the timeline's `C`
+under `plugins.timeline.settings`), `roles/` (your own
 roles, never pruned, overriding a shipped role of the same name), `harness/` (your own
 `agents/`, `skills/` and `mcp.json`, each agent, skill or MCP server overriding a shipped one of the same name), `layouts/` (one `<name>.yaml` per
 saved pane layout, opened by `tx layout open <name>`; `tx layout path <name>` prints the file,
