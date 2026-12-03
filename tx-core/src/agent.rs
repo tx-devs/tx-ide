@@ -93,6 +93,9 @@ pub struct DefinitionChoice {
     pub mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// Tools this agent does not get, on top of the definition's own `disallowedTools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
 }
 
 impl DefinitionChoice {
@@ -140,6 +143,11 @@ pub struct Agent {
     #[serde(default)]
     pub last_activity_at: Option<f64>,
     pub tags: Vec<String>,
+    /// The environment it was created with (`tx create --env`), given to every launch of it on
+    /// top of core's own and its definition's. Kept as written: a secret passed this way is
+    /// stored in the record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
     /// Ancestry only; core never schedules or stops children.
     #[serde(default)]
     pub parent_id: Option<AgentId>,
@@ -276,6 +284,7 @@ mod tests {
             last_modified_at: 1727000000.5,
             last_activity_at: None,
             tags: vec!["a".into(), "b".into()],
+            env: Vec::new(),
             parent_id: Some(sid("p")),
             ext: BTreeMap::new(),
             other: Map::new(),
@@ -297,6 +306,7 @@ mod tests {
             last_modified_at: 2.0,
             last_activity_at: None,
             tags: vec![],
+            env: Vec::new(),
             parent_id: None,
             ext: BTreeMap::new(),
             other: Map::new(),

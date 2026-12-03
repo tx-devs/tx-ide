@@ -2125,6 +2125,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-tune"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tx-chat",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-tutor"
 version = "0.1.0"
 dependencies = [

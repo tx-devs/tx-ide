@@ -329,7 +329,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
-             # claude adds to every agent's tools: Skill, ToolSearch\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
              # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`), which must be running: its address is plugins.engine-neywa.settings.base_url, or --option base_url=URL for one agent\n\
              # neywa: --model is required and names a model the server lists (curl <base_url>/v1/models), such as mlx-community/Qwen3.5-4B-MLX-4bit; set it when agent.model names a Claude one\n\
@@ -353,7 +353,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
     );
     assert!(
         out.contains(
-            "Write\tbuilt-in\n# claude adds to every agent's tools: Skill, ToolSearch\n\n\
+            "Write\tbuilt-in\n# claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\n\
              codex (the Claude names it switches off when left out):\nBash\t--disable shell_tool\n"
         ),
         "{out}"
@@ -386,7 +386,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
-             # claude adds to every agent's tools: Skill, ToolSearch\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
              # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`), which must be running: its address is plugins.engine-neywa.settings.base_url, or --option base_url=URL for one agent\n\
              # neywa: --model is required and names a model the server lists (curl <base_url>/v1/models), such as mlx-community/Qwen3.5-4B-MLX-4bit; set it when agent.model names a Claude one\n\
@@ -411,7 +411,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
     assert!(
         out.ends_with(&format!(
             "{mine}:4: not a Claude Code 2.1.999 tool, which it would drop silently: Nope\n\
-             {mine}: claude: gets the baseline tools Skill, ToolSearch\n"
+             {mine}: claude: gets the baseline tool Skill\n"
         )),
         "{out}"
     );
@@ -482,7 +482,7 @@ fn without_codex_no_engine_lists_mcp_tools_and_codex_cannot_be_checked() {
     assert_eq!(code, 0);
     assert!(
         out.ends_with(
-            "Skill, ToolSearch\n\n# no MCP tools listed: no active engine can list them\n"
+            "and ToolSearch when it has MCP servers\n\n# no MCP tools listed: no active engine can list them\n"
         ),
         "{out}"
     );

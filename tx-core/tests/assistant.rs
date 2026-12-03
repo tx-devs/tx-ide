@@ -32,6 +32,10 @@ fn warm_creates_once_and_reuses() {
         cwd.join(".claude/tx-plugin/skills/tx-sessions").exists(),
         "skills link in the assistant's worktree"
     );
+    assert!(
+        cwd.join(".claude/tx-plugin/skills/tx-tune").exists(),
+        "tx-tune skill link in the assistant's worktree"
+    );
     let home = cli.state().join("plugins/assistant/home");
     assert!(home.join(".git").is_dir(), "the assistant's own repository");
     assert!(!home.join(".claude").exists());

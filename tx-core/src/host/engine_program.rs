@@ -592,6 +592,7 @@ mod tests {
             tools: Vec::new(),
             disallowed_tools: Vec::new(),
             skills: vec!["pdf".to_owned()],
+            mcp_servers: Vec::new(),
             lines: [("skills".to_owned(), 4)].into_iter().collect(),
         }];
         let definitions = Definitions {

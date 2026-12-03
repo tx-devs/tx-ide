@@ -34,6 +34,7 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `picker` | ide | `tx-picker` |
 | `spawn` | ide | `tx-spawn` |
 | `timeline` | ide | `tx-timeline` |
+| `tune` | ide | `tx-tune` |
 | `mockup` | extra | `tx-mockup` |
 | `tour` | extra | `tx-tour` |
 | `tutor` | extra | `tx-tutor` |
@@ -56,15 +57,16 @@ sections of the first engine that can list MCP tools (`tools`; here Codex, throu
 
 **`engine-claude`** registers the Claude Code adapter. It launches a minimal session,
 `claude --session-id <tx id> --strict-mcp-config --setting-sources "" --tools
-Bash,Read,Edit,Write,Skill,ToolSearch --append-system-prompt <profile> --dangerously-skip-permissions …`
+Bash,Read,Edit,Write --append-system-prompt <profile> --dangerously-skip-permissions …`
 (or `--resume`, or `--resume … --fork-session` for a fork): the profile is appended to Claude
 Code's own system prompt, and no setting source is read, so no user or project settings, CLAUDE.md,
 auto-memory, MCP servers, claude.ai connectors, or synced or bundled skills reach the session.
 Granted skills are delivered as a per-agent plugin named `tx` (`tx:<skill>`) under
 `.claude/tx-plugin/`, passed with `--plugin-dir`. An agent created with `--agent` gets its
-definition's `tools` instead of Bash, Read, Edit and Write. Every agent also gets the one baseline,
-`BASELINE_TOOLS`: `Skill` (so granted skills are listed) and `ToolSearch` (so MCP schemas stay
-deferred); `tx harness ls` and `tx harness check` show it, and nothing else is ever added. The definition's
+definition's `tools` instead of Bash, Read, Edit and Write. Claude adds `Skill` only when the
+launch has granted skills and `ToolSearch` only when it has MCP servers (without stripping either
+if the definition lists it); `tx harness ls` and `tx harness check` show what is added, and
+nothing else is ever added. The definition's
 `disallowedTools` go as `--disallowedTools`, and its MCP servers as inline `--mcp-config` JSON.
 `tx harness check --engine claude` lists what every launch carries that no flag removes. The plugin's
 own settings (`plugins.engine-claude.settings.claude_settings` in `config.yaml`) are Claude
@@ -286,6 +288,14 @@ changes a value, h/l step a choice, d restores the default, e opens
 of the file stay as they are), and a hand edit of that block is picked up while it runs. `--last`
 changes only the running timeline; the panel marks it "this run: …".
 Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
+
+**`tune`**: `tune probe <definition>` starts the engine as tx would for that agent definition,
+against a stand-in endpoint that records the requests and answers with a stub, and prints what is
+sent, part by part: no model, no cost. `tune diagnose <agent>` reads a real agent's session: how
+large its prompts grew, how much came from cache, how long steps took, how much was thinking,
+whether a step ended with nothing done. Both are read-only and take `--json`; see
+[Tune](tune.md). No key. Tier `ide`. Its verb runs as the program `tx-tune`
+(`plugins/tune/plugin.yaml`).
 
 **`board`**: `board` draws the GitHub issue board of the checkout you are in, through `gh`. The
 repository is `--repo OWNER/NAME`, else the checkout's `git config tx.board.repository` (for a

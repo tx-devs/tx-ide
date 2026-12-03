@@ -1279,6 +1279,7 @@ done"##;
             tools: vec!["Read".to_owned()],
             disallowed_tools: Vec::new(),
             skills: vec!["pdf".to_owned()],
+            mcp_servers: Vec::new(),
             lines: BTreeMap::new(),
         };
         let skills = [("pdf".to_owned(), crate::SkillProvider::ClaudeBundled)]
