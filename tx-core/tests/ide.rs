@@ -59,7 +59,8 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/picker.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/spawn.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/switch.tmux\"\n\
-         run-shell \"/usr/bin/env bash {state}/keys/timeline.tmux\"\n",
+         run-shell \"/usr/bin/env bash {state}/keys/timeline.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/tune.tmux\"\n",
         exe = exe().display(),
         arguments = cli.arguments(),
     )
@@ -246,6 +247,7 @@ fn update_materialises_resources() {
         "harness/agents/layout-author.md",
         "roles/TX-ASSISTANT.md",
         "harness/skills/tx-sessions/SKILL.md",
+        "harness/skills/tx-tune/SKILL.md",
         "harness/mcp.json",
     ] {
         let path = state.join(role);
@@ -265,6 +267,7 @@ fn update_materialises_resources() {
         ("spawn", "keys=n"),
         ("artifacts", "keys=a"),
         ("timeline", "keys=T"),
+        ("tune", "keys=u"),
         ("graph", "keys=g"),
         ("home", "keys=m"),
         ("board", "keys=b"),

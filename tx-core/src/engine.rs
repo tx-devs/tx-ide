@@ -241,6 +241,8 @@ pub struct AgentSummary {
     pub tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
     /// The 1-based line of the file on which each frontmatter key starts.
     pub lines: BTreeMap<String, usize>,
 }
@@ -955,6 +957,7 @@ mod tests {
             last_modified_at: 0.0,
             last_activity_at: None,
             tags: Vec::new(),
+            env: Vec::new(),
             parent_id: None,
             ext: BTreeMap::new(),
             other: serde_json::Map::new(),

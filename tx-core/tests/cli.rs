@@ -203,6 +203,88 @@ fn records_with_an_invalid_engine_kind_are_skipped_and_named_on_stderr() {
 }
 
 #[test]
+fn an_agent_keeps_its_environment_and_its_definitions_across_a_respawn() {
+    require_tmux!();
+    let cli = Cli::new();
+    let repository = cli.repository("w");
+    std::fs::write(
+        cli.state().join("harness/agents/lean.md"),
+        "---\nname: lean\ndescription: d\ntools: Bash, Agent\nroles: [COMMON]\n\
+         env: {FROM_DEFINITION: definition, BOTH: definition}\n---\n",
+    )
+    .unwrap();
+    // Each launch adds a line: what it was given, and the tools it may not use.
+    let path = cli.shim_path(&[(
+        "claude",
+        r#"previous=; for word; do [ "$previous" = --disallowedTools ] && denied=$word; previous=$word; done
+echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
+    )]);
+    let environment = [("PATH", path.as_str())];
+    let created = cli.run(
+        &[
+            "create",
+            "lean-1",
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--prompt",
+            "start",
+            "--agent",
+            "lean",
+            "--no-tool",
+            "Agent",
+            "--env",
+            "GREETING=hi",
+            "--env",
+            "BOTH=agent",
+        ],
+        &environment,
+        "",
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let launches = cwd_of(&cli, "lean-1").join("launches.txt");
+    assert_eq!(
+        wait_for(&launches, Duration::from_secs(5)),
+        "definition agent hi Agent\n"
+    );
+    let shown: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1"])).unwrap();
+    assert_eq!(
+        shown["env"],
+        serde_json::json!([["GREETING", "hi"], ["BOTH", "agent"]])
+    );
+    assert_eq!(
+        shown["definition"]["disallowed_tools"],
+        serde_json::json!(["Agent"])
+    );
+
+    cli.ok(&["stop", "lean-1"]);
+    std::fs::remove_file(&launches).unwrap();
+    let respawned = cli.run(&["respawn", "lean-1"], &environment, "");
+    assert!(
+        respawned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&respawned.stderr)
+    );
+    assert_eq!(
+        wait_for(&launches, Duration::from_secs(5)),
+        "definition agent hi Agent\n"
+    );
+
+    let forked = cli.run(&["fork", "lean-1", "--prompt", "branch"], &environment, "");
+    assert!(
+        forked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+    let fork: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1-fork"])).unwrap();
+    assert_eq!(fork["env"], shown["env"]);
+    assert_eq!(fork["definition"], shown["definition"]);
+}
+
+#[test]
 fn agent_session_round_trip() {
     require_tmux!();
     let cli = Cli::new();

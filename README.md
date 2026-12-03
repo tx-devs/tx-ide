@@ -242,7 +242,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 
 | verb | does |
 |---|---|
-| `tx create NAME --cwd DIR --prompt T` | start an agent in its own worktree (`--agent`, `--engine`, `--model`, `--effort`, `--tag`, `--parent`, `--role`, `--skill`, `--mcp`, `--tool`, `--engine-args`) |
+| `tx create NAME --cwd DIR --prompt T` | start an agent in its own worktree (`--agent`, `--engine`, `--model`, `--effort`, `--tag`, `--parent`, `--role`, `--skill`, `--mcp`, `--tool`, `--no-tool`, `--env`, `--engine-args`) |
 | `tx fork SOURCE --prompt T` | branch SOURCE's conversation into a new agent and worktree at SOURCE's committed `HEAD` |
 | `tx ls [--running\|--ended] [--json]` | list running or ended agents (`--parent`, `--tag`) |
 | `tx send [--via NAME] TARGET -- TEXT` | deliver a message to an agent wrapped in a sender envelope |
