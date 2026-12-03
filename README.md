@@ -5,7 +5,8 @@
 # tx-ide
 
 **tx-ide** is an IDE in tmux for a swarm of interactive coding agents. Each agent is an engine's
-own CLI — **Claude Code**, **Codex**, **Cursor** or **Antigravity** — unwrapped: it runs in a git
+own CLI — **Claude Code**, **Codex**, **Cursor** or **Antigravity** — unwrapped (local models run
+through Claude Code, on the **Neywa** engine): it runs in a git
 worktree and branch of its own, with a durable record on disk, inside a detached session on tx's
 **own** tmux server. It outlives the command that started it: attaching shows its native terminal,
 detaching leaves it running, and an ended agent respawns into the same worktree and conversation.
@@ -128,6 +129,7 @@ plugin needs that is missing from `PATH`:
 | `sqlite3` | `engine-antigravity` (`tx fork`) |
 | `claude` | `engine-claude` (default engine) and `assistant` |
 | `codex`, `cursor-agent`, `agy` | only if you use those engines |
+| `curl`, and a running Nativ or `mlx_vlm server` | `engine-neywa` (local models) |
 
 > **Diff review & dotfiles:** opening a diff artifact runs `:DiffviewOpen`, which requires
 > `diffview.nvim` (and the review comment mappings `Space a Q` / `Space a q`). Pass
@@ -288,7 +290,7 @@ One file, `~/.config/tx-ide/config.yaml` (`tx help` prints the active path), wri
 
 ```yaml
 agent:                         # defaults for `tx create`; CLI flags override
-  engine: claude               # claude | codex | cursor | antigravity
+  engine: claude               # claude | codex | cursor | antigravity | neywa
   roles: []                    # empty: the definition's own `roles`
   definition: developer        # default without --agent; null: roles alone
   model: claude-opus-5-5       # null: the engine's own default

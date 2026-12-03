@@ -74,7 +74,11 @@ fn new_agent_form_takes_its_project_from_cwd() {
     let cli = Cli::new();
     cli.ok(&["update"]);
     let recorded = cli.state().join("recorded-spec.json");
-    let path = cli.shim_path(&[("nvim", "cp \"$TX_NEW_AGENT_SPEC\" \"$RECORDED_SPEC\"")]);
+    // The form opens only when an active engine's CLI is installed: the stand-in is that CLI.
+    let path = cli.shim_path(&[
+        ("claude", "exec sleep 60"),
+        ("nvim", "cp \"$TX_NEW_AGENT_SPEC\" \"$RECORDED_SPEC\""),
+    ]);
     let repository = cli.repository("proj");
     let output = cli.run(
         &[
@@ -107,7 +111,7 @@ fn a_cancelled_form_creates_nothing() {
     require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
-    let path = cli.shim_path(&[("nvim", fake_nvim())]);
+    let path = cli.shim_path(&[("claude", "exec sleep 60"), ("nvim", fake_nvim())]);
     let output = cli.run(&["_new-agent", "%0", "client-0"], &[("PATH", &path)], "");
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);

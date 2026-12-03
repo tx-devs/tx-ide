@@ -197,7 +197,7 @@ fn without_a_yaml_every_plugin_is_active() {
     );
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
 }
 
@@ -212,7 +212,7 @@ fn a_disabled_engine_disappears() {
     position(&rows, "kill\tactive");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
 }
 
@@ -244,7 +244,7 @@ fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() 
     );
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);
@@ -269,7 +269,7 @@ fn config_flag_overrides_the_default_file() {
     std::fs::write(&other, "plugins:\n  engine-claude: { enabled: false }\n").unwrap();
     assert_eq!(
         cli.ok_with_engine_clis(&["--config", other.to_str().unwrap(), "engines"]),
-        "antigravity\ncodex\ncursor\n"
+        "antigravity\ncodex\ncursor\nneywa\n"
     );
     // The variable stands for the flag, and the flag beats it.
     let run = |args: &[&str]| {
@@ -281,11 +281,11 @@ fn config_flag_overrides_the_default_file() {
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    assert_eq!(run(&["engines"]), "antigravity\ncodex\ncursor\n");
+    assert_eq!(run(&["engines"]), "antigravity\ncodex\ncursor\nneywa\n");
     let default = cli.state().join("config.yaml");
     assert_eq!(
         run(&["--config", default.to_str().unwrap(), "engines"]),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
 }
 

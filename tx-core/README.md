@@ -10,6 +10,7 @@ keep running after the launching CLI exits; attaching shows the agent's native t
 |---|---|
 | `tx-core` | the library (`TxCore` and the public operations, the plugin SDK) and the `tx` and `txi` binaries |
 | `tx-engine-claude`, `tx-engine-codex`, `tx-engine-cursor`, `tx-engine-antigravity` | one `LlmEngine` each, depending only on `tx-core` |
+| `tx-engine-neywa` | the `LlmEngine` for local models: `tx-engine-claude`'s adapter, pointed at a Neywa model server |
 
 ## Layout
 
