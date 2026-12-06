@@ -489,8 +489,9 @@ class Viewer:
             snapshot = (len(self.history), [plain(line) for line in lines[len(self.history):]][:-2])
             if self.seen is None:
                 self.seen = snapshot
-            new = snapshot != self.seen
-            pills.append((PILL, " ↓ new output · ^F " if new else " ↓ ^F: back to live "))
+            # only news is worth covering the conversation for: being scrolled up is not
+            if snapshot != self.seen:
+                pills.append((PILL, " ↓ new output · ^F "))
         else:
             self.seen = None
         if worth:
