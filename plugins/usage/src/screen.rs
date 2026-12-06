@@ -21,9 +21,10 @@ use crate::model::{Cache, Engine, Meter, Outcome, Reading, stale};
 
 const FRAME: Duration = Duration::from_millis(250);
 const LABEL_WIDTH: usize = 22;
-/// After the bar: the percent (` 100%`), two spaces, `not started` (the longest time text).
-const TAIL_WIDTH: usize = 5 + 2 + 11;
-const KEYS: &str = "│ time passed  r refresh  q quit";
+/// After the gauge: the percent (` 100%`), the ahead mark (` ▲`), two spaces, `not started`
+/// (the longest time text).
+const TAIL_WIDTH: usize = 5 + 2 + 2 + 11;
+const KEYS: &str = "┃ time passed · ▲ ahead of it · r refresh · q quit";
 
 pub struct App {
     pub readings: BTreeMap<Engine, Reading>,
@@ -128,82 +129,80 @@ pub fn span(seconds: f64) -> String {
     }
 }
 
-/// The usage bar: `used` of it filled in `role`, and a `│` where `elapsed` of the window lies.
-/// Fill past the `│` is usage ahead of time: a pace that runs out before the reset.
-fn bar(used: f64, elapsed: Option<f64>, width: usize, role: Role) -> Vec<Span<'static>> {
+/// The gauge: `used` of it drawn `━`, the rest `─` (dim), and a `┃` where `elapsed` of the
+/// window lies. Usage past the `┃` is ahead of time: a pace that runs out before the reset.
+fn gauge(used: f64, elapsed: Option<f64>, width: usize) -> Vec<Span<'static>> {
     let filled = (used * width as f64).round() as usize;
     let marker = elapsed.map(|elapsed| ((elapsed * width as f64) as usize).min(width - 1));
-    let mut spans = Vec::new();
-    let mut run = |text: String, role: Role| {
-        if !text.is_empty() {
-            spans.push(Span::styled(text, style(role)));
-        }
-    };
-    let cells = |from: usize, to: usize| {
-        let fill = filled.clamp(from, to);
-        ("█".repeat(fill - from), "░".repeat(to - fill))
-    };
-    match marker {
-        Some(marker) => {
-            let (fill, track) = cells(0, marker);
-            run(fill, role);
-            run(track, Role::Rule);
-            run("│".to_owned(), Role::Muted);
-            let (fill, track) = cells(marker + 1, width);
-            run(fill, role);
-            run(track, Role::Rule);
-        }
-        None => {
-            let (fill, track) = cells(0, width);
-            run(fill, role);
-            run(track, Role::Rule);
-        }
-    }
-    spans
+    (0..width)
+        .map(|cell| match (Some(cell) == marker, cell < filled) {
+            (true, _) => Span::styled("┃", style(Role::Text).add_modifier(Modifier::BOLD)),
+            (false, true) => Span::styled("━", style(Role::Text)),
+            (false, false) => Span::styled("─", style(Role::Rule)),
+        })
+        .collect()
 }
 
 fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
-    let bar_width = width
-        .saturating_sub(2 + LABEL_WIDTH + TAIL_WIDTH)
+    let gauge_width = width
+        .saturating_sub(3 + LABEL_WIDTH + TAIL_WIDTH + 1)
         .clamp(10, 48);
     let used = meter.used.clamp(0.0, 1.0);
     let elapsed = meter
         .resets_at
         .zip(meter.window)
         .map(|(at, window)| (1.0 - (at - now) / window).clamp(0.0, 1.0));
-    let role = match used {
-        used if used >= 0.9 => Role::Failed,
-        used if elapsed.is_some_and(|elapsed| used > elapsed) => Role::Signal,
-        _ => Role::Working,
-    };
+    let ahead = elapsed.is_some_and(|elapsed| used > elapsed);
     let left = match meter.resets_at {
         Some(at) => span(at - now),
         None => "not started".to_owned(),
     };
     let mut spans = vec![Span::styled(
-        format!("  {:<LABEL_WIDTH$}", meter.label),
+        format!("   {:<LABEL_WIDTH$}", meter.label),
         style(Role::Text),
     )];
-    spans.extend(bar(used, elapsed, bar_width, role));
-    spans.push(Span::styled(format!(" {:>3.0}%", used * 100.0), style(role)));
+    spans.extend(gauge(used, elapsed, gauge_width));
+    spans.push(Span::styled(format!(" {:>3.0}%", used * 100.0), style(Role::Text)));
+    spans.push(Span::styled(
+        if ahead { " ▲" } else { "  " },
+        style(Role::Text).add_modifier(Modifier::BOLD),
+    ));
     spans.push(Span::styled(format!("  {left}"), style(Role::Muted)));
     Line::from(spans)
 }
 
+/// `left` and `right` at the two ends of `width`, `fill` between them.
+fn spread(left: Span<'static>, fill: &str, right: Span<'static>, width: usize) -> Line<'static> {
+    let used = left.width() + right.width() + 2;
+    Line::from(vec![
+        Span::raw(" "),
+        left,
+        Span::styled(fill.repeat(width.saturating_sub(used + 1)), style(Role::Rule)),
+        right,
+        Span::raw(" "),
+    ])
+}
+
 pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", tx_client::theme::MARK),
-                style(Role::Accent).add_modifier(Modifier::BOLD),
-            ),
+        spread(
             Span::styled("usage", style(Role::Text).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("   {KEYS}"), style(Role::Muted)),
-        ]),
+            " ",
+            Span::styled(KEYS, style(Role::Muted)),
+            width,
+        ),
         Line::default(),
     ];
     for engine in Engine::ALL {
         let reading = app.readings.get(&engine);
+        if let Some(Outcome::NotUsed(reason)) = reading.map(|reading| &reading.outcome) {
+            lines.push(Line::styled(
+                format!(" {}  {reason}", engine.name()),
+                style(Role::Muted),
+            ));
+            lines.push(Line::default());
+            continue;
+        }
         let status = match (app.asking.contains(&engine), reading) {
             (true, _) => "asking…".to_owned(),
             (false, Some(reading)) if app.now - reading.fetched_at < 60.0 => {
@@ -212,32 +211,26 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             (false, Some(reading)) => format!("updated {} ago", span(app.now - reading.fetched_at)),
             (false, None) => String::new(),
         };
-        if let Some(Outcome::NotUsed(reason)) = reading.map(|reading| &reading.outcome) {
-            lines.push(Line::styled(
-                format!(" {:<LABEL_WIDTH$}{reason}", engine.name()),
-                style(Role::Muted),
-            ));
-            lines.push(Line::default());
-            continue;
-        }
-        lines.push(Line::from(vec![
+        lines.push(spread(
             Span::styled(
-                format!(" {:<LABEL_WIDTH$}", engine.name()),
+                format!("{} ", engine.name()),
                 style(Role::Text).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(status, style(Role::Muted)),
-        ]));
+            "─",
+            Span::styled(format!(" {status}"), style(Role::Muted)),
+            width,
+        ));
         match reading.map(|reading| &reading.outcome) {
             // A not-used engine is its one line above.
             None | Some(Outcome::NotUsed(_)) => {}
             Some(Outcome::Meters(meters)) if meters.is_empty() => {
-                lines.push(Line::styled("  no limits reported", style(Role::Muted)));
+                lines.push(Line::styled("   no limits reported", style(Role::Muted)));
             }
             Some(Outcome::Meters(meters)) => {
                 lines.extend(meters.iter().map(|meter| meter_line(meter, app.now, width)));
             }
             Some(Outcome::Failed(reason)) => {
-                lines.push(Line::styled(format!("  {reason}"), style(Role::Failed)));
+                lines.push(Line::styled(format!("   {reason}"), style(Role::Text)));
             }
         }
         lines.push(Line::default());
