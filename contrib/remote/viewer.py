@@ -10,7 +10,9 @@ Nothing is rendered here. Every line shown is one the agent drew itself:
 Both are stacked; at the bottom the view follows the live screen. Scrolling (wheel,
 PageUp/PageDown, Ctrl-U/Ctrl-D, End) is local and instant, and while scrolled up new
 output does not move the view. Ctrl-G jumps to the start of the current message
-(again: the one before). Like Claude's full-screen mode, small pills float at the
+(again: the one before). With the input box above, the latest message sent stays at the
+top, right below the box, and the answer grows under it; scrolling or End (follow the tail)
+lets go of it until the next message. Like Claude's full-screen mode, small pills float at the
 bottom right: the agent is waiting for an answer (a dialog replaced its input box),
 new output arrived while scrolled up, or something sits below the agent's input box
 (subagents, shells, unsent text).
@@ -231,6 +233,11 @@ class Viewer:
         self.frame_lines, self.frame_width = [], 80
         self.resized = True
         self.box_above = False
+        # with the input box above: the latest message sent stays at the top, right below the
+        # box, and the answer grows under it; scrolling (or End: follow the tail) lets go of it
+        # until the next message
+        self.pinned_text = None  # the first line of the latest message sent
+        self.pinning = False
 
     def tmux(self, *arguments):
         return subprocess.run(["tmux", "-L", self.socket, *arguments],
@@ -386,6 +393,7 @@ class Viewer:
 
     def handle_input(self, data, page):
         self.anchor = None
+        offset_before = self.offset
         index = 0
         while index < len(data):
             rest = data[index:]
@@ -414,10 +422,13 @@ class Viewer:
                 for sequence in (b"\x1b[1;5F", b"\x1b[F", b"\x1b[4~", b"\x1bOF"):
                     if rest.startswith(sequence):
                         self.offset = 0
+                        self.pinning = False
                         index += len(sequence)
                         break
                 else:
                     index += 1
+        if self.offset != offset_before or self.jump_requested:
+            self.pinning = False
 
     def open_link(self, row, column):
         if row >= len(self.frame_lines):
@@ -426,6 +437,15 @@ class Viewer:
         if url:
             subprocess.Popen([OPENER, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.opened = (url, time.time())
+
+    def latest_message(self, lines):
+        """The index and text of the first line of the latest message sent, or None."""
+        prompt = self.input_prompt + " "
+        for index in range(len(lines) - 1, -1, -1):
+            text = plain(lines[index])
+            if text.startswith(prompt) and text[len(prompt):].strip():
+                return index, text
+        return None
 
     def jump_to_message(self, lines, height):
         """Scroll so the latest user message starting above the current top is at the top."""
@@ -461,7 +481,14 @@ class Viewer:
         if height < 1:  # squeezed to nothing for a moment while tmux resizes
             return 1
         lines, worth, waiting = self.compose()
-        if self.jump_requested:
+        message = self.latest_message(lines) if self.box_above else None
+        if message and message[1] != self.pinned_text:
+            self.pinned_text, self.pinning = message[1], True
+        pinned = message if self.pinning and message else None
+        if pinned:
+            self.offset = max(0, len(lines) - (pinned[0] + height))
+            self.anchor = None
+        elif self.jump_requested:
             self.jump_to_message(lines, height)
             self.anchor = None
             self.jump_requested = False
@@ -474,9 +501,13 @@ class Viewer:
         self.total = len(lines)
         self.offset = max(0, min(self.offset, max(0, len(lines) - height)))
         end = len(lines) - self.offset
-        self.anchor = max(0, end - height) if self.offset else None
-        frame = [fit(line, width) for line in lines[max(0, end - height):end]]
-        frame = [""] * (height - len(frame)) + frame
+        self.anchor = max(0, end - height) if self.offset and not pinned else None
+        if pinned:   # the message at the top, the answer below it, blank rows after
+            frame = [fit(line, width) for line in lines[pinned[0]:pinned[0] + height]]
+            frame = frame + [""] * (height - len(frame))
+        else:
+            frame = [fit(line, width) for line in lines[max(0, end - height):end]]
+            frame = [""] * (height - len(frame)) + frame
         self.frame_lines, self.frame_width = list(frame), width   # what a click refers to
         if self.resized:
             # the input box may sit above this view (TX_INPUT_POSITION=top): then the pills
