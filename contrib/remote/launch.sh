@@ -149,10 +149,10 @@ raw_window=$(tmux -L $socket display -p -t remote-chat:raw '#{window_id}')
 main_window=$(tmux -L $socket display -p -t remote-chat:main '#{window_id}')
 view_pane=$(tmux -L $socket display -p -t remote-chat:main '#{pane_id}')
 tmux -L $socket respawn-pane -k -t "$view_pane" "$here/viewer.py $socket $raw_pane $copy $here/profiles/$engine.zsh"
-# TX_INPUT_POSITION=top puts the input box above the view (the view then shows its pills
-# at its top edge, next to the box); the default is below, like the engines' own input
-above=''
-[ "${TX_INPUT_POSITION:-bottom}" = top ] && above=-b
+# the input box sits above the view (the view then shows its pills at its top edge, next to
+# the box); TX_INPUT_POSITION=bottom puts it below, like the engines' own input
+above=-b
+[ "${TX_INPUT_POSITION:-top}" = bottom ] && above=''
 tmux -L $socket split-window -v $above -l 3 -t "$view_pane" "$here/input_box.py $socket $raw_pane $host $engine $view_pane"
 composer_pane=$(tmux -L $socket display -p -t remote-chat:main '#{pane_id}')
 # a crash leaves its pane (and the viewer's log in cache/crash-<socket>.log) instead of

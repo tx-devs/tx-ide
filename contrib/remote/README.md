@@ -29,7 +29,7 @@ it off until the next reload: `tmux set-hook -gu client-session-changed` on tx's
 
     vps                # pick a running agent on the server (fzf)
     vps <agent>        # open that one
-    TX_INPUT_POSITION=top vps <agent>   # input box above the view
+    TX_INPUT_POSITION=bottom vps <agent>   # input box below the view (default: above)
     TX_REMOTE_HOST=<host> vps           # another server (default: vps)
 
 `vps` opens inline agents in the view above and full-screen ones as a plain mosh view.
