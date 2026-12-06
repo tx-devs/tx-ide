@@ -57,5 +57,6 @@ resources:
   - nvim/lua/tx-tour.lua
   - nvim/lua/tx-diffview-focus.lua
   - nvim/lua/tx-diffview-return.lua
+  - nvim/lua/tx-diffview-focus.lua
   - nvim/lua/tx-ask.lua
   - nvim/plugin/tx.lua

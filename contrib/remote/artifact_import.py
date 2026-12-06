@@ -58,6 +58,9 @@ if kind["kind"] == "diff":
     patch = os.path.join(incoming, "patch")
     if os.path.getsize(patch):
         git("apply", "--binary", patch, cwd=checkout)
+        # the files the changes add, as added rather than untracked: diffview against a commit
+        # lists only tracked files
+        git("add", "--all", "--intent-to-add", cwd=checkout)
     local_base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=checkout, check=True,
                                 capture_output=True, text=True).stdout.strip()
     record["kind"] = {"kind": "diff", "worktree": checkout, "base": local_base,
