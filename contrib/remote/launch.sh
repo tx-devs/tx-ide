@@ -13,8 +13,8 @@
 #                                             the same for an agent of the host's own tx
 #                                             (started inline: Claude with
 #                                             CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1, Codex
-#                                             with --no-alt-screen); the view attaches to a
-#                                             session grouped with the agent's, on tx's server
+#                                             with --no-alt-screen); the view attaches to the
+#                                             agent's own session on tx's server
 #
 # The engine runs inline (engine profile), so its own rendered output scrolls into tmux
 # history; scrollback.py records that history to an append-only file. A hidden window `raw`
@@ -50,15 +50,13 @@ if [ "$host" != local ]; then
   ssh -o BatchMode=yes $host 'mkdir -p ~/.cache/composer-proto && cat > ~/.cache/composer-proto/scrollback.py' < "$here/scrollback.py"
   ssh -o BatchMode=yes $host "pids=\$(pgrep -f 'scrollbac[k].py .* $record'); [ -n \"\$pids\" ] && kill \$pids; true"
   if [ -n "$tx_agent" ]; then
-    # the host's tx: its server and the agent's pane; the view attaches to a session grouped
-    # with the agent's (same window), so its options (no status line) leave tx's own alone
+    # the host's tx: its server and the agent's pane. The view attaches to the agent's own
+    # session: a session grouped with it would be simpler to restyle, but tx marks the agent
+    # ended when any session showing its window closes, so we never add or close one there.
     where=$(ssh -o BatchMode=yes $host "PATH=\$HOME/.cargo/bin:\$PATH tx where $session")
     remote_socket=$(printf '%s' "$where" | cut -f1) remote_pane=$(printf '%s' "$where" | cut -f3)
-    remote_tmux="tmux -S $remote_socket" attach_to=composer-$session
-    ssh -o BatchMode=yes $host "
-      $remote_tmux kill-session -t '=$attach_to' 2>/dev/null
-      $remote_tmux new-session -d -s '$attach_to' -t '=$session'
-      $remote_tmux set -t '=$attach_to' status off"
+    [ -n "$remote_pane" ] || { echo "launch: $session is not running on $host" >&2; exit 1; }
+    remote_tmux="tmux -S $remote_socket" attach_to=$session
     record_target="$remote_socket $remote_pane"
   else
     # remote: plain window that follows its client
