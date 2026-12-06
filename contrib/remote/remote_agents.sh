@@ -8,14 +8,15 @@
 #   remote_agents.sh show <host> <agent>
 #                                       that agent's line, as `list` prints it (the tile header
 #                                       of its view; refreshed the same way)
-#   remote_agents.sh timeline <days>    every host's timeline lanes from the cache, one line
-#                                       each: `<host> TAB <its tx _timeline-lanes>`; refreshed
-#                                       the same way, every ten seconds at most
+#   remote_agents.sh hosts              the configured hosts, one per line
+#   remote_agents.sh follow-timeline <host> <days>
+#                                       that host's timeline lanes, live: one line each time
+#                                       they change (at most every two seconds) and an empty
+#                                       line every few seconds, over one ssh stream, until
+#                                       killed (the timeline runs it while it is on screen)
 #   remote_agents.sh fetch <host>       refresh one host's cache (one ssh round trip): its
 #                                       running agents, and a mirror of the artifacts they
 #                                       touched (records only) for tx's prefix+a
-#   remote_agents.sh fetch-timeline <host> <days>
-#                                       refresh one host's timeline cache (one ssh round trip)
 #   remote_agents.sh mirror <host>      the directory of that host's mirrored artifact store
 #   remote_agents.sh artifact <host> <id>
 #                                       bring one artifact into the mirror as it is now, ready
@@ -38,7 +39,6 @@ hosts_file=${XDG_CONFIG_HOME:-$HOME/.config}/tx-ide/remote-hosts
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/tx-ide/remote-agents
 refresh_every=5
 sync_every=3
-timeline_every=10
 . "$here/ssh.sh"
 
 # refresh_in_background <cache file> <fetch command...>: one fetch per cache file at a time; it
@@ -76,21 +76,12 @@ show)
   [ -f "$cache/$host" ] && grep -F "\"name\":\"$name\"," "$cache/$host" | sed "s/^/$host	/"
   refresh_in_background "$host" fetch "$host"
   ;;
-timeline)
-  days=$2
-  hosts | while read -r host; do
-    [ -f "$cache/$host.timeline" ] && sed "s/^/$host	/" "$cache/$host.timeline"
-    refresh_in_background "$host.timeline" fetch-timeline "$host" "$days"
-  done
+hosts)
+  hosts
   ;;
-fetch-timeline)
-  host=$2 days=$3 lock=$4
-  [ -n "$lock" ] && { echo $$ >"$lock/pid"; trap 'rm -rf "$lock"' EXIT; }
-  mkdir -p "$cache"
-  remote_ssh -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH tx _timeline-lanes --days $days" \
-    >"$cache/$host.timeline.new" && mv "$cache/$host.timeline.new" "$cache/$host.timeline"
-  rm -f "$cache/$host.timeline.new"
-  [ -n "$lock" ] && sleep "$timeline_every"
+follow-timeline)
+  host=$2 days=$3
+  remote_ssh -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH exec tx _timeline-follow --days $days"
   ;;
 fetch)
   host=$2 lock=$3
@@ -182,7 +173,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | timeline <days> | fetch <host> | fetch-timeline <host> <days> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | send <host> <agent id> <via> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | send <host> <agent id> <via> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

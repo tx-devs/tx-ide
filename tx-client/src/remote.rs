@@ -4,8 +4,9 @@
 //! refreshes it in the background, so nothing here waits on the network but opening an artifact.
 
 use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use tx_core::{Agent, TxCore};
 
@@ -49,10 +50,47 @@ pub fn open(core: &TxCore, host: &str, agent: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// Every remote host's timeline lanes for the last `days` days, as each host's own timeline
-/// printed them (`remote_agents.sh timeline`), with their host.
-pub fn timelines(core: &TxCore, days: &str) -> Vec<(String, String)> {
-    lines(core, &["timeline", days])
+/// The configured remote hosts; none without the script.
+pub fn hosts(core: &TxCore) -> Vec<String> {
+    let script = script(core);
+    if !script.exists() {
+        return Vec::new();
+    }
+    Command::new(&script)
+        .arg("hosts")
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `host`'s timeline lanes over the last `days` days, live (`remote_agents.sh
+/// follow-timeline`): its stdout gives one line of that host's `_timeline-follow` each time they
+/// change, and an empty line now and then. It runs in its own process group, so [`stop`] ends
+/// the script and its ssh together.
+pub fn follow_timeline(core: &TxCore, host: &str, days: &str) -> std::io::Result<Child> {
+    Command::new(script(core))
+        .args(["follow-timeline", host, days])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+/// Ends a process started by [`follow_timeline`], with everything it started.
+pub fn stop(child: &mut Child) {
+    let group = i32::try_from(child.id()).expect("a pid fits an i32");
+    // SAFETY: kill(2) on the child's own process group, which it leads.
+    unsafe {
+        libc::kill(-group, libc::SIGTERM);
+    }
+    let _ = child.wait();
 }
 
 /// `host`'s artifact store as mirrored here: the records of the artifacts its running agents

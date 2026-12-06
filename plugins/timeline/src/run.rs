@@ -15,9 +15,9 @@
 //! own server.
 //!
 //! Other machines' agents (contrib/remote's hosts) are lanes too: each host's own timeline
-//! builds them (`_timeline-lanes`), `remote_agents.sh` keeps the last answer and refreshes it in
-//! the background, and every tick merges them in ([`Builder::merge`]). They are asked for only
-//! while the timeline is on screen; Enter on one opens its view the way the picker does.
+//! builds them and streams every change while this timeline is on screen ([`super::follow`]),
+//! and every tick merges them in ([`Builder::merge`]). Enter on one opens its view the way the
+//! picker does.
 
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
@@ -39,12 +39,13 @@ use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
 use super::app::App;
+use super::follow::Remote;
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
 
 /// How often the store and transcripts are re-read while idle.
-pub const TICK: Duration = Duration::from_secs(3);
+pub const TICK: Duration = Duration::from_secs(1);
 /// Terminals report several wheel events per physical notch: Ctrl+wheel zoom steps at most
 /// once per this interval.
 pub const WHEEL_ZOOM_INTERVAL: Duration = Duration::from_millis(150);
@@ -64,41 +65,6 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     let sessions = load_sessions(core).map_err(|error: CoreError| io::Error::other(error))?;
     let transcripts = transcripts(core, &sessions);
     Ok(builder.build(&sessions, &transcripts, days, now))
-}
-
-/// Other machines' lanes as last fetched, with their host: kept between ticks, so a tick that
-/// does not ask for them (the resident is hidden) still draws them.
-type RemoteLanes = Vec<(String, Payload)>;
-
-/// Asks every remote host for its lanes over `window` minutes, rounded up to whole days (the
-/// answer comes from a cache, so this never waits on the network). An answer that does not
-/// parse (another tx's format) keeps that host's last lanes.
-fn refresh_remote(core: &TxCore, remote: &mut RemoteLanes, window: f64) {
-    let days = format!("{}", (window / 1440.0).ceil().max(1.0));
-    for (host, json) in remote::timelines(core, &days) {
-        let Ok(payload) = serde_json::from_str::<Payload>(&json) else {
-            continue;
-        };
-        match remote.iter_mut().find(|(known, _)| *known == host) {
-            Some(entry) => entry.1 = payload,
-            None => remote.push((host, payload)),
-        }
-    }
-}
-
-/// `payload` with every remote host's last lanes merged in.
-fn with_remote(builder: &Builder, mut payload: Payload, remote: &RemoteLanes) -> Payload {
-    for (host, lanes) in remote {
-        builder.merge(&mut payload, host, lanes.clone());
-    }
-    payload
-}
-
-/// `payload` with every remote host's lanes as cached now (the snapshot's).
-pub fn with_remote_now(core: &TxCore, builder: &Builder, payload: Payload, window: f64) -> Payload {
-    let mut remote = RemoteLanes::new();
-    refresh_remote(core, &mut remote, window);
-    with_remote(builder, payload, &remote)
 }
 
 /// Whether anyone sees the timeline: always when it runs in a pane, while a client is attached
@@ -145,10 +111,10 @@ pub fn run(
     let now = tx_core::events::now();
     let window = initial_window(&saved, &run);
     let first = days_for(days, window);
-    let mut remote = RemoteLanes::new();
-    refresh_remote(core, &mut remote, window);
+    let mut remote = Remote::new(core);
+    remote.tick(core, on_screen(&tmux, resident), window);
     let local = payload(core, &mut builder, first, now)?;
-    let mut app = App::new(with_remote(&builder, local, &remote), now, saved, run);
+    let mut app = App::new(remote.merge(&builder, local), now, saved, run);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture)?;
     let result = event_loop(
@@ -176,7 +142,7 @@ struct Context<'a> {
     tmux: &'a Ui,
     store: &'a mut Store,
     resident: Option<&'a str>,
-    remote: &'a mut RemoteLanes,
+    remote: &'a mut Remote,
 }
 
 fn event_loop(
@@ -260,12 +226,10 @@ fn event_loop(
         if Instant::now() >= next_tick {
             reload(app, store);
             let now = tx_core::events::now();
-            if on_screen(tmux, resident) {
-                refresh_remote(core, remote, app.window());
-            }
+            remote.tick(core, on_screen(tmux, resident), app.window());
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
-                app.refresh(with_remote(builder, payload, remote), now);
+                app.refresh(remote.merge(builder, payload), now);
             }
             next_tick = Instant::now() + TICK;
         }

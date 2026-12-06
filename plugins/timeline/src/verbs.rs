@@ -2,8 +2,9 @@
 //! popup attaches to), `_timeline-open` (prefix+T: the popup on the client the key was pressed
 //! on), `_timeline-attach` (inside the popup: start or attach the resident, then show what a
 //! pick asked for), `_timeline-json` (the payload as the artifact-browser's `/api/timeline` JSON, for parity
-//! diffs against main's `tx _timeline-json`) and `_timeline-lanes` (the payload as another
-//! machine's timeline merges it, contrib/remote's `remote_agents.sh timeline`).
+//! diffs against main's `tx _timeline-json`) and `_timeline-follow` (the payload, live, as
+//! another machine's timeline streams and merges it, contrib/remote's `remote_agents.sh
+//! follow-timeline`).
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -41,7 +42,14 @@ usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N
        tx timeline health
 ";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH]\n";
-const LANES_USAGE: &str = "usage: tx _timeline-lanes [--days N]\n";
+/// How long `--snapshot` waits for the other machines' lanes.
+const SNAPSHOT_REMOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const FOLLOW_USAGE: &str = "usage: tx _timeline-follow [--days N]\n";
+/// `_timeline-follow`: how often it rebuilds, how often at most it sends a change, and how
+/// long it stays silent at most (an empty line then: a write to a closed stream ends it).
+const FOLLOW_REBUILD: std::time::Duration = std::time::Duration::from_secs(1);
+const FOLLOW_THROTTLE: std::time::Duration = std::time::Duration::from_secs(2);
+const FOLLOW_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
     vec![
@@ -50,7 +58,7 @@ pub fn verbs() -> Vec<Arc<dyn Verb>> {
         Arc::new(TimelineOpen),
         Arc::new(TimelineAttach),
         Arc::new(TimelineJson),
-        Arc::new(TimelineLanes),
+        Arc::new(TimelineFollow),
     ]
 }
 
@@ -205,7 +213,9 @@ impl Verb for Timeline {
             let window = run::initial_window(&saved, &flags);
             let days = options.days.max(window / 1440.0);
             let payload = run::payload(core, &mut builder, days, now).map_err(failed)?;
-            let payload = run::with_remote_now(core, &builder, payload, window);
+            let mut remote = crate::follow::Remote::new(core);
+            remote.wait(core, window, SNAPSHOT_REMOTE_WAIT);
+            let payload = remote.merge(&builder, payload);
             let text = run::snapshot(payload, now, saved, flags, options.columns, options.rows);
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
@@ -441,17 +451,21 @@ impl Verb for TimelineJson {
     }
 }
 
-/// `_timeline-lanes [--days N]`: this machine's payload as one line of JSON, every time in it
-/// relative to its own `epoch`, for another machine's timeline to merge (`Builder::merge`).
-struct TimelineLanes;
+/// `_timeline-follow [--days N]`: this machine's payload as one line of JSON each time it
+/// changes (every time in it relative to its own `epoch`), for another machine's timeline to
+/// merge (`Builder::merge`) as it streams it (contrib/remote's `remote_agents.sh follow-timeline`). The builder stays warm, so a
+/// rebuild every second costs milliseconds; a line goes out when the payload changed, at most
+/// every [`FOLLOW_THROTTLE`], and an empty one after [`FOLLOW_HEARTBEAT`] of silence. It ends
+/// when the stream is gone (a write fails).
+struct TimelineFollow;
 
-impl Verb for TimelineLanes {
+impl Verb for TimelineFollow {
     fn name(&self) -> &'static str {
-        "_timeline-lanes"
+        "_timeline-follow"
     }
 
     fn usage(&self) -> &'static str {
-        "_timeline-lanes [--days N]   the payload for another machine's timeline (internal)"
+        "_timeline-follow [--days N]   the payload, live, for another machine's timeline (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -460,16 +474,30 @@ impl Verb for TimelineLanes {
             Err(message) => {
                 say(
                     io.stderr,
-                    &format!("tx _timeline-lanes: {message}\n{LANES_USAGE}"),
+                    &format!("tx _timeline-follow: {message}\n{FOLLOW_USAGE}"),
                 )?;
                 return Ok(2);
             }
         };
-        let now = tx_core::events::now();
-        let payload = run::payload(core, &mut builder(core), options.days, now).map_err(failed)?;
-        let text = serde_json::to_string(&payload).map_err(failed)?;
-        writeln!(io.stdout, "{text}").map_err(failed)?;
-        Ok(0)
+        let mut builder = builder(core);
+        let mut sent = String::new();
+        let mut sent_at: Option<std::time::Instant> = None;
+        loop {
+            let payload = run::payload(core, &mut builder, options.days, tx_core::events::now())
+                .map_err(failed)?;
+            let text = serde_json::to_string(&payload).map_err(failed)?;
+            let quiet = sent_at.map_or(FOLLOW_HEARTBEAT, |at| at.elapsed());
+            if text != sent && quiet >= FOLLOW_THROTTLE {
+                writeln!(io.stdout, "{text}").map_err(failed)?;
+                sent = text;
+                sent_at = Some(std::time::Instant::now());
+            } else if quiet >= FOLLOW_HEARTBEAT {
+                writeln!(io.stdout).map_err(failed)?;
+                sent_at = Some(std::time::Instant::now());
+            }
+            io.stdout.flush().map_err(failed)?;
+            std::thread::sleep(FOLLOW_REBUILD);
+        }
     }
 }
 

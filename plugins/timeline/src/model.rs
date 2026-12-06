@@ -884,7 +884,7 @@ impl Builder {
         groups
     }
 
-    /// Adds another machine's lanes (its own `_timeline-lanes` payload) to this one's: moved
+    /// Adds another machine's lanes (its own `_timeline-follow` payload) to this one's: moved
     /// onto this payload's epoch, grouped and ordered with the rest. A lane keeps its name: the
     /// view shows its host beside it.
     pub fn merge(&self, payload: &mut Payload, host: &str, remote: Payload) {

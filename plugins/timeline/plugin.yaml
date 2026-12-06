@@ -30,10 +30,10 @@ verbs:
     usage: "_timeline-json [--days N]   the timeline payload as /api/timeline JSON (internal)"
     bin: tx-timeline
     args: [_timeline-json]
-  - name: _timeline-lanes
-    usage: "_timeline-lanes [--days N]   the payload for another machine's timeline (internal)"
+  - name: _timeline-follow
+    usage: "_timeline-follow [--days N]   the payload, live, for another machine's timeline (internal)"
     bin: tx-timeline
-    args: [_timeline-lanes]
+    args: [_timeline-follow]
 
 resources:
   - keys/timeline.tmux
