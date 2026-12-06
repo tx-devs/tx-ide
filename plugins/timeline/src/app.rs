@@ -858,6 +858,7 @@ mod tests {
             work: vec![(a, b)],
             events: Vec::new(),
             rows: Vec::new(),
+            remote: None,
         }
     }
 

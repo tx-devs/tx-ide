@@ -268,12 +268,6 @@ struct Listing {
     hidden: Vec<&'static str>,
 }
 
-/// The view that shows an agent here: `local-<agent>` for this machine's (contrib/remote's
-/// input box view), `<host>-<agent>` for another machine's.
-fn agent_view(host: &str, agent: &str) -> String {
-    format!("{host}-{agent}")
-}
-
 impl Listing {
     fn gather(core: &TxCore, ui: &Ui) -> Result<Self, VerbError> {
         let (records, _) = core.refresh_all_records()?;
@@ -298,11 +292,11 @@ impl Listing {
         let agent_views: Vec<String> = self
             .agents
             .iter()
-            .map(|agent| agent_view(LOCAL_HOST, &agent.name))
+            .map(|agent| remote::view(LOCAL_HOST, &agent.name))
             .chain(
                 self.remote
                     .iter()
-                    .map(|(host, agent)| agent_view(host, &agent.name)),
+                    .map(|(host, agent)| remote::view(host, &agent.name)),
             )
             .collect();
         self.agents
@@ -337,7 +331,7 @@ impl Listing {
         let entries: Vec<_> = self
             .entries()
             .map(|(host, entry)| {
-                let view = agent_view(host, entry.name());
+                let view = remote::view(host, entry.name());
                 let session = if host == LOCAL_HOST {
                     entry.name()
                 } else {
@@ -561,9 +555,7 @@ impl Verb for Pick {
             if host != "L" && !ui.has_session(name) {
                 let agent = name.strip_prefix(&format!("{host}-")).unwrap_or(name);
                 eprintln!("opening {agent} on {host}…");
-                Command::new(remote::script(core))
-                    .args(["open", host, agent])
-                    .status()
+                remote::open(core, host, agent)
                     .map_err(|e| VerbError::Failed(format!("remote_agents.sh: {e}")))?;
             }
             if !ui.has_session(name) {
@@ -573,7 +565,7 @@ impl Verb for Pick {
             }
             drop(arm_file);
             // a local agent with its view open is shown as its view, as a remote one is
-            let view = agent_view(LOCAL_HOST, name);
+            let view = remote::view(LOCAL_HOST, name);
             if host == "L" && ui.has_session(&view) {
                 return show_pick(&ui, choice, &view);
             }

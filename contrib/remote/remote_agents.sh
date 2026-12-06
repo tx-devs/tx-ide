@@ -8,7 +8,12 @@
 #   remote_agents.sh show <host> <agent>
 #                                       that agent's line, as `list` prints it (the tile header
 #                                       of its view; refreshed the same way)
+#   remote_agents.sh timeline <days>    every host's timeline lanes from the cache, one line
+#                                       each: `<host> TAB <its tx _timeline-lanes>`; refreshed
+#                                       the same way, every ten seconds at most
 #   remote_agents.sh fetch <host>       refresh one host's cache (one ssh round trip)
+#   remote_agents.sh fetch-timeline <host> <days>
+#                                       refresh one host's timeline cache (one ssh round trip)
 #   remote_agents.sh open <host> <agent>
 #                                       open the view <host>-<agent> (input box view for an
 #                                       inline agent, else a mosh view of its screen); not shown
@@ -19,34 +24,59 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 hosts_file=${XDG_CONFIG_HOME:-$HOME/.config}/tx-ide/remote-hosts
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/tx-ide/remote-agents
 refresh_every=5
+timeline_every=10
 . "$here/ssh.sh"
 
-# refresh_in_background <host>: one fetch per host at a time; it holds the lock until it is due
-# again, so a host is asked at most every few seconds however often it is listed
+# refresh_in_background <cache file> <fetch command...>: one fetch per cache file at a time; it
+# holds the lock until it is due again, so a host is asked at most every few seconds however
+# often it is listed. On a dead link the fetch waits for ssh's own timeouts, and the cache
+# keeps its last answer meanwhile.
 refresh_in_background() {
   lock=$cache/$1.lock
+  shift
   mkdir -p "$cache"
   if ! mkdir "$lock" 2>/dev/null; then
     kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && return
     rm -rf "$lock"
     mkdir "$lock" 2>/dev/null || return
   fi
-  "$0" fetch "$1" "$lock" </dev/null >/dev/null 2>&1 &
+  "$0" "$@" "$lock" </dev/null >/dev/null 2>&1 &
+}
+
+# hosts: the configured ssh hosts, one per line
+hosts() {
+  [ -f "$hosts_file" ] && sed 's/#.*//' "$hosts_file" | while read -r host; do
+    [ -n "$host" ] && echo "$host"
+  done
 }
 
 case $1 in
 list)
-  [ -f "$hosts_file" ] || exit 0
-  sed 's/#.*//' "$hosts_file" | while read -r host; do
-    [ -n "$host" ] || continue
+  hosts | while read -r host; do
     [ -f "$cache/$host" ] && sed "s/^/$host	/" "$cache/$host"
-    refresh_in_background "$host"
+    refresh_in_background "$host" fetch "$host"
   done
   ;;
 show)
   host=$2 name=$3
   [ -f "$cache/$host" ] && grep -F "\"name\":\"$name\"," "$cache/$host" | sed "s/^/$host	/"
-  refresh_in_background "$host"
+  refresh_in_background "$host" fetch "$host"
+  ;;
+timeline)
+  days=$2
+  hosts | while read -r host; do
+    [ -f "$cache/$host.timeline" ] && sed "s/^/$host	/" "$cache/$host.timeline"
+    refresh_in_background "$host.timeline" fetch-timeline "$host" "$days"
+  done
+  ;;
+fetch-timeline)
+  host=$2 days=$3 lock=$4
+  [ -n "$lock" ] && { echo $$ >"$lock/pid"; trap 'rm -rf "$lock"' EXIT; }
+  mkdir -p "$cache"
+  remote_ssh -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH tx _timeline-lanes --days $days" \
+    >"$cache/$host.timeline.new" && mv "$cache/$host.timeline.new" "$cache/$host.timeline"
+  rm -f "$cache/$host.timeline.new"
+  [ -n "$lock" ] && sleep "$timeline_every"
   ;;
 fetch)
   host=$2 lock=$3
@@ -87,7 +117,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | fetch <host> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | timeline <days> | fetch <host> | fetch-timeline <host> <days> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

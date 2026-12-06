@@ -13,6 +13,11 @@
 //! in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _timeline-attach`, which runs
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
 //! own server.
+//!
+//! Other machines' agents (contrib/remote's hosts) are lanes too: each host's own timeline
+//! builds them (`_timeline-lanes`), `remote_agents.sh` keeps the last answer and refreshes it in
+//! the background, and every tick merges them in ([`Builder::merge`]). They are asked for only
+//! while the timeline is on screen; Enter on one opens its view the way the picker does.
 
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
@@ -27,6 +32,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use tx_client::message::{resolve_via, send_as_operator, sent_confirmation};
+use tx_client::remote;
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -58,6 +64,50 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     let sessions = load_sessions(core).map_err(|error: CoreError| io::Error::other(error))?;
     let transcripts = transcripts(core, &sessions);
     Ok(builder.build(&sessions, &transcripts, days, now))
+}
+
+/// Other machines' lanes as last fetched, with their host: kept between ticks, so a tick that
+/// does not ask for them (the resident is hidden) still draws them.
+type RemoteLanes = Vec<(String, Payload)>;
+
+/// Asks every remote host for its lanes over `window` minutes, rounded up to whole days (the
+/// answer comes from a cache, so this never waits on the network). An answer that does not
+/// parse (another tx's format) keeps that host's last lanes.
+fn refresh_remote(core: &TxCore, remote: &mut RemoteLanes, window: f64) {
+    let days = format!("{}", (window / 1440.0).ceil().max(1.0));
+    for (host, json) in remote::timelines(core, &days) {
+        let Ok(payload) = serde_json::from_str::<Payload>(&json) else {
+            continue;
+        };
+        match remote.iter_mut().find(|(known, _)| *known == host) {
+            Some(entry) => entry.1 = payload,
+            None => remote.push((host, payload)),
+        }
+    }
+}
+
+/// `payload` with every remote host's last lanes merged in.
+fn with_remote(builder: &Builder, mut payload: Payload, remote: &RemoteLanes) -> Payload {
+    for (host, lanes) in remote {
+        builder.merge(&mut payload, host, lanes.clone());
+    }
+    payload
+}
+
+/// `payload` with every remote host's lanes as cached now (the snapshot's).
+pub fn with_remote_now(core: &TxCore, builder: &Builder, payload: Payload, window: f64) -> Payload {
+    let mut remote = RemoteLanes::new();
+    refresh_remote(core, &mut remote, window);
+    with_remote(builder, payload, &remote)
+}
+
+/// Whether anyone sees the timeline: always when it runs in a pane, while a client is attached
+/// to the resident's session otherwise.
+fn on_screen(tmux: &Ui, resident: Option<&str>) -> bool {
+    resident.is_none_or(|session| {
+        tmux.display_message("#{session_attached}", Some(&format!("={session}:")))
+            .is_some_and(|attached| attached != "0")
+    })
 }
 
 /// The minimum `days` of history the payload needs for a window of `window` minutes.
@@ -93,8 +143,12 @@ pub fn run(
     let mut store = store(core)?;
     let saved = store.saved().clone();
     let now = tx_core::events::now();
-    let first = days_for(days, initial_window(&saved, &run));
-    let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
+    let window = initial_window(&saved, &run);
+    let first = days_for(days, window);
+    let mut remote = RemoteLanes::new();
+    refresh_remote(core, &mut remote, window);
+    let local = payload(core, &mut builder, first, now)?;
+    let mut app = App::new(with_remote(&builder, local, &remote), now, saved, run);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture)?;
     let result = event_loop(
@@ -107,6 +161,7 @@ pub fn run(
             tmux: &tmux,
             store: &mut store,
             resident,
+            remote: &mut remote,
         },
     );
     let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -121,6 +176,7 @@ struct Context<'a> {
     tmux: &'a Ui,
     store: &'a mut Store,
     resident: Option<&'a str>,
+    remote: &'a mut RemoteLanes,
 }
 
 fn event_loop(
@@ -135,6 +191,7 @@ fn event_loop(
         tmux,
         store,
         resident,
+        remote,
     } = context;
     terminal.draw(|frame| ui::render(app, frame))?;
     app.fit_initial();
@@ -195,7 +252,7 @@ fn event_loop(
             }
         }
         if let Some(pick) = app.goto.take() {
-            jump(app, pick, tmux, resident)?;
+            jump(core, app, pick, tmux, resident)?;
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
@@ -203,9 +260,12 @@ fn event_loop(
         if Instant::now() >= next_tick {
             reload(app, store);
             let now = tx_core::events::now();
+            if on_screen(tmux, resident) {
+                refresh_remote(core, remote, app.window());
+            }
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
-                app.refresh(payload, now);
+                app.refresh(with_remote(builder, payload, remote), now);
             }
             next_tick = Instant::now() + TICK;
         }
@@ -268,13 +328,23 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
 
 /// A pick on lane `index`: show its session that way, or tell the user why not. A focus on a
 /// session no pane shows is declined here, with the timeline still open.
+/// Another machine's lane shows its view (`<host>-<agent>`), opened first if it is not; the
+/// resident leaves that to `_timeline-attach` with `<host> <agent>` after the name.
 fn jump(
+    core: &TxCore,
     app: &mut App,
     (show, index): (Show, usize),
     tmux: &Ui,
     resident: Option<&str>,
 ) -> io::Result<()> {
     let lane = &app.payload.lanes[index];
+    let (name, opener) = match &lane.remote {
+        Some(origin) => (
+            remote::view(&origin.host, &origin.agent),
+            format!(" {} {}", origin.host, origin.agent),
+        ),
+        None => (lane.name.clone(), String::new()),
+    };
     let outcome = if !lane.live {
         Err("not running".to_owned())
     } else {
@@ -283,11 +353,18 @@ fn jump(
                 .set_session_option(
                     session,
                     GOTO_OPTION,
-                    &format!("{} {}", show.name(), lane.name),
+                    &format!("{} {name}{opener}", show.name()),
                 )
                 .map_err(|error| error.to_string())
                 .and_then(|()| detach_session(tmux, session).map_err(|e| e.to_string())),
-            None => show_here(tmux, show, &lane.name),
+            None => {
+                if let Some(origin) = &lane.remote
+                    && !tmux.has_session(&name)
+                {
+                    remote::open(core, &origin.host, &origin.agent).map_err(io::Error::other)?;
+                }
+                show_here(tmux, show, &name)
+            }
         }
     };
     if let Err(reason) = outcome {

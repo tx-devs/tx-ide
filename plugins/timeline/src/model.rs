@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tx_core::{Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
 
@@ -47,7 +48,7 @@ pub const HUB_SESSION_NAMES: [&str; 1] = [ASSISTANT_NAME];
 
 static SUFFIX_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@\w+$").unwrap());
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Day {
     /// Minutes from the epoch.
     pub offset: f64,
@@ -55,14 +56,14 @@ pub struct Day {
     pub weekend: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub key: String,
     /// xterm-256 cube index ([`tag_cube`]).
     pub cube: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     /// The human typed (`u`): a ring.
     User,
@@ -70,7 +71,7 @@ pub enum EventKind {
     Milestone,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub at: f64,
     pub kind: EventKind,
@@ -78,14 +79,14 @@ pub struct Event {
     pub artifact: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdgeKind {
     Message,
     Spawn,
     Resume,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
     pub at: f64,
     /// Sender lane; `None` when the sender has no lane (out of window).
@@ -96,7 +97,7 @@ pub struct Edge {
     pub kind: EdgeKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lane {
     pub sid: String,
     pub name: String,
@@ -117,8 +118,20 @@ pub struct Lane {
     /// transcripts; a live turn runs to `now`. Not in the reference payload.
     pub work: Vec<(f64, f64)>,
     pub events: Vec<Event>,
-    /// Every parsed row, time-sorted; epoch seconds.
+    /// Every parsed row, time-sorted; epoch seconds. Not sent to another machine: the view
+    /// does not draw them.
+    #[serde(skip)]
     pub rows: Vec<Row>,
+    /// The other machine whose agent this lane is ([`Builder::merge`]); `None` for this one's.
+    #[serde(default)]
+    pub remote: Option<Remote>,
+}
+
+/// Where another machine's lane comes from: its ssh host and the agent's name there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remote {
+    pub host: String,
+    pub agent: String,
 }
 
 impl Lane {
@@ -128,7 +141,7 @@ impl Lane {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     /// Epoch seconds of the window start (a local midnight).
     pub epoch: f64,
@@ -741,6 +754,7 @@ impl Builder {
                 work,
                 events,
                 rows,
+                remote: None,
             });
         }
         // Peer-message edges: resolve the envelope's sender token (record uuid, display name, or
@@ -810,48 +824,8 @@ impl Builder {
             });
         }
 
-        // Lanes by first activity; edges follow the permutation.
-        let mut order: Vec<usize> = (0..lanes.len()).collect();
-        order.sort_by(|left, right| lanes[*left].a.total_cmp(&lanes[*right].a));
-        let mut permutation = vec![0; lanes.len()];
-        for (new_index, old_index) in order.iter().enumerate() {
-            permutation[*old_index] = new_index;
-        }
-        let mut sorted_lanes: Vec<Option<Lane>> = lanes.into_iter().map(Some).collect();
-        let lanes: Vec<Lane> = order
-            .iter()
-            .map(|index| sorted_lanes[*index].take().expect("each lane moves once"))
-            .collect();
-        for edge in &mut edges {
-            edge.from = edge.from.map(|from| permutation[from]);
-            edge.to = permutation[edge.to];
-        }
-        edges.sort_by(|left, right| left.at.total_cmp(&right.at));
-
-        let mut group_first: Vec<(String, f64)> = Vec::new();
-        for lane in &lanes {
-            if !group_first.iter().any(|(key, _)| *key == lane.group) {
-                group_first.push((lane.group.clone(), lane.a));
-            }
-        }
-        group_first.sort_by(|left, right| left.1.total_cmp(&right.1));
-        let mut groups: Vec<Group> = group_first
-            .into_iter()
-            .map(|(key, _)| Group {
-                cube: tag_cube(&key),
-                key,
-            })
-            .collect();
-        let saved = load_group_order(&self.data_dir);
-        if !saved.is_empty() {
-            let position = |key: &str| {
-                saved
-                    .iter()
-                    .position(|known| known == key)
-                    .unwrap_or(saved.len())
-            };
-            groups.sort_by_key(|group| position(&group.key));
-        }
+        let lanes = sort_lanes(lanes, &mut edges);
+        let groups = self.groups(&lanes);
 
         let mut days = Vec::new();
         for offset in 0.. {
@@ -880,6 +854,102 @@ impl Builder {
             edges,
         }
     }
+
+    /// The groups of `lanes` in order of first activity, then in the user-dragged order.
+    fn groups(&self, lanes: &[Lane]) -> Vec<Group> {
+        let mut group_first: Vec<(String, f64)> = Vec::new();
+        for lane in lanes {
+            if !group_first.iter().any(|(key, _)| *key == lane.group) {
+                group_first.push((lane.group.clone(), lane.a));
+            }
+        }
+        group_first.sort_by(|left, right| left.1.total_cmp(&right.1));
+        let mut groups: Vec<Group> = group_first
+            .into_iter()
+            .map(|(key, _)| Group {
+                cube: tag_cube(&key),
+                key,
+            })
+            .collect();
+        let saved = load_group_order(&self.data_dir);
+        if !saved.is_empty() {
+            let position = |key: &str| {
+                saved
+                    .iter()
+                    .position(|known| known == key)
+                    .unwrap_or(saved.len())
+            };
+            groups.sort_by_key(|group| position(&group.key));
+        }
+        groups
+    }
+
+    /// Adds another machine's lanes (its own `_timeline-lanes` payload) to this one's: moved
+    /// onto this payload's epoch, grouped and ordered with the rest. A lane named like one of
+    /// this machine's gets the host as a suffix.
+    pub fn merge(&self, payload: &mut Payload, host: &str, remote: Payload) {
+        let shift = (remote.epoch - payload.epoch) / 60.0;
+        let offset = payload.lanes.len();
+        let mut lanes = std::mem::take(&mut payload.lanes);
+        let local: HashSet<String> = lanes.iter().map(|lane| lane.name.clone()).collect();
+        for mut lane in remote.lanes {
+            let shifted = |(begin, end): (f64, f64)| (begin + shift, end + shift);
+            lane.a += shift;
+            lane.b += shift;
+            lane.kill = lane.kill.map(|kill| kill + shift);
+            lane.segs = lane.segs.into_iter().map(shifted).collect();
+            lane.fsegs = lane.fsegs.into_iter().map(shifted).collect();
+            lane.work = lane.work.into_iter().map(shifted).collect();
+            for event in &mut lane.events {
+                event.at += shift;
+            }
+            lane.sid = format!("{host}:{}", lane.sid);
+            lane.remote = Some(Remote {
+                host: host.to_owned(),
+                agent: lane.name.clone(),
+            });
+            if local.contains(&lane.name) {
+                lane.name = format!("{}@{host}", lane.name);
+            }
+            lanes.push(lane);
+        }
+        payload
+            .edges
+            .extend(remote.edges.into_iter().map(|edge| Edge {
+                at: edge.at + shift,
+                from: edge.from.map(|from| from + offset),
+                to: edge.to + offset,
+                ..edge
+            }));
+        payload.lanes = sort_lanes(lanes, &mut payload.edges);
+        payload.groups = self.groups(&payload.lanes);
+        payload.t1 = payload
+            .lanes
+            .iter()
+            .map(|lane| lane.b)
+            .fold(payload.t1, f64::max);
+    }
+}
+
+/// Lanes by first activity; edges follow the permutation and are sorted by time.
+fn sort_lanes(lanes: Vec<Lane>, edges: &mut [Edge]) -> Vec<Lane> {
+    let mut order: Vec<usize> = (0..lanes.len()).collect();
+    order.sort_by(|left, right| lanes[*left].a.total_cmp(&lanes[*right].a));
+    let mut permutation = vec![0; lanes.len()];
+    for (new_index, old_index) in order.iter().enumerate() {
+        permutation[*old_index] = new_index;
+    }
+    let mut unsorted: Vec<Option<Lane>> = lanes.into_iter().map(Some).collect();
+    let lanes: Vec<Lane> = order
+        .iter()
+        .map(|index| unsorted[*index].take().expect("each lane moves once"))
+        .collect();
+    for edge in edges.iter_mut() {
+        edge.from = edge.from.map(|from| permutation[from]);
+        edge.to = permutation[edge.to];
+    }
+    edges.sort_by(|left, right| left.at.total_cmp(&right.at));
+    lanes
 }
 
 #[cfg(test)]

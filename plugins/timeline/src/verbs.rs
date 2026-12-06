@@ -1,8 +1,9 @@
 //! `tx timeline` (the swimlane TUI, `--snapshot`, `health`), `_timeline-resident` (the TUI a
 //! popup attaches to), `_timeline-open` (prefix+T: the popup on the client the key was pressed
 //! on), `_timeline-attach` (inside the popup: start or attach the resident, then show what a
-//! pick asked for) and `_timeline-json` (the payload as the artifact-browser's `/api/timeline` JSON, for parity
-//! diffs against main's `tx _timeline-json`).
+//! pick asked for), `_timeline-json` (the payload as the artifact-browser's `/api/timeline` JSON, for parity
+//! diffs against main's `tx _timeline-json`) and `_timeline-lanes` (the payload as another
+//! machine's timeline merges it, contrib/remote's `remote_agents.sh timeline`).
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -10,6 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use serde_json::Value;
+use tx_client::remote;
 use tx_client::settings::Values;
 use tx_client::show::Show;
 use tx_client::tmux::{Ui, shell_quote};
@@ -39,6 +41,7 @@ usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N
        tx timeline health
 ";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH]\n";
+const LANES_USAGE: &str = "usage: tx _timeline-lanes [--days N]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
     vec![
@@ -47,6 +50,7 @@ pub fn verbs() -> Vec<Arc<dyn Verb>> {
         Arc::new(TimelineOpen),
         Arc::new(TimelineAttach),
         Arc::new(TimelineJson),
+        Arc::new(TimelineLanes),
     ]
 }
 
@@ -201,6 +205,7 @@ impl Verb for Timeline {
             let window = run::initial_window(&saved, &flags);
             let days = options.days.max(window / 1440.0);
             let payload = run::payload(core, &mut builder, days, now).map_err(failed)?;
+            let payload = run::with_remote_now(core, &builder, payload, window);
             let text = run::snapshot(payload, now, saved, flags, options.columns, options.rows);
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
@@ -384,9 +389,17 @@ impl Verb for TimelineAttach {
         // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
             ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);
-            let (show, name) = pick
-                .split_once(' ')
-                .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
+            let mut words = pick.split(' ');
+            let (Some(show), Some(name)) = (words.next(), words.next()) else {
+                return Err(failed(format!("{}: {pick:?}", run::GOTO_OPTION)));
+            };
+            // another machine's agent: its view opens on the first pick, as in the picker
+            if let (Some(host), Some(agent)) = (words.next(), words.next())
+                && !ui.has_session(name)
+            {
+                eprintln!("opening {agent} on {host}…");
+                remote::open(core, host, agent).map_err(failed)?;
+            }
             let client = attached_client.ok_or_else(|| failed("not inside tmux"))?;
             let show = Show::parse(show)
                 .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
@@ -423,6 +436,38 @@ impl Verb for TimelineJson {
         let now = options.now.unwrap_or_else(tx_core::events::now);
         let payload = run::payload(core, &mut builder(core), options.days, now).map_err(failed)?;
         let text = serde_json::to_string_pretty(&payload.to_json()).map_err(failed)?;
+        writeln!(io.stdout, "{text}").map_err(failed)?;
+        Ok(0)
+    }
+}
+
+/// `_timeline-lanes [--days N]`: this machine's payload as one line of JSON, every time in it
+/// relative to its own `epoch`, for another machine's timeline to merge (`Builder::merge`).
+struct TimelineLanes;
+
+impl Verb for TimelineLanes {
+    fn name(&self) -> &'static str {
+        "_timeline-lanes"
+    }
+
+    fn usage(&self) -> &'static str {
+        "_timeline-lanes [--days N]   the payload for another machine's timeline (internal)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        let options = match parse_options(argv, &["--days"]) {
+            Ok(options) => options,
+            Err(message) => {
+                say(
+                    io.stderr,
+                    &format!("tx _timeline-lanes: {message}\n{LANES_USAGE}"),
+                )?;
+                return Ok(2);
+            }
+        };
+        let now = tx_core::events::now();
+        let payload = run::payload(core, &mut builder(core), options.days, now).map_err(failed)?;
+        let text = serde_json::to_string(&payload).map_err(failed)?;
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
     }

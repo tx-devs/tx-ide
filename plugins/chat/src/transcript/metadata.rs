@@ -1,8 +1,9 @@
 //! Latest model, effort and context usage from engine transcripts, with the record's launch options as fallbacks.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
     pub model: Option<String>,
     pub effort: Option<String>,
