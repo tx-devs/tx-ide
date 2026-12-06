@@ -57,5 +57,5 @@ if [ "$mode" = inline ]; then
 else
   tx ui view open "$view" --kind shell --tag "$host" --cwd "$HOME" -- \
     mosh --predict=adaptive "$host" -- sh -c \
-    "exec tmux -S '$socket' attach -t '=$name'" >/dev/null
+    "exec tmux -S '$socket' attach -f active-pane -t '=$name'" >/dev/null
 fi

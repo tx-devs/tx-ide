@@ -15,6 +15,16 @@ agent in a local view so that typing and scrolling never wait on the network:
 - **artifacts**: prefix+a in a view lists the agent's artifacts on the server and opens a
   local, read-only, live copy in nvim (`remote_artifacts_menu.sh`, `remote_artifact.sh`).
 
+## Local agents
+
+`install` links this directory as `<tx data>/remote`, and the `ide` plugin's keys set a
+tmux hook (`client-session-changed`) on tx's server: whenever a client, home's tiles
+included, switches to an inline agent of this machine, `local_view.sh` moves it to that
+agent's view (`local-<agent>`, opened on first use; ctrl-] for the agent's own screen,
+prefix+a for its artifacts). Full-screen agents and other sessions are left alone; the
+views' own clients of an agent (attached with `-f active-pane`) are never moved. To turn
+it off until the next reload: `tmux set-hook -gu client-session-changed` on tx's server.
+
 ## Use
 
     vps                # pick a running agent on the server (fzf)

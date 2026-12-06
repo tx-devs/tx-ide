@@ -3,7 +3,7 @@
 # root-keys: pane_left pane_down pane_up pane_right scroll_up scroll_down
 # root-keys: window_next window_previous select_pane
 # unset: @tx-attach-to-session @tx-screens @tx-screen-title-mark
-# unhook: client-dark-theme client-light-theme client-attached client-detached
+# unhook: client-dark-theme client-light-theme client-attached client-detached client-session-changed
 # tx key plugin `ide`: the IDE's root-table keys and global look. Run by `run-shell` from the
 # server's tmux.conf, which `tx update` writes (first, before the other plugins' fragments).
 #
@@ -195,6 +195,14 @@ set-hook -g client-dark-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply da
 set-hook -g client-light-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply light >/dev/null 2>&1 || true\""
 set-hook -g client-attached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
 set-hook -g client-detached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
+EOF2
+fi
+
+# The input-box view (contrib/remote, linked as <data>/remote by install): a client switching
+# to an inline local agent is moved to that agent's view.
+if [ -x "$DATA/remote/local_view.sh" ]; then
+  cat >>"$CONF" <<EOF2
+set-hook -g client-session-changed "run-shell -b \"'$DATA/remote/local_view.sh' '#{socket_path}' '#{hook_client}'\""
 EOF2
 fi
 

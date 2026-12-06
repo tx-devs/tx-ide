@@ -45,7 +45,17 @@ copy=$here/cache/scrollback-$session.ansi
 mkdir -p "$here/cache"; rm -f "$copy"; touch "$copy"
 for pid in $(pgrep -f "scrollbac[k].py $socket "); do kill $pid; done
 
-if [ "$host" != local ]; then
+if [ -n "$tx_agent" ] && [ "$host" = local ]; then
+  # an agent of this machine's own tx: record its pane here, and show it in `raw` through a
+  # nested client of tx's server (status is off there, as on the server's side of a mosh view)
+  where=$(tx where "$session")
+  tx_socket=$(printf '%s' "$where" | cut -f1) tx_pane=$(printf '%s' "$where" | cut -f3)
+  [ -n "$tx_pane" ] || { echo "launch: $session is not running here" >&2; exit 1; }
+  for pid in $(pgrep -f "scrollbac[k].py $tx_socket $tx_pane "); do kill $pid; done
+  nohup python3 "$here/scrollback.py" "$tx_socket" "$tx_pane" "$copy" >/dev/null 2>&1 &
+  # active-pane marks this client as ours, so local_view.sh never redirects it into the view
+  raw_command="env -u TMUX tmux -S '$tx_socket' attach -f active-pane -t '=$session'"
+elif [ "$host" != local ]; then
   record=/home/ubuntu/.cache/composer-proto/scrollback-$session.ansi
   ssh -o BatchMode=yes $host 'mkdir -p ~/.cache/composer-proto && cat > ~/.cache/composer-proto/scrollback.py' < "$here/scrollback.py"
   ssh -o BatchMode=yes $host "pids=\$(pgrep -f 'scrollbac[k].py .* $record'); [ -n \"\$pids\" ] && kill \$pids; true"
@@ -74,7 +84,8 @@ if [ "$host" != local ]; then
   for pid in $(pgrep -f "history_mirro[r].sh $host $record"); do kill $pid; done
   nohup "$here/history_mirror.sh" $host "$record" "$copy" >/dev/null 2>&1 &
   # through sh -c: run bare, the tx server's attach exits at once under mosh (cause not found)
-  raw_command="mosh --predict=adaptive $host -- sh -c 'exec $remote_tmux attach -t =$attach_to'"
+  # active-pane marks the client as a view's own, so the host's local_view.sh leaves it alone
+  raw_command="mosh --predict=adaptive $host -- sh -c 'exec $remote_tmux attach -f active-pane -t =$attach_to'"
 else
   . "$here/profiles/$engine.zsh"
   workdir=${LOCAL_CWD:-$here/cache/$session}; mkdir -p "$workdir"
@@ -101,7 +112,9 @@ tmux -L $socket set -g prefix C-a
 tmux -L $socket unbind -a -T prefix
 for key in C-h C-j C-k C-l; do tmux -L $socket bind -T prefix $key send-keys $key; done
 outer_socket=${TMUX%%,*}
-if [ -n "$tx_agent" ]; then   # prefix+a: the remote agent's own artifacts, opened locally
+if [ -n "$tx_agent" ] && [ "$host" = local ]; then   # prefix+a: the agent's artifacts, tx's own menu
+  tmux -L $socket bind -T prefix a run-shell -b "$here/outer_menu.sh '$outer_socket' '$view_name' '$session'"
+elif [ -n "$tx_agent" ]; then   # prefix+a: the remote agent's own artifacts, opened locally
   tmux -L $socket bind -T prefix a run-shell -b "$here/remote_artifacts_menu.sh '$outer_socket' '$view_name' $host $session"
 else
   tmux -L $socket bind -T prefix a run-shell -b "$here/outer_menu.sh '$outer_socket' '$view_name'"
@@ -146,7 +159,7 @@ composer_pane=$(tmux -L $socket display -p -t remote-chat:main '#{pane_id}')
 # silently closing it
 tmux -L $socket set -w -t remote-chat:main remain-on-exit on
 tmux -L $socket bind -n C-] run-shell "$here/toggle.sh $socket $raw_window $main_window $composer_pane"
-if [ "$host" = local ]; then   # the engine's history is right here: record it, nothing to copy
+if [ "$host" = local ] && [ -z "$tx_agent" ]; then   # the engine's history is right here: record it
   nohup python3 "$here/scrollback.py" $socket $raw_pane "$copy" >/dev/null 2>&1 &
 fi
 

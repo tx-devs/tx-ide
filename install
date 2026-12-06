@@ -398,6 +398,18 @@ case ":${PATH:-}:" in
 *) warn "$CARGO_BIN" "not on PATH — add it to your shell rc" ;;
 esac
 
+# === 4b: the input-box view (contrib/remote) ===
+# <data>/remote links to this checkout's contrib/remote; the ide plugin's keys hook it into tx's
+# server, so every inline local agent opens in its input-box view (before step 5's reload).
+header "Input-box view (contrib/remote)"
+if ((DRY_RUN)); then
+  would "$TX_DATA/remote" "point to $REPO/contrib/remote"
+else
+  mkdir -p "$TX_DATA"
+  ln -sfn "$REPO/contrib/remote" "$TX_DATA/remote"
+  ok "$TX_DATA/remote" "points to $REPO/contrib/remote"
+fi
+
 # === 5: tx update ===
 header "tx update${TX_APPNAME:+ (TX_APPNAME=$TX_APPNAME)}"
 if ((DRY_RUN)); then
