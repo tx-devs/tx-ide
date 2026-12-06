@@ -151,9 +151,28 @@ pub struct Payload {
     pub groups: Vec<Group>,
     pub lanes: Vec<Lane>,
     pub edges: Vec<Edge>,
+    /// When it was built, minutes from `epoch`: a working span that ends here is still open
+    /// (it runs to the present). Not in the reference payload.
+    #[serde(default)]
+    pub now: f64,
 }
 
 impl Payload {
+    /// This payload with every still-open working span's end left out: what changes only
+    /// because time passes is not a change (`_timeline-follow` sends real ones).
+    pub fn without_open_ends(&self) -> Self {
+        let mut steady = self.clone();
+        for lane in &mut steady.lanes {
+            for span in &mut lane.work {
+                if span.1 == self.now {
+                    span.1 = -1.0;
+                }
+            }
+        }
+        steady.now = 0.0;
+        steady
+    }
+
     pub fn minutes(&self, timestamp: f64) -> f64 {
         (timestamp - self.epoch) / 60.0
     }
@@ -852,6 +871,7 @@ impl Builder {
             groups,
             lanes,
             edges,
+            now: round2(minutes(now)),
         }
     }
 
@@ -885,7 +905,9 @@ impl Builder {
     }
 
     /// Adds another machine's lanes (its own `_timeline-follow` payload) to this one's: moved
-    /// onto this payload's epoch, grouped and ordered with the rest. A lane keeps its name: the
+    /// onto this payload's epoch, grouped and ordered with the rest. A working span still open
+    /// when the other machine built them runs to this payload's present (that machine sends
+    /// only real changes, not the time passing). A lane keeps its name: the
     /// view shows its host beside it.
     pub fn merge(&self, payload: &mut Payload, host: &str, remote: Payload) {
         let shift = (remote.epoch - payload.epoch) / 60.0;
@@ -898,7 +920,18 @@ impl Builder {
             lane.kill = lane.kill.map(|kill| kill + shift);
             lane.segs = lane.segs.into_iter().map(shifted).collect();
             lane.fsegs = lane.fsegs.into_iter().map(shifted).collect();
-            lane.work = lane.work.into_iter().map(shifted).collect();
+            lane.work = lane
+                .work
+                .into_iter()
+                .map(|(begin, end)| {
+                    let end = if end == remote.now {
+                        payload.now
+                    } else {
+                        end + shift
+                    };
+                    (begin + shift, end)
+                })
+                .collect();
             for event in &mut lane.events {
                 event.at += shift;
             }
@@ -983,6 +1016,7 @@ mod tests {
         let payload = Payload {
             epoch: 0.0,
             t1: 0.0,
+            now: 0.0,
             days: Vec::new(),
             groups: Vec::new(),
             lanes: Vec::new(),

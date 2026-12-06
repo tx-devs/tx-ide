@@ -866,6 +866,7 @@ mod tests {
         Payload {
             epoch: 0.0,
             t1: 600.0,
+            now: 0.0,
             days: vec![Day {
                 offset: 0.0,
                 label: "Thu Jan 01".into(),

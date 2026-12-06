@@ -480,16 +480,18 @@ impl Verb for TimelineFollow {
             }
         };
         let mut builder = builder(core);
-        let mut sent = String::new();
+        let mut sent = None;
         let mut sent_at: Option<std::time::Instant> = None;
         loop {
             let payload = run::payload(core, &mut builder, options.days, tx_core::events::now())
                 .map_err(failed)?;
-            let text = serde_json::to_string(&payload).map_err(failed)?;
+            // a working span growing with the clock is not news: the other side grows it
+            let steady = Some(payload.without_open_ends());
             let quiet = sent_at.map_or(FOLLOW_HEARTBEAT, |at| at.elapsed());
-            if text != sent && quiet >= FOLLOW_THROTTLE {
+            if steady != sent && quiet >= FOLLOW_THROTTLE {
+                let text = serde_json::to_string(&payload).map_err(failed)?;
                 writeln!(io.stdout, "{text}").map_err(failed)?;
-                sent = text;
+                sent = steady;
                 sent_at = Some(std::time::Instant::now());
             } else if quiet >= FOLLOW_HEARTBEAT {
                 writeln!(io.stdout).map_err(failed)?;
