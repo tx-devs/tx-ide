@@ -1,7 +1,8 @@
 #!/bin/sh
 # prefix+a in a view of a remote agent: the artifacts that agent touched on its host, as a
 # menu on the client showing the view; picking one opens a local live copy
-# (remote_artifact.sh) in a tx view.
+# (remote_artifact.sh) in a tx view and switches that client to it (opened from a
+# run-shell, the view would otherwise appear in the background).
 #   remote_artifacts_menu.sh <outer tmux socket> <view session name> <host> <agent>
 outer=$1 view=$2 host=$3 agent=$4
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +23,7 @@ while IFS= read -r line; do
   shortcut=$key
   [ $key -gt 9 ] && shortcut=''   # number keys for the first nine
   set -- "$@" "$title" "$shortcut" \
-    "run-shell -b \"$HOME/.cargo/bin/tx ui view open '$host-$id' --kind editor --tag $host --cwd '$HOME' -- '$here/remote_artifact.sh' $host $id >/dev/null\""
+    "run-shell -b \"$HOME/.cargo/bin/tx ui view open '$host-$id' --kind editor --tag $host --cwd '$HOME' -- '$here/remote_artifact.sh' $host $id >/dev/null; tmux -S '$outer' switch-client -c '$client' -t '=$host-$id'\""
   key=$((key + 1))
 done <<LIST
 $listing
