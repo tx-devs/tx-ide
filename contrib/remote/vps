@@ -1,0 +1,61 @@
+#!/bin/sh
+# vps [agent]: open a tx agent that runs on the VPS, here.
+#
+#   vps            pick one from the VPS's running agents (fzf)
+#   vps <agent>    open that one
+#
+# An agent running inline opens in the local view + input box (instant scrolling and
+# typing; ctrl-] for the agent's own screen; prefix+a for its artifacts). An agent in
+# tx's usual full-screen mode opens as a plain mosh view of its session. An already open
+# view is just shown again.
+#
+# TX_REMOTE_HOST picks another host (default: vps).
+host=${TX_REMOTE_HOST:-vps}
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+
+# one ssh round trip: every running agent with its state, engine and screen mode
+agents=$(ssh -o BatchMode=yes "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
+import json, subprocess
+for agent in json.loads(subprocess.run([\"tx\", \"ls\", \"--running\", \"--json\"], capture_output=True, text=True).stdout):
+    where = subprocess.run([\"tx\", \"where\", agent[\"id\"]], capture_output=True, text=True).stdout.split()
+    if len(where) < 3:
+        continue
+    command, alternate = subprocess.run([\"tmux\", \"-S\", where[0], \"display\", \"-p\", \"-t\", where[2],
+        \"#{pane_current_command} #{alternate_on}\"], capture_output=True, text=True).stdout.split()
+    engine = command if command in (\"codex\", \"agy\") else \"claude\"
+    mode = \"fullscreen\" if alternate == \"1\" else \"inline\"
+    print(agent[\"name\"], agent[\"state\"], engine, mode, \",\".join(agent[\"tags\"]), where[0], sep=\"\t\")
+"') || { echo "vps: cannot reach $host" >&2; exit 1; }
+
+if [ -n "$1" ]; then
+  line=$(printf '%s\n' "$agents" | awk -F '\t' -v name="$1" '$1 == name')
+  [ -z "$line" ] && { echo "vps: no running agent '$1' on $host" >&2; exit 1; }
+else
+  line=$(printf '%s\n' "$agents" | cut -f1-5 | column -t -s "$(printf '\t')" |
+    fzf --prompt "$host> " --height 40% --reverse --no-sort) || exit 0
+  line=$(printf '%s\n' "$agents" | awk -F '\t' -v name="${line%% *}" '$1 == name')
+fi
+name=$(printf '%s' "$line" | cut -f1)
+engine=$(printf '%s' "$line" | cut -f3)
+mode=$(printf '%s' "$line" | cut -f4)
+socket=$(printf '%s' "$line" | cut -f6)
+view=$host-$name
+
+# already open: show it
+if tx ui view ls | cut -f1 | grep -qx "$view"; then
+  outer=${TMUX%%,*}
+  if [ -n "$outer" ]; then
+    tmux -S "$outer" switch-client -t "=$view"
+  else
+    echo "vps: $view is open in tx"
+  fi
+  exit 0
+fi
+
+if [ "$mode" = inline ]; then
+  "$here/launch.sh" --tx-agent "$host" "$name" "$engine" "$view" >/dev/null 2>&1
+else
+  tx ui view open "$view" --kind shell --tag "$host" --cwd "$HOME" -- \
+    mosh --predict=adaptive "$host" -- sh -c \
+    "exec tmux -S '$socket' attach -t '=$name'" >/dev/null
+fi

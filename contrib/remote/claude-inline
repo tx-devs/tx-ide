@@ -1,0 +1,7 @@
+#!/bin/sh
+# Claude inline (no alternate screen) under tx, so its output scrolls into tmux history for
+# the laptop's conversation view. The env var wins over tx's "tui": "fullscreen" setting
+# and keeps tx's other settings (statusline, hooks). Install on the host as
+# ~/.cache/composer-proto/claude-inline and create agents with
+#   tx create … --option command=$HOME/.cache/composer-proto/claude-inline
+CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 exec "$HOME/.local/bin/claude" "$@"

@@ -1,0 +1,36 @@
+# Remote work over an unstable link (prototype)
+
+The agents run on a server (tx there, `ssh`/`mosh` reachable). The laptop shows each
+agent in a local view so that typing and scrolling never wait on the network:
+
+- **conversation view** (`viewer.py`): the agent's own drawing, unchanged. Its history is
+  recorded on the server (`scrollback.py`), copied by byte offset (`history_mirror.sh`) and
+  stacked on its live screen (seen through mosh). Scrolling is local; pills show a waiting
+  dialog, new output and content below the agent's input; clicks open links locally.
+- **input box** (`input_box.py`): a local line editor drawn like the engines' input
+  (hanging indent, word wrap, margins, session/host/model/context in its rules). Enter
+  delivers the text as one bracketed paste. The draft syncs with the agent's own input.
+- **direct mode**: ctrl-] switches to the agent's own screen and input and back
+  (`toggle.sh`).
+- **artifacts**: prefix+a in a view lists the agent's artifacts on the server and opens a
+  local, read-only, live copy in nvim (`remote_artifacts_menu.sh`, `remote_artifact.sh`).
+
+## Use
+
+    vps                # pick a running agent on the server (fzf)
+    vps <agent>        # open that one
+    TX_INPUT_POSITION=top vps <agent>   # input box above the view
+    TX_REMOTE_HOST=<host> vps           # another server (default: vps)
+
+`vps` opens inline agents in the view above and full-screen ones as a plain mosh view.
+Install it with `ln -s "$PWD/vps" ~/.local/bin/vps`.
+
+Agents must run inline for the view: create them on the server with
+`--option command=$HOME/.cache/composer-proto/claude-inline` (Claude; copy
+`claude-inline` there) or `--engine-args --no-alt-screen` (Codex).
+
+`launch.sh` is the lower-level entry point (`--tx-agent <host> <agent> <engine> [view]`).
+Engine specifics (input prompt, status line, keys) are in `profiles/`.
+
+Requires: tmux, mosh, ssh, python3, fzf (picker), nvim (artifacts). No other dependencies.
+Run-time state (recordings, drafts, history) goes to `cache/` (not committed).
