@@ -11,8 +11,8 @@ Both are stacked; at the bottom the view follows the live screen. Scrolling (whe
 PageUp/PageDown, Ctrl-U/Ctrl-D, End) is local and instant, and while scrolled up new
 output does not move the view. Ctrl-G jumps to the message before the top line, Ctrl-N to
 the one after (the input box sends them for Left/Right while it is empty). With the input box above, the latest message sent stays at the
-top, right below the box, and the answer grows under it; scrolling or End (follow the tail)
-lets go of it until the next message. Like Claude's full-screen mode, small pills float at the
+top, right below the box, and the answer grows under it until it fills the view; then the
+view follows the newest output. Scrolling or End lets go of it until the next message. Like Claude's full-screen mode, small pills float at the
 bottom right: the agent is waiting for an answer (a dialog replaced its input box),
 new output arrived while scrolled up, or something sits below the agent's input box
 (subagents, shells, unsent text).
@@ -519,6 +519,9 @@ class Viewer:
         if message and message[1] != self.pinned_text:
             self.pinned_text, self.pinning = message[1], True
         pinned = message if self.pinning and message else None
+        if pinned and len(lines) - pinned[0] > height:
+            # the answer outgrew the view: follow its newest output, as without pinning
+            pinned, self.offset = None, 0
         top_line = pinned[0] if pinned else self.held
         if top_line is not None:
             self.offset = max(0, len(lines) - (top_line + height))

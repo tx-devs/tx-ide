@@ -11,7 +11,8 @@ agent in a local view so that typing and scrolling never wait on the network:
   (hanging indent, word wrap, margins, session/host/model/context in its rules). Enter
   delivers the text as one bracketed paste. The draft syncs with the agent's own input.
 - **messages**: with the box above the view (the default), the latest message sent stays
-  right below the box and the answer grows under it; Left/Right on an empty box step to the
+  right below the box and the answer grows under it (once it fills the view, the view
+  follows the newest output); Left/Right on an empty box step to the
   message before/after, each held at the top; the rule above the view says which message
   that is ("message 3/7"). The box's rules are tmux's pane borders there,
   so no blank row separates box and view.
