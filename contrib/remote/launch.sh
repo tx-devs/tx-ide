@@ -163,6 +163,17 @@ if [ "$host" = local ] && [ -z "$tx_agent" ]; then   # the engine's history is r
   nohup python3 "$here/scrollback.py" $socket $raw_pane "$copy" >/dev/null 2>&1 &
 fi
 
+# the view carries the agent's own tags (what the picker groups and filters by), then the host
+tag_flags="--tag $host"
+if [ -n "$tx_agent" ]; then
+  read_tags='python3 -c "import json, sys; print(\" \".join(json.load(sys.stdin)[\"tags\"]))"'
+  if [ "$host" = local ]; then
+    agent_tags=$(tx show "$session" | sh -c "$read_tags")
+  else
+    agent_tags=$(ssh -o BatchMode=yes $host "PATH=\$HOME/.cargo/bin:\$PATH tx show $session" | sh -c "$read_tags")
+  fi
+  tag_flags=$(for tag in $agent_tags; do printf -- '--tag %s ' "$tag"; done)"--tag $host"
+fi
 tx ui view close "$view_name" 2>/dev/null
-tx ui view open "$view_name" --kind shell --tag "$host" --cwd "$here" \
+tx ui view open "$view_name" --kind shell $tag_flags --cwd "$here" \
   -- env -u TMUX tmux -L $socket attach -t remote-chat
