@@ -966,7 +966,8 @@ mod tests {
 
     use super::*;
 
-    const HEADER: &str = "NAME           HOST     LOCATION                  STARTED IDLE   ROLE  TAGS";
+    const HEADER: &str =
+        "NAME           HOST     LOCATION                  STARTED IDLE   ROLE  TAGS";
 
     const ALL: Binds = Binds {
         edit_tag: true,

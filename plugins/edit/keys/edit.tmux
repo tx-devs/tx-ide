@@ -20,7 +20,7 @@ CONF=$(mktemp -t tx-edit-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Rename or retag this agent" '$KEY' run-shell -b "$DATA/bin/tmux-edit-tx-session '#{pane_id}' '#{client_name}'"
+bind -N "Rename or retag this agent" '$KEY' run-shell -b "$DATA/bin/tmux-forward-shortcut '#{pane_id}' '$KEY' || $DATA/bin/tmux-edit-tx-session '#{pane_id}' '#{client_name}'"
 EOF2
 
 tmux source-file "$CONF"

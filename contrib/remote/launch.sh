@@ -71,6 +71,7 @@ elif [ "$host" != local ]; then
     cat "$here/remote_setup.sh"
   } | remote_ssh $host sh -s -- "$session" "$record" $kind) || exit 1
   remote_socket=$(printf '%s' "$setup" | cut -f1) remote_tags=$(printf '%s' "$setup" | cut -f2)
+  remote_prefix=$(printf '%s' "$setup" | cut -f3)
   attach_to=$session
   if [ -n "$tx_agent" ]; then
     remote_tmux="tmux -S $remote_socket"
@@ -83,6 +84,9 @@ elif [ "$host" != local ]; then
   # through sh -c: run bare, the tx server's attach exits at once under mosh (cause not found)
   # active-pane marks the client as a view's own, so the host's local_view.sh leaves it alone
   raw_command="mosh --predict=adaptive $host -- sh -c 'exec $remote_tmux attach -f active-pane -t =$attach_to'"
+  # the agent stopped (its screen ends): its view goes too
+  [ -n "$tx_agent" ] &&
+    raw_command="$raw_command; '$here/view_ended.sh' $host $session '$view_name' $socket $record"
 else
   . "$here/profiles/$engine.zsh"
   workdir=${LOCAL_CWD:-$here/cache/$session}; mkdir -p "$workdir"
@@ -177,4 +181,10 @@ tx ui view open "$view_name" --kind shell $tag_flags --cwd "$here" \
 # a local agent's view: the tile header (labels plugin) is the agent's own (state, age, tags)
 if [ -n "$tx_agent" ] && [ "$host" = local ]; then
   tmux -S "$outer_socket" set -t "=$view_name:" @tx-shows "$session"
+fi
+# another machine's agent: the agent shortcuts (prefix+X, e, f, u) go to that machine's tx,
+# on the agent's own screen (tx's tmux-forward-shortcut runs this with the key)
+if [ -n "$tx_agent" ] && [ "$host" != local ]; then
+  tmux -S "$outer_socket" set -t "=$view_name:" @tx-forward \
+    "'$here/forward_key.sh' $socket $raw_window $main_window $composer_pane '$remote_prefix'"
 fi

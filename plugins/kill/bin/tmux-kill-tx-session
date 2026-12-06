@@ -34,6 +34,14 @@ fi
 
 # Display name from the record (@tx-id → `_pane-info` line 1); the raw tmux name for a view,
 # or when `_pane-info` is unavailable (the `labels` plugin is off) or prints nothing.
+# a view standing for an agent of this machine (contrib/remote's input box view, @tx-shows):
+# the agent stops, and its view closes with it
+view=""
+shown=$(tmux show-options -vqt "$target" @tx-shows 2>/dev/null) || shown=""
+if [[ -n "$shown" ]]; then
+  view="$target"
+  target="$shown"
+fi
 name="$target"
 tx_id=$(tmux show-options -vqt "$target" @tx-id 2>/dev/null) || tx_id=""
 if [[ -n "$tx_id" ]]; then
@@ -47,4 +55,4 @@ fi
 
 # Silence successful kills, keep errors visible, and treat `n` as cancellation.
 tmux confirm-before ${client:+-t "$client"} -p "kill \"$name\"? (y/n)" \
-  "run-shell \"$TX kill '$target' 2>&1 >/dev/null\"" || true
+  "run-shell \"$TX kill '$target' 2>&1 >/dev/null${view:+; $TX kill '$view' 2>&1 >/dev/null}\"" || true

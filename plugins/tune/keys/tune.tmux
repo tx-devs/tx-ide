@@ -23,7 +23,7 @@ CONF=$(mktemp -t tx-tune-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Tune this agent" '$KEY' run-shell -b "$TX tune ui --open '#{pane_id}' '#{client_name}' >/dev/null 2>&1 || true"
+bind -N "Tune this agent" '$KEY' run-shell -b "$(tmux show-option -gv @tx-data)/bin/tmux-forward-shortcut '#{pane_id}' '$KEY' || $TX tune ui --open '#{pane_id}' '#{client_name}' >/dev/null 2>&1 || true"
 EOF2
 
 tmux source-file "$CONF"

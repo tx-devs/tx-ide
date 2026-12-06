@@ -20,7 +20,7 @@ const NAME_OPTION: &str = "@tx-name";
 const REMOTE_OPTION: &str = "@remote-session";
 /// Set on a view session that shows an agent (contrib/remote's input-box view): its header is
 /// the agent's.
-const SHOWS_OPTION: &str = "@tx-shows";
+use tx_client::tmux::SHOWS_OPTION;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LabelsPlugin;

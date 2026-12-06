@@ -20,6 +20,9 @@ const BINARY: &str = "tmux";
 /// view's runtimepath by `views::open`.
 pub const NVIM_RESOURCE: &str = "nvim";
 const LABEL_REV_OPTION: &str = "@tx-label-rev";
+/// A view's session option naming the agent of this machine it stands for: the tile header and
+/// the agent shortcuts treat the view as that agent (contrib/remote's input box view).
+pub const SHOWS_OPTION: &str = "@tx-shows";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+a's).
@@ -388,6 +391,19 @@ impl Ui {
             .find(|(inner, _)| inner == name)
             .map(|(_, locations)| locations)
             .unwrap_or_default()
+    }
+
+    /// The session the agent shortcuts (prefix+e, f, u, X) act on from `pane`: the one nested
+    /// in it (a home tile), else its own; a view standing for an agent of this machine
+    /// ([`SHOWS_OPTION`], contrib/remote's input box view) stands for that agent.
+    pub fn session_in_pane(&self, pane_id: &str) -> Option<String> {
+        let session = self
+            .inner_for_pane(pane_id)
+            .or_else(|| self.display_message("#{session_name}", Some(pane_id)))?;
+        Some(
+            self.session_option(&session, SHOWS_OPTION)
+                .unwrap_or(session),
+        )
     }
 
     /// Which inner session is nested in this pane (the join, inverted).

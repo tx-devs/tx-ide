@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# tmux-forward-shortcut <pane> <key>: hands an agent shortcut (prefix+X, e, f, u) to the tx
+# that owns the agent, when the pane shows a view of another machine's agent.
+#
+# Such a view (contrib/remote's view of a VPS agent) names in its session option @tx-forward
+# the command that presses prefix+<key> on that machine's tx. The pane's session is the one
+# nested in it (a home tile), else its own. Exit 1, having done nothing, for any other pane:
+# the shortcut then runs here as usual.
+pane=$1 key=$2
+tty=$(tmux display-message -p -t "$pane" '#{pane_tty}' 2>/dev/null) || exit 1
+session=$(tmux list-clients -F '#{client_tty} #{client_session}' |
+  awk -v tty="$tty" '$1 == tty { print $2; exit }')
+[ -n "$session" ] || session=$(tmux display-message -p -t "$pane" '#{session_name}')
+forward=$(tmux show-options -vqt "=$session:" @tx-forward)
+[ -n "$forward" ] || exit 1
+sh -c "$forward \"\$1\"" forward "$key"

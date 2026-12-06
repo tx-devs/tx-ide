@@ -52,6 +52,7 @@ resources:
   - conf/tmux.conf
   - keys/ide.tmux
   - bin/tmux-nav
+  - bin/tmux-forward-shortcut
   - bin/tmux-system-resources
   - nvim/lua/tx-tour.lua
   - nvim/lua/tx-diffview-focus.lua
