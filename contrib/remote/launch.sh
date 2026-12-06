@@ -177,3 +177,7 @@ fi
 tx ui view close "$view_name" 2>/dev/null
 tx ui view open "$view_name" --kind shell $tag_flags --cwd "$here" \
   -- env -u TMUX tmux -L $socket attach -t remote-chat
+# a local agent's view: the tile header (labels plugin) is the agent's own (state, age, tags)
+if [ -n "$tx_agent" ] && [ "$host" = local ]; then
+  tmux -S "$outer_socket" set -t "=$view_name:" @tx-shows "$session"
+fi

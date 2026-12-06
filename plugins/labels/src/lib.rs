@@ -18,6 +18,9 @@ pub const PLUGIN_ID: &str = "labels";
 
 const NAME_OPTION: &str = "@tx-name";
 const REMOTE_OPTION: &str = "@remote-session";
+/// Set on a view session that shows an agent (contrib/remote's input-box view): its header is
+/// the agent's.
+const SHOWS_OPTION: &str = "@tx-shows";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LabelsPlugin;
@@ -185,7 +188,15 @@ impl Verb for PaneLabel {
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            nested_label(core, theme, &inner_name, tx_id.as_deref())
+            // A view (no @tx-id) showing an agent gets that agent's header.
+            let shown = tx_id
+                .is_none()
+                .then(|| ui.session_option(&inner_name, SHOWS_OPTION))
+                .flatten();
+            match shown {
+                Some(shown) => nested_label(core, theme, &shown, None),
+                None => nested_label(core, theme, &inner_name, tx_id.as_deref()),
+            }
         } else {
             format!(
                 "#[{}]{}#[default]",
