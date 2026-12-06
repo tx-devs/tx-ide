@@ -31,6 +31,17 @@ prefix+a for its artifacts). Full-screen agents and other sessions are left alon
 views' own clients of an agent (attached with `-f active-pane`) are never moved. To turn
 it off until the next reload: `tmux set-hook -gu client-session-changed` on tx's server.
 
+## Remote agents in the picker
+
+List the hosts, one ssh host name per line, in `~/.config/tx-ide/remote-hosts`. tx's picker
+(prefix+t) then lists their running agents next to this machine's, with a HOST column.
+Picking one opens its view `<host>-<agent>` on the first pick and shows it after that.
+
+The listing comes from a cache (`~/.cache/tx-ide/remote-agents/`), so the picker never waits
+on the network. While the picker is open, `remote_agents.sh` refreshes the cache in the
+background, with one ssh round trip per host at most every 5 s. Without the file, nothing is
+fetched.
+
 ## Use
 
     vps                # pick a running agent on the server (fzf)

@@ -6,7 +6,7 @@
 # The picker's TAB roles panel runs in this popup's own terminal (fzf hands it over), since a
 # tmux popup cannot open inside another; its normal mode needs no tmux keys of its own.
 #
-# The popup is `-w 118`: wide enough for NAME + the 25-col LOCATION + STARTED/IDLE/ROLE + tag
+# The popup is `-w 127`: wide enough for NAME + the 8-col HOST + the 25-col LOCATION + STARTED/IDLE/ROLE + tag
 # chips without wrapping, with ~5 cols of extra NAME headroom. Keep it in lockstep with
 # `LOCATION_W` and `picker_namew` in tx-client's render.rs.
 #
@@ -29,7 +29,7 @@ CONF=$(mktemp -t tx-picker-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Find an agent or view" '$KEY' display-popup -E -w 118 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · pick ' "$TX pick"
+bind -N "Find an agent or view" '$KEY' display-popup -E -w 127 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · pick ' "$TX pick"
 EOF2
 
 tmux source-file "$CONF"

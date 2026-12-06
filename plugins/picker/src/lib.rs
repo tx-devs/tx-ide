@@ -4,7 +4,7 @@
 //! loop with its vim normal and search modes. Enter attaches the pick where the picker was opened
 //! ([`Ui::open_session`]); the other keys show it as other lists of agents do
 //! ([`Ui::show_session`]): `f` focuses it, `a` attaches it to a pane, `p` opens it in a popup.
-//! `_picker-key`, `_roles`, `_toggle-hide` and `_roles-panel` serve the fzf binds. Port of main's `tx attach` without `--host`/`--all` and without the digit
+//! `_picker-key`, `_roles`, `_toggle-hide` and `_roles-panel` serve the fzf binds. Other machines' agents come from contrib/remote's `remote_agents.sh` when it is installed. Port of main's `tx attach` without `--all` and without the digit
 //! picks. Publishes `keys/picker.tmux`.
 
 mod picker_filter;
@@ -23,7 +23,8 @@ use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, Ver
 
 use tx_client::message::compose;
 use tx_client::render::{
-    BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_namew, picker_rows, role_of,
+    BOLD, HOST_W, LOCAL_HOST, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_namew,
+    picker_rows, role_of,
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
@@ -138,8 +139,8 @@ pub fn fzf_args(
     let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
     let choose = |choice: Choice| format!("print({})+accept", choice.name());
     let header_cols = format!(
-        "{:<namew$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
-        "NAME", "LOCATION", "STARTED", "IDLE", "ROLE"
+        "{:<namew$}   {:<HOST_W$} {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
+        "NAME", "HOST", "LOCATION", "STARTED", "IDLE", "ROLE"
     );
     let theme = active();
     let accent_ansi = theme.ansi_fg(Role::Accent);
@@ -256,11 +257,55 @@ pub fn fzf_args(
 }
 
 /// What the picker lists: reconciled with tmux and with the views whose agent is gone closed,
-/// the running agents and every view but the home base, less the hidden roles.
+/// the running agents of this machine and of the remote hosts, and every view but the home
+/// base and the agents' own views, less the hidden roles.
 struct Listing {
     agents: Vec<Agent>,
+    /// Other machines' running agents, with their ssh host.
+    remote: Vec<(String, Agent)>,
     views: Vec<View>,
     hidden: Vec<&'static str>,
+}
+
+/// The view that shows an agent here: `local-<agent>` for this machine's (contrib/remote's
+/// input box view), `<host>-<agent>` for another machine's.
+fn agent_view(host: &str, agent: &str) -> String {
+    format!("{host}-{agent}")
+}
+
+/// contrib/remote's lister of other machines' agents, linked into the data directory by the
+/// installer.
+fn remote_agents_script(core: &TxCore) -> std::path::PathBuf {
+    core.config()
+        .directories
+        .data
+        .join("remote")
+        .join("remote_agents.sh")
+}
+
+/// Other machines' running agents from `remote_agents.sh list` (its cache: it never waits on
+/// the network); none without the script. A line that is not an agent record (another tx's
+/// format) is skipped.
+fn remote_agents(core: &TxCore) -> Vec<(String, Agent)> {
+    let script = remote_agents_script(core);
+    if !script.exists() {
+        return Vec::new();
+    }
+    let Ok(output) = Command::new(&script)
+        .arg("list")
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (host, record) = line.split_once('\t')?;
+            let agent = serde_json::from_str(record).ok()?;
+            Some((host.to_owned(), agent))
+        })
+        .collect()
 }
 
 impl Listing {
@@ -275,39 +320,80 @@ impl Listing {
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
             agents,
+            remote: remote_agents(core),
             views,
             hidden,
         })
     }
 
-    fn entries(&self) -> impl Iterator<Item = PickerEntry<'_>> {
+    /// The agents with their host, then the views but the agents' own: an agent's row stands
+    /// for its view.
+    fn entries(&self) -> impl Iterator<Item = (&str, PickerEntry<'_>)> {
+        let agent_views: Vec<String> = self
+            .agents
+            .iter()
+            .map(|agent| agent_view(LOCAL_HOST, &agent.name))
+            .chain(
+                self.remote
+                    .iter()
+                    .map(|(host, agent)| agent_view(host, &agent.name)),
+            )
+            .collect();
         self.agents
             .iter()
-            .map(PickerEntry::Agent)
-            .chain(self.views.iter().map(PickerEntry::View))
-            .filter(|entry| listed(*entry) && !self.hidden.contains(&role_of(*entry)))
+            .map(|agent| (LOCAL_HOST, PickerEntry::Agent(agent)))
+            .chain(
+                self.remote
+                    .iter()
+                    .map(|(host, agent)| (host.as_str(), PickerEntry::Agent(agent))),
+            )
+            .chain(
+                self.views
+                    .iter()
+                    .filter(move |view| !agent_views.contains(&view.name))
+                    .map(|view| (LOCAL_HOST, PickerEntry::View(view))),
+            )
+            .filter(|(_, entry)| listed(*entry) && !self.hidden.contains(&role_of(*entry)))
     }
 
     /// The widest NAME cell.
     fn longest_name(&self) -> i64 {
         self.entries()
-            .map(|entry| entry.name().chars().count() as i64)
+            .map(|(_, entry)| entry.name().chars().count() as i64)
             .max()
             .unwrap_or(0)
     }
 
-    /// The picker feed, newline-terminated.
+    /// The picker feed, newline-terminated. An agent is where it or its view is shown; another
+    /// machine's is reached through its view, so that is its target.
     fn feed(&self, ui: &Ui, namew: i64) -> String {
         let (targets, attachments) = ui.live_targets_and_attachments();
-        let rows: Vec<Row<'_>> = self
+        let entries: Vec<_> = self
             .entries()
-            .map(|entry| Row {
-                entry,
-                target: targets.get(entry.name()).map_or("", String::as_str),
-                attached: attachments
+            .map(|(host, entry)| {
+                let view = agent_view(host, entry.name());
+                let session = if host == LOCAL_HOST {
+                    entry.name()
+                } else {
+                    &view
+                };
+                let target = targets.get(session).map_or("", String::as_str);
+                let is_agent = matches!(entry, PickerEntry::Agent(_));
+                let attached: Vec<_> = attachments
                     .iter()
-                    .find(|(name, _)| name == entry.name())
-                    .map_or(&[][..], |(_, locations)| locations.as_slice()),
+                    .filter(|(name, _)| name == session || (is_agent && *name == view))
+                    .flat_map(|(_, locations)| locations.iter().cloned())
+                    .collect();
+                (host, entry, target, attached)
+            })
+            .collect();
+        let rows: Vec<Row<'_>> = entries
+            .iter()
+            .map(|(host, entry, target, attached)| Row {
+                entry: *entry,
+                host,
+                target,
+                attached,
             })
             .collect();
         format!("{}\n", picker_rows(&rows, namew, now()))
@@ -444,7 +530,9 @@ impl Verb for Pick {
             if selection.trim().is_empty() {
                 return Ok(0);
             }
-            let name = selection.split('\t').next().unwrap_or_default();
+            let mut fields = selection.split('\t');
+            let name = fields.next().unwrap_or_default();
+            let host = fields.nth(1).unwrap_or("L");
             if let Choice::Message { searching } = choice {
                 query = returned_query.to_owned();
                 start_in_search = searching || !query.is_empty();
@@ -502,6 +590,14 @@ impl Verb for Pick {
                         continue;
                     }
                 }
+            }
+            // another machine's agent: its view opens on the first pick
+            if host != "L" && !ui.has_session(name) {
+                let agent = name.strip_prefix(&format!("{host}-")).unwrap_or(name);
+                Command::new(remote_agents_script(core))
+                    .args(["open", host, agent])
+                    .status()
+                    .map_err(|e| VerbError::Failed(format!("remote_agents.sh: {e}")))?;
             }
             if !ui.has_session(name) {
                 eprintln!("tx: session '{name}' does not exist");
@@ -859,7 +955,7 @@ mod tests {
 
     use super::*;
 
-    const HEADER: &str = "NAME           LOCATION                  STARTED IDLE   ROLE  TAGS";
+    const HEADER: &str = "NAME           HOST     LOCATION                  STARTED IDLE   ROLE  TAGS";
 
     const ALL: Binds = Binds {
         edit_tag: true,

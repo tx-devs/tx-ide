@@ -18,8 +18,12 @@ pub const SELECTION_BG: &str = "236";
 pub const LOCATION_W: usize = 25;
 /// ROLE column width (the longest role, `shell` / `other`).
 pub const ROLE_W: usize = 5;
+/// HOST column width: the machine an entry runs on, [`LOCAL_HOST`] for this one.
+pub const HOST_W: usize = 8;
+/// HOST of what runs on this machine.
+pub const LOCAL_HOST: &str = "local";
 
-const NAMEW_OVERHEAD: i64 = 68;
+const NAMEW_OVERHEAD: i64 = 77;
 const NAMEW_FLOOR: i64 = 12;
 const NAMEW_CEILING: i64 = 60;
 const HASH_MODULUS: u64 = 2_147_483_647;
@@ -189,6 +193,8 @@ pub fn idle_cell(entry: PickerEntry<'_>, now: f64) -> String {
 
 pub struct Row<'a> {
     pub entry: PickerEntry<'a>,
+    /// The machine it runs on: [`LOCAL_HOST`], else the ssh host of another machine's agent.
+    pub host: &'a str,
     /// The tmux `$N` session id, rendered verbatim as field 4.
     pub target: &'a str,
     pub attached: &'a [Location],
@@ -203,7 +209,9 @@ fn trunc(text: &str, width: i64) -> String {
     }
 }
 
-/// One fzf row: `name \t plain_chips \t L \t target \t visual`; the binds read fields 1 to 4.
+/// One fzf row: `name \t plain_chips \t L|host \t target \t visual`; the binds read fields 1
+/// to 4. Another machine's agent is named by its view here, `<host>-<agent>`, with its host as
+/// field 3.
 fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
     let entry = row.entry;
     let role = role_of(entry);
@@ -218,10 +226,16 @@ fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
     let idle = idle_cell(entry, now);
     let role_cell = format!("{}{role:<ROLE_W$}{RESET_FG}", tag_ansi(role));
     let location = location_text(row.attached);
+    let host = trunc(row.host, HOST_W as i64);
     let visual = format!(
-        "{name_disp}{pad}   {location:<LOCATION_W$} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
+        "{name_disp}{pad}   {host:<HOST_W$} {location:<LOCATION_W$} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
     );
-    [entry.name(), &chips(entry.tags()), "L", row.target, &visual].join("\t")
+    if row.host == LOCAL_HOST {
+        [entry.name(), &chips(entry.tags()), "L", row.target, &visual].join("\t")
+    } else {
+        let view = format!("{}-{}", row.host, entry.name());
+        [&view, &chips(entry.tags()), row.host, row.target, &visual].join("\t")
+    }
 }
 
 /// The fzf picker feed: one flat list, newest activity first (stable for ties).
@@ -367,24 +381,24 @@ mod tests {
             (118, -1, 12),
             (118, 5, 12),
             (118, 12, 12),
-            (118, 53, 50),
-            (118, 59, 50),
-            (118, 60, 50),
-            (118, 80, 50),
+            (118, 53, 41),
+            (118, 59, 41),
+            (118, 60, 41),
+            (118, 80, 41),
             (125, -1, 12),
             (125, 5, 12),
             (125, 12, 12),
-            (125, 53, 53),
-            (125, 59, 57),
-            (125, 60, 57),
-            (125, 80, 57),
+            (125, 53, 48),
+            (125, 59, 48),
+            (125, 60, 48),
+            (125, 80, 48),
             (126, -1, 12),
             (126, 5, 12),
             (126, 12, 12),
-            (126, 53, 53),
-            (126, 59, 58),
-            (126, 60, 58),
-            (126, 80, 58),
+            (126, 53, 49),
+            (126, 59, 49),
+            (126, 60, 49),
+            (126, 80, 49),
             (200, -1, 12),
             (200, 5, 12),
             (200, 12, 12),
@@ -417,6 +431,7 @@ mod tests {
         let attached = [location("main", "1")];
         let rows = [Row {
             entry: PickerEntry::Agent(&session),
+            host: LOCAL_HOST,
             target: "$3",
             attached: &attached,
         }];
@@ -428,6 +443,7 @@ mod tests {
             "worker-1",
             "    ",
             "   ",
+            "local    ",
             "main[1]                  ",
             " ",
             "1m     ",
@@ -470,13 +486,14 @@ mod tests {
         fresh.last_modified_at = NOW - 10.0;
         let rows = [&old, &long, &fresh].map(|session| Row {
             entry: PickerEntry::Agent(session),
+            host: LOCAL_HOST,
             target: "$1",
             attached: &[],
         });
         let out = picker_rows(&rows, 12, NOW);
         assert_eq!(names(&out), ["f", "a-very-long-session-name", "o"]);
         let shown = visual(&out, "a-very-long-session-name");
-        assert!(shown.starts_with("a-very-long…   —"), "{shown:?}");
+        assert!(shown.starts_with("a-very-long…   local    —"), "{shown:?}");
     }
 
     #[test]
@@ -500,6 +517,7 @@ mod tests {
             .zip(targets)
             .map(|(entry, target)| Row {
                 entry: *entry,
+                host: LOCAL_HOST,
                 target,
                 attached: &[],
             })
@@ -571,6 +589,7 @@ mod tests {
         shown.tags = vec!["qa".into()];
         let rows = [Row {
             entry: PickerEntry::View(&shown),
+            host: LOCAL_HOST,
             target: "$9",
             attached: &[],
         }];
