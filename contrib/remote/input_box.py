@@ -2,9 +2,9 @@
 """The tx input box: a local line editor for a remote (or local) agent.
 
 Typing stays local (zero delay); Enter delivers the finished text to the agent's pane as
-one bracketed paste. Drawn like the engines' own input: a rule above (the tx session name
-on the left; on the right the effort circle, model and context size, published by viewer.py
-in the tmux option @tx_status, followed by SIGWINCH), the text after the engine's prompt
+one bracketed paste. Drawn like the engines' own input: a rule above (on the left the effort
+circle, model and context size, published by viewer.py in the tmux option @tx_status,
+followed by SIGWINCH), the text after the engine's prompt
 with a hanging indent and word wrap, a margin on the right, and a rule below carrying the
 host the agent runs on.
 
@@ -113,7 +113,6 @@ class InputBox:
         self.clear_input_key = profile.get("clear_input_key")
         self.socket, self.agent_pane, self.host, self.view_pane = socket, agent_pane, host, view_pane
         self.own_pane = os.environ["TMUX_PANE"]
-        self.session_name = self.tmux("show", "-gv", "@tx_session").strip()
         self.details = ""
         self.text, self.cursor = "", 0
         self.history_path = os.path.join(HERE, "cache", "input-history.jsonl")
@@ -438,23 +437,19 @@ class InputBox:
         sys.stdout.flush()
 
     def set_border_label(self):
-        """The top rule as this pane's border: the session name; the model, effort and
-        context (or a one-off note) on the right."""
+        """The top rule as this pane's border: the effort, model and context (or a one-off
+        note) on the left."""
         details = self.message or self.details
-        label = f"{BORDER_TEXT} {escape(self.session_name)} "
-        if details:
-            label += f"#[align=right]{BORDER_TEXT} {escape(details)} {BORDER_LINE}─"
+        label = f"{BORDER_TEXT} {escape(details)} " if details else ""
         if label != self.border_label:
             self.border_label = label
             self.tmux("set", "-p", "-t", self.own_pane, "pane-border-format", label)
 
     def top_rule(self, columns):
         details = self.message or self.details
-        title, label = f" {self.session_name} ", f" {details} " if details else ""
-        fill = columns - 1 - len(title) - len(label) - 1
-        if fill < 1:
-            label, fill = "", max(0, columns - 1 - len(title) - 1)
-        return f"{RULE}─{DIM}{title}{RULE}{'─' * fill}{DIM}{label}{RULE}─"
+        label = f" {details} " if details else ""
+        fill = max(0, columns - 1 - len(label))
+        return f"{RULE}─{DIM}{label}{RULE}{'─' * fill}"
 
     def bottom_rule(self, columns):
         host = f" {self.host} "
