@@ -138,15 +138,15 @@ class InputBox:
         self.borders = self.tmux("display", "-p", "-t", self.own_pane, "#{pane_at_top}").strip() == "1"
         self.border_label = None
         if self.borders:
-            # tmux gives every pane a status line or none: at the bottom, the box's is the
-            # rule between box and view (which message, the host) and the view's a plain
-            # line at the very bottom; the box itself draws only its text
+            # tmux gives every pane a status line or none: on top, the box's is a slim plain
+            # line above it (padding) and the view's is the rule between box and view (which
+            # message, the host); the box itself draws only its text
             window = self.tmux("display", "-p", "-t", self.own_pane, "#{window_id}").strip()
-            for option, value in (("pane-border-status", "bottom"), ("pane-border-lines", "single"),
+            for option, value in (("pane-border-status", "top"), ("pane-border-lines", "single"),
                                   ("pane-border-style", BORDER_STYLE),
                                   ("pane-active-border-style", BORDER_STYLE)):
                 self.tmux("set", "-w", "-t", window, option, value)
-            self.tmux("set", "-p", "-t", self.view_pane, "pane-border-format", "")
+            self.tmux("set", "-p", "-t", self.own_pane, "pane-border-format", "")
         self.read_status()
 
     # ----- tmux -----
@@ -439,15 +439,15 @@ class InputBox:
         sys.stdout.flush()
 
     def set_border_label(self):
-        """The rule below the box, as this pane's border: which message the view shows (the
-        window option @tx_message, kept by viewer.py) or a one-off note on the left, the
+        """The rule below the box, as the view's top border: which message the view shows
+        (the window option @tx_message, kept by viewer.py) or a one-off note on the left, the
         host on the right. The model and context are in the tile's header (labels)."""
         left = (f"{BORDER_TEXT} {escape(self.message)} " if self.message
                 else f"#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}")
         label = f"{left}#[align=right]{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─"
         if label != self.border_label:
             self.border_label = label
-            self.tmux("set", "-p", "-t", self.own_pane, "pane-border-format", label)
+            self.tmux("set", "-p", "-t", self.view_pane, "pane-border-format", label)
 
     def top_rule(self, columns):
         details = self.message or self.details
