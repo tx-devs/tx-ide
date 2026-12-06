@@ -24,6 +24,9 @@ use crate::model::{Engine, Meter, Outcome};
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const ANTIGRAVITY_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+const ANTIGRAVITY_LOAD_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 const FIVE_HOURS: f64 = 5.0 * 3600.0;
 const WEEK: f64 = 7.0 * 86400.0;
 
@@ -81,7 +84,7 @@ fn claude(now: f64) -> Outcome {
     }
     let headers =
         format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n");
-    let (status, body) = match curl(CLAUDE_USAGE_URL, &headers) {
+    let (status, body) = match curl(CLAUDE_USAGE_URL, &headers, None) {
         Ok(answer) => answer,
         Err(reason) => return Outcome::Failed(reason),
     };
@@ -92,7 +95,20 @@ fn claude(now: f64) -> Outcome {
         status => return Outcome::Failed(format!("HTTP {status}")),
     }
     let usage: Value = serde_json::from_str(&body).unwrap_or_default();
-    Outcome::Meters(claude_meters(&usage))
+    Outcome::Meters {
+        plan: claude_plan(oauth),
+        meters: claude_meters(&usage),
+    }
+}
+
+/// `max 20x` from the rate-limit tier Claude Code keeps with its token
+/// (`default_claude_max_20x`), else the subscription type (`pro`).
+fn claude_plan(oauth: &Value) -> Option<String> {
+    oauth["rateLimitTier"]
+        .as_str()
+        .and_then(|tier| tier.strip_prefix("default_claude_"))
+        .map(|tier| tier.replace('_', " "))
+        .or_else(|| oauth["subscriptionType"].as_str().map(str::to_owned))
 }
 
 /// The 5-hour window, then the weekly ones (all models, then each model's own).
@@ -143,10 +159,15 @@ pub fn claude_meters(usage: &Value) -> Vec<Meter> {
     meters
 }
 
-/// `curl` GET of `url` with `headers` (one per line) on stdin: the status and the body.
-fn curl(url: &str, headers: &str) -> Result<(u16, String), String> {
-    let mut child = Command::new("curl")
-        .args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", url])
+/// `curl` of `url` with `headers` (one per line) on stdin, a GET, or a POST of `body`: the
+/// status and the response body.
+fn curl(url: &str, headers: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let mut command = Command::new("curl");
+    command.args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", url]);
+    if let Some(body) = body {
+        command.args(["-X", "POST", "-d", body]);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -197,7 +218,11 @@ fn codex() -> Outcome {
         }
         return Outcome::Failed(message.to_owned());
     }
-    Outcome::Meters(codex_meters(&answer["result"]["rateLimits"]))
+    let rate_limits = &answer["result"]["rateLimits"];
+    Outcome::Meters {
+        plan: rate_limits["planType"].as_str().map(str::to_owned),
+        meters: codex_meters(rate_limits),
+    }
 }
 
 /// The `account/rateLimits/read` answer, after the `initialize` handshake.
@@ -281,7 +306,41 @@ fn antigravity(data_directory: &Path) -> Outcome {
         return Outcome::Failed(reason);
     }
     let usage: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-    Outcome::Meters(antigravity_meters(&usage))
+    Outcome::Meters {
+        // After `agy usage`, which renews agy's token when it is due.
+        plan: antigravity_plan(),
+        meters: antigravity_meters(&usage),
+    }
+}
+
+/// The Google AI plan (`Google AI Ultra`), from the `loadCodeAssist` call agy makes itself, with
+/// agy's token from the file it keeps beside its keychain entry. `paidTier` names a paid plan;
+/// `currentTier` stays `free-tier` even then. `None` when anything is missing: the plan is a
+/// label, not worth an error.
+fn antigravity_plan() -> Option<String> {
+    let path = std::env::home_dir()?.join(ANTIGRAVITY_TOKEN_FILE);
+    let token: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let access_token = token["token"]["access_token"].as_str()?;
+    let headers = format!(
+        "Authorization: Bearer {access_token}\nContent-Type: application/json\nUser-Agent: antigravity\n"
+    );
+    let (status, body) = curl(
+        ANTIGRAVITY_LOAD_URL,
+        &headers,
+        Some(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#),
+    )
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let answer: Value = serde_json::from_str(&body).ok()?;
+    if let Some(name) = answer["paidTier"]["name"].as_str() {
+        return Some(name.to_owned());
+    }
+    match answer["currentTier"]["id"].as_str()? {
+        "free-tier" => Some("free".to_owned()),
+        _ => answer["currentTier"]["name"].as_str().map(str::to_owned),
+    }
 }
 
 /// One meter per bucket of the Gemini group: `Gemini 5h`, `Gemini weekly`. The other group

@@ -172,13 +172,15 @@ fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
 }
 
 /// `title`, then `fill` to the end of `width`.
-fn rule(title: Span<'static>, fill: &str, width: usize) -> Line<'static> {
-    let used = 1 + title.width();
-    Line::from(vec![
-        Span::raw(" "),
-        title,
-        Span::styled(fill.repeat(width.saturating_sub(used)), style(Role::Rule)),
-    ])
+fn rule(title: Vec<Span<'static>>, fill: &str, width: usize) -> Line<'static> {
+    let used = 1 + title.iter().map(Span::width).sum::<usize>();
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(title);
+    spans.push(Span::styled(
+        fill.repeat(width.saturating_sub(used)),
+        style(Role::Rule),
+    ));
+    Line::from(spans)
 }
 
 /// How fresh the screen is, quiet beside its title: ` · asking…` while an engine is being
@@ -218,21 +220,25 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             lines.push(Line::default());
             continue;
         }
-        lines.push(rule(
-            Span::styled(
-                format!("{} ", engine.name()),
-                style(Role::Text).add_modifier(Modifier::BOLD),
-            ),
-            "─",
-            width,
-        ));
+        let mut title = vec![Span::styled(
+            engine.name(),
+            style(Role::Text).add_modifier(Modifier::BOLD),
+        )];
+        if let Some(Outcome::Meters {
+            plan: Some(plan), ..
+        }) = reading.map(|reading| &reading.outcome)
+        {
+            title.push(Span::styled(format!(" · {plan}"), style(Role::Muted)));
+        }
+        title.push(Span::raw(" "));
+        lines.push(rule(title, "─", width));
         match reading.map(|reading| &reading.outcome) {
             // A not-used engine is its one line above.
             None | Some(Outcome::NotUsed(_)) => {}
-            Some(Outcome::Meters(meters)) if meters.is_empty() => {
+            Some(Outcome::Meters { meters, .. }) if meters.is_empty() => {
                 lines.push(Line::styled("   no limits reported", style(Role::Muted)));
             }
-            Some(Outcome::Meters(meters)) => {
+            Some(Outcome::Meters { meters, .. }) => {
                 lines.extend(meters.iter().map(|meter| meter_line(meter, app.now, width)));
             }
             Some(Outcome::Failed(reason)) => {
