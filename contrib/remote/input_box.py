@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -38,6 +39,8 @@ RULE = "\x1b[38;5;240m"
 DIM = "\x1b[38;5;246m"
 RESET = "\x1b[0m"
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
+# how long after an Esc the view may move a draft from the engine's input here
+PULL_WINDOW_SECONDS = 5
 
 
 def read_profile(path):
@@ -314,6 +317,9 @@ class InputBox:
             if len(rest) == 1:   # a lone Esc (tmux passes it at once: escape-time 0)
                 self.forward_key(self.interrupt_key)
                 self.message = "→ interrupt sent"
+                # the engine may put the cancelled prompt back in its input: the view moves
+                # it here for a few seconds (viewer.py, @tx_pull_until)
+                self.tmux("set", "-g", "@tx_pull_until", str(time.time() + PULL_WINDOW_SECONDS))
                 return 1
             unknown = re.match(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b.", rest)
             return unknown.end()

@@ -12,6 +12,9 @@ if [ "$(tmux_proto display -p '#{window_id}')" != "$raw_window" ]; then
   tmux_proto select-window -t "$raw_window"
   tmux_proto set -g status on
 else
+  # what was typed in the engine's own input moves to the box: the view does that for a
+  # few seconds after this (@tx_pull_until; at other times text there is someone else's)
+  tmux_proto set -g @tx_pull_until $(( $(date +%s) + 4 ))
   tmux_proto select-window -t "$main_window"
   tmux_proto select-pane -t "$composer"
   tmux_proto set -g status off

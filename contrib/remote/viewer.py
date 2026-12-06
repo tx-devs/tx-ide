@@ -212,6 +212,8 @@ class Viewer:
         self.empty_since = None              # when the engine's input started looking empty
         self.candidate, self.candidate_since = None, 0.0   # the draft seen, and since when
         self.stale_published = None
+        self.pull_armed = False
+        self.retry_clear_until = 0.0   # the clear key may be repeated until then (pull_draft)
         # shared with the input box (input_box.py reads the pulled draft from there)
         self.cache_directory = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
         self.socket = socket
@@ -258,9 +260,15 @@ class Viewer:
             for match in SGR.finditer(line):
                 apply_sgr(state, match.group(1))
         texts = [plain(row) for row in rows]
-        cursor_x, cursor_y, width, direct = map(int, self.tmux(
+        cursor_x, cursor_y, width, direct, pull_until = self.tmux(
             "display", "-p", "-t", self.raw_pane,
-            "#{cursor_x} #{cursor_y} #{pane_width} #{window_active}").split())
+            "#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{window_active}\t#{@tx_pull_until}").rstrip("\n").split("\t")
+        cursor_x, cursor_y, width, direct = int(cursor_x), int(cursor_y), int(width), int(direct)
+        # drafts are moved only for a moment after you made one: an Esc-cancel (the box) or
+        # ctrl-] back from direct mode (toggle.sh) set @tx_pull_until. Text that appears in
+        # the engine's input otherwise is typed by someone else (tx send, a peer agent)
+        # and is about to be submitted.
+        self.pull_armed = time.time() < float(pull_until or 0)
         for top in range(len(texts) - 2, -1, -1):
             if BOX_TOP.match(texts[top]) and texts[top + 1].startswith(self.input_prompt):
                 below = texts[top:]
@@ -296,12 +304,14 @@ class Viewer:
             return
         self.empty_since = None
         if self.pull_pending:
-            if now - self.cleared_at > CLEAR_RETRY_SECONDS:
+            # never outside the window: the clear key interrupts an engine that is working
+            # once its input is empty (Ctrl-C), so it is only sent right after you made a draft
+            if now < self.retry_clear_until and now - self.cleared_at > CLEAR_RETRY_SECONDS:
                 # still there: the clear key was lost (Claude swallows it while it is
                 # still handling an interrupt); the draft is already in the box
                 self.clear_engine_input()
             return
-        if direct:
+        if direct or not self.pull_armed:
             return
         input_rows = []
         for row in rows:
@@ -321,6 +331,10 @@ class Viewer:
         """Move the engine's unsent text into the tx input box, then clear the engine's input."""
         if PLACEHOLDER.search(draft):
             return   # the real content is not on screen: leave it in the engine
+        # one draft per window: whatever appears in the engine's input afterwards is not yours
+        self.tmux("set", "-gu", "@tx_pull_until")
+        self.pull_armed = False
+        self.retry_clear_until = time.time() + 2 * CLEAR_RETRY_SECONDS + 1
         path = os.path.join(self.cache_directory, f"pulled-{self.socket}.txt")
         with open(path, "w") as pulled_file:
             pulled_file.write(draft)
