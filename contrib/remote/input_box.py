@@ -3,10 +3,10 @@
 
 Typing stays local (zero delay); Enter delivers the finished text to the agent's pane as
 one bracketed paste. Drawn like the engines' own input: a rule above (the tx session name
-on the left, the host on the right), the text after the engine's prompt with a hanging
-indent and word wrap, a margin on the right, and a rule below carrying the effort circle,
-model and context size (published by viewer.py in the tmux option @tx_status, followed by
-SIGWINCH).
+on the left; on the right the effort circle, model and context size, published by viewer.py
+in the tmux option @tx_status, followed by SIGWINCH), the text after the engine's prompt
+with a hanging indent and word wrap, a margin on the right, and a rule below carrying the
+host the agent runs on.
 
     input_box.py <tmux socket name> <agent pane> <host> <engine> <view pane>
 
@@ -115,7 +115,7 @@ class InputBox:
         self.draft = ""          # the text being written while walking the history
         self.goal_column = None  # where Up/Down aim, kept across short rows
         self.moved_vertically = False
-        self.message = ""        # a one-off note shown in the bottom rule ("→ interrupt sent")
+        self.message = ""        # a one-off note shown in the top rule ("→ interrupt sent")
         self.box_rows = 0
         # the draft survives a restart of the box (a reload, a crash): kept in a file
         self.draft_path = os.path.join(HERE, "cache", f"draft-{socket}.txt")
@@ -409,19 +409,19 @@ class InputBox:
         sys.stdout.flush()
 
     def top_rule(self, columns):
-        title, host = f" {self.session_name} ", f" {self.host} "
-        fill = columns - 1 - len(title) - len(host) - 1
+        details = self.message or self.details
+        title, label = f" {self.session_name} ", f" {details} " if details else ""
+        fill = columns - 1 - len(title) - len(label) - 1
         if fill < 1:
-            host, fill = "", max(0, columns - 1 - len(title) - 1)
-        return f"{RULE}─{DIM}{title}{RULE}{'─' * fill}{DIM}{host}{RULE}─"
+            label, fill = "", max(0, columns - 1 - len(title) - 1)
+        return f"{RULE}─{DIM}{title}{RULE}{'─' * fill}{DIM}{label}{RULE}─"
 
     def bottom_rule(self, columns):
-        details = self.message or self.details
-        label = f" {details} " if details else ""
-        fill = columns - len(label) - 1
+        host = f" {self.host} "
+        fill = columns - len(host) - 1
         if fill < 1:
-            label, fill = "", columns
-        return f"{RULE}{'─' * fill}{DIM}{label}{RULE}{'─' if label else ''}"
+            host, fill = "", columns
+        return f"{RULE}{'─' * fill}{DIM}{host}{RULE}{'─' if host else ''}"
 
 
 def main():
