@@ -30,6 +30,8 @@ import time
 import tty
 import unicodedata
 
+# tells the view the operator sent a message (viewer.py SENT_KEY)
+SENT_KEY = "\x1b]777;tx;sent\x1b\\"
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDENT = 2          # the text starts after "<prompt> "; wrapped rows line up with it
 RIGHT_MARGIN = 2    # like Claude's input: wrapped text stops short of the edge
@@ -286,7 +288,9 @@ class InputBox:
                 # the engine would send it along with this text
                 self.forward_key(self.clear_input_key)
             self.send_text(text)
-            self.view_key("End")       # like Claude: sending jumps the view back to live
+            # like Claude: sending jumps the view back to live; and the view pins this message
+            # (only this one: a peer agent's arriving later leaves the view alone)
+            self.tmux("send-keys", "-t", self.view_pane, "-l", SENT_KEY)
         self.text, self.cursor, self.draft, self.top_row = "", 0, "", 0
 
     # ----- keys -----

@@ -44,6 +44,9 @@ CLOSE_HYPERLINK = "\x1b]8;;\x1b\\"
 BOX_TOP = re.compile(r"^─{5}")
 
 RESET_MARKER = "\x1b]777;tx;history-reset\x07"  # see scrollback.py
+# what the input box sends this view when the operator sends a message (SENT_KEY there): back
+# to the live tail, and the next new message is the one to pin
+SENT_KEY = b"\x1b]777;tx;sent\x1b\\"
 WHEEL_LINES = 3
 PILL = "\x1b[0;48;5;238;38;5;252m"
 PILL_URGENT = "\x1b[0;48;5;214;38;5;16;1m"
@@ -234,11 +237,14 @@ class Viewer:
         self.frame_lines, self.frame_width = [], 80
         self.resized = True
         self.box_above = False
-        # with the input box above: the latest message sent stays at the top, right below the
-        # box, and the answer grows under it; scrolling (or End: follow the tail) lets go of it
-        # until the next message
-        self.pinned_text = None  # the first line of the latest message sent
+        # with the input box above: the latest message the operator sent stays at the top, right
+        # below the box, and the answer grows under it; scrolling (or End: follow the tail) lets
+        # go of it until the next one. A message from anywhere else (a peer agent, a hook) leaves
+        # the view where it is.
+        self.pinned_text = None  # the first line of the message pinned
         self.pinning = False
+        self.latest_text = None  # the first line of the newest message seen
+        self.sent = True         # the operator sent the next new message (on open: the latest)
 
     def tmux(self, *arguments):
         return subprocess.run(["tmux", "-L", self.socket, *arguments],
@@ -412,6 +418,10 @@ class Viewer:
                     self.offset -= WHEEL_LINES
                 index += mouse.end()
                 continue
+            if rest.startswith(SENT_KEY):
+                self.offset, self.held, self.sent = 0, None, True
+                index += len(SENT_KEY)
+                continue
             if rest[:1] in (b"\x07", b"\x0e"):   # ctrl-g / ctrl-n: the message before / after
                 self.jump = -1 if rest[:1] == b"\x07" else 1
                 index += 1
@@ -516,10 +526,15 @@ class Viewer:
                 self.held = target
             self.anchor = None
             self.jump = 0
-        message = latest if self.box_above else None
-        if message and message[1] != self.pinned_text:
-            self.pinned_text, self.pinning = message[1], True
-        pinned = message if self.pinning and message else None
+        if latest and latest[1] != self.latest_text:
+            self.latest_text = latest[1]
+            if self.sent:
+                self.pinned_text, self.pinning, self.sent = latest[1], True, False
+        pinned = None
+        if self.box_above and self.pinning:
+            # the pinned message stays pinned when newer ones arrive below it
+            found = [index for index in messages if plain(lines[index]) == self.pinned_text]
+            pinned = (found[-1], self.pinned_text) if found else None
         if pinned and len(lines) - pinned[0] > height:
             # the answer outgrew the view: follow its newest output, as without pinning
             pinned, self.offset = None, 0
