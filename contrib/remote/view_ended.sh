@@ -10,6 +10,8 @@ host=$1 agent=$2 view=$3 socket=$4 record=$5
 agents=$(remote_ssh "$host" 'PATH=$HOME/.cargo/bin:$PATH tx ls') || exit 0
 printf '%s\n' "$agents" | cut -f2 | grep -qx "$agent" && exit 0
 remote_ssh "$host" "pkill -f 'scrollbac[k].py .* $record'; true"
+# the history copy: its loop, then its ssh stream (which outlives the loop)
 for pid in $(pgrep -f "history_mirro[r].sh $host $record"); do kill $pid; done
+for pid in $(pgrep -f "[t]ail -c .* -F '$record'"); do kill $pid; done
 tx ui view close "$view" >/dev/null 2>&1
 tmux -L "$socket" kill-server
