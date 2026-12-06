@@ -865,8 +865,9 @@ pub fn tools(profile: &Profile) -> String {
 /// is left out, so Claude's own default applies. tx's own keys: `disableBundledSkills` drops
 /// Claude's bundled skills and `skipDangerousModePermissionPrompt` keeps
 /// `--dangerously-skip-permissions` from asking for confirmation (default answer: exit); these
-/// two replace the operator's. Every [`HOOK_EVENTS`] entry is wired to `hook_command` (none
-/// when it is empty) after the operator's own hooks for that event, which stay, and the
+/// two replace the operator's. `tui: default` keeps Claude inline (no alternate screen), so a
+/// remote view can record and scroll its output locally (contrib/remote). Every [`HOOK_EVENTS`]
+/// entry is wired to `hook_command` (none when it is empty) after the operator's own hooks for that event, which stay, and the
 /// operator's `enabledPlugins` stay too. Claude's bundled skills are all off
 /// (`disableBundledSkills`) unless the agent lists one, which turns the whole bundle on: Claude
 /// cannot turn them on one by one, and `tx harness check` /
@@ -885,6 +886,7 @@ pub fn launch_settings(
     ] {
         settings.insert(key.to_owned(), Value::Bool(value));
     }
+    settings.insert("tui".to_owned(), Value::from("default"));
     if !bundled.contains(&PLUGIN_AUTHORING_SKILL) {
         object_at(&mut settings, "enabledPlugins")
             .insert(PLUGIN_AUTHORING_PLUGIN.to_owned(), Value::Bool(false));
@@ -1409,7 +1411,7 @@ mod tests {
     }
 
     /// The settings of a launch without hooks.
-    const SETTINGS: &str = r#"{"disableBundledSkills":true,"skipDangerousModePermissionPrompt":true,"enabledPlugins":{"cc-plugin-plugin-authoring@builtin":false}}"#;
+    const SETTINGS: &str = r#"{"disableBundledSkills":true,"skipDangerousModePermissionPrompt":true,"tui":"default","enabledPlugins":{"cc-plugin-plugin-authoring@builtin":false}}"#;
 
     /// The minimal-launch flags after the effort, for a profile without skills or MCP servers.
     const MINIMAL: [&str; 6] = [
@@ -1649,6 +1651,7 @@ mod tests {
                 "autoMemoryEnabled": true,
                 "disableBundledSkills": true,
                 "skipDangerousModePermissionPrompt": true,
+                "tui": "default",
                 "enabledPlugins": {
                     "mine@market": true,
                     "cc-plugin-plugin-authoring@builtin": false,

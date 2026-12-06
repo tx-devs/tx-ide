@@ -25,9 +25,11 @@ agent in a local view so that typing and scrolling never wait on the network:
 `vps` opens inline agents in the view above and full-screen ones as a plain mosh view.
 Install it with `ln -s "$PWD/vps" ~/.local/bin/vps`.
 
-Agents must run inline for the view: create them on the server with
-`--option command=$HOME/.cache/composer-proto/claude-inline` (Claude; copy
-`claude-inline` there) or `--engine-args --no-alt-screen` (Codex).
+Agents must run inline for the view. On this branch tx starts every agent inline (Claude
+with `tui: default` in its launch settings, Codex with `--no-alt-screen`), so any agent
+created on a server running this branch's tx works. Agents started by an older tx can be
+forked with `--option command=<path>/claude-inline` (Claude) or `--engine-args
+--no-alt-screen` (Codex).
 
 `launch.sh` is the lower-level entry point (`--tx-agent <host> <agent> <engine> [view]`).
 Engine specifics (input prompt, status line, keys) are in `profiles/`.

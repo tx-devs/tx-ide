@@ -1,7 +1,7 @@
 //! The Codex engine for tx-core: `codex [resume ID | fork ID] [-m <model>] [-c model_reasoning_effort=<effort>]
 //! [-c developer_instructions=<profile text>] [-c hooks.…] --disable apps [-c mcp_servers.…]
 //! [<tool switches>] --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust
-//! [prompt]`, with granted skills linked under `.agents/skills`. An agent gets exactly the MCP
+//! --no-alt-screen [prompt]`, with granted skills linked under `.agents/skills`. An agent gets exactly the MCP
 //! servers its definition declares ([`mcp_overrides`]: ChatGPT apps and every server of the
 //! operator's `config.toml` are switched off), and an agent definition's built-in `tools` become
 //! the [`tool_switches`] that remove what it does not offer.
@@ -71,6 +71,9 @@ pub const DISABLE_FLAG: &str = "--disable";
 /// The feature behind ChatGPT's apps and connectors: off on every launch, so an agent gets only
 /// the MCP servers it declares.
 pub const APPS_FEATURE: &str = "apps";
+/// Keeps Codex inline (no alternate screen), so a remote view can record and scroll its output
+/// locally (contrib/remote).
+pub const NO_ALT_SCREEN_FLAG: &str = "--no-alt-screen";
 /// The operator's own config, whose MCP servers every launch switches off.
 pub const CONFIG_FILE: &str = "config.toml";
 const MCP_TOOL_PREFIX: &str = "mcp__";
@@ -329,6 +332,7 @@ impl CodexAdapter {
         args.extend([
             BYPASS_APPROVALS_FLAG.to_owned(),
             BYPASS_HOOK_TRUST_FLAG.to_owned(),
+            NO_ALT_SCREEN_FLAG.to_owned(),
         ]);
         args.extend(
             data.get(ENGINE_ARGS_OPTION)
@@ -1192,6 +1196,7 @@ mod tests {
                 "mcp_servers.codex_worktrees.enabled=false",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--dangerously-bypass-hook-trust",
+                "--no-alt-screen",
             ])
         );
         assert!(plan.workspace.is_empty());
@@ -1307,6 +1312,7 @@ mod tests {
                 "mcp_servers.codex_worktrees.enabled=false",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--dangerously-bypass-hook-trust",
+                "--no-alt-screen",
                 "go",
             ])
         );
@@ -1353,6 +1359,7 @@ mod tests {
                 "mcp_servers.codex_worktrees.enabled=false",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--dangerously-bypass-hook-trust",
+                "--no-alt-screen",
             ])
         );
         assert_eq!(plan.engine_data, None);
@@ -1381,6 +1388,7 @@ mod tests {
                 "mcp_servers.codex_worktrees.enabled=false",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--dangerously-bypass-hook-trust",
+                "--no-alt-screen",
                 "go",
             ])
         );
@@ -1476,7 +1484,7 @@ mod tests {
         let plan = adapter()
             .start(&LaunchRequest::new(&session, &profile), "")
             .unwrap();
-        assert_eq!(plan.args.len(), 8);
+        assert_eq!(plan.args.len(), 9);
         assert!(!plan.args.contains(&"-m".to_owned()));
     }
 
@@ -1602,8 +1610,8 @@ mod tests {
             r#"hooks.Stop=[{matcher="",hooks=[{type="command",command="'/x\"y/tx' 'chat' 'hook' 'Stop' || exit 1"}]}]"#
         );
         assert_eq!(
-            &plan.args[plan.args.len() - 2..],
-            [BYPASS_APPROVALS_FLAG, BYPASS_HOOK_TRUST_FLAG]
+            &plan.args[plan.args.len() - 3..],
+            [BYPASS_APPROVALS_FLAG, BYPASS_HOOK_TRUST_FLAG, NO_ALT_SCREEN_FLAG]
         );
     }
 
