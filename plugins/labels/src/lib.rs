@@ -256,7 +256,7 @@ fn nested_label(
 }
 
 /// The header of a view of another machine's agent (`shown` is `<host> <agent>`): the agent's,
-/// as that machine's tx last reported it, then the host; the view's name until it was seen.
+/// as that machine's tx last reported it; the view's name until it was seen.
 fn remote_label(
     core: &TxCore,
     theme: &tx_client::theme::Theme,
@@ -266,14 +266,8 @@ fn remote_label(
     let (host, name) = shown
         .split_once(' ')
         .expect("the remote agent option is `<host> <agent>`");
-    let Some(session) = remote::agent(core, host, name) else {
-        return bare_label(view);
-    };
-    format!(
-        "{}  #[{}]{host}#[default]",
-        agent_label(&session, theme),
-        theme.tmux_fg_style(Role::Muted)
-    )
+    remote::agent(core, host, name)
+        .map_or_else(|| bare_label(view), |session| agent_label(&session, theme))
 }
 
 /// A session with no record: its tmux name.
