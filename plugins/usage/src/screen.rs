@@ -21,11 +21,9 @@ use crate::model::{Cache, Engine, Meter, Outcome, Reading, stale};
 
 const FRAME: Duration = Duration::from_millis(250);
 const LABEL_WIDTH: usize = 22;
-/// The bar of the window's elapsed time.
-const TIME_BAR_WIDTH: usize = 10;
-/// The time part: two spaces, the time bar, a space, `not started` (the longest text after it).
-const TIME_WIDTH: usize = 2 + TIME_BAR_WIDTH + 1 + 11;
-const KEYS: &str = "r refresh  q quit";
+/// After the bar: the percent (` 100%`), two spaces, `not started` (the longest time text).
+const TAIL_WIDTH: usize = 5 + 2 + 11;
+const KEYS: &str = "│ time passed  r refresh  q quit";
 
 pub struct App {
     pub readings: BTreeMap<Engine, Reading>,
@@ -130,40 +128,65 @@ pub fn span(seconds: f64) -> String {
     }
 }
 
-/// `filled` of `width` cells in `role`, the rest as track.
-fn bar(fraction: f64, width: usize, role: Role) -> [Span<'static>; 2] {
-    let filled = (fraction.clamp(0.0, 1.0) * width as f64).round() as usize;
-    [
-        Span::styled("█".repeat(filled), style(role)),
-        Span::styled("░".repeat(width - filled), style(Role::Rule)),
-    ]
+/// The usage bar: `used` of it filled in `role`, and a `│` where `elapsed` of the window lies.
+/// Fill past the `│` is usage ahead of time: a pace that runs out before the reset.
+fn bar(used: f64, elapsed: Option<f64>, width: usize, role: Role) -> Vec<Span<'static>> {
+    let filled = (used * width as f64).round() as usize;
+    let marker = elapsed.map(|elapsed| ((elapsed * width as f64) as usize).min(width - 1));
+    let mut spans = Vec::new();
+    let mut run = |text: String, role: Role| {
+        if !text.is_empty() {
+            spans.push(Span::styled(text, style(role)));
+        }
+    };
+    let cells = |from: usize, to: usize| {
+        let fill = filled.clamp(from, to);
+        ("█".repeat(fill - from), "░".repeat(to - fill))
+    };
+    match marker {
+        Some(marker) => {
+            let (fill, track) = cells(0, marker);
+            run(fill, role);
+            run(track, Role::Rule);
+            run("│".to_owned(), Role::Muted);
+            let (fill, track) = cells(marker + 1, width);
+            run(fill, role);
+            run(track, Role::Rule);
+        }
+        None => {
+            let (fill, track) = cells(0, width);
+            run(fill, role);
+            run(track, Role::Rule);
+        }
+    }
+    spans
 }
 
-/// The label, the usage bar and its percent, then a small bar of how much of the window has
-/// passed and the time left: usage ahead of the time bar is a pace that runs out early.
 fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
-    let usage_width = width
-        .saturating_sub(2 + LABEL_WIDTH + 6 + TIME_WIDTH)
-        .clamp(10, 40);
+    let bar_width = width
+        .saturating_sub(2 + LABEL_WIDTH + TAIL_WIDTH)
+        .clamp(10, 48);
     let used = meter.used.clamp(0.0, 1.0);
+    let elapsed = meter
+        .resets_at
+        .zip(meter.window)
+        .map(|(at, window)| (1.0 - (at - now) / window).clamp(0.0, 1.0));
     let role = match used {
         used if used >= 0.9 => Role::Failed,
-        used if used >= 0.7 => Role::Signal,
-        _ => Role::Accent,
+        used if elapsed.is_some_and(|elapsed| used > elapsed) => Role::Signal,
+        _ => Role::Working,
     };
-    let (elapsed, left) = match (meter.resets_at, meter.window) {
-        (Some(at), Some(window)) => (1.0 - (at - now) / window, span(at - now)),
-        (Some(at), None) => (0.0, span(at - now)),
-        (None, _) => (0.0, "not started".to_owned()),
+    let left = match meter.resets_at {
+        Some(at) => span(at - now),
+        None => "not started".to_owned(),
     };
     let mut spans = vec![Span::styled(
         format!("  {:<LABEL_WIDTH$}", meter.label),
         style(Role::Text),
     )];
-    spans.extend(bar(used, usage_width, role));
-    spans.push(Span::styled(format!(" {:>4.0}%  ", used * 100.0), style(role)));
-    spans.extend(bar(elapsed, TIME_BAR_WIDTH, Role::Muted));
-    spans.push(Span::styled(format!(" {left}"), style(Role::Muted)));
+    spans.extend(bar(used, elapsed, bar_width, role));
+    spans.push(Span::styled(format!(" {:>3.0}%", used * 100.0), style(role)));
+    spans.push(Span::styled(format!("  {left}"), style(Role::Muted)));
     Line::from(spans)
 }
 
@@ -189,6 +212,14 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             (false, Some(reading)) => format!("updated {} ago", span(app.now - reading.fetched_at)),
             (false, None) => String::new(),
         };
+        if let Some(Outcome::NotUsed(reason)) = reading.map(|reading| &reading.outcome) {
+            lines.push(Line::styled(
+                format!(" {:<LABEL_WIDTH$}{reason}", engine.name()),
+                style(Role::Muted),
+            ));
+            lines.push(Line::default());
+            continue;
+        }
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {:<LABEL_WIDTH$}", engine.name()),
@@ -197,15 +228,13 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             Span::styled(status, style(Role::Muted)),
         ]));
         match reading.map(|reading| &reading.outcome) {
-            None => {}
+            // A not-used engine is its one line above.
+            None | Some(Outcome::NotUsed(_)) => {}
             Some(Outcome::Meters(meters)) if meters.is_empty() => {
                 lines.push(Line::styled("  no limits reported", style(Role::Muted)));
             }
             Some(Outcome::Meters(meters)) => {
                 lines.extend(meters.iter().map(|meter| meter_line(meter, app.now, width)));
-            }
-            Some(Outcome::NotUsed(reason)) => {
-                lines.push(Line::styled(format!("  {reason}"), style(Role::Muted)));
             }
             Some(Outcome::Failed(reason)) => {
                 lines.push(Line::styled(format!("  {reason}"), style(Role::Failed)));
