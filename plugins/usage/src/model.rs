@@ -61,11 +61,17 @@ pub struct Meter {
     pub used: f64,
     /// Epoch seconds; `None` when the window is not running.
     pub resets_at: Option<f64>,
+    /// The window's length in seconds; `None` when the engine does not say.
+    pub window: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    Meters(Vec<Meter>),
+    /// The limits, and the plan they come with when the engine says (`max 20x`, `prolite`).
+    Meters {
+        plan: Option<String>,
+        meters: Vec<Meter>,
+    },
     /// Not installed or not signed in.
     NotUsed(String),
     Failed(String),
@@ -81,10 +87,11 @@ pub struct Reading {
 impl Reading {
     pub fn to_json(&self) -> Value {
         let outcome = match &self.outcome {
-            Outcome::Meters(meters) => json!({"meters": meters.iter().map(|meter| json!({
+            Outcome::Meters { plan, meters } => json!({"plan": plan, "meters": meters.iter().map(|meter| json!({
                 "label": meter.label,
                 "used": meter.used,
                 "resets_at": meter.resets_at,
+                "window": meter.window,
             })).collect::<Vec<_>>()}),
             Outcome::NotUsed(reason) => json!({"not_used": reason}),
             Outcome::Failed(reason) => json!({"failed": reason}),
@@ -96,18 +103,20 @@ impl Reading {
     fn from_json(value: &Value) -> Option<Self> {
         let outcome = &value["outcome"];
         let outcome = if let Some(meters) = outcome["meters"].as_array() {
-            Outcome::Meters(
-                meters
+            Outcome::Meters {
+                plan: outcome["plan"].as_str().map(str::to_owned),
+                meters: meters
                     .iter()
                     .map(|meter| {
                         Some(Meter {
                             label: meter["label"].as_str()?.to_owned(),
                             used: meter["used"].as_f64()?,
                             resets_at: meter["resets_at"].as_f64(),
+                            window: meter["window"].as_f64(),
                         })
                     })
                     .collect::<Option<_>>()?,
-            )
+            }
         } else if let Some(reason) = outcome["not_used"].as_str() {
             Outcome::NotUsed(reason.to_owned())
         } else {

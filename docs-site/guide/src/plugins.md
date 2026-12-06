@@ -337,7 +337,7 @@ stays warm). `--snapshot` prints one frame as text. Tier `ide`. It ships as a bu
 model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
 keychain and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
 refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
-usage --json`; cursor is shown as not used. An engine not installed or not signed in is "not
+usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
 used". Readings are cached under the plugin's data directory, so the screen draws at once and
 asks each stale engine (older than a minute) in parallel; `r` asks again, q quits. `--json`
 prints the readings. prefix+U opens it in a popup. Tier `ide` (it requires `ide`); its program is
