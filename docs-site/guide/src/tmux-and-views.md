@@ -146,6 +146,7 @@ The prefix is `C-a`. Each key belongs to a plugin and disappears when that plugi
 | prefix+a | the artifacts an agent touched; in an artifact's view, back to the agent (`artifacts`) |
 | prefix+T | the resident timeline in a popup (`timeline`) |
 | prefix+g | the resident agent graph in a popup (`graph`) |
+| prefix+U | each engine's usage limits in a popup (`usage`) |
 | prefix+b | the resident GitHub issue board of the pane's checkout in a popup (`board`) |
 | prefix+P | the plugins, to switch on and off, in a popup (`switch`) |
 | prefix+Space | the next agent that needs you: its pane, else a popup (`attention`) |

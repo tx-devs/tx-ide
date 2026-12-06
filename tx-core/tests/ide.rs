@@ -60,7 +60,8 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/spawn.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/switch.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/timeline.tmux\"\n\
-         run-shell \"/usr/bin/env bash {state}/keys/tune.tmux\"\n",
+         run-shell \"/usr/bin/env bash {state}/keys/tune.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/usage.tmux\"\n",
         exe = exe().display(),
         arguments = cli.arguments(),
     )
@@ -269,6 +270,7 @@ fn update_materialises_resources() {
         ("timeline", "keys=T"),
         ("tune", "keys=u"),
         ("graph", "keys=g"),
+        ("usage", "keys=U"),
         ("home", "keys=m"),
         ("board", "keys=b"),
         ("switch", "keys=P"),

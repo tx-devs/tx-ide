@@ -1,0 +1,313 @@
+//! Asking each engine for its limits, through what it ships (tested Dec 2026):
+//!
+//! - claude: the OAuth token Claude Code keeps in the keychain (`Claude Code-credentials`), sent
+//!   to `api.anthropic.com/api/oauth/usage` through `curl` (headers on stdin, never in argv). The
+//!   token is only read: Claude Code refreshes it, so an expired one waits for the next claude.
+//! - codex: `codex app-server`'s `account/rateLimits/read` over stdio JSON-RPC.
+//! - antigravity: `agy usage --json`, run from the plugin's data directory (agy treats its
+//!   working directory as a workspace).
+//! - cursor: not used; `cursor-agent` has no usage command.
+//!
+//! These are vendor endpoints and CLIs, a system boundary: every field may be missing or null.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tx_chat::transcript::clock::parse_iso;
+
+use crate::model::{Engine, Meter, Outcome};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+pub fn fetch(engine: Engine, now: f64, data_directory: &Path) -> Outcome {
+    match engine {
+        Engine::Claude => claude(now),
+        Engine::Codex => codex(),
+        Engine::Antigravity => antigravity(data_directory),
+        Engine::Cursor => Outcome::NotUsed("not used".to_owned()),
+    }
+}
+
+fn not_installed(program: &str) -> Option<Outcome> {
+    (!tx_core::program::on_path(program)).then(|| Outcome::NotUsed("not installed".to_owned()))
+}
+
+fn first_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("failed")
+        .trim()
+        .to_owned()
+}
+
+/// `seconds` of a window as its label: `5h`, `weekly`, `30d`.
+fn window_label(seconds: f64) -> String {
+    let hours = (seconds / 3600.0).round() as i64;
+    match hours {
+        168 => "weekly".to_owned(),
+        hours if hours % 24 == 0 => format!("{}d", hours / 24),
+        hours => format!("{hours}h"),
+    }
+}
+
+fn claude(now: f64) -> Outcome {
+    let keychain = Command::new("security")
+        .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+        .stderr(Stdio::null())
+        .output();
+    let credentials = match keychain {
+        Ok(output) if output.status.success() => output.stdout,
+        _ => return Outcome::NotUsed("not signed in".to_owned()),
+    };
+    let credentials: Value = serde_json::from_slice(&credentials).unwrap_or_default();
+    let oauth = &credentials["claudeAiOauth"];
+    let Some(token) = oauth["accessToken"].as_str() else {
+        return Outcome::NotUsed("not signed in".to_owned());
+    };
+    if oauth["expiresAt"]
+        .as_f64()
+        .is_some_and(|expires| expires / 1000.0 <= now)
+    {
+        return Outcome::Failed("token expired: claude renews it on its next run".to_owned());
+    }
+    let headers =
+        format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n");
+    let (status, body) = match curl(CLAUDE_USAGE_URL, &headers) {
+        Ok(answer) => answer,
+        Err(reason) => return Outcome::Failed(reason),
+    };
+    match status {
+        200 => {}
+        401 => return Outcome::Failed("token rejected: claude renews it on its next run".to_owned()),
+        429 => return Outcome::Failed("rate limited, asked again in 5m".to_owned()),
+        status => return Outcome::Failed(format!("HTTP {status}")),
+    }
+    let usage: Value = serde_json::from_str(&body).unwrap_or_default();
+    Outcome::Meters(claude_meters(&usage))
+}
+
+/// The 5-hour window, then the weekly ones (all models, then each model's own).
+pub fn claude_meters(usage: &Value) -> Vec<Meter> {
+    let mut meters = Vec::new();
+    if let Some(utilization) = usage["five_hour"]["utilization"].as_f64() {
+        meters.push(Meter {
+            label: "5h".to_owned(),
+            used: utilization / 100.0,
+            resets_at: usage["five_hour"]["resets_at"].as_str().and_then(parse_iso),
+        });
+    }
+    let weekly: Vec<&Value> = usage["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|limit| limit["group"] == "weekly")
+        .collect();
+    if weekly.is_empty()
+        && let Some(utilization) = usage["seven_day"]["utilization"].as_f64()
+    {
+        meters.push(Meter {
+            label: "weekly".to_owned(),
+            used: utilization / 100.0,
+            resets_at: usage["seven_day"]["resets_at"].as_str().and_then(parse_iso),
+        });
+    }
+    for limit in weekly {
+        let Some(percent) = limit["percent_precise"]
+            .as_f64()
+            .or_else(|| limit["percent"].as_f64())
+        else {
+            continue;
+        };
+        let label = match limit["scope"]["model"]["display_name"].as_str() {
+            Some(model) => format!("weekly · {model}"),
+            None => "weekly".to_owned(),
+        };
+        meters.push(Meter {
+            label,
+            used: percent / 100.0,
+            resets_at: limit["resets_at"].as_str().and_then(parse_iso),
+        });
+    }
+    meters
+}
+
+/// `curl` GET of `url` with `headers` (one per line) on stdin: the status and the body.
+fn curl(url: &str, headers: &str) -> Result<(u16, String), String> {
+    let mut child = Command::new("curl")
+        .args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("curl: {error}"))?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(headers.as_bytes())
+        .map_err(|error| format!("curl: {error}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("curl: {error}"))?;
+    if !output.status.success() {
+        return Err(first_line(&output.stderr));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (body, status) = text.rsplit_once('\n').ok_or("curl: no status")?;
+    let status = status.parse().map_err(|_| "curl: no status".to_owned())?;
+    Ok((status, body.to_owned()))
+}
+
+fn codex() -> Outcome {
+    if let Some(outcome) = not_installed("codex") {
+        return outcome;
+    }
+    let mut child = match Command::new("codex")
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Outcome::Failed(format!("codex app-server: {error}")),
+    };
+    let answer = codex_rate_limits(&mut child);
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(reason) => return Outcome::Failed(reason),
+    };
+    if let Some(message) = answer["error"]["message"].as_str() {
+        if message.contains("authentication required") {
+            return Outcome::NotUsed("not signed in".to_owned());
+        }
+        return Outcome::Failed(message.to_owned());
+    }
+    Outcome::Meters(codex_meters(&answer["result"]["rateLimits"]))
+}
+
+/// The `account/rateLimits/read` answer, after the `initialize` handshake.
+fn codex_rate_limits(child: &mut std::process::Child) -> Result<Value, String> {
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (sender, receiver) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && value["id"].is_u64()
+                && sender.send(value).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut send = |message: Value| {
+        writeln!(stdin, "{message}").map_err(|error| format!("codex app-server: {error}"))
+    };
+    let answer = |id: u64| -> Result<Value, String> {
+        loop {
+            let message = receiver
+                .recv_timeout(TIMEOUT)
+                .map_err(|_| "codex app-server: no answer".to_owned())?;
+            if message["id"] == id {
+                return Ok(message);
+            }
+        }
+    };
+    send(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"clientInfo": {"name": "tx", "version": env!("CARGO_PKG_VERSION")}}}))?;
+    answer(0)?;
+    send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read",
+        "params": {"excludeResetCreditDetails": true}}))?;
+    answer(1)
+}
+
+/// `primary` and `secondary`, labelled by their length: which is the 5-hour window depends on
+/// the plan.
+pub fn codex_meters(rate_limits: &Value) -> Vec<Meter> {
+    let mut windows: Vec<&Value> = [&rate_limits["primary"], &rate_limits["secondary"]]
+        .into_iter()
+        .filter(|window| window["usedPercent"].is_number())
+        .collect();
+    windows.sort_by_key(|window| window["windowDurationMins"].as_i64());
+    windows
+        .into_iter()
+        .map(|window| Meter {
+            label: window["windowDurationMins"]
+                .as_f64()
+                .map_or_else(|| "window".to_owned(), |minutes| window_label(minutes * 60.0)),
+            used: window["usedPercent"].as_f64().unwrap_or_default() / 100.0,
+            resets_at: window["resetsAt"].as_f64(),
+        })
+        .collect()
+}
+
+fn antigravity(data_directory: &Path) -> Outcome {
+    if let Some(outcome) = not_installed("agy") {
+        return outcome;
+    }
+    let output = Command::new("agy")
+        .args(["usage", "--json"])
+        .current_dir(data_directory)
+        .stdin(Stdio::null())
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return Outcome::Failed(format!("agy: {error}")),
+    };
+    if !output.status.success() {
+        let reason = first_line(&output.stderr);
+        if reason.contains("sign in") {
+            return Outcome::NotUsed("not signed in".to_owned());
+        }
+        return Outcome::Failed(reason);
+    }
+    let usage: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    Outcome::Meters(antigravity_meters(&usage))
+}
+
+/// One meter per bucket of each model group: `Gemini 5h`, `Claude and GPT weekly`.
+pub fn antigravity_meters(usage: &Value) -> Vec<Meter> {
+    let mut meters = Vec::new();
+    for group in usage["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = group["name"].as_str().unwrap_or("models");
+        let name = name
+            .strip_suffix(" Models")
+            .or_else(|| name.strip_suffix(" models"))
+            .unwrap_or(name);
+        let mut buckets: Vec<&Value> = group["buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|bucket| bucket["remaining_fraction"].is_number())
+            .collect();
+        // The short window first, as for the other engines.
+        buckets.sort_by_key(|bucket| bucket["window"] != "5h");
+        for bucket in buckets {
+            meters.push(Meter {
+                label: format!("{name} {}", bucket["window"].as_str().unwrap_or("window")),
+                used: 1.0 - bucket["remaining_fraction"].as_f64().unwrap_or(1.0),
+                // An unused bucket resets at the epoch: nothing pending.
+                resets_at: bucket["reset_time"]
+                    .as_str()
+                    .and_then(parse_iso)
+                    .filter(|at| *at > 0.0),
+            });
+        }
+    }
+    meters
+}

@@ -1,0 +1,18 @@
+api: 1
+id: usage
+description: The usage limits of the operator's engines (claude, codex, antigravity, cursor) in a popup (ratatui), prefix+U.
+tier: ide
+requires: [ide]
+
+verbs:
+  - name: usage
+    usage: "usage [--json]   each engine's usage limits: used and reset per window (q quits)"
+    bin: tx-usage
+    args: [usage]
+  - name: _usage-open
+    usage: "_usage-open <client>   prefix+U: the usage screen in a popup (internal)"
+    bin: tx-usage
+    args: [_usage-open]
+
+resources:
+  - keys/usage.tmux

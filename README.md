@@ -221,6 +221,7 @@ The prefix is `C-a`. Every key belongs to a plugin and disappears if that plugin
 | `prefix+Q` | `tx nuke`: stop all agents, restart the server fresh, new assistant (`nuke`) |
 | `prefix+/` | ask the assistant one line (`assistant`) |
 | `prefix+g` | the live agent graph (`graph`) |
+| `prefix+U` | each engine's usage limits (`usage`) |
 | `prefix+T` | the activity timeline (`timeline`) |
 | `prefix+b` | the GitHub issue board of the pane's checkout (`board`) |
 | `prefix+a` | this agent's artifacts, parent and children; in a view, back to its agent (`artifacts`) |
