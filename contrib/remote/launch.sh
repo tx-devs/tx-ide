@@ -53,7 +53,8 @@ if [ -n "$tx_agent" ] && [ "$host" = local ]; then
   where=$(tx where "$session")
   tx_socket=$(printf '%s' "$where" | cut -f1) tx_pane=$(printf '%s' "$where" | cut -f3)
   [ -n "$tx_pane" ] || { echo "launch: $session is not running here" >&2; exit 1; }
-  for pid in $(pgrep -f "scrollbac[k].py $tx_socket $tx_pane "); do kill $pid; done
+  # only this view's earlier recorder: another machine's view of the same agent has its own
+  for pid in $(pgrep -f "scrollbac[k].py $tx_socket $tx_pane $copy"); do kill $pid; done
   nohup python3 "$here/scrollback.py" "$tx_socket" "$tx_pane" "$copy" >/dev/null 2>&1 &
   # active-pane marks this client as ours, so local_view.sh never redirects it into the view
   raw_command="env -u TMUX tmux -S '$tx_socket' attach -f active-pane -t '=$session'"
