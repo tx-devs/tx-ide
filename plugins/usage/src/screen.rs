@@ -228,7 +228,7 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             plan: Some(plan), ..
         }) = reading.map(|reading| &reading.outcome)
         {
-            title.push(Span::styled(format!(" · {plan}"), style(Role::Muted)));
+            title.push(Span::styled(format!("  {plan}"), style(Role::Muted)));
         }
         title.push(Span::raw(" "));
         lines.push(rule(title, "─", width));
