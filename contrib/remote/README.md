@@ -12,7 +12,8 @@ agent in a local view so that typing and scrolling never wait on the network:
   delivers the text as one bracketed paste. The draft syncs with the agent's own input.
 - **messages**: with the box above the view (the default), the latest message sent stays
   right below the box and the answer grows under it; Left/Right on an empty box step to the
-  message before/after, each held at the top. The box's rules are tmux's pane borders there,
+  message before/after, each held at the top; the rule above the view says which message
+  that is ("message 3/7"). The box's rules are tmux's pane borders there,
   so no blank row separates box and view.
 - **direct mode**: ctrl-] switches to the agent's own screen and input and back
   (`toggle.sh`).

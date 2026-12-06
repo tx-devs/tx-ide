@@ -222,6 +222,8 @@ class Viewer:
         self.raw_pane = raw_pane
         self.history_file = open(history_path)
         self.history = []
+        self.history_messages = []   # indexes in history of the first lines of messages sent
+        self.message_label = None    # what the view's border says (message n of all)
         self.pending = ""
         self.offset = 0          # lines scrolled up from the bottom
         self.anchor = None       # index of the top line while scrolled up
@@ -254,8 +256,11 @@ class Viewer:
         for line in complete:
             if line == RESET_MARKER:  # the agent reprinted its history (e.g. after a resize)
                 self.history = []
+                self.history_messages = []
                 self.anchor = None
             else:
+                if self.is_message(line):
+                    self.history_messages.append(len(self.history))
                 self.history.append(line)
 
     def live_screen(self):
@@ -442,28 +447,40 @@ class Viewer:
             subprocess.Popen([OPENER, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.opened = (url, time.time())
 
-    def latest_message(self, lines):
-        """The index and text of the first line of the latest message sent, or None."""
+    def is_message(self, line):
+        """Whether `line` is the first line of a message sent: the engine's prompt, then text."""
+        text = plain(line)
         prompt = self.input_prompt + " "
-        for index in range(len(lines) - 1, -1, -1):
-            text = plain(lines[index])
-            if text.startswith(prompt) and text[len(prompt):].strip():
-                return index, text
-        return None
+        return text.startswith(prompt) and bool(text[len(prompt):].strip())
 
-    def message_from(self, lines, direction):
+    def messages(self, lines):
+        """The indexes of the first lines of the messages sent: history's (kept as it grows)
+        and the live screen's."""
+        live = range(len(self.history), len(lines))
+        return self.history_messages + [index for index in live if self.is_message(lines[index])]
+
+    def message_from(self, messages, direction):
         """The index of the first line of the message before (-1) or after (1) the line shown
         at the top, or None."""
-        prompt = self.input_prompt + " "
         if direction < 0:
-            indexes = range(min(self.frame_top, len(lines)) - 1, -1, -1)
+            earlier = [index for index in messages if index < self.frame_top]
+            return earlier[-1] if earlier else None
+        later = [index for index in messages if index > self.frame_top]
+        return later[0] if later else None
+
+    def publish_message_label(self, messages):
+        """Which message the top line belongs to, of how many, for the view's border (the
+        pane option @tx_message, shown by the format the input box gives this pane)."""
+        current = sum(1 for index in messages if index <= self.frame_top)
+        if not messages:
+            label = ""
+        elif current:
+            label = f"message {current}/{len(messages)}"
         else:
-            indexes = range(self.frame_top + 1, len(lines))
-        for index in indexes:
-            text = plain(lines[index])
-            if text.startswith(prompt) and text[len(prompt):].strip():
-                return index
-        return None
+            label = f"{len(messages)} messages"
+        if label != self.message_label:
+            self.message_label = label
+            self.tmux("set", "-p", "-t", os.environ["TMUX_PANE"], "@tx_message", label)
 
     def pills(self, lines, worth, waiting):
         pills = []
@@ -488,9 +505,10 @@ class Viewer:
         if height < 1:  # squeezed to nothing for a moment while tmux resizes
             return 1
         lines, worth, waiting = self.compose()
+        messages = self.messages(lines)
+        latest = (messages[-1], plain(lines[messages[-1]])) if messages else None
         if self.jump:
-            target = self.message_from(lines, self.jump)
-            latest = self.latest_message(lines)
+            target = self.message_from(messages, self.jump)
             self.held = None
             if target is None:   # nothing before: the very top; nothing after: the live tail
                 self.held, self.offset = (0, 0) if self.jump < 0 else (None, 0)
@@ -500,7 +518,7 @@ class Viewer:
                 self.held = target
             self.anchor = None
             self.jump = 0
-        message = self.latest_message(lines) if self.box_above else None
+        message = latest if self.box_above else None
         if message and message[1] != self.pinned_text:
             self.pinned_text, self.pinning = message[1], True
         pinned = message if self.pinning and message else None
@@ -519,6 +537,7 @@ class Viewer:
         end = len(lines) - self.offset
         self.anchor = max(0, end - height) if self.offset and top_line is None else None
         self.frame_top = top_line if top_line is not None else max(0, end - height)
+        self.publish_message_label(messages)
         if top_line is not None:   # a message at the top, what follows below, blank rows after
             frame = [fit(line, width) for line in lines[top_line:top_line + height]]
             frame = frame + [""] * (height - len(frame))

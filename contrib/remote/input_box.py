@@ -144,6 +144,7 @@ class InputBox:
                                   ("pane-active-border-style", BORDER_STYLE)):
                 self.tmux("set", "-w", "-t", window, option, value)
             self.tmux("set", "-p", "-t", self.view_pane, "pane-border-format",
+                      f"#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}"
                       f"#[align=right]{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─")
         self.read_status()
 
