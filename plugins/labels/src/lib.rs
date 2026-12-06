@@ -21,6 +21,8 @@ const REMOTE_OPTION: &str = "@remote-session";
 /// Set on a view session that shows an agent (contrib/remote's input-box view): its header is
 /// the agent's.
 const SHOWS_OPTION: &str = "@tx-shows";
+/// Set on such a view: the agent's model and context ("Opus 5.5 - 166.3K"), after its tags.
+const DETAIL_OPTION: &str = "@tx-detail";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LabelsPlugin;
@@ -193,9 +195,17 @@ impl Verb for PaneLabel {
                 .is_none()
                 .then(|| ui.session_option(&inner_name, SHOWS_OPTION))
                 .flatten();
-            match shown {
+            let label = match shown {
                 Some(shown) => nested_label(core, theme, &shown, None),
                 None => nested_label(core, theme, &inner_name, tx_id.as_deref()),
+            };
+            match ui.session_option(&inner_name, DETAIL_OPTION) {
+                Some(detail) => format!(
+                    "{label}  #[{}]{}#[default]",
+                    theme.tmux_fg_style(Role::Muted),
+                    detail.replace('#', "##")
+                ),
+                None => label,
             }
         } else {
             format!(

@@ -234,6 +234,9 @@ class Viewer:
         self.frame_lines, self.frame_width = [], 80
         self.resized = True
         self.box_above = False
+        self.outer_socket = self.tmux("show", "-gv", "@tx_outer_socket").strip()
+        self.view_session = self.tmux("show", "-gv", "@tx_session").strip()
+        self.detail = None       # the model and context last set on the view (@tx-detail)
         # with the input box above: the latest message sent stays at the top, right below the
         # box, and the answer grows under it; scrolling (or End: follow the tail) lets go of it
         # until the next message
@@ -376,6 +379,15 @@ class Viewer:
                 parts.append(context)
             details = " - ".join(parts)
         status = details
+        if status != self.detail:
+            # the tile's header on tx's server (labels plugin) shows it: @tx-detail on the
+            # view's session, which exists only once launch.sh has opened the view: retried
+            # until it is set
+            done = subprocess.run(["tmux", "-S", self.outer_socket, "set", "-t",
+                                   f"={self.view_session}:", "@tx-detail", status],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if done.returncode == 0:
+                self.detail = status
         if status == self.status:
             return
         self.status = status
@@ -467,7 +479,7 @@ class Viewer:
 
     def publish_message_label(self, messages):
         """Which message the top line belongs to, of how many, for the view's border (the
-        pane option @tx_message, shown by the format the input box gives this pane)."""
+        window option @tx_message, shown in the rule the input box draws as its border)."""
         current = sum(1 for index in messages if index <= self.frame_top)
         if not messages:
             label = ""
@@ -477,7 +489,7 @@ class Viewer:
             label = f"{len(messages)} messages"
         if label != self.message_label:
             self.message_label = label
-            self.tmux("set", "-p", "-t", os.environ["TMUX_PANE"], "@tx_message", label)
+            self.tmux("set", "-w", "-t", os.environ["TMUX_PANE"], "@tx_message", label)
 
     def pills(self, lines, worth, waiting):
         pills = []
