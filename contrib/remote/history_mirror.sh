@@ -5,10 +5,10 @@
 #
 #   history_mirror.sh <ssh-host> <remote transcript path> <local copy>
 host=$1 remote=$2 copy=$3
+. "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/ssh.sh"
 touch "$copy"
 while true; do
   offset=$(($(wc -c < "$copy") + 1))
-  ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o Compression=yes \
-    "$host" "tail -c +$offset -F '$remote'" >> "$copy"
+  remote_ssh "$host" "tail -c +$offset -F '$remote'" >> "$copy"
   sleep 2
 done

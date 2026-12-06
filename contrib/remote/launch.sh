@@ -25,13 +25,14 @@
 #   any other host: the engine runs in `tmux -L composerproto` session <session> there,
 #                 `raw` is a mosh view of it, and history_mirror.sh copies the recording.
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ssh.sh"
 
 tx_agent=''
 [ "$1" = "--tx-agent" ] && tx_agent=1
 if [ "$1" != "--tx-input" ] && [ -z "$tx_agent" ]; then
   session=${1:-claude}
   socket=composerproto-$session
-  ssh -o BatchMode=yes vps "pids=\$(pgrep -f 'scrollbac[k].py composerproto $session '); [ -n \"\$pids\" ] && kill \$pids; true"
+  remote_ssh vps "pids=\$(pgrep -f 'scrollbac[k].py composerproto $session '); [ -n \"\$pids\" ] && kill \$pids; true"
   tmux -L $socket kill-server 2>/dev/null
   tmux -L $socket -f /dev/null new-session -d -s remote-chat "mosh vps -- tmux -L composerproto attach -t $session"
   tmux -L $socket set -g prefix None
@@ -57,29 +58,25 @@ if [ -n "$tx_agent" ] && [ "$host" = local ]; then
   raw_command="env -u TMUX tmux -S '$tx_socket' attach -f active-pane -t '=$session'"
 elif [ "$host" != local ]; then
   record=/home/ubuntu/.cache/composer-proto/scrollback-$session.ansi
-  ssh -o BatchMode=yes $host 'mkdir -p ~/.cache/composer-proto && cat > ~/.cache/composer-proto/scrollback.py' < "$here/scrollback.py"
-  ssh -o BatchMode=yes $host "pids=\$(pgrep -f 'scrollbac[k].py .* $record'); [ -n \"\$pids\" ] && kill \$pids; true"
+  kind=composerproto
+  [ -n "$tx_agent" ] && kind=tx
+  # one round trip: install scrollback.py, (re)start the recorder, learn the agent's tmux
+  # socket and tags (remote_setup.sh). For a tx agent the view attaches to the agent's own
+  # session: a session grouped with it would be simpler to restyle, but tx marks the agent
+  # ended when any session showing its window closes, so we never add or close one there.
+  setup=$({
+    echo "mkdir -p ~/.cache/composer-proto && cat > ~/.cache/composer-proto/scrollback.py <<'PYEOF'"
+    cat "$here/scrollback.py"
+    echo PYEOF
+    cat "$here/remote_setup.sh"
+  } | remote_ssh $host sh -s -- "$session" "$record" $kind) || exit 1
+  remote_socket=$(printf '%s' "$setup" | cut -f1) remote_tags=$(printf '%s' "$setup" | cut -f2)
+  attach_to=$session
   if [ -n "$tx_agent" ]; then
-    # the host's tx: its server and the agent's pane. The view attaches to the agent's own
-    # session: a session grouped with it would be simpler to restyle, but tx marks the agent
-    # ended when any session showing its window closes, so we never add or close one there.
-    where=$(ssh -o BatchMode=yes $host "PATH=\$HOME/.cargo/bin:\$PATH tx where $session")
-    remote_socket=$(printf '%s' "$where" | cut -f1) remote_pane=$(printf '%s' "$where" | cut -f3)
-    [ -n "$remote_pane" ] || { echo "launch: $session is not running on $host" >&2; exit 1; }
-    remote_tmux="tmux -S $remote_socket" attach_to=$session
-    record_target="$remote_socket $remote_pane"
+    remote_tmux="tmux -S $remote_socket"
   else
-    # remote: plain window that follows its client
-    remote_tmux="tmux -L composerproto" attach_to=$session record_target="composerproto $session"
-    ssh -o BatchMode=yes $host "
-      $remote_tmux set -t $session window-size latest
-      $remote_tmux set -t $session status off
-      $remote_tmux set -t $session history-limit 50000"
+    remote_tmux="tmux -L composerproto"
   fi
-  # record the scrollback
-  ssh -o BatchMode=yes $host "
-    rm -f $record
-    setsid nohup python3 ~/.cache/composer-proto/scrollback.py $record_target $record >/dev/null 2>&1 < /dev/null &"
   # local: copy the recorded scrollback
   for pid in $(pgrep -f "history_mirro[r].sh $host $record"); do kill $pid; done
   nohup "$here/history_mirror.sh" $host "$record" "$copy" >/dev/null 2>&1 &
@@ -170,7 +167,7 @@ if [ -n "$tx_agent" ]; then
   if [ "$host" = local ]; then
     agent_tags=$(tx show "$session" | sh -c "$read_tags")
   else
-    agent_tags=$(ssh -o BatchMode=yes $host "PATH=\$HOME/.cargo/bin:\$PATH tx show $session" | sh -c "$read_tags")
+    agent_tags=$remote_tags
   fi
   tag_flags=$(for tag in $agent_tags; do printf -- '--tag %s ' "$tag"; done)"--tag $host"
 fi

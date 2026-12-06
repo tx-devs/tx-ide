@@ -16,6 +16,7 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 hosts_file=${XDG_CONFIG_HOME:-$HOME/.config}/tx-ide/remote-hosts
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/tx-ide/remote-agents
 refresh_every=5
+. "$here/ssh.sh"
 
 case $1 in
 list)
@@ -39,7 +40,7 @@ fetch)
   [ -n "$lock" ] && { echo $$ >"$lock/pid"; trap 'rm -rf "$lock"' EXIT; }
   mkdir -p "$cache"
   # the record of every running agent, plus how to open it: engine, screen mode, tx socket
-  ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
+  remote_ssh -n "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
 import json, subprocess
 def run(*command):
     return subprocess.run(command, capture_output=True, text=True).stdout

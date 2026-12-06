@@ -12,9 +12,10 @@
 # TX_REMOTE_HOST picks another host (default: vps).
 host=${TX_REMOTE_HOST:-vps}
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+. "$here/ssh.sh"
 
 # one ssh round trip: every running agent with its state, engine and screen mode
-agents=$(ssh -o BatchMode=yes "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
+agents=$(remote_ssh "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
 import json, subprocess
 for agent in json.loads(subprocess.run([\"tx\", \"ls\", \"--running\", \"--json\"], capture_output=True, text=True).stdout):
     where = subprocess.run([\"tx\", \"where\", agent[\"id\"]], capture_output=True, text=True).stdout.split()
