@@ -19,10 +19,15 @@ print(kind["kind"], kind.get("worktree", "-"), kind.get("base", "-"), kind.get("
 ' "$record")
 kind=$1 worktree=$2 base=$3 repository=$4
 current=$(ls "$store/$id"/current* 2>/dev/null | head -1)
+# the checkout, when it is still one (an absolute path to a git work tree)
+case $worktree in
+/*) git -C "$worktree" rev-parse --is-inside-work-tree >/dev/null 2>&1 || worktree=- ;;
+*) worktree=- ;;
+esac
 
 # the diff of the checkout as it is now (the stored patch once the checkout is gone)
 patch() {
-  if [ -d "$worktree" ]; then
+  if [ "$worktree" != - ]; then
     git -C "$worktree" diff --binary "$base"
     git -C "$worktree" ls-files --others --exclude-standard -z |
       xargs -0 -I{} git -C "$worktree" diff --binary --no-index /dev/null {}
@@ -48,7 +53,7 @@ export)
   if [ "$kind" = diff ]; then
     patch >"$out/patch"
     if [ "$held" != "$base" ]; then
-      [ -d "$worktree" ] && from="-C $worktree" || from="--git-dir=$repository"
+      [ "$worktree" != - ] && from="-C $worktree" || from="--git-dir=$repository"
       git $from archive --format=tar -o "$out/base.tar" "$base"
     fi
   else

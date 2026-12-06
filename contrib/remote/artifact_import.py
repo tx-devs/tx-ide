@@ -63,6 +63,11 @@ if kind["kind"] == "diff":
     record["kind"] = {"kind": "diff", "worktree": checkout, "base": local_base,
                       "repository": os.path.join(checkout, ".git")}
     replace(patch, os.path.join(content, "current.patch"))
+    # the last revision is what tx compares the checkout against on open: the same patch, so
+    # opening does not record a revision of its own
+    revisions = os.path.join(content, "revs")
+    os.makedirs(revisions, exist_ok=True)
+    replace(patch, os.path.join(revisions, f"{record['history'][-1]['rev']}.patch"))
 else:
     for name in os.listdir(incoming):
         if name.startswith("current"):
