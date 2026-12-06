@@ -145,6 +145,9 @@ tmux -L $socket new-window -d -n raw "$raw_command"
 # the agent's screen must be as wide as the view, or its lines would not fit it
 tmux -L $socket set-hook -g client-resized "run-shell 'tmux -L $socket resize-window -t remote-chat:raw -x #{client_width} -y #{e|-:#{client_height},1}'"
 tmux -L $socket set-hook -g client-attached "run-shell 'tmux -L $socket resize-window -t remote-chat:raw -x #{client_width} -y #{e|-:#{client_height},1}'"
+# once the view has attached, closing it (its client gone) ends this server: viewer, input box
+# and the agent's screen
+tmux -L $socket set-hook -ag client-attached "set -g exit-unattached on"
 raw_pane=$(tmux -L $socket display -p -t remote-chat:raw '#{pane_id}')
 raw_window=$(tmux -L $socket display -p -t remote-chat:raw '#{window_id}')
 main_window=$(tmux -L $socket display -p -t remote-chat:main '#{window_id}')
