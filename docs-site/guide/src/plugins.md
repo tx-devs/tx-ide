@@ -34,6 +34,7 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `spawn` | ide | `tx-spawn` |
 | `timeline` | ide | `tx-timeline` |
 | `tune` | ide | `tx-tune` |
+| `usage` | ide | `tx-usage` |
 | `mockup` | extra | `tx-mockup` |
 | `tour` | extra | `tx-tour` |
 | `tutor` | extra | `tx-tutor` |
@@ -331,6 +332,16 @@ you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `a` opens it
 jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
 stays warm). `--snapshot` prints one frame as text. Tier `ide`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.
+
+**`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
+model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
+keychain and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
+refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
+usage --json`; cursor is shown as not used. An engine not installed or not signed in is "not
+used". Readings are cached under the plugin's data directory, so the screen draws at once and
+asks each stale engine (older than a minute) in parallel; `r` asks again, q quits. `--json`
+prints the readings. prefix+U opens it in a popup. Tier `ide` (it requires `ide`); its program is
+`tx-usage`.
 
 **`home`**: `home` opens the session manager in a popup; prefix+m is its key, and it is the floor
 of the `home` view. See [Startup and the home](home.md).
