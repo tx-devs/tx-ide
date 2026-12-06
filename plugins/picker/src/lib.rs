@@ -594,6 +594,7 @@ impl Verb for Pick {
             // another machine's agent: its view opens on the first pick
             if host != "L" && !ui.has_session(name) {
                 let agent = name.strip_prefix(&format!("{host}-")).unwrap_or(name);
+                eprintln!("opening {agent} on {host}…");
                 Command::new(remote_agents_script(core))
                     .args(["open", host, agent])
                     .status()
