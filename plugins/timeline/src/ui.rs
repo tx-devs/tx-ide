@@ -322,19 +322,27 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         .remote
         .as_ref()
         .map_or(LOCAL_HOST, |origin| origin.host.as_str());
-    let name_room = label_width.saturating_sub(3);
-    let name: String = lane.name.chars().take(name_room).collect();
+    // the host always shows: a name too long for the rest is cut short with `…`
+    let name_room = label_width.saturating_sub(host.len() + 5);
+    let name: String = if lane.name.chars().count() > name_room {
+        let kept: String = lane
+            .name
+            .chars()
+            .take(name_room.saturating_sub(1))
+            .collect();
+        format!("{kept}…")
+    } else {
+        lane.name.clone()
+    };
     buffer.set_stringn(app.geometry.lanes.x + 2, y, &name, name_room, name_style);
     let after_name = name.chars().count() + 3;
-    if label_width > after_name + host.len() + 1 {
-        buffer.set_stringn(
-            app.geometry.lanes.x + after_name as u16,
-            y,
-            host,
-            label_width - after_name - 1,
-            theme.style(Role::Muted).add_modifier(dim),
-        );
-    }
+    buffer.set_stringn(
+        app.geometry.lanes.x + after_name as u16,
+        y,
+        host,
+        label_width.saturating_sub(after_name + 1),
+        theme.style(Role::Muted).add_modifier(dim),
+    );
 
     // working bars, idle dashes from the first segment to the kill / now
     let segments = app.segments(lane);
