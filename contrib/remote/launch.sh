@@ -118,8 +118,8 @@ for key in C-h C-j C-k C-l; do tmux -L $socket bind -T prefix $key send-keys $ke
 outer_socket=${TMUX%%,*}
 if [ -n "$tx_agent" ] && [ "$host" = local ]; then   # prefix+a: the agent's artifacts, tx's own menu
   tmux -L $socket bind -T prefix a run-shell -b "$here/outer_menu.sh '$outer_socket' '$view_name' '$session'"
-elif [ -n "$tx_agent" ]; then   # prefix+a: the remote agent's own artifacts, opened locally
-  tmux -L $socket bind -T prefix a run-shell -b "$here/remote_artifacts_menu.sh '$outer_socket' '$view_name' $host $session"
+elif [ -n "$tx_agent" ]; then   # prefix+a: bound below, once the agent's screen exists
+  :
 else
   tmux -L $socket bind -T prefix a run-shell -b "$here/outer_menu.sh '$outer_socket' '$view_name'"
 fi
@@ -195,4 +195,7 @@ if [ -n "$tx_agent" ] && [ "$host" != local ]; then
   tmux -S "$outer_socket" set -t "=$view_name:" @tx-remote-agent "$host $session"
   tmux -S "$outer_socket" set -t "=$view_name:" @tx-forward \
     "'$here/forward_key.sh' $socket $raw_window $main_window $composer_pane '$remote_prefix'"
+  # prefix+a: that machine's own artifacts popup, on the agent's screen (ctrl-] comes back)
+  tmux -L $socket bind -T prefix a run-shell -b \
+    "'$here/forward_key.sh' $socket $raw_window $main_window $composer_pane '$remote_prefix' a"
 fi
