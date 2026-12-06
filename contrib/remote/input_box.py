@@ -2,8 +2,8 @@
 """The tx input box: a local line editor for a remote (or local) agent.
 
 Typing stays local (zero delay); Enter delivers the finished text to the agent's pane as
-one bracketed paste. Drawn like the engines' own input: a rule above (on the left the effort
-circle, model and context size, published by viewer.py in the tmux option @tx_status,
+one bracketed paste. Drawn like the engines' own input: a rule above (on the left the model
+and context size, published by viewer.py in the tmux option @tx_status,
 followed by SIGWINCH), the text after the engine's prompt
 with a hanging indent and word wrap, a margin on the right, and a rule below carrying the
 host the agent runs on.
@@ -437,8 +437,8 @@ class InputBox:
         sys.stdout.flush()
 
     def set_border_label(self):
-        """The top rule as this pane's border: the effort, model and context (or a one-off
-        note) on the left."""
+        """The top rule as this pane's border: the model and context (or a one-off note) on
+        the left."""
         details = self.message or self.details
         label = f"{BORDER_TEXT} {escape(details)} " if details else ""
         if label != self.border_label:

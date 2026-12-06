@@ -44,9 +44,6 @@ CLOSE_HYPERLINK = "\x1b]8;;\x1b\\"
 BOX_TOP = re.compile(r"^─{5}")
 
 RESET_MARKER = "\x1b]777;tx;history-reset\x07"  # see scrollback.py
-# Claude's own effort circles (its model picker); tx's statusline writes tiers 1-5
-EFFORT_CIRCLES = {"minimal": "○", "low": "○", "medium": "◐", "high": "●", "xhigh": "◉", "max": "◈",
-                  "1": "○", "2": "◐", "3": "●", "4": "◉", "5": "◈"}
 WHEEL_LINES = 3
 PILL = "\x1b[0;48;5;238;38;5;252m"
 PILL_URGENT = "\x1b[0;48;5;214;38;5;16;1m"
@@ -367,17 +364,17 @@ class Viewer:
                 os.kill(int(pane.split()[1]), signal_number)
 
     def publish_status(self, footer):
-        """Hand the engine's model, effort and context to the input box
+        """Hand the engine's model and context ("Opus 5.5 - 166.3K") to the input box
         (tmux option @tx_status, then SIGWINCH so it redraws: ignored by default, so it is
         harmless if it arrives before the box is ready), whenever they change."""
         found = self.status_pattern.search(footer)
         details = ""
         if found:
-            parts = [EFFORT_CIRCLES.get(found["effort"], found["effort"]) + " " + found["model"].strip()]
+            parts = [found["model"].strip()]
             context = found.groupdict().get("context")  # not every engine shows it
             if context:
                 parts.append(context)
-            details = " ".join(parts)
+            details = " - ".join(parts)
         status = details
         if status == self.status:
             return
