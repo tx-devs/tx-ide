@@ -234,9 +234,6 @@ class Viewer:
         self.frame_lines, self.frame_width = [], 80
         self.resized = True
         self.box_above = False
-        self.outer_socket = self.tmux("show", "-gv", "@tx_outer_socket").strip()
-        self.view_session = self.tmux("show", "-gv", "@tx_session").strip()
-        self.detail = None       # the model and context last set on the view (@tx-detail)
         # with the input box above: the latest message sent stays at the top, right below the
         # box, and the answer grows under it; scrolling (or End: follow the tail) lets go of it
         # until the next message
@@ -379,15 +376,6 @@ class Viewer:
                 parts.append(context)
             details = " - ".join(parts)
         status = details
-        if status != self.detail:
-            # the tile's header on tx's server (labels plugin) shows it: @tx-detail on the
-            # view's session, which exists only once launch.sh has opened the view: retried
-            # until it is set
-            done = subprocess.run(["tmux", "-S", self.outer_socket, "set", "-t",
-                                   f"={self.view_session}:", "@tx-detail", status],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if done.returncode == 0:
-                self.detail = status
         if status == self.status:
             return
         self.status = status

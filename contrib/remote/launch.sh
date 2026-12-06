@@ -121,7 +121,6 @@ else
 fi
 tmux -L $socket set -g escape-time 0
 tmux -L $socket set -g @tx_session "$view_name"   # the tx view's session (on tx's server)
-tmux -L $socket set -g @tx_outer_socket "$outer_socket"
 tmux -L $socket set -g status-position top
 tmux -L $socket set -g status-style 'bg=default,fg=colour244'
 tmux -L $socket set -g status-left-length 120
