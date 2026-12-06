@@ -41,8 +41,9 @@ if [ "$1" != "--tx-input" ] && [ -z "$tx_agent" ]; then
 fi
 
 host=$2 session=$3 engine=$4 view_name=${5:-composer-$session}
-socket=composerproto-$session
-copy=$here/cache/scrollback-$session.ansi
+# named after the view, not the agent: two machines' agents may share a name (tx-assistant)
+socket=composerproto-$view_name
+copy=$here/cache/scrollback-$view_name.ansi
 mkdir -p "$here/cache"; rm -f "$copy"; touch "$copy"
 for pid in $(pgrep -f "scrollbac[k].py $socket "); do kill $pid; done
 
@@ -60,6 +61,8 @@ elif [ "$host" != local ]; then
   record=/home/ubuntu/.cache/composer-proto/scrollback-$session.ansi
   kind=composerproto
   [ -n "$tx_agent" ] && kind=tx
+  # a mirror of an earlier view of the agent goes before its recorder is restarted
+  for pid in $(pgrep -f "history_mirro[r].sh $host $record"); do kill $pid; done
   # one round trip: install scrollback.py, (re)start the recorder, learn the agent's tmux
   # socket and tags (remote_setup.sh). For a tx agent the view attaches to the agent's own
   # session: a session grouped with it would be simpler to restyle, but tx marks the agent
@@ -78,15 +81,12 @@ elif [ "$host" != local ]; then
   else
     remote_tmux="tmux -L composerproto"
   fi
-  # local: copy the recorded scrollback
-  for pid in $(pgrep -f "history_mirro[r].sh $host $record"); do kill $pid; done
-  nohup "$here/history_mirror.sh" $host "$record" "$copy" >/dev/null 2>&1 &
   # through sh -c: run bare, the tx server's attach exits at once under mosh (cause not found)
   # active-pane marks the client as a view's own, so the host's local_view.sh leaves it alone
   raw_command="mosh --predict=adaptive $host -- sh -c 'exec $remote_tmux attach -f active-pane -t =$attach_to'"
   # the agent stopped (its screen ends): its view goes too
   [ -n "$tx_agent" ] &&
-    raw_command="$raw_command; '$here/view_ended.sh' $host $session '$view_name' $socket $record"
+    raw_command="$raw_command; '$here/view_ended.sh' $host $session '$view_name' $socket"
 else
   . "$here/profiles/$engine.zsh"
   workdir=${LOCAL_CWD:-$here/cache/$session}; mkdir -p "$workdir"
@@ -106,6 +106,8 @@ fi
 # local: main window = conversation view + input box; hidden window `raw` = the agent's screen
 tmux -L $socket kill-server 2>/dev/null
 tmux -L $socket -f /dev/null new-session -d -s remote-chat -x 200 -y 50 -n main
+# another machine's agent: copy its recorded scrollback while this server runs
+[ -n "$record" ] && nohup "$here/history_mirror.sh" $host "$record" "$copy" $socket >/dev/null 2>&1 &
 # tx's own server forwards prefix+a and prefix+C-h/j/k/l (as C-a <key>) into any pane
 # running tmux, expecting a nested tx session: take C-a as the prefix so they don't land
 # in the input box as text, and do there what tx does
