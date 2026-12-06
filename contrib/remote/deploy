@@ -1,0 +1,22 @@
+#!/bin/sh
+# deploy [commit]: move the live checkout to <commit> (default: the tip of feat/remote-work).
+#
+# Three branches: develop (upstream); feat/remote-work = develop + our commits, where we
+# work and rebase; remote-work-live = the commit we know works, checked out in its own
+# worktree, which is what runs (~/.local/share/tx-remote points into it). A rebase or a
+# half-done edit on feat/remote-work never touches what runs; deploying is deliberate.
+# Open views keep their running code until reopened (vps <agent>).
+set -e
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+target=${1:-feat/remote-work}
+live=$(git -C "$here" worktree list --porcelain |
+  awk '/^worktree /{tree=$2} /^branch refs\/heads\/remote-work-live$/{print tree}')
+[ -n "$live" ] || { echo "deploy: no worktree has remote-work-live checked out" >&2; exit 1; }
+if ! git -C "$live" diff --quiet || ! git -C "$live" diff --cached --quiet; then
+  echo "deploy: the live checkout has local changes; make them on feat/remote-work" >&2
+  exit 1
+fi
+before=$(git -C "$live" log --oneline -1)
+git -C "$live" reset -q --hard "$target"
+echo "live was: $before"
+echo "live now: $(git -C "$live" log --oneline -1)"

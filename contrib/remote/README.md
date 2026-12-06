@@ -34,3 +34,18 @@ Engine specifics (input prompt, status line, keys) are in `profiles/`.
 
 Requires: tmux, mosh, ssh, python3, fzf (picker), nvim (artifacts). No other dependencies.
 Run-time state (recordings, drafts, history) goes to `cache/` (not committed).
+
+## Branches
+
+- `develop`: upstream.
+- `feat/remote-work`: `develop` + our commits, one per feature, kept linear. Work and commit
+  here; when `develop` moves, `git fetch && git rebase origin/develop` (commits that landed
+  upstream drop out). A feature goes upstream by cherry-picking its commit onto a branch
+  from `develop`.
+- `remote-work-live`: the commit we know works, checked out in its own worktree; that is
+  what runs (`~/.local/share/tx-remote` and `vps` point into it). `./deploy [commit]`
+  moves it (default: the tip of `feat/remote-work`); reopen a view to use the new code.
+
+Run-time state lives in `~/.cache/tx-remote/state`; `cache` in each checkout is a symlink
+to it, so checkouts and rebases never touch it.
+
