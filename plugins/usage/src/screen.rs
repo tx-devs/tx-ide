@@ -24,7 +24,7 @@ const LABEL_WIDTH: usize = 22;
 /// After the gauge: the percent (` 100%`), the ahead mark (` ▲`), two spaces, `not started`
 /// (the longest time text).
 const TAIL_WIDTH: usize = 5 + 2 + 2 + 11;
-const KEYS: &str = "┃ time passed · ▲ ahead of it · r refresh · q quit";
+const KEYS: &str = "r refresh · q quit";
 
 pub struct App {
     pub readings: BTreeMap<Engine, Reading>,
@@ -171,26 +171,41 @@ fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `left` and `right` at the two ends of `width`, `fill` between them.
-fn spread(left: Span<'static>, fill: &str, right: Span<'static>, width: usize) -> Line<'static> {
-    let used = left.width() + right.width() + 2;
+/// `title`, then `fill` to the end of `width`.
+fn rule(title: Span<'static>, fill: &str, width: usize) -> Line<'static> {
+    let used = 1 + title.width();
     Line::from(vec![
         Span::raw(" "),
-        left,
-        Span::styled(fill.repeat(width.saturating_sub(used + 1)), style(Role::Rule)),
-        right,
-        Span::raw(" "),
+        title,
+        Span::styled(fill.repeat(width.saturating_sub(used)), style(Role::Rule)),
     ])
+}
+
+/// How fresh the screen is, quiet beside its title: ` · asking…` while an engine is being
+/// asked, else the age of the oldest reading (` · now`, ` · 3m ago`).
+fn freshness(app: &App) -> String {
+    if !app.asking.is_empty() {
+        return " · asking…".to_owned();
+    }
+    let oldest = app
+        .readings
+        .values()
+        .map(|reading| reading.fetched_at)
+        .reduce(f64::min);
+    match oldest {
+        Some(at) if app.now - at < 60.0 => " · now".to_owned(),
+        Some(at) => format!(" · {} ago", span(app.now - at)),
+        None => String::new(),
+    }
 }
 
 pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
-        spread(
-            Span::styled("usage", style(Role::Text).add_modifier(Modifier::BOLD)),
-            " ",
-            Span::styled(KEYS, style(Role::Muted)),
-            width,
-        ),
+        Line::from(vec![
+            Span::styled(" usage", style(Role::Text).add_modifier(Modifier::BOLD)),
+            Span::styled(freshness(app), style(Role::Rule)),
+            Span::styled(format!("   {KEYS}"), style(Role::Muted)),
+        ]),
         Line::default(),
     ];
     for engine in Engine::ALL {
@@ -203,21 +218,12 @@ pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {
             lines.push(Line::default());
             continue;
         }
-        let status = match (app.asking.contains(&engine), reading) {
-            (true, _) => "asking…".to_owned(),
-            (false, Some(reading)) if app.now - reading.fetched_at < 60.0 => {
-                "updated just now".to_owned()
-            }
-            (false, Some(reading)) => format!("updated {} ago", span(app.now - reading.fetched_at)),
-            (false, None) => String::new(),
-        };
-        lines.push(spread(
+        lines.push(rule(
             Span::styled(
                 format!("{} ", engine.name()),
                 style(Role::Text).add_modifier(Modifier::BOLD),
             ),
             "─",
-            Span::styled(format!(" {status}"), style(Role::Muted)),
             width,
         ));
         match reading.map(|reading| &reading.outcome) {

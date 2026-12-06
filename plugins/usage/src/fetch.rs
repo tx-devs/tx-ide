@@ -4,7 +4,7 @@
 //!   to `api.anthropic.com/api/oauth/usage` through `curl` (headers on stdin, never in argv). The
 //!   token is only read: Claude Code refreshes it, so an expired one waits for the next claude.
 //! - codex: `codex app-server`'s `account/rateLimits/read` over stdio JSON-RPC.
-//! - antigravity: `agy usage --json`, run from the plugin's data directory (agy treats its
+//! - antigravity: `agy usage --json` (its Gemini group), run from the plugin's data directory (agy treats its
 //!   working directory as a workspace).
 //! - cursor: not used; `cursor-agent` has no usage command.
 //!
@@ -284,13 +284,15 @@ fn antigravity(data_directory: &Path) -> Outcome {
     Outcome::Meters(antigravity_meters(&usage))
 }
 
-/// One meter per bucket of each model group: `Gemini 5h`, `Claude and GPT weekly`.
+/// One meter per bucket of the Gemini group: `Gemini 5h`, `Gemini weekly`. The other group
+/// (Claude and GPT through Antigravity) is not shown: those models are not used here.
 pub fn antigravity_meters(usage: &Value) -> Vec<Meter> {
     let mut meters = Vec::new();
     for group in usage["command"]["data"]["groups"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|group| group["name"].as_str().is_some_and(|name| name.starts_with("Gemini")))
     {
         let name = group["name"].as_str().unwrap_or("models");
         let name = name
