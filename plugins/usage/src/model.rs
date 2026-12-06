@@ -61,6 +61,8 @@ pub struct Meter {
     pub used: f64,
     /// Epoch seconds; `None` when the window is not running.
     pub resets_at: Option<f64>,
+    /// The window's length in seconds; `None` when the engine does not say.
+    pub window: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,7 @@ impl Reading {
                 "label": meter.label,
                 "used": meter.used,
                 "resets_at": meter.resets_at,
+                "window": meter.window,
             })).collect::<Vec<_>>()}),
             Outcome::NotUsed(reason) => json!({"not_used": reason}),
             Outcome::Failed(reason) => json!({"failed": reason}),
@@ -104,6 +107,7 @@ impl Reading {
                             label: meter["label"].as_str()?.to_owned(),
                             used: meter["used"].as_f64()?,
                             resets_at: meter["resets_at"].as_f64(),
+                            window: meter["window"].as_f64(),
                         })
                     })
                     .collect::<Option<_>>()?,

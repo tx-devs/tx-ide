@@ -21,8 +21,10 @@ use crate::model::{Cache, Engine, Meter, Outcome, Reading, stale};
 
 const FRAME: Duration = Duration::from_millis(250);
 const LABEL_WIDTH: usize = 22;
-/// `resets in 13d 23h`, the longest reset.
-const RESET_WIDTH: usize = 18;
+/// The bar of the window's elapsed time.
+const TIME_BAR_WIDTH: usize = 10;
+/// The time part: two spaces, the time bar, a space, `not started` (the longest text after it).
+const TIME_WIDTH: usize = 2 + TIME_BAR_WIDTH + 1 + 11;
 const KEYS: &str = "r refresh  q quit";
 
 pub struct App {
@@ -128,29 +130,41 @@ pub fn span(seconds: f64) -> String {
     }
 }
 
+/// `filled` of `width` cells in `role`, the rest as track.
+fn bar(fraction: f64, width: usize, role: Role) -> [Span<'static>; 2] {
+    let filled = (fraction.clamp(0.0, 1.0) * width as f64).round() as usize;
+    [
+        Span::styled("█".repeat(filled), style(role)),
+        Span::styled("░".repeat(width - filled), style(Role::Rule)),
+    ]
+}
+
+/// The label, the usage bar and its percent, then a small bar of how much of the window has
+/// passed and the time left: usage ahead of the time bar is a pace that runs out early.
 fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
-    let resets = match meter.resets_at {
-        Some(at) => format!("resets in {}", span(at - now)),
-        None => "not started".to_owned(),
-    };
-    // The label, the bar, the percent and the reset share the width; the bar takes what is left.
-    let bar_width = width
-        .saturating_sub(2 + LABEL_WIDTH + 6 + 3 + RESET_WIDTH)
+    let usage_width = width
+        .saturating_sub(2 + LABEL_WIDTH + 6 + TIME_WIDTH)
         .clamp(10, 40);
     let used = meter.used.clamp(0.0, 1.0);
-    let filled = (used * bar_width as f64).round() as usize;
     let role = match used {
         used if used >= 0.9 => Role::Failed,
         used if used >= 0.7 => Role::Signal,
         _ => Role::Accent,
     };
-    Line::from(vec![
-        Span::styled(format!("  {:<LABEL_WIDTH$}", meter.label), style(Role::Text)),
-        Span::styled("█".repeat(filled), style(role)),
-        Span::styled("░".repeat(bar_width - filled), style(Role::Rule)),
-        Span::styled(format!(" {:>4.0}%", used * 100.0), style(role)),
-        Span::styled(format!("   {resets}"), style(Role::Muted)),
-    ])
+    let (elapsed, left) = match (meter.resets_at, meter.window) {
+        (Some(at), Some(window)) => (1.0 - (at - now) / window, span(at - now)),
+        (Some(at), None) => (0.0, span(at - now)),
+        (None, _) => (0.0, "not started".to_owned()),
+    };
+    let mut spans = vec![Span::styled(
+        format!("  {:<LABEL_WIDTH$}", meter.label),
+        style(Role::Text),
+    )];
+    spans.extend(bar(used, usage_width, role));
+    spans.push(Span::styled(format!(" {:>4.0}%  ", used * 100.0), style(role)));
+    spans.extend(bar(elapsed, TIME_BAR_WIDTH, Role::Muted));
+    spans.push(Span::styled(format!(" {left}"), style(Role::Muted)));
+    Line::from(spans)
 }
 
 pub fn lines(app: &App, width: usize) -> Vec<Line<'static>> {

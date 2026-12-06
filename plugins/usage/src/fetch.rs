@@ -24,6 +24,8 @@ use crate::model::{Engine, Meter, Outcome};
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const FIVE_HOURS: f64 = 5.0 * 3600.0;
+const WEEK: f64 = 7.0 * 86400.0;
 
 pub fn fetch(engine: Engine, now: f64, data_directory: &Path) -> Outcome {
     match engine {
@@ -101,6 +103,7 @@ pub fn claude_meters(usage: &Value) -> Vec<Meter> {
             label: "5h".to_owned(),
             used: utilization / 100.0,
             resets_at: usage["five_hour"]["resets_at"].as_str().and_then(parse_iso),
+            window: Some(FIVE_HOURS),
         });
     }
     let weekly: Vec<&Value> = usage["limits"]
@@ -116,6 +119,7 @@ pub fn claude_meters(usage: &Value) -> Vec<Meter> {
             label: "weekly".to_owned(),
             used: utilization / 100.0,
             resets_at: usage["seven_day"]["resets_at"].as_str().and_then(parse_iso),
+            window: Some(WEEK),
         });
     }
     for limit in weekly {
@@ -133,6 +137,7 @@ pub fn claude_meters(usage: &Value) -> Vec<Meter> {
             label,
             used: percent / 100.0,
             resets_at: limit["resets_at"].as_str().and_then(parse_iso),
+            window: Some(WEEK),
         });
     }
     meters
@@ -248,6 +253,9 @@ pub fn codex_meters(rate_limits: &Value) -> Vec<Meter> {
                 .map_or_else(|| "window".to_owned(), |minutes| window_label(minutes * 60.0)),
             used: window["usedPercent"].as_f64().unwrap_or_default() / 100.0,
             resets_at: window["resetsAt"].as_f64(),
+            window: window["windowDurationMins"]
+                .as_f64()
+                .map(|minutes| minutes * 60.0),
         })
         .collect()
 }
@@ -306,6 +314,11 @@ pub fn antigravity_meters(usage: &Value) -> Vec<Meter> {
                     .as_str()
                     .and_then(parse_iso)
                     .filter(|at| *at > 0.0),
+                window: match bucket["window"].as_str() {
+                    Some("5h") => Some(FIVE_HOURS),
+                    Some("weekly") => Some(WEEK),
+                    _ => None,
+                },
             });
         }
     }
