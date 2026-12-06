@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # keys: open
-# tx key plugin `picker`: opens the tx session picker in a popup. `tx pick` finds its client and
-# the pane it was opened from by asking tmux directly (`display-message -p`), so the bind plumbs
-# nothing through. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
+# tx key plugin `picker`: opens the tx session picker in a popup. The bind hands `tx pick` its
+# client and the pane it was opened from (TX_PICK_CLIENT, TX_PICK_PANE): inside a popup, tmux's
+# "current" client is the most recently active one, which is often another terminal (the views'
+# nested clients). run-shell expands them; display-popup would not. Run by `run-shell` from the
+# server's tmux.conf, which `tx update` writes.
 # The picker's TAB roles panel runs in this popup's own terminal (fzf hands it over), since a
 # tmux popup cannot open inside another; its normal mode needs no tmux keys of its own.
 #
@@ -29,7 +31,7 @@ CONF=$(mktemp -t tx-picker-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Find an agent or view" '$KEY' display-popup -E -w 127 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · pick ' "$TX pick"
+bind -N "Find an agent or view" '$KEY' run-shell -b "tmux -S '#{socket_path}' display-popup -c '#{client_name}' -t '#{pane_id}' -E -w 127 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · pick ' 'TX_PICK_CLIENT=#{client_name} TX_PICK_PANE=#{pane_id} $TX pick'"
 EOF2
 
 tmux source-file "$CONF"

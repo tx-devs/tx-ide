@@ -606,6 +606,11 @@ impl Verb for Pick {
                 continue;
             }
             drop(arm_file);
+            // a local agent with its view open is shown as its view, as a remote one is
+            let view = agent_view(LOCAL_HOST, name);
+            if host == "L" && ui.has_session(&view) {
+                return show_pick(&ui, choice, &view);
+            }
             return show_pick(&ui, choice, name);
         }
     }
@@ -670,10 +675,15 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
         let _ = std::io::stdout().flush();
         return Err(ui_failed(ui.attach_exec(&format!("={name}"))));
     }
-    let client = ui
-        .display_message("#{client_name}", None)
+    // prefix+t names its terminal and pane: from inside a popup, tmux's "current" client is the
+    // most recently active one, which with views' nested clients is often another terminal
+    let client = std::env::var("TX_PICK_CLIENT")
+        .ok()
+        .or_else(|| ui.display_message("#{client_name}", None))
         .unwrap_or_default();
-    let pane = ui.current_pane_id();
+    let pane = std::env::var("TX_PICK_PANE")
+        .ok()
+        .or_else(|| ui.current_pane_id());
     let shown = match choice {
         Choice::Attach => ui.open_session(&client, name, pane.as_deref()),
         Choice::Show(show) => ui.show_session(&client, show, name, pane.as_deref()),
