@@ -2,17 +2,17 @@
                             -1d     -21h     -18h     -15h     -12h     -9h      -6h      -3h     ┃
                             ┬───────┬────────┬────────┬────────┳────────┬────────┬────────┬───────┃
 SCRATCH (1)                                                    ┊                                  ┃
-× scratch@Oct10 claude              ━╌╌×                       ┊                                  ┃
+× scratch@Oct10 local               ━╌╌×                       ┊                                  ┃
 BETA (1)                                                       ┊                                  ┃
-○ reviewer claude                                  ━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▾━╌╌╌╌╌╌╌╌╌┃
+○ reviewer local                                   ━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▾━╌╌╌╌╌╌╌╌╌┃
 INFRA (2)                                                      ┊                                  ┃
-× infra claude                                                 ┊                 •×               ┃
-× infra-child ?                                                ┊                 ▾×               ┃
+× infra local                                                  ┊                 •×               ┃
+× infra-child local                                            ┊                 ▾×               ┃
 TX-SYSTEM (1)                                                  ┊                                  ┃
-○ tx-assistant claude                                          ┊                    ━╌╌╌╌╌╌╌╌╌╌╌╌╌┃
+○ tx-assistant local                                           ┊                    ━╌╌╌╌╌╌╌╌╌╌╌╌╌┃
 ALPHA (2)                                                      ┊                                  ┃
-● lead claude                                                  ┊                             •━━━▴┃▸
-○ worker codex                                                 ┊                             ▾━━━•┃
+● lead local                                                   ┊                             •━━━▴┃▸
+○ worker local                                                 ┊                             ▾━━━•┃
                                                                                                   ┃
                                                                                                   ┃
                                                                                                   ┃

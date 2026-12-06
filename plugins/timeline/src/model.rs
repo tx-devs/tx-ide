@@ -885,13 +885,12 @@ impl Builder {
     }
 
     /// Adds another machine's lanes (its own `_timeline-lanes` payload) to this one's: moved
-    /// onto this payload's epoch, grouped and ordered with the rest. A lane named like one of
-    /// this machine's gets the host as a suffix.
+    /// onto this payload's epoch, grouped and ordered with the rest. A lane keeps its name: the
+    /// view shows its host beside it.
     pub fn merge(&self, payload: &mut Payload, host: &str, remote: Payload) {
         let shift = (remote.epoch - payload.epoch) / 60.0;
         let offset = payload.lanes.len();
         let mut lanes = std::mem::take(&mut payload.lanes);
-        let local: HashSet<String> = lanes.iter().map(|lane| lane.name.clone()).collect();
         for mut lane in remote.lanes {
             let shifted = |(begin, end): (f64, f64)| (begin + shift, end + shift);
             lane.a += shift;
@@ -908,9 +907,6 @@ impl Builder {
                 host: host.to_owned(),
                 agent: lane.name.clone(),
             });
-            if local.contains(&lane.name) {
-                lane.name = format!("{}@{host}", lane.name);
-            }
             lanes.push(lane);
         }
         payload

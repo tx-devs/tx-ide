@@ -9,6 +9,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use tx_client::render::LOCAL_HOST;
 use tx_client::theme::{Role, active};
 
 use super::app::{App, Geometry, RowItem};
@@ -316,16 +317,20 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
             Modifier::empty()
         })
         .add_modifier(dim);
-    let engine = lane.meta.split(" · ").next().unwrap_or("");
+    // where the agent runs: `local`, or the ssh host of another machine's lane
+    let host = lane
+        .remote
+        .as_ref()
+        .map_or(LOCAL_HOST, |origin| origin.host.as_str());
     let name_room = label_width.saturating_sub(3);
     let name: String = lane.name.chars().take(name_room).collect();
     buffer.set_stringn(app.geometry.lanes.x + 2, y, &name, name_room, name_style);
     let after_name = name.chars().count() + 3;
-    if label_width > after_name + engine.len() + 1 {
+    if label_width > after_name + host.len() + 1 {
         buffer.set_stringn(
             app.geometry.lanes.x + after_name as u16,
             y,
-            engine,
+            host,
             label_width - after_name - 1,
             theme.style(Role::Muted).add_modifier(dim),
         );
