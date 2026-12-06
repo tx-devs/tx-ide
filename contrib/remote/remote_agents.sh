@@ -11,9 +11,22 @@
 #   remote_agents.sh timeline <days>    every host's timeline lanes from the cache, one line
 #                                       each: `<host> TAB <its tx _timeline-lanes>`; refreshed
 #                                       the same way, every ten seconds at most
-#   remote_agents.sh fetch <host>       refresh one host's cache (one ssh round trip)
+#   remote_agents.sh fetch <host>       refresh one host's cache (one ssh round trip): its
+#                                       running agents, and a mirror of the artifacts they
+#                                       touched (records only) for tx's prefix+a
 #   remote_agents.sh fetch-timeline <host> <days>
 #                                       refresh one host's timeline cache (one ssh round trip)
+#   remote_agents.sh mirror <host>      the directory of that host's mirrored artifact store
+#   remote_agents.sh artifact <host> <id>
+#                                       bring one artifact into the mirror as it is now, ready
+#                                       for tx to open (one ssh round trip; a diff's base tree
+#                                       only the first time)
+#   remote_agents.sh sync <host> <id> <view>
+#                                       while the view is open, every few seconds: an edit of
+#                                       the mirrored document goes back to the host, a change
+#                                       there comes here (one small round trip per check)
+#   remote_agents.sh send <host> <agent id> <via>
+#                                       stdin to that agent, as tx send --via <via> there
 #   remote_agents.sh open <host> <agent>
 #                                       open the view <host>-<agent> (input box view for an
 #                                       inline agent, else a mosh view of its screen); not shown
@@ -24,6 +37,7 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 hosts_file=${XDG_CONFIG_HOME:-$HOME/.config}/tx-ide/remote-hosts
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/tx-ide/remote-agents
 refresh_every=5
+sync_every=3
 timeline_every=10
 . "$here/ssh.sh"
 
@@ -81,25 +95,76 @@ fetch-timeline)
 fetch)
   host=$2 lock=$3
   [ -n "$lock" ] && { echo $$ >"$lock/pid"; trap 'rm -rf "$lock"' EXIT; }
-  mkdir -p "$cache"
-  # the record of every running agent, plus how to open it: engine, screen mode, tx socket
-  remote_ssh -n "$host" 'PATH=$HOME/.cargo/bin:$PATH python3 -c "
-import json, subprocess
-def run(*command):
-    return subprocess.run(command, capture_output=True, text=True).stdout
-for agent in json.loads(run(\"tx\", \"ls\", \"--running\", \"--json\")):
-    where = run(\"tx\", \"where\", agent[\"id\"]).split()
-    if len(where) < 3:
-        continue
-    command, alternate = run(\"tmux\", \"-S\", where[0], \"display\", \"-p\", \"-t\", where[2],
-        \"#{pane_current_command} #{alternate_on}\").split()
-    record = json.loads(run(\"tx\", \"show\", agent[\"id\"]))
-    record[\"remote\"] = {\"engine\": command if command in (\"codex\", \"agy\") else \"claude\",
-        \"mode\": \"fullscreen\" if alternate == \"1\" else \"inline\", \"socket\": where[0]}
-    print(json.dumps(record, separators=(\",\", \":\")))
-"' >"$cache/$host.new" && mv "$cache/$host.new" "$cache/$host"
-  rm -f "$cache/$host.new"
+  mirror=$cache/$host.artifacts
+  mkdir -p "$mirror"
+  # the record of every running agent, plus how to open it (engine, screen mode, tx socket),
+  # and the artifacts they touched that changed since the last fetch (host_state.py)
+  since=$(cat "$mirror/.since" 2>/dev/null || echo 0)
+  known=$(cat "$mirror/.known" 2>/dev/null)
+  remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$PATH python3 - $since '$known'" \
+    <"$here/host_state.py" >"$cache/$host.state" || { rm -f "$cache/$host.state"; exit 1; }
+  awk -F'\t' -v agents="$cache/$host.new" -v mirror="$mirror" '
+    $1 == "agent"    { sub(/^agent\t/, ""); print > agents }
+    $1 == "artifact" { file = mirror "/" $2 ".json.new"; print $3 > file; close(file) }
+    $1 == "name"     { print $2 "\t" $3 >> (mirror "/.names") }
+    $1 == "now"      { print $2 > (mirror "/.since.new") }' "$cache/$host.state"
+  awk -F'\t' '{ name[$1] = $2 } END { for (id in name) print id "\t" name[id] }' \
+    "$mirror/.names" >"$mirror/.names.new" 2>/dev/null && mv "$mirror/.names.new" "$mirror/.names"
+  : >>"$cache/$host.new"
+  for record in "$mirror"/*.json.new; do
+    [ -f "$record" ] && mv "$record" "${record%.new}"
+  done
+  python3 -c 'import json, sys; print(",".join(json.loads(line)["id"] for line in sys.stdin))' \
+    <"$cache/$host.new" >"$mirror/.known"
+  mv "$cache/$host.new" "$cache/$host"
+  mv "$mirror/.since.new" "$mirror/.since"
+  rm -f "$cache/$host.state"
   [ -n "$lock" ] && sleep "$refresh_every"
+  ;;
+mirror)
+  mkdir -p "$cache/$2.artifacts"
+  echo "$cache/$2.artifacts"
+  ;;
+artifact)
+  host=$2 id=$3
+  mirror=$cache/$host.artifacts
+  held=$(cat "$mirror/$id/.base" 2>/dev/null || echo -)
+  incoming=$(mktemp -d)
+  trap 'rm -rf "$incoming"' EXIT
+  { echo "set -- export $id $held"; cat "$here/artifact_export.sh"; } |
+    remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$PATH sh -s" | tar -C "$incoming" -xf - &&
+    python3 "$here/artifact_import.py" "$incoming" "$mirror" "$id"
+  ;;
+sync)
+  host=$2 id=$3 view=$4
+  content=$cache/$host.artifacts/$id
+  # one loop per artifact, however many views show it
+  kill -0 "$(cat "$content/.sync" 2>/dev/null)" 2>/dev/null && exit 0
+  echo $$ >"$content/.sync"
+  stamp() {
+    { echo "set -- stamp $id"; cat "$here/artifact_export.sh"; } |
+      remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$PATH sh -s"
+  }
+  last=$(stamp)
+  while tx ui view ls | cut -f1 | grep -qx "$view"; do
+    sleep "$sync_every"
+    # an edit here (a document's working copy saved in its view) goes back first
+    for copy in "$content"/current*; do
+      [ -f "$content/.imported" ] && ! cmp -s "$copy" "$content/.imported" || continue
+      remote_ssh "$host" "cat > '$(cat "$content/.remote-path")'" <"$copy" &&
+        cp "$copy" "$content/.imported" && last=$(stamp)
+    done
+    now=$(stamp) || continue   # the link is down: try again next time
+    [ "$now" = "$last" ] && continue
+    "$0" artifact "$host" "$id" && last=$now
+  done
+  rm -f "$content/.sync"
+  ;;
+send)
+  # send <host> <agent id> <via>: the question on stdin, to that agent through its machine's
+  # own tx send (tx-ask in a view of that machine's artifact)
+  host=$2 id=$3 via=$4
+  remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH; tx send --via '$via' $id -- \"\$(cat)\""
   ;;
 open)
   host=$2 name=$3 view=$2-$3
@@ -117,7 +182,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | timeline <days> | fetch <host> | fetch-timeline <host> <days> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | timeline <days> | fetch <host> | fetch-timeline <host> <days> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | send <host> <agent id> <via> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

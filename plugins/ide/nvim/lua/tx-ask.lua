@@ -16,6 +16,46 @@
 --
 -- Agent discovery is `tx ls --json`: the live agents, each {id, name, state,
 -- working_directory, tags}.
+--
+-- A view mirroring another machine's artifact (contrib/remote; its tmux session carries
+-- @tx-remote-host) lists that machine's live agents first, from contrib/remote's cache, and
+-- sends to one of them through that machine's own `tx send` (over ssh), so the question
+-- arrives exactly as it would from a view there.
+
+-- tx's tmux server option, for this nvim's tmux session when it is one
+local function tmux_format(format)
+  if not vim.env.TMUX_PANE then
+    return ""
+  end
+  local result = vim.system({ "tmux", "display-message", "-p", "-t", vim.env.TMUX_PANE, format }, { text = true })
+    :wait()
+  return result.code == 0 and vim.trim(result.stdout or "") or ""
+end
+
+-- the other machine whose artifact this view mirrors, when it mirrors one
+local function remote_host()
+  local host = tmux_format("#{@tx-remote-host}")
+  return host ~= "" and host or nil
+end
+
+-- contrib/remote's script for other machines' agents
+local function remote_script()
+  return tmux_format("#{@tx-data}") .. "/remote/remote_agents.sh"
+end
+
+-- the live agents of `host`, as contrib/remote last saw them
+local function remote_agents(host)
+  local result = vim.system({ remote_script(), "list" }, { text = true }):wait()
+  local agents = {}
+  for line in vim.gsplit(result.stdout or "", "\n", { trimempty = true }) do
+    local from, record = line:match("^(.-)\t(.*)$")
+    if from == host then
+      local agent = vim.json.decode(record)
+      agents[#agents + 1] = { id = agent.id, name = agent.name, tags = agent.tags, host = host }
+    end
+  end
+  return agents
+end
 
 -- the live agents, as tx lists them
 local function live_agents()
@@ -37,18 +77,28 @@ local function me(agents)
   return nil
 end
 
--- every live agent but me, agents sharing one of my tags sorted first
+-- every live agent but me, agents sharing one of my tags sorted first; in a view of another
+-- machine's artifact, that machine's agents (named `<name>@<host>`) first
 local function targets()
   local agents = live_agents()
   local self_agent = me(agents) or {}
   local my_tags = self_agent.tags or {}
   local list = {}
+  local host = remote_host()
+  if host then
+    for _, agent in ipairs(remote_agents(host)) do
+      list[#list + 1] =
+        { id = agent.id, name = agent.name .. "@" .. host, tags = agent.tags, sibling = true, host = host }
+    end
+  end
   for _, agent in ipairs(agents) do
     if agent.id ~= self_agent.id then
       local shared = false
-      for _, tag in ipairs(agent.tags) do
-        if vim.tbl_contains(my_tags, tag) then
-          shared = true
+      if host == nil then
+        for _, tag in ipairs(agent.tags) do
+          if vim.tbl_contains(my_tags, tag) then
+            shared = true
+          end
         end
       end
       list[#list + 1] = { id = agent.id, name = agent.name, tags = agent.tags, sibling = shared }
@@ -87,7 +137,13 @@ end
 -- on_sent runs only when tx accepted the message, so a failed send leaves the
 -- queue intact rather than swallowing questions the operator has to retype
 local function send(target, label, body, on_sent)
-  vim.system({ "tx", "send", "--via", label, target.id, "--", body }, { text = true }, function(result)
+  local command = { "tx", "send", "--via", label, target.id, "--", body }
+  local options = { text = true }
+  if target.host then
+    command = { remote_script(), "send", target.host, target.id, label }
+    options.stdin = body
+  end
+  vim.system(command, options, function(result)
     vim.schedule(function()
       if result.code ~= 0 then
         local why = vim.trim(result.stderr or "")

@@ -22,6 +22,7 @@ pub mod grouping;
 pub mod kinds;
 pub mod menu;
 pub mod picker;
+pub mod remote;
 pub mod render;
 pub mod service;
 pub mod store;

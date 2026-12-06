@@ -1,7 +1,9 @@
 //! Other machines' agents, from contrib/remote's `remote_agents.sh` when it is installed: the
-//! picker lists them, a view of one carries its header. The script answers from its cache and
-//! refreshes it in the background, so nothing here waits on the network.
+//! picker lists them, a view of one carries its header, prefix+a lists and opens their artifacts
+//! from a local mirror of that machine's artifact store. The script answers from its cache and
+//! refreshes it in the background, so nothing here waits on the network but opening an artifact.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -10,6 +12,13 @@ use tx_core::{Agent, TxCore};
 /// A view's session option naming the other machine's agent it shows, as `<host> <agent>`
 /// (contrib/remote's input box view): the tile header is that agent's.
 pub const AGENT_OPTION: &str = "@tx-remote-agent";
+
+/// A view's session option naming the machine whose artifact it mirrors (an artifact view opened
+/// by prefix+a on another machine's agent).
+pub const HOST_OPTION: &str = "@tx-remote-host";
+
+/// The mirror's file of session names, `<id> TAB <name>` per line, the last one winning.
+const NAMES_FILE: &str = ".names";
 
 /// contrib/remote's lister of other machines' agents, linked into the data directory by the
 /// installer.
@@ -44,6 +53,55 @@ pub fn open(core: &TxCore, host: &str, agent: &str) -> std::io::Result<()> {
 /// printed them (`remote_agents.sh timeline`), with their host.
 pub fn timelines(core: &TxCore, days: &str) -> Vec<(String, String)> {
     lines(core, &["timeline", days])
+}
+
+/// `host`'s artifact store as mirrored here: the records of the artifacts its running agents
+/// touched, plus the working copies of those opened here (`remote_agents.sh mirror`).
+pub fn mirror(core: &TxCore, host: &str) -> PathBuf {
+    let output = Command::new(script(core))
+        .args(["mirror", host])
+        .output()
+        .expect("remote_agents.sh runs");
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// The names of `host`'s sessions that touched a mirrored artifact, by id.
+pub fn names(core: &TxCore, host: &str) -> HashMap<String, String> {
+    std::fs::read_to_string(mirror(core, host).join(NAMES_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(id, name)| (id.to_owned(), name.to_owned()))
+        .collect()
+}
+
+/// Brings one of `host`'s artifacts into the mirror as it is now, ready to open: its record and
+/// working copy; for a diff, a local repository holding its base (`remote_agents.sh artifact`,
+/// one ssh round trip).
+pub fn fetch_artifact(core: &TxCore, host: &str, id: &str) -> std::io::Result<()> {
+    let status = Command::new(script(core))
+        .args(["artifact", host, id])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "could not fetch artifact {id} from {host}"
+        )))
+    }
+}
+
+/// Keeps the mirror of `host`'s artifact `id` in step with that machine while the view `view`
+/// is open: its changes come here, an edit here goes back (`remote_agents.sh sync`, in the
+/// background).
+pub fn sync(core: &TxCore, host: &str, id: &str, view: &str) -> std::io::Result<()> {
+    Command::new(script(core))
+        .args(["sync", host, id, view])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 /// One agent of `host` as last seen (`remote_agents.sh show`); none when it is not in the cache.

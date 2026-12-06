@@ -14,7 +14,13 @@
 //! In an artifact's view (a tx-client view bound to it) the key goes back to the controlling
 //! session: the artifact's most recent live non-`user` toucher, else its creator, else the view's
 //! parent agent; in another view, to its parent agent.
+//!
+//! A view of another machine's agent (contrib/remote) gets the same popup for that agent, over a
+//! local mirror of its machine's artifacts ([`crate::remote`]): an artifact opens as the same
+//! local view on the mirrored copy, a related agent as its view, and the key in that artifact's
+//! view goes back to the view of the agent controlling it there.
 
+use tx_client::remote as remote_agents;
 use tx_client::render::{
     DIM_FG_ANSI, FG_ANSI, LOCATION_W, RESET_FG, location_text, tag_ansi, tag_hex,
 };
@@ -25,6 +31,7 @@ use tx_core::{Agent, AgentId, LlmEngineState, TxCore, VerbError, VerbIo};
 
 use crate::artifact::{Artifact, Kind, USER_ACTOR};
 use crate::picker::{self, CHROME_ROWS, HINT, Item, row_label, visible_width};
+use crate::remote::Origin;
 use crate::render::{actor_label, updated_at};
 use crate::service::ArtifactService;
 use crate::tmux::{self as tm, DIM_FG_HEX};
@@ -176,6 +183,22 @@ struct Listing {
     targets: Vec<Target>,
 }
 
+/// Whose artifacts prefix+a lists: an agent of this machine, or another machine's agent a view
+/// here stands for.
+enum Owner {
+    Local(Agent),
+    Remote(Origin),
+}
+
+impl Owner {
+    fn record(&self) -> &Agent {
+        match self {
+            Self::Local(record) => record,
+            Self::Remote(origin) => &origin.record,
+        }
+    }
+}
+
 pub struct Nav<'a> {
     pub core: &'a TxCore,
     pub ui: Ui,
@@ -207,6 +230,15 @@ impl Nav<'_> {
         record
     }
 
+    /// The agent prefix+a fired for: another machine's agent when `session` is a view of one,
+    /// else this machine's record (`None` is reported on the status line).
+    fn owner(&self, session: &str, client: &str) -> Option<Owner> {
+        match Origin::of_view(self.core, &self.ui, session) {
+            Some(origin) => Some(Owner::Remote(origin)),
+            None => self.record(session, client).map(Owner::Local),
+        }
+    }
+
     /// Running records, after a refresh so a vanished session does not show (best effort).
     fn live(&self) -> Vec<Agent> {
         self.core
@@ -236,7 +268,17 @@ impl Nav<'_> {
     }
 
     pub fn menu(&self, session: &str, client: &str) -> Result<i32, VerbError> {
-        if let Some(view) = tx_client::views::get(&self.ui, session).map_err(failed)? {
+        let view = tx_client::views::get(&self.ui, session).map_err(failed)?;
+        let remote_owner = Origin::of_view(self.core, &self.ui, session);
+        if let Some(view) = view.filter(|_| remote_owner.is_none()) {
+            if let Some(artifact_id) = &view.bound
+                && self
+                    .ui
+                    .session_option(session, remote_agents::HOST_OPTION)
+                    .is_some()
+            {
+                return self.back_to_remote(client, session, artifact_id);
+            }
             let parent = view.parent_id.as_ref().map(ToString::to_string);
             let back = match &view.bound {
                 Some(artifact_id) => self.controlling_of(artifact_id)?.or(parent),
@@ -244,10 +286,14 @@ impl Nav<'_> {
             };
             return self.back_to(client, back);
         }
-        let Some(record) = self.record(session, client) else {
-            return Ok(1);
+        let owner = match remote_owner {
+            Some(origin) => Owner::Remote(origin),
+            None => match self.record(session, client) {
+                Some(record) => Owner::Local(record),
+                None => return Ok(1),
+            },
         };
-        self.open_popup(session, &record, client, None, &self.label())
+        self.open_popup(session, &owner, client, None, &self.label())
     }
 
     /// `tx ui artifacts <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]`:
@@ -293,18 +339,19 @@ impl Nav<'_> {
             .outer_client(&client)
             .map(|(outer, _)| outer)
             .unwrap_or_else(|| client.clone());
+        let owner = Owner::Local(record);
         if overlay {
             return self.pick_overlay(
-                record.id.as_str(),
-                &record,
+                owner.record().id.as_str(),
+                &owner,
                 &outer_client,
                 pane.as_deref(),
                 after_popup,
             );
         }
         self.open_popup(
-            record.id.as_str(),
-            &record,
+            owner.record().id.as_str(),
+            &owner,
             &outer_client,
             pane.as_deref(),
             "tx ui artifacts",
@@ -314,14 +361,14 @@ impl Nav<'_> {
     fn pick_overlay(
         &self,
         session: &str,
-        record: &Agent,
+        owner: &Owner,
         client: &str,
         pane: Option<&str>,
         after_popup: bool,
     ) -> Result<i32, VerbError> {
         let (_, columns) = tx_client::editor::Terminal::size();
-        let listing = self.listing(record, columns)?;
-        let chosen = picker::pick_overlay(&record.name, &listing.header, &listing.items)
+        let listing = self.listing(owner, columns)?;
+        let chosen = picker::pick_overlay(&owner.record().name, &listing.header, &listing.items)
             .map_err(|error| failed(format!("picker: {error}")))?;
         let Some((show, index)) = chosen else {
             return Ok(CANCELLED_EXIT);
@@ -350,13 +397,13 @@ impl Nav<'_> {
     fn open_popup(
         &self,
         session: &str,
-        record: &Agent,
+        owner: &Owner,
         client: &str,
         pane: Option<&str>,
         prefix: &str,
     ) -> Result<i32, VerbError> {
         let (popup_client, columns, rows) = self.popup_area(client);
-        let listing = self.listing(record, columns)?;
+        let listing = self.listing(owner, columns)?;
         let content = listing
             .items
             .iter()
@@ -426,11 +473,11 @@ impl Nav<'_> {
     /// Inside the popup: run the list, then hand the choice to a background `_artifact-go` so the
     /// popup is gone before the view is shown.
     pub fn pick(&self, session: &str, client: &str, pane: Option<&str>) -> Result<i32, VerbError> {
-        let Some(record) = self.record(session, client) else {
+        let Some(owner) = self.owner(session, client) else {
             return Ok(1);
         };
         let (_, columns, _) = self.popup_area(client);
-        let listing = self.listing(&record, columns)?;
+        let listing = self.listing(&owner, columns)?;
         let chosen = picker::pick(&listing.header, &listing.items)
             .map_err(|error| failed(format!("picker: {error}")))?;
         let Some((show, index)) = chosen else {
@@ -456,18 +503,34 @@ impl Nav<'_> {
     }
 
     /// The listing laid out for a popup on a client `columns` wide.
-    fn listing(&self, record: &Agent, columns: usize) -> Result<Listing, VerbError> {
-        let touched = self.artifacts.artifacts_for_session(record.id.as_str());
-        let live = self.live();
+    fn listing(&self, owner: &Owner, columns: usize) -> Result<Listing, VerbError> {
+        let record = owner.record();
+        let (touched, live) = match owner {
+            Owner::Local(record) => (
+                self.artifacts.artifacts_for_session(record.id.as_str()),
+                self.live(),
+            ),
+            Owner::Remote(origin) => (origin.touched(), origin.live.clone()),
+        };
         let views = self.views()?;
-        let Sections { sections, targets } = sections(
-            record,
-            &touched,
-            &live,
-            &views,
-            |name| location_text(&self.ui.attached_to(name)),
-            |id| self.name_of(id),
-        );
+        // another machine's agent is shown here by its view
+        let locate = |name: &str| {
+            let here = self.ui.attached_to(name);
+            match owner {
+                Owner::Remote(origin) if here.is_empty() => location_text(
+                    &self
+                        .ui
+                        .attached_to(&remote_agents::view(&origin.host, name)),
+                ),
+                _ => location_text(&here),
+            }
+        };
+        let name_of = |id: &str| match owner {
+            Owner::Local(_) => self.name_of(id),
+            Owner::Remote(origin) => actor_label(id, &origin.names),
+        };
+        let Sections { sections, targets } =
+            sections(record, &touched, &live, &views, locate, name_of);
         let all_rows: Vec<&Row> = sections.iter().flat_map(|(_, rows)| rows).collect();
         let layout = Layout::fit(&all_rows, columns.saturating_sub(POPUP_FRAME));
         let mut items = Vec::new();
@@ -515,12 +578,19 @@ impl Nav<'_> {
         show: Show,
         artifact_id: &str,
     ) -> Result<i32, VerbError> {
-        let Some(record) = self.record(session, client) else {
+        let Some(owner) = self.owner(session, client) else {
             return Ok(1);
         };
-        let shown = match self.live_view(artifact_id)? {
-            Some(shown) => shown,
-            None => {
+        let record = owner.record();
+        let shown = match (self.live_view(artifact_id)?, &owner) {
+            (Some(shown), _) => shown,
+            (None, Owner::Remote(origin)) => {
+                match self.open_mirrored(client, origin, artifact_id)? {
+                    Some(shown) => shown,
+                    None => return Ok(1),
+                }
+            }
+            (None, Owner::Local(_)) => {
                 let artifact = self.artifacts.require(artifact_id).map_err(failed)?;
                 if let Kind::Other { kind, .. } = &artifact.kind {
                     let Some(shown) =
@@ -528,7 +598,7 @@ impl Nav<'_> {
                     else {
                         return Ok(1);
                     };
-                    return self.show(session, client, pane, show, &shown);
+                    return self.show(Some(record), client, pane, show, &shown);
                 }
                 let opener = Opener {
                     id: Some(record.id.clone()),
@@ -546,7 +616,49 @@ impl Nav<'_> {
                 .into()
             }
         };
-        self.show(session, client, pane, show, &shown)
+        self.show(Some(record), client, pane, show, &shown)
+    }
+
+    /// Another machine's artifact, brought into the mirror as it is now and opened as the same
+    /// view a local one gets, kept in step with that machine while it is open. A kind other than
+    /// document and diff is not mirrored yet (reported, `None`).
+    fn open_mirrored(
+        &self,
+        client: &str,
+        origin: &Origin,
+        artifact_id: &str,
+    ) -> Result<Option<Shown>, VerbError> {
+        let report = |reason: String| {
+            self.ui
+                .display_status(client, &format!("prefix+a: {reason}"));
+            Ok(None)
+        };
+        if let Err(error) = remote_agents::fetch_artifact(self.core, &origin.host, artifact_id) {
+            return report(error.to_string());
+        }
+        let artifact = origin.artifacts.require(artifact_id).map_err(failed)?;
+        if let Kind::Other { kind, .. } = &artifact.kind {
+            return report(format!("a {kind} of {} cannot open here yet", origin.host));
+        }
+        // no parent: the agent is not this machine's, so no record here owns the view
+        let opener = Opener {
+            id: None,
+            tags: origin.record.tags.clone(),
+        };
+        let view = views::open(
+            &self.ui,
+            &origin.artifacts,
+            &artifact,
+            &opener,
+            None,
+            None,
+            self.editor,
+        )?;
+        self.ui
+            .set_session_option(&view.name, remote_agents::HOST_OPTION, &origin.host)
+            .map_err(failed)?;
+        remote_agents::sync(self.core, &origin.host, artifact_id, &view.name).map_err(failed)?;
+        Ok(Some(view.into()))
     }
 
     /// Open-by-convention, as `artifact open` does: runs `tx <kind> open <id> [--tag …]`
@@ -606,10 +718,71 @@ impl Nav<'_> {
         show: Show,
         target_id: &str,
     ) -> Result<i32, VerbError> {
+        if let Some(origin) = Origin::of_view(self.core, &self.ui, session) {
+            let Some(target) = origin
+                .live
+                .iter()
+                .find(|agent| agent.id.as_str() == target_id)
+            else {
+                self.ui
+                    .display_status(client, &format!("prefix+a: session {target_id} has ended"));
+                return Ok(1);
+            };
+            let Some(shown) = self.remote_view(client, &origin, target) else {
+                return Ok(1);
+            };
+            return self.show(Some(&origin.record), client, pane, show, &shown);
+        }
         let Some(target) = self.running(client, target_id) else {
             return Ok(1);
         };
-        self.show(session, client, pane, show, &target.into())
+        let owner = self.record(session, client);
+        self.show(owner.as_ref(), client, pane, show, &target.into())
+    }
+
+    /// The view of another machine's agent, opened first when it is not (as the picker does);
+    /// a failed open is reported (`None`).
+    fn remote_view(&self, client: &str, origin: &Origin, agent: &Agent) -> Option<Shown> {
+        let name = origin.view_of(agent);
+        if !self.ui.has_session(&name)
+            && let Err(error) = remote_agents::open(self.core, &origin.host, &agent.name)
+        {
+            self.ui
+                .display_status(client, &format!("prefix+a: {name}: {error}"));
+            return None;
+        }
+        Some(Shown {
+            name,
+            tags: agent.tags.clone(),
+        })
+    }
+
+    /// From a mirrored artifact's view: back to the view of the agent controlling the artifact
+    /// on its machine.
+    fn back_to_remote(
+        &self,
+        client: &str,
+        view: &str,
+        artifact_id: &str,
+    ) -> Result<i32, VerbError> {
+        let Some(origin) = Origin::controlling(self.core, &self.ui, view, artifact_id) else {
+            self.ui
+                .display_status(client, "prefix+a: nothing to go back to");
+            return Ok(1);
+        };
+        let Some(shown) = self.remote_view(client, &origin, &origin.record) else {
+            return Ok(1);
+        };
+        if self.ui.focus_session(client, &shown.name).is_ok() {
+            return Ok(0);
+        }
+        let Some(pane) = tm::pane_hosting_client(&self.ui, client) else {
+            self.ui
+                .display_status(client, "prefix+a: this session is not hosted in a pane");
+            return Ok(1);
+        };
+        let outcome = self.ui.attach_into(&pane, &shown.name);
+        Ok(self.reported(client, &shown.name, outcome))
     }
 
     pub fn go_view(
@@ -625,7 +798,8 @@ impl Nav<'_> {
                 .display_status(client, &format!("{}: {name} has ended", self.label()));
             return Ok(1);
         };
-        self.show(session, client, pane, show, &view.into())
+        let owner = self.record(session, client);
+        self.show(owner.as_ref(), client, pane, show, &view.into())
     }
 
     /// The target record when it runs and its tmux session exists; otherwise reported.
@@ -675,7 +849,7 @@ impl Nav<'_> {
     /// client paints into); the popup is titled with the view's tags and the target agent.
     fn show(
         &self,
-        session: &str,
+        owner: Option<&Agent>,
         client: &str,
         pane: Option<&str>,
         show: Show,
@@ -683,11 +857,7 @@ impl Nav<'_> {
     ) -> Result<i32, VerbError> {
         let outcome = match show {
             Show::Popup => {
-                let owner = self
-                    .core
-                    .resolve(session)
-                    .and_then(|id| self.core.get_agent(&id));
-                let title = popup_title(target, owner.ok().as_ref());
+                let title = popup_title(target, owner);
                 self.ui.show_popup(client, &target.name, &title)
             }
             Show::Focus | Show::AttachTo => {
