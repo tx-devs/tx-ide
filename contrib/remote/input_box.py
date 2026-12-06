@@ -37,6 +37,9 @@ MIN_ROWS, MAX_ROWS = 3, 10
 HISTORY_SIZE = 500
 RULE = "\x1b[38;5;240m"
 DIM = "\x1b[38;5;246m"
+# the same colours as tmux border styles, for the rules drawn as pane borders
+BORDER_STYLE = "fg=colour240"
+BORDER_LINE, BORDER_TEXT = "#[fg=colour240]", "#[fg=colour246]"
 RESET = "\x1b[0m"
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 # how long after an Esc the view may move a draft from the engine's input here
@@ -46,6 +49,11 @@ PULL_WINDOW_SECONDS = 5
 def read_profile(path):
     """key='value' (or key=value) lines of an engine profile."""
     return dict(re.findall(r"^(\w+)='?(.*?)'?$", open(path).read(), re.MULTILINE))
+
+
+def escape(text):
+    """`text` shown literally in a tmux format."""
+    return text.replace("#", "##")
 
 
 def width_of(character):
@@ -125,6 +133,18 @@ class InputBox:
                 self.text = self.saved_text = draft_file.read()
             self.cursor = len(self.text)
         self.top_row = 0         # the first text row shown, when the text outgrows the box
+        # above the view, the rules are tmux's pane borders (the top one over the box, the
+        # bottom one between box and view), so no blank border row separates box and view
+        self.borders = self.tmux("display", "-p", "-t", self.own_pane, "#{pane_at_top}").strip() == "1"
+        self.border_label = None
+        if self.borders:
+            window = self.tmux("display", "-p", "-t", self.own_pane, "#{window_id}").strip()
+            for option, value in (("pane-border-status", "top"), ("pane-border-lines", "single"),
+                                  ("pane-border-style", BORDER_STYLE),
+                                  ("pane-active-border-style", BORDER_STYLE)):
+                self.tmux("set", "-w", "-t", window, option, value)
+            self.tmux("set", "-p", "-t", self.view_pane, "pane-border-format",
+                      f"#[align=right]{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─")
         self.read_status()
 
     # ----- tmux -----
@@ -343,9 +363,13 @@ class InputBox:
         return 1
 
     def right(self):
+        if not self.text:   # an empty box: Left/Right step through the messages in the view
+            self.view_key("C-n")
         self.cursor = min(len(self.text), self.cursor + 1)
 
     def left(self):
+        if not self.text:
+            self.view_key("C-g")
         self.cursor = max(0, self.cursor - 1)
 
     def word_right(self):
@@ -382,16 +406,17 @@ class InputBox:
         self.save_draft()
         columns, height = os.get_terminal_size()
         rows = wrap(self.text, self.text_width())
-        wanted = min(MAX_ROWS, max(MIN_ROWS, len(rows) + 2))
+        rules = 0 if self.borders else 2   # rule rows drawn here (else they are tmux's borders)
+        wanted = min(MAX_ROWS, max(MIN_ROWS, len(rows) + 2)) - 2 + rules
         if wanted != self.box_rows or height != wanted:
             self.box_rows = wanted
             self.tmux("resize-pane", "-t", self.own_pane, "-y", str(wanted))
-        visible = max(1, min(height, wanted) - 2)
+        visible = max(1, min(height, wanted) - rules)
         cursor_row = row_of(rows, self.cursor)
         # keep the cursor's row in view when the text outgrows the box
         self.top_row = min(max(self.top_row, cursor_row - visible + 1), cursor_row)
         self.top_row = max(0, min(self.top_row, max(0, len(rows) - visible)))
-        lines = [self.top_rule(columns)]
+        lines = [] if self.borders else [self.top_rule(columns)]
         for number in range(self.top_row, self.top_row + visible):
             if number < len(rows):
                 start, end = rows[number]
@@ -399,14 +424,28 @@ class InputBox:
                 lines.append(lead + self.text[start:end].replace("\t", " "))
             else:
                 lines.append("")
-        lines.append(self.bottom_rule(columns))
+        if self.borders:
+            self.set_border_label()
+        else:
+            lines.append(self.bottom_rule(columns))
         output = "\x1b[?25l\x1b[H" + "".join(
             f"\x1b[{number + 1};1H\x1b[2K{line}{RESET}" for number, line in enumerate(lines))
         start = rows[cursor_row][0]
         column = INDENT + sum(width_of(character) for character in self.text[start:self.cursor])
-        output += f"\x1b[{cursor_row - self.top_row + 2};{column + 1}H\x1b[?25h"
+        output += f"\x1b[{cursor_row - self.top_row + 1 + rules // 2};{column + 1}H\x1b[?25h"
         sys.stdout.write(output)
         sys.stdout.flush()
+
+    def set_border_label(self):
+        """The top rule as this pane's border: the session name; the model, effort and
+        context (or a one-off note) on the right."""
+        details = self.message or self.details
+        label = f"{BORDER_TEXT} {escape(self.session_name)} "
+        if details:
+            label += f"#[align=right]{BORDER_TEXT} {escape(details)} {BORDER_LINE}─"
+        if label != self.border_label:
+            self.border_label = label
+            self.tmux("set", "-p", "-t", self.own_pane, "pane-border-format", label)
 
     def top_rule(self, columns):
         details = self.message or self.details

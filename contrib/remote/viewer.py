@@ -9,8 +9,8 @@ Nothing is rendered here. Every line shown is one the agent drew itself:
     (`raw_pane`), up to the top of the agent's input box.
 Both are stacked; at the bottom the view follows the live screen. Scrolling (wheel,
 PageUp/PageDown, Ctrl-U/Ctrl-D, End) is local and instant, and while scrolled up new
-output does not move the view. Ctrl-G jumps to the start of the current message
-(again: the one before). With the input box above, the latest message sent stays at the
+output does not move the view. Ctrl-G jumps to the message before the top line, Ctrl-N to
+the one after (the input box sends them for Left/Right while it is empty). With the input box above, the latest message sent stays at the
 top, right below the box, and the answer grows under it; scrolling or End (follow the tail)
 lets go of it until the next message. Like Claude's full-screen mode, small pills float at the
 bottom right: the agent is waiting for an answer (a dialog replaced its input box),
@@ -225,7 +225,9 @@ class Viewer:
         self.pending = ""
         self.offset = 0          # lines scrolled up from the bottom
         self.anchor = None       # index of the top line while scrolled up
-        self.jump_requested = False
+        self.jump = 0            # a message jump asked for: -1 the one before, 1 the one after
+        self.held = None         # the line a jump put at the top, held there (blank rows below)
+        self.frame_top = 0       # the index of the line shown at the top
         self.seen = None         # what the conversation looked like when scrolling up began
         self.opened = None       # (url, when) of the last link opened by a click
         self.total = 0
@@ -408,8 +410,8 @@ class Viewer:
                     self.offset -= WHEEL_LINES
                 index += mouse.end()
                 continue
-            if rest.startswith(b"\x07"):
-                self.jump_requested = True
+            if rest[:1] in (b"\x07", b"\x0e"):   # ctrl-g / ctrl-n: the message before / after
+                self.jump = -1 if rest[:1] == b"\x07" else 1
                 index += 1
                 continue
             for sequence, change in ((b"\x1b[5~", page), (b"\x1b[6~", -page),
@@ -422,12 +424,14 @@ class Viewer:
                 for sequence in (b"\x1b[1;5F", b"\x1b[F", b"\x1b[4~", b"\x1bOF"):
                     if rest.startswith(sequence):
                         self.offset = 0
-                        self.pinning = False
+                        self.pinning, self.held = False, None
                         index += len(sequence)
                         break
                 else:
                     index += 1
-        if self.offset != offset_before or self.jump_requested:
+        if self.offset != offset_before:
+            self.pinning, self.held = False, None
+        if self.jump:
             self.pinning = False
 
     def open_link(self, row, column):
@@ -447,16 +451,19 @@ class Viewer:
                 return index, text
         return None
 
-    def jump_to_message(self, lines, height):
-        """Scroll so the latest user message starting above the current top is at the top."""
-        texts = [plain(line) for line in lines]
-        top = max(0, len(lines) - self.offset - height)
+    def message_from(self, lines, direction):
+        """The index of the first line of the message before (-1) or after (1) the line shown
+        at the top, or None."""
         prompt = self.input_prompt + " "
-        for index in range(min(top, len(lines)) - 1, -1, -1):
-            if texts[index].startswith(prompt) and texts[index][len(prompt):].strip():
-                self.offset = len(lines) - (index + height)
-                return
-        self.offset = len(lines)  # no earlier message: the very top
+        if direction < 0:
+            indexes = range(min(self.frame_top, len(lines)) - 1, -1, -1)
+        else:
+            indexes = range(self.frame_top + 1, len(lines))
+        for index in indexes:
+            text = plain(lines[index])
+            if text.startswith(prompt) and text[len(prompt):].strip():
+                return index
+        return None
 
     def pills(self, lines, worth, waiting):
         pills = []
@@ -481,17 +488,26 @@ class Viewer:
         if height < 1:  # squeezed to nothing for a moment while tmux resizes
             return 1
         lines, worth, waiting = self.compose()
+        if self.jump:
+            target = self.message_from(lines, self.jump)
+            latest = self.latest_message(lines)
+            self.held = None
+            if target is None:   # nothing before: the very top; nothing after: the live tail
+                self.held, self.offset = (0, 0) if self.jump < 0 else (None, 0)
+            elif self.box_above and latest and target == latest[0]:
+                self.pinned_text, self.pinning = latest[1], True
+            else:
+                self.held = target
+            self.anchor = None
+            self.jump = 0
         message = self.latest_message(lines) if self.box_above else None
         if message and message[1] != self.pinned_text:
             self.pinned_text, self.pinning = message[1], True
         pinned = message if self.pinning and message else None
-        if pinned:
-            self.offset = max(0, len(lines) - (pinned[0] + height))
+        top_line = pinned[0] if pinned else self.held
+        if top_line is not None:
+            self.offset = max(0, len(lines) - (top_line + height))
             self.anchor = None
-        elif self.jump_requested:
-            self.jump_to_message(lines, height)
-            self.anchor = None
-            self.jump_requested = False
         elif self.offset and self.anchor is not None and self.anchor < len(self.history):
             # scrolled up into history: keep the same history line at the top, whatever
             # the live part below is doing (spinner lines come and go while it works)
@@ -501,9 +517,10 @@ class Viewer:
         self.total = len(lines)
         self.offset = max(0, min(self.offset, max(0, len(lines) - height)))
         end = len(lines) - self.offset
-        self.anchor = max(0, end - height) if self.offset and not pinned else None
-        if pinned:   # the message at the top, the answer below it, blank rows after
-            frame = [fit(line, width) for line in lines[pinned[0]:pinned[0] + height]]
+        self.anchor = max(0, end - height) if self.offset and top_line is None else None
+        self.frame_top = top_line if top_line is not None else max(0, end - height)
+        if top_line is not None:   # a message at the top, what follows below, blank rows after
+            frame = [fit(line, width) for line in lines[top_line:top_line + height]]
             frame = frame + [""] * (height - len(frame))
         else:
             frame = [fit(line, width) for line in lines[max(0, end - height):end]]
