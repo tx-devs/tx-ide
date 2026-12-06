@@ -10,6 +10,7 @@ use tx_core::{
     Registry, TxCore, Verb, VerbError, VerbIo, events,
 };
 
+use tx_client::remote;
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
 use tx_client::tmux::Ui;
@@ -188,14 +189,18 @@ impl Verb for PaneLabel {
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            // A view (no @tx-id) showing an agent gets that agent's header.
-            let shown = tx_id
-                .is_none()
-                .then(|| ui.session_option(&inner_name, SHOWS_OPTION))
-                .flatten();
-            match shown {
-                Some(shown) => nested_label(core, theme, &shown, None),
-                None => nested_label(core, theme, &inner_name, tx_id.as_deref()),
+            if let Some(shown) = ui.session_option(&inner_name, remote::AGENT_OPTION) {
+                remote_label(core, theme, &inner_name, &shown)
+            } else {
+                // A view (no @tx-id) showing an agent gets that agent's header.
+                let shown = tx_id
+                    .is_none()
+                    .then(|| ui.session_option(&inner_name, SHOWS_OPTION))
+                    .flatten();
+                match shown {
+                    Some(shown) => nested_label(core, theme, &shown, None),
+                    None => nested_label(core, theme, &inner_name, tx_id.as_deref()),
+                }
             }
         } else {
             format!(
@@ -245,13 +250,44 @@ fn nested_label(
         .and_then(|id| core.get_agent(&id).ok())
         .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok());
     let Some(session) = session else {
-        return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
+        return bare_label(inner);
     };
+    agent_label(&session, theme)
+}
+
+/// The header of a view of another machine's agent (`shown` is `<host> <agent>`): the agent's,
+/// as that machine's tx last reported it, then the host; the view's name until it was seen.
+fn remote_label(
+    core: &TxCore,
+    theme: &tx_client::theme::Theme,
+    view: &str,
+    shown: &str,
+) -> String {
+    let (host, name) = shown
+        .split_once(' ')
+        .expect("the remote agent option is `<host> <agent>`");
+    let Some(session) = remote::agent(core, host, name) else {
+        return bare_label(view);
+    };
+    format!(
+        "{}  #[{}]{host}#[default]",
+        agent_label(&session, theme),
+        theme.tmux_fg_style(Role::Muted)
+    )
+}
+
+/// A session with no record: its tmux name.
+fn bare_label(inner: &str) -> String {
+    format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
+}
+
+/// An agent's state, name, age and tags.
+fn agent_label(session: &Agent, theme: &tx_client::theme::Theme) -> String {
     let mut label = format!(
         "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
-        state_mark(&session, theme),
+        state_mark(session, theme),
         session.name,
-        state_age(&session, events::now())
+        state_age(session, events::now())
     );
     for tag in &session.tags {
         label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));

@@ -185,9 +185,11 @@ tx ui view open "$view_name" --kind shell $tag_flags --cwd "$here" \
 if [ -n "$tx_agent" ] && [ "$host" = local ]; then
   tmux -S "$outer_socket" set -t "=$view_name:" @tx-shows "$session"
 fi
-# another machine's agent: the agent shortcuts (prefix+X, e, f, u) go to that machine's tx,
-# on the agent's own screen (tx's tmux-forward-shortcut runs this with the key)
+# another machine's agent: the tile header is the agent's as that machine's tx reports it
+# (labels plugin, through remote_agents.sh), and the agent shortcuts (prefix+X, e, f, u) go to
+# that machine's tx, on the agent's own screen (tx's tmux-forward-shortcut runs this with the key)
 if [ -n "$tx_agent" ] && [ "$host" != local ]; then
+  tmux -S "$outer_socket" set -t "=$view_name:" @tx-remote-agent "$host $session"
   tmux -S "$outer_socket" set -t "=$view_name:" @tx-forward \
     "'$here/forward_key.sh' $socket $raw_window $main_window $composer_pane '$remote_prefix'"
 fi

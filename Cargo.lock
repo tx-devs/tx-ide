@@ -2102,7 +2102,6 @@ name = "tx-picker"
 version = "0.3.1"
 dependencies = [
  "libc",
- "serde_json",
  "tempfile",
  "tx-client",
  "tx-core",

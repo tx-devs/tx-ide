@@ -5,6 +5,9 @@
 #                                       `<host> TAB <the agent's record, as tx show prints it>`;
 #                                       a cache older than a few seconds is refreshed in the
 #                                       background, so the list never waits on the network
+#   remote_agents.sh show <host> <agent>
+#                                       that agent's line, as `list` prints it (the tile header
+#                                       of its view; refreshed the same way)
 #   remote_agents.sh fetch <host>       refresh one host's cache (one ssh round trip)
 #   remote_agents.sh open <host> <agent>
 #                                       open the view <host>-<agent> (input box view for an
@@ -18,22 +21,32 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/tx-ide/remote-agents
 refresh_every=5
 . "$here/ssh.sh"
 
+# refresh_in_background <host>: one fetch per host at a time; it holds the lock until it is due
+# again, so a host is asked at most every few seconds however often it is listed
+refresh_in_background() {
+  lock=$cache/$1.lock
+  mkdir -p "$cache"
+  if ! mkdir "$lock" 2>/dev/null; then
+    kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && return
+    rm -rf "$lock"
+    mkdir "$lock" 2>/dev/null || return
+  fi
+  "$0" fetch "$1" "$lock" </dev/null >/dev/null 2>&1 &
+}
+
 case $1 in
 list)
   [ -f "$hosts_file" ] || exit 0
   sed 's/#.*//' "$hosts_file" | while read -r host; do
     [ -n "$host" ] || continue
     [ -f "$cache/$host" ] && sed "s/^/$host	/" "$cache/$host"
-    # one fetch per host at a time; it holds the lock until it is due again
-    lock=$cache/$host.lock
-    mkdir -p "$cache"
-    if ! mkdir "$lock" 2>/dev/null; then
-      kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && continue
-      rm -rf "$lock"
-      mkdir "$lock" 2>/dev/null || continue
-    fi
-    "$0" fetch "$host" "$lock" </dev/null >/dev/null 2>&1 &
+    refresh_in_background "$host"
   done
+  ;;
+show)
+  host=$2 name=$3
+  [ -f "$cache/$host" ] && grep -F "\"name\":\"$name\"," "$cache/$host" | sed "s/^/$host	/"
+  refresh_in_background "$host"
   ;;
 fetch)
   host=$2 lock=$3
@@ -74,7 +87,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | fetch <host> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | fetch <host> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

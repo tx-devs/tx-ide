@@ -22,6 +22,7 @@ use tx_core::events::now;
 use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 use tx_client::message::compose;
+use tx_client::remote;
 use tx_client::render::{
     BOLD, HOST_W, LOCAL_HOST, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_namew,
     picker_rows, role_of,
@@ -273,41 +274,6 @@ fn agent_view(host: &str, agent: &str) -> String {
     format!("{host}-{agent}")
 }
 
-/// contrib/remote's lister of other machines' agents, linked into the data directory by the
-/// installer.
-fn remote_agents_script(core: &TxCore) -> std::path::PathBuf {
-    core.config()
-        .directories
-        .data
-        .join("remote")
-        .join("remote_agents.sh")
-}
-
-/// Other machines' running agents from `remote_agents.sh list` (its cache: it never waits on
-/// the network); none without the script. A line that is not an agent record (another tx's
-/// format) is skipped.
-fn remote_agents(core: &TxCore) -> Vec<(String, Agent)> {
-    let script = remote_agents_script(core);
-    if !script.exists() {
-        return Vec::new();
-    }
-    let Ok(output) = Command::new(&script)
-        .arg("list")
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (host, record) = line.split_once('\t')?;
-            let agent = serde_json::from_str(record).ok()?;
-            Some((host.to_owned(), agent))
-        })
-        .collect()
-}
-
 impl Listing {
     fn gather(core: &TxCore, ui: &Ui) -> Result<Self, VerbError> {
         let (records, _) = core.refresh_all_records()?;
@@ -320,7 +286,7 @@ impl Listing {
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
             agents,
-            remote: remote_agents(core),
+            remote: remote::agents(core),
             views,
             hidden,
         })
@@ -595,7 +561,7 @@ impl Verb for Pick {
             if host != "L" && !ui.has_session(name) {
                 let agent = name.strip_prefix(&format!("{host}-")).unwrap_or(name);
                 eprintln!("opening {agent} on {host}…");
-                Command::new(remote_agents_script(core))
+                Command::new(remote::script(core))
                     .args(["open", host, agent])
                     .status()
                     .map_err(|e| VerbError::Failed(format!("remote_agents.sh: {e}")))?;
