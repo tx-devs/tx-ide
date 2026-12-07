@@ -213,7 +213,7 @@ The prefix is `C-a`. Every key belongs to a plugin and disappears if that plugin
 | keys | does |
 |---|---|
 | `prefix+m` | the home in a popup (`home`) |
-| `prefix+t` | the session picker: `Enter` focus, `a` attach to pane, `p` popup (`picker`) |
+| `prefix+t` | the session picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
 | `prefix+n` | new-agent form (`spawn`) |
 | `prefix+f` | fork the agent in the active pane into a new worktree (`chat`) |
 | `prefix+e` | edit the session's name, tags and group (`edit`) |

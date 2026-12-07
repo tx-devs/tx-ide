@@ -243,7 +243,7 @@ diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour.
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
-(q detaches, it stays warm). On a lane, as in prefix+t and prefix+a: Enter focuses its agent,
+(q detaches, it stays warm). On a lane, as in prefix+a: Enter focuses its agent,
 a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup.

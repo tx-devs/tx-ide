@@ -112,9 +112,11 @@ switches the current client to `home` instead.
 A plugin that lets the operator pick a session shows it through tx-client, either with
 `Ui::show_session(client, show, session, pane)` in-process or with
 `tx _show <client> focus|attach-to|popup <session> [<pane>]`. Every list of agents does, with
-the same keys: Enter focuses, a attaches to, p pops up, in the picker (prefix+t), the timeline
-(prefix+T), the board (prefix+b) and prefix+a; the graph's Enter focuses too. prefix+a titles its
-popup with `Ui::show_popup`.
+the same keys: Enter focuses, a attaches to, p pops up, in the timeline (prefix+T), the board
+(prefix+b) and prefix+a; the graph's Enter focuses too. The picker (prefix+t) differs on Enter:
+it always attaches where the picker was opened (`Ui::open_session`: a nested attach into that
+pane when it is a host view's shell, else the terminal switched to the session), and f focuses.
+prefix+a titles its popup with `Ui::show_popup`.
 
 - **focus** moves the terminal to the pane already showing the session. When no pane it can
   reach shows it, the session is nest-attached into `pane` if that is a shell of a view built to
@@ -137,7 +139,7 @@ The prefix is `C-a`. Each key belongs to a plugin and disappears when that plugi
 | keys | does |
 |---|---|
 | prefix+m | the home screen in a popup (`home`) |
-| prefix+t | the session picker; Enter focuses, a attaches to, p pops up (`picker`) |
+| prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up (`picker`) |
 | prefix+n | new agent: the form, then the agent (`spawn`) |
 | prefix+e | edit the session's name, tags and group (`edit`) |
 | prefix+X | `tx kill` the agent or view in the pane, after a confirmation (`kill`) |
