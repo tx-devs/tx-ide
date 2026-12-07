@@ -24,6 +24,7 @@ a rule line, then a line starting with `input_prompt`; and which text below that
 (`hidden_markers`) is worth checking in the engine's own view.
 """
 
+import codecs
 import os
 import re
 import select
@@ -220,7 +221,10 @@ class Viewer:
         self.cache_directory = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
         self.socket = socket
         self.raw_pane = raw_pane
-        self.history_file = open(history_path)
+        # read as bytes and decoded here: the copy is mid-write now and then, and a character
+        # cut in two waits for its other half instead of failing
+        self.history_file = open(history_path, "rb")
+        self.history_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.history = []
         self.history_messages = []   # indexes in history of the first lines of messages sent
         self.message_label = None    # what the view's border says (message n of all)
@@ -251,7 +255,7 @@ class Viewer:
                               capture_output=True, text=True).stdout
 
     def read_history(self):
-        chunk = self.history_file.read()
+        chunk = self.history_decoder.decode(self.history_file.read())
         if not chunk:
             return
         self.pending += chunk
