@@ -92,8 +92,10 @@ fn wait(
 ) -> Result<(), VerbError> {
     let started = Instant::now();
     loop {
-        let turn_ended = exchange.lock().unwrap().turn_ended;
+        // Exited first: the engine's last request is answered, and the turn marked over, before
+        // the engine can exit, so a turn seen not over after an exit really was not.
         let exited = session.exited();
+        let turn_ended = exchange.lock().unwrap().turn_ended;
         let quiet = recorder.quiet_for().is_some_and(|quiet| quiet >= QUIET);
         if turn_ended && (quiet || exited) {
             return Ok(());
