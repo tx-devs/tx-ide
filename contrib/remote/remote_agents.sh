@@ -50,11 +50,16 @@ refresh_in_background() {
   shift
   mkdir -p "$cache"
   if ! mkdir "$lock" 2>/dev/null; then
-    kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && return
+    # held while its fetch runs; taken over only from a fetch that died. A lock without a pid
+    # yet was taken a moment ago (the pid follows the spawn), so it is held too.
+    pid=$(cat "$lock/pid" 2>/dev/null)
+    [ -z "$pid" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin -1 2>/dev/null)" ] && return
+    kill -0 "$pid" 2>/dev/null && return
     rm -rf "$lock"
     mkdir "$lock" 2>/dev/null || return
   fi
   "$0" "$@" "$lock" </dev/null >/dev/null 2>&1 &
+  echo $! >"$lock/pid" 2>/dev/null
 }
 
 # hosts: the configured ssh hosts, one per line
@@ -85,7 +90,7 @@ follow-timeline)
   ;;
 fetch)
   host=$2 lock=$3
-  [ -n "$lock" ] && { echo $$ >"$lock/pid"; trap 'rm -rf "$lock"' EXIT; }
+  [ -n "$lock" ] && trap 'rm -rf "$lock"' EXIT
   mirror=$cache/$host.artifacts
   mkdir -p "$mirror"
   # the record of every running agent, plus how to open it (engine, screen mode, tx socket),
@@ -93,7 +98,10 @@ fetch)
   since=$(cat "$mirror/.since" 2>/dev/null || echo 0)
   known=$(cat "$mirror/.known" 2>/dev/null)
   remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$PATH python3 - $since '$known'" \
-    <"$here/host_state.py" >"$cache/$host.state" || { rm -f "$cache/$host.state"; exit 1; }
+    <"$here/host_state.py" >"$cache/$host.state" &&
+    # an answer without its first line is empty (a session the shared connection refused): the
+    # cache keeps its last one
+    grep -q '^now	' "$cache/$host.state" || { rm -f "$cache/$host.state"; exit 1; }
   awk -F'\t' -v agents="$cache/$host.new" -v mirror="$mirror" '
     $1 == "agent"    { sub(/^agent\t/, ""); print > agents }
     $1 == "artifact" { file = mirror "/" $2 ".json.new"; print $3 > file; close(file) }
