@@ -42,6 +42,13 @@ on the network. While the picker is open, `remote_agents.sh` refreshes the cache
 background, with one ssh round trip per host at most every 5 s. Without the file, nothing is
 fetched.
 
+Everything for a host rides one shared ssh connection: a history stream per open view, the
+live timeline, and the requests. sshd allows 10 sessions per connection by default, so on each
+host raise it once:
+
+    echo 'MaxSessions 100' | sudo tee /etc/ssh/sshd_config.d/70-tx-remote.conf
+    sudo sshd -t && sudo systemctl reload ssh
+
 ## Use
 
     vps                # pick a running agent on the server (fzf)

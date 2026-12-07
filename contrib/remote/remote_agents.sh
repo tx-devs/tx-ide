@@ -86,7 +86,7 @@ hosts)
   ;;
 follow-timeline)
   host=$2 days=$3
-  remote_stream -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH exec tx _timeline-follow --days $days"
+  remote_ssh -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH exec tx _timeline-follow --days $days"
   ;;
 fetch)
   host=$2 lock=$3
