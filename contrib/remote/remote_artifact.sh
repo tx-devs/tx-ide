@@ -4,7 +4,7 @@
 # over one shared ssh connection while the view is open.
 #   remote_artifact.sh <host> <artifact id>
 host=$1 id=$2
-control="$HOME/.ssh/cm-tx-%r@%h:%p"
+control="$HOME/.ssh/cm-txq-%r@%h:%p"
 remote() {
   ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath="$control" -o ControlPersist=120 \
     "$host" "$@"

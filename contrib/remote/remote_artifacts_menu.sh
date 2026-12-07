@@ -7,7 +7,7 @@
 outer=$1 view=$2 host=$3 agent=$4
 here=$(cd "$(dirname "$0")" && pwd)
 client=$(tmux -S "$outer" list-clients -t "=$view" -F '#{client_name}' | head -1)
-listing=$(ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath="$HOME/.ssh/cm-tx-%r@%h:%p" \
+listing=$(ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath="$HOME/.ssh/cm-txq-%r@%h:%p" \
   -o ControlPersist=120 "$host" "PATH=\$HOME/.cargo/bin:\$PATH tx artifact ls --session $agent" | sed 1d)
 if [ -z "$listing" ]; then
   tmux -S "$outer" display-message -c "$client" "no artifacts of $agent on $host"

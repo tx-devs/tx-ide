@@ -17,7 +17,7 @@ touch "$copy"
 while tmux -L "$socket" has-session 2>/dev/null; do
   if [ -z "$stream" ] || ! kill -0 "$stream" 2>/dev/null; then
     offset=$(($(wc -c < "$copy") + 1))
-    remote_ssh "$host" "tail -c +$offset -F '$remote'" >> "$copy" &
+    remote_stream "$host" "tail -c +$offset -F '$remote'" >> "$copy" &
     stream=$!
   fi
   sleep 2
