@@ -5,6 +5,7 @@
 //! its runtimepath. The tmux and views code it runs on is the library `tx-client`.
 
 pub mod install;
+pub mod message_verb;
 pub mod show_verb;
 pub mod view_verb;
 

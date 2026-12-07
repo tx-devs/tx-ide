@@ -197,7 +197,7 @@ impl Frame {
 
 /// `unicodedata.combining(c)` → 0 columns, East Asian Wide / Fullwidth → 2, else 1. The tables
 /// cover the common ranges (no Unicode database is available here).
-fn char_width(character: char) -> usize {
+pub(crate) fn char_width(character: char) -> usize {
     const COMBINING: &[(u32, u32)] = &[
         (0x0300, 0x036F),
         (0x0483, 0x0487),

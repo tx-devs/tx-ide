@@ -40,7 +40,7 @@ const KEYS: [(&str, &str); 14] = [
     ),
     ("wheel", "scroll"),
     ("enter", "jump to the agent's pane"),
-    ("s", "send the agent a line, as you"),
+    ("m", "message the agent, as you"),
     ("f", "fork the agent (asks for a name; blank: <name>-fork)"),
     ("a", "the agent's artifacts"),
     ("x", "stop the agent, after y"),
@@ -202,8 +202,13 @@ fn quiet(node: &Node) -> bool {
 }
 
 pub fn render(app: &mut App, frame: &mut Frame) {
+    let screen = frame.area();
+    let (area, drawer) = match &app.mode {
+        Mode::Message(message_box) => message_box.split(screen),
+        _ => (screen, Rect::default()),
+    };
     // The sidebar never squeezes the graph's boxes.
-    let width = frame.area().width;
+    let width = area.width;
     let side_width = if width >= SIDEBAR_FROM
         && width > layout::full_width(app.graph.columns()) + SIDEBAR_WIDTH
     {
@@ -217,9 +222,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(u16::from(side_width == 0)),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(drawer.height == 0)),
     ])
-    .areas(frame.area());
+    .areas(area);
     let [main, _, side] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(u16::from(side_width > 0)),
@@ -229,7 +234,11 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     let [labels, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(main);
     app.arrange(body);
     frame.render_widget(header_line(app), header);
-    frame.render_widget(Paragraph::new(footer_line(app)), footer);
+    if let Mode::Message(message_box) = &mut app.mode {
+        message_box.render_drawer(frame.buffer_mut(), drawer);
+    } else {
+        frame.render_widget(Paragraph::new(footer_line(app)), footer);
+    }
     if app.mode == Mode::Help {
         frame.render_widget(help_page(), middle);
         return;
@@ -265,7 +274,6 @@ fn footer_line(app: &App) -> Line<'static> {
         Mode::Prompt { purpose, text } => {
             let prompt_glyph = active().glyphs.prompt;
             let label = match purpose {
-                Purpose::Send => format!("  send to {name} {prompt_glyph} "),
                 Purpose::Fork => {
                     format!("  fork {name} as (blank: {name}-fork) {prompt_glyph} ")
                 }
@@ -277,6 +285,7 @@ fn footer_line(app: &App) -> Line<'static> {
                 Span::styled("   enter · esc cancels", dim()),
             ])
         }
+        Mode::Message(_) => Line::raw(""),
         Mode::ConfirmStop => Line::from(vec![
             Span::styled(format!("  stop {name}? "), bold(Role::Signal)),
             Span::styled("y stops · any other key cancels", dim()),
@@ -286,7 +295,7 @@ fn footer_line(app: &App) -> Line<'static> {
             let group = app.group().unwrap_or("all");
             Line::styled(
                 format!(
-                    "  enter jump · s send · f fork · a artifacts · x stop · g group: {group} · ? keys"
+                    "  enter jump · m message · f fork · a artifacts · x stop · g group: {group} · ? keys"
                 ),
                 dim(),
             )

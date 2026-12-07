@@ -7,8 +7,9 @@ use tx_client::theme::{Role, active};
 pub const NORMAL_PROMPT: &str = "  › ";
 pub const SEARCH_PROMPT: &str = "  / ";
 
-const ACTION_KEYS: [&str; 17] = [
+const ACTION_KEYS: [&str; 18] = [
     "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "y", "n", "a", "p", "f",
+    "m",
 ];
 
 /// Every printable key but the action keys, and space: bound to `ignore` in normal mode.
@@ -37,14 +38,14 @@ pub fn toggle_normal_keys(action: &str) -> String {
 pub fn normal_footer() -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k move · enter attach here · f focus · a attach to a pane · p popup · i or / search · d kill · t tags · q quit"
+        "{accent}{BOLD} NORMAL{RESET}  j/k move · enter attach here · f focus · a attach · p popup · m message · / search · d kill · t tags · q quit"
     )
 }
 
 pub fn search_footer() -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} SEARCH{RESET}  esc normal mode · enter attach here · alt-f focus · alt-a attach to a pane · alt-p popup"
+        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter attach here · alt-f focus · alt-a attach · alt-p popup · alt-m message"
     )
 }
 
@@ -78,7 +79,7 @@ mod tests {
         for digit in '0'..='9' {
             assert!(ignored.contains(&digit.to_string()), "{digit}");
         }
-        for key in ["j", "/", "a", "p", "f", "d", "y"] {
+        for key in ["j", "/", "a", "p", "f", "m", "d", "y"] {
             assert!(!ignored.contains(&key.to_owned()), "{key}");
         }
         assert!(ignored.contains(&"space".to_owned()));
@@ -87,7 +88,7 @@ mod tests {
     #[test]
     fn toggling_puts_parens_in_brackets() {
         let unbind = toggle_normal_keys("unbind");
-        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,"));
+        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,"));
         assert!(unbind.ends_with("+unbind[(,)]"));
     }
 }

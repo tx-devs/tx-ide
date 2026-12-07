@@ -24,6 +24,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
+use tx_client::message::{resolve_via, send_as_operator, sent_confirmation};
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -143,6 +144,15 @@ fn event_loop(
             // drain what arrived in the same burst (wheel notches, drag moves)
             while event::poll(Duration::ZERO)? {
                 dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
+            }
+        }
+        if let Some((sid, name, text)) = app.send_message.take() {
+            match core
+                .resolve(&sid)
+                .and_then(|id| send_as_operator(core, &id, &text, resolve_via(core)))
+            {
+                Ok(_) => app.status = Some(sent_confirmation(&name)),
+                Err(error) => app.notice = Some(error.to_string()),
             }
         }
         if let Some((key, value)) = app.save.take() {

@@ -37,4 +37,4 @@ ALPHA (2)                                                                       
                                                                                                                       ┃
                                                                                                                       ┃
 gpt-5 · effort high · ctx 20.0K/200.0K (10%) · worker · codex · idle · 4 msgs · 3 messages
-h/l pan  [ ] zoom  j/k lane  ⏎ focus  a/p attach/popup  tab msg  / search  s sys  i idle  n now  C settings  q   2.6m/co
+h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  tab msg  / search  s/i  n now  C cfg  q   2.6m/col sys follo
