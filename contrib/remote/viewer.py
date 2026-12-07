@@ -17,7 +17,10 @@ bottom right: the agent is waiting for an answer (a dialog replaced its input bo
 new output arrived while scrolled up, or something sits below the agent's input box
 (subagents, shells, unsent text).
 
-    viewer.py <tmux socket name> <raw pane> <history file> <engine profile>
+    viewer.py <tmux socket name> <raw pane> <history file> <engine profile> [message times]
+
+The message times (message_times.sh keeps them: `<epoch> TAB <first line>` per message sent)
+add when a message was sent to the counter shown while scrolled back to it.
 
 The engine profile (profiles/<engine>.zsh) says what the engine's input area looks like:
 a rule line, then a line starting with `input_prompt`; and which text below that rule
@@ -200,7 +203,7 @@ def plain(line):
 
 
 class Viewer:
-    def __init__(self, socket, raw_pane, history_path, profile_path):
+    def __init__(self, socket, raw_pane, history_path, profile_path, times_path=None):
         profile = read_profile(profile_path)
         self.input_prompt = profile["input_prompt"]
         self.hidden_markers = re.compile(profile["hidden_markers"])
@@ -228,6 +231,11 @@ class Viewer:
         self.history = []
         self.history_messages = []   # indexes in history of the first lines of messages sent
         self.message_label = None    # what the view's border says (message n of all)
+        self.times_file = open(times_path, "rb") if times_path else None
+        self.times_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.times_pending = ""
+        self.sent_times = []         # (epoch, first line) of every message sent, oldest first
+        self.sent_lookup = (None, None)   # (what it was worked out for, when that was sent)
         self.pending = ""
         self.offset = 0          # lines scrolled up from the bottom
         self.anchor = None       # index of the top line while scrolled up
@@ -269,6 +277,38 @@ class Viewer:
                 if self.is_message(line):
                     self.history_messages.append(len(self.history))
                 self.history.append(line)
+
+    def read_times(self):
+        if not self.times_file:
+            return
+        self.times_pending += self.times_decoder.decode(self.times_file.read())
+        *complete, self.times_pending = self.times_pending.split("\n")
+        for line in complete:
+            if line:   # an empty line is the stream's heartbeat
+                sent, text = line.split("\t", 1)
+                self.sent_times.append((float(sent), " ".join(text.split())))
+
+    def sent_at(self, messages, lines, number):
+        """When message `number` (1-based) on screen was sent, or None. The screen's messages
+        are matched in order to the list's by their first row, a prefix of the message's first
+        line (the rest wrapped); entries that never showed (a hook's, a notification) are
+        skipped. A message shown again (the agent reprinted part of its conversation) takes the
+        time of its earlier match."""
+        prompt = len(self.input_prompt) + 1
+        position = 0
+        for index in messages[:number]:
+            shown = " ".join(plain(lines[index])[prompt:].split())
+            later = (at for at in range(position, len(self.sent_times))
+                     if self.sent_times[at][1].startswith(shown))
+            earlier = (at for at in range(position - 1, -1, -1)
+                       if self.sent_times[at][1].startswith(shown))
+            match = next(later, None)
+            if match is not None:
+                position = match + 1
+            else:
+                match = next(earlier, None)
+            sent = None if match is None else self.sent_times[match][0]
+        return sent
 
     def live_screen(self):
         """The agent's screen above its input box, and whether anything worth checking
@@ -479,12 +519,25 @@ class Viewer:
         later = [index for index in messages if index > self.frame_top]
         return later[0] if later else None
 
-    def publish_message_label(self, messages):
-        """Which message the top line belongs to, of how many, for the view's border (the
-        window option @tx_message, shown in the rule the input box draws as its border)."""
+    def publish_message_label(self, messages, lines):
+        """Which message the top line belongs to, of how many, and when it was sent, for the
+        view's border (the window option @tx_message, shown in the rule the input box draws as
+        its border)."""
         current = sum(1 for index in messages if index <= self.frame_top)
         # shown only scrolled back: on the newest message (up to date) the corner stays plain
         label = f"{current}/{len(messages)}" if current < len(messages) else ""
+        sent = None
+        if label and current:
+            # matching walks every message up to this one: only when something changed
+            key = (current, len(messages), len(self.history), len(self.sent_times))
+            if self.sent_lookup[0] != key:
+                self.sent_lookup = (key, self.sent_at(messages, lines, current))
+            sent = self.sent_lookup[1]
+        if sent:
+            local = time.localtime(sent)
+            # not today: the day too, so an old time does not read as today's
+            day = "" if local[:3] == time.localtime()[:3] else f"{local.tm_mday} {time.strftime('%b', local)} "
+            label += f" {day}{time.strftime('%H:%M', local)}"
         if label != self.message_label:
             self.message_label = label
             self.tmux("set", "-w", "-t", os.environ["TMUX_PANE"], "@tx_message", label)
@@ -553,7 +606,7 @@ class Viewer:
         end = len(lines) - self.offset
         self.anchor = max(0, end - height) if self.offset and top_line is None else None
         self.frame_top = top_line if top_line is not None else max(0, end - height)
-        self.publish_message_label(messages)
+        self.publish_message_label(messages, lines)
         if top_line is not None:   # a message at the top, what follows below, blank rows after
             frame = [fit(line, width) for line in lines[top_line:top_line + height]]
             frame = frame + [""] * (height - len(frame))
@@ -589,7 +642,7 @@ class Viewer:
 
 
 def main():
-    viewer = Viewer(*sys.argv[1:5])
+    viewer = Viewer(*sys.argv[1:6])
     output = sys.stdout
     descriptor = sys.stdin.fileno()
     saved = termios.tcgetattr(descriptor)
@@ -604,6 +657,7 @@ def main():
             if ready:
                 viewer.handle_input(os.read(descriptor, 4096), page)
             viewer.read_history()
+            viewer.read_times()
             page = viewer.draw(output)
     except Exception:
         # a prototype: keep the reason (the pane may close before anyone reads it)
