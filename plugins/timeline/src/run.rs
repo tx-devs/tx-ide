@@ -169,6 +169,9 @@ fn event_loop(
         if let Some(pick) = app.goto.take() {
             jump(app, pick, tmux, resident)?;
         }
+        if let Some(index) = app.artifacts.take() {
+            open_artifacts(app, index, core, tmux, resident)?;
+        }
         if Instant::now() >= next_tick {
             reload(app, store);
             let now = tx_core::events::now();
@@ -254,6 +257,55 @@ fn show_here(tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
         .ok_or_else(|| "not inside tmux".to_owned())?;
     let pane = tmux.current_pane_id();
     tmux.show_session(&client, show, name, pane.as_deref())
+}
+
+/// Opens the highlighted lane's artifact popup (works for ended lanes too via `lane.sid`).
+fn open_artifacts(
+    app: &mut App,
+    index: usize,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+) -> io::Result<()> {
+    let lane = &app.payload.lanes[index];
+    let outcome = match resident {
+        Some(session) => tmux
+            .set_session_option(session, GOTO_OPTION, &format!("artifacts {}", lane.sid))
+            .map_err(|error| error.to_string())
+            .and_then(|()| detach_session(tmux, session).map_err(|error| error.to_string())),
+        None => open_artifacts_here(core, tmux, &lane.sid),
+    };
+    if let Err(reason) = outcome {
+        app.notice = Some(format!("{}: {reason}", lane.name));
+    }
+    Ok(())
+}
+
+fn open_artifacts_here(core: &TxCore, tmux: &Ui, agent_id: &str) -> Result<(), String> {
+    let client = tmux
+        .display_message("#{client_name}", None)
+        .ok_or_else(|| "not inside tmux".to_owned())?;
+    let pane = tmux.current_pane_id();
+    let mut command = std::process::Command::new(tx_core::sdk::tx_bin());
+    command.args(core.config().cli_arguments()).args([
+        "ui",
+        "artifacts",
+        agent_id,
+        "--client",
+        &client,
+    ]);
+    if let Some(pane) = pane.as_deref() {
+        command.args(["--pane", pane]);
+    }
+    let output = command.output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or("failed")
+        .to_owned())
 }
 
 fn is_wheel_zoom(mouse: &ratatui::crossterm::event::MouseEvent) -> bool {

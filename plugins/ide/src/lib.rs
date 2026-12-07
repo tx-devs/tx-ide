@@ -4,6 +4,7 @@
 //! theme, base keys, helper scripts, and the nvim runtime (`nvim/`) that every nvim view gets on
 //! its runtimepath. The tmux and views code it runs on is the library `tx-client`.
 
+pub mod artifacts_verb;
 pub mod install;
 pub mod message_verb;
 pub mod show_verb;

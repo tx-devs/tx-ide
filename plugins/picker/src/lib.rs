@@ -27,7 +27,7 @@ use tx_client::render::{
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
-use tx_client::tmux::Ui;
+use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, View};
 
 use picker_filter::{chips_line, hidden_path, panel_legend, panel_rows, read_hidden};
@@ -93,11 +93,13 @@ fn tty_columns() -> Option<i64> {
 }
 
 /// Which binds of other plugins' verbs the picker offers: `t` and ctrl-t need `_edit-tag`, `d`
-/// and `y` need `kill`; without them those keys are ignored.
+/// and `y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`; without them those keys are
+/// ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binds {
     pub edit_tag: bool,
     pub kill: bool,
+    pub artifacts: bool,
 }
 
 impl Binds {
@@ -105,6 +107,7 @@ impl Binds {
         Self {
             edit_tag: core.verb("_edit-tag").is_some(),
             kill: core.verb("kill").is_some(),
+            artifacts: core.verb("ui").is_some() && core.verb("_artifact-menu").is_some(),
         }
     }
 }
@@ -204,6 +207,18 @@ pub fn fzf_args(
         ),
     ]
     .into();
+    if binds.artifacts {
+        args.push(format!(
+            "--bind=A:{}",
+            choose(Choice::Artifacts { searching: false })
+        ));
+        args.push(format!(
+            "--bind=alt-A:{}",
+            choose(Choice::Artifacts { searching: true })
+        ));
+    } else {
+        args.push("--bind=A:ignore".to_owned());
+    }
     if binds.edit_tag {
         let edit_tag_bind = format!(
             "execute(tmux -S {socket} display-popup -E -h 4 -w 60% \"{edit_tag}\")+{reload}"
@@ -438,6 +453,36 @@ impl Verb for Pick {
                 };
                 continue;
             }
+            if let Choice::Artifacts { searching } = choice {
+                match core.resolve(name) {
+                    Ok(agent_id) => {
+                        if !ui.inside() {
+                            query = returned_query.to_owned();
+                            start_in_search = searching || !query.is_empty();
+                            focus_target = Some(name.to_owned());
+                            status_banner = Some(format!(
+                                "{}{BOLD} {}  not inside tmux{RESET}",
+                                active().ansi_fg(Role::Signal),
+                                active().glyphs.needs_you
+                            ));
+                            continue;
+                        }
+                        drop(arm_file);
+                        return open_artifacts_pick(core, &ui, agent_id.as_str(), name);
+                    }
+                    Err(_) => {
+                        query = returned_query.to_owned();
+                        start_in_search = searching || !query.is_empty();
+                        focus_target = Some(name.to_owned());
+                        status_banner = Some(format!(
+                            "{}{BOLD} {}  {name} is not an agent{RESET}",
+                            active().ansi_fg(Role::Signal),
+                            active().glyphs.needs_you
+                        ));
+                        continue;
+                    }
+                }
+            }
             if !ui.has_session(name) {
                 eprintln!("tx: session '{name}' does not exist");
                 std::thread::sleep(RETRY_PAUSE);
@@ -450,12 +495,14 @@ impl Verb for Pick {
 }
 
 /// What a pick does: Enter attaches it where the picker was opened, `m`/`alt-m` opens the bottom
-/// message drawer, and the other keys show it as other lists of agents do.
+/// message drawer, `A`/`alt-A` opens its artifacts popup, and the other keys show it as other
+/// lists of agents do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Attach,
     Show(Show),
     Message { searching: bool },
+    Artifacts { searching: bool },
 }
 
 impl Choice {
@@ -464,6 +511,8 @@ impl Choice {
             "attach" => Some(Self::Attach),
             "message" => Some(Self::Message { searching: false }),
             "message-search" => Some(Self::Message { searching: true }),
+            "artifacts" => Some(Self::Artifacts { searching: false }),
+            "artifacts-search" => Some(Self::Artifacts { searching: true }),
             _ => Show::parse(text).map(Self::Show),
         }
     }
@@ -474,6 +523,8 @@ impl Choice {
             Self::Show(show) => show.name(),
             Self::Message { searching: false } => "message",
             Self::Message { searching: true } => "message-search",
+            Self::Artifacts { searching: false } => "artifacts",
+            Self::Artifacts { searching: true } => "artifacts-search",
         }
     }
 }
@@ -509,7 +560,9 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
     let shown = match choice {
         Choice::Attach => ui.open_session(&client, name, pane.as_deref()),
         Choice::Show(show) => ui.show_session(&client, show, name, pane.as_deref()),
-        Choice::Message { .. } => unreachable!("message choices are handled in Pick"),
+        Choice::Message { .. } | Choice::Artifacts { .. } => {
+            unreachable!("message and artifacts choices are handled in Pick")
+        }
     };
     match shown {
         Ok(()) => Ok(0),
@@ -518,6 +571,43 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
             Ok(1)
         }
     }
+}
+
+/// Closes the picker popup and opens `tx ui artifacts <agent_id>` over the underlying client/pane.
+fn open_artifacts_pick(
+    core: &TxCore,
+    ui: &Ui,
+    agent_id: &str,
+    name: &str,
+) -> Result<i32, VerbError> {
+    let client = ui
+        .display_message("#{client_name}", None)
+        .unwrap_or_default();
+    let pane = ui.current_pane_id();
+    let mut argv = vec!["ui", "artifacts", agent_id, "--client", &client];
+    if let Some(pane) = pane.as_deref() {
+        argv.extend(["--pane", pane]);
+    }
+    let command = tx_shell_command(core, &argv);
+    match ui.run_after_popup(&client, &command) {
+        Ok(()) => Ok(0),
+        Err(reason) => {
+            ui.display_status(&client, &format!("prefix+t: {name}: {reason}"));
+            Ok(1)
+        }
+    }
+}
+
+fn tx_shell_command(core: &TxCore, argv: &[&str]) -> String {
+    let mut words = vec![shell_quote(&tx_core::sdk::tx_bin().to_string_lossy())];
+    words.extend(
+        core.config()
+            .cli_arguments()
+            .iter()
+            .map(|word| shell_quote(word)),
+    );
+    words.extend(argv.iter().map(|word| shell_quote(word)));
+    words.join(" ")
 }
 
 /// Run fzf once over `feed`; `None` on abort or an empty selection.
@@ -736,6 +826,7 @@ mod tests {
     const ALL: Binds = Binds {
         edit_tag: true,
         kill: true,
+        artifacts: true,
     };
 
     fn args(binds: Binds) -> Vec<String> {
@@ -825,6 +916,8 @@ mod tests {
             format!(
                 "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({focus})"
             ),
+            "--bind=A:print(artifacts)+accept".into(),
+            "--bind=alt-A:print(artifacts-search)+accept".into(),
             format!(
                 "--bind=ctrl-t:execute(tmux -S /k/tmux.sock display-popup -E -h 4 -w 60% \"{tx} _edit-tag {{1}}\")+{reload}"
             ),
@@ -886,6 +979,7 @@ mod tests {
         let actual = args(Binds {
             edit_tag: false,
             kill: true,
+            artifacts: true,
         });
         assert_eq!(bind_of(&actual, "ctrl-t"), None, "{actual:?}");
         assert_eq!(bind_of(&actual, "t"), Some("ignore"));
@@ -901,6 +995,7 @@ mod tests {
         let actual = args(Binds {
             edit_tag: true,
             kill: false,
+            artifacts: true,
         });
         assert!(actual.contains(&"--bind=d:ignore,y:ignore".to_owned()));
         assert!(!actual.iter().any(|arg| arg.contains("/s kill ")));
@@ -908,6 +1003,18 @@ mod tests {
         for key in ["ctrl-t", "t", "n", "ctrl-r"] {
             assert!(bind_of(&actual, key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn fzf_args_without_artifacts_ignores_shift_a() {
+        let actual = args(Binds {
+            edit_tag: true,
+            kill: true,
+            artifacts: false,
+        });
+        assert_eq!(bind_of(&actual, "A"), Some("ignore"));
+        assert_eq!(bind_of(&actual, "alt-A"), None, "{actual:?}");
+        assert_eq!(actual.len(), args(ALL).len() - 1);
     }
 
     #[test]
@@ -926,6 +1033,14 @@ mod tests {
         assert_eq!(
             split_choice(&format!("attach\n{row}")),
             (Choice::Attach, row)
+        );
+        assert_eq!(
+            split_choice(&format!("artifacts\n{row}")),
+            (Choice::Artifacts { searching: false }, row)
+        );
+        assert_eq!(
+            split_choice(&format!("artifacts-search\n{row}")),
+            (Choice::Artifacts { searching: true }, row)
         );
         assert_eq!(split_choice(row), (Choice::Attach, row));
         assert_eq!(split_choice("popup\n"), (popup, ""));

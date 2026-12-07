@@ -73,6 +73,8 @@ pub struct App {
     pub quit: bool,
     /// Enter / a / p on a lane: the event loop shows that session that way, then clears it.
     pub goto: Option<(Show, usize)>,
+    /// `A` on a lane: the event loop opens that agent's artifacts popup, then clears it.
+    pub artifacts: Option<usize>,
     /// A one-shot message for the status line (a failed jump); the next key clears it.
     pub notice: Option<String>,
     /// One-line confirmation shown in the status bar until the next key (e.g. `→ agent: sent`).
@@ -121,6 +123,7 @@ impl App {
             geometry: Geometry::default(),
             quit: false,
             goto: None,
+            artifacts: None,
             notice,
             status: None,
             panel: None,
@@ -475,6 +478,7 @@ impl App {
             KeyCode::Enter => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
             KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
+            KeyCode::Char('A') => self.artifacts = self.cursor,
             KeyCode::Char('m') => {
                 if let Some(index) = self.cursor {
                     let lane = &self.payload.lanes[index];
@@ -793,7 +797,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
         )
     }
 }
@@ -1121,5 +1125,17 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
         assert!(app.message_box.is_none());
         assert_eq!(app.notice.as_deref(), Some("one: not running"));
+    }
+
+    #[test]
+    fn shift_a_requests_artifacts_for_live_and_ended_lanes() {
+        let mut app = app();
+        assert!(app.hint_line().contains("A artifacts"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+        assert_eq!(app.artifacts.take(), Some(0));
+
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+        assert_eq!(app.artifacts.take(), Some(0));
     }
 }

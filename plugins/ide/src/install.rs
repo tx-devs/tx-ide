@@ -18,7 +18,7 @@ use tx_core::sdk::TX_BIN_ENV;
 use tx_core::updates::Outcome;
 use tx_core::{TxCore, Updater, Verb, VerbError, VerbIo};
 
-use crate::{message_verb, view_verb};
+use crate::{artifacts_verb, message_verb, view_verb};
 
 const HOME_SESSION: &str = "home";
 const IDE_FRAGMENT: &str = "ide";
@@ -195,7 +195,7 @@ fn fail(io: &mut VerbIo<'_>, message: &str) -> Result<i32, VerbError> {
 fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     let _ = writeln!(
         io.stderr,
-        "usage: tx ui attach | view <open|ls|close> | message <agent> …"
+        "usage: tx ui attach | view <open|ls|close> | message <agent> | artifacts <agent> …"
     );
     Ok(2)
 }
@@ -208,7 +208,7 @@ impl Verb for UiVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "ui attach | view <open|ls|close> | message <agent>   enter the IDE's server; manage views or message an agent"
+        "ui attach | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -216,6 +216,7 @@ impl Verb for UiVerb {
             [sub] if sub == "attach" => attach(core, io),
             [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
             [sub, rest @ ..] if sub == "message" => message_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "artifacts" => artifacts_verb::run(core, io, rest),
             _ => usage(io),
         }
     }
