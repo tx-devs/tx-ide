@@ -57,18 +57,18 @@ def main():
             if current != path:
                 path, pending = current, ""
                 transcript = open(path) if path else None
-        if transcript:
-            pending += transcript.read()
-            *complete, pending = pending.split("\n")
-            for line in complete:
-                entry = json.loads(line)
+        # line by line: a long transcript is never held whole
+        for line in iter(transcript.readline if transcript else str, ""):
+            pending += line
+            if line.endswith("\n"):
+                entry, pending = json.loads(pending), ""
                 text = message(entry)
                 if text is None:
                     continue
                 sent = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
                 if sent > since:
-                    first = next((line for line in text.split("\n")
-                                  if line.strip() and not PASTE_OPENING.match(line)), "")
+                    first = next((row for row in text.split("\n")
+                                  if row.strip() and not PASTE_OPENING.match(row)), "")
                     print(f"{sent:.3f}\t{first}")
                     since = sent
         if now - heartbeat >= HEARTBEAT_SECONDS:
