@@ -2,7 +2,7 @@
 """The tx input box: a local line editor for a remote (or local) agent.
 
 Typing stays local (zero delay); Enter delivers the finished text to the agent's pane as
-one bracketed paste. Drawn like the engines' own input: a rule above (on the left the model
+one bracketed paste. Drawn like the engines' own input: a rule above (on the right the model
 and context size, published by viewer.py in the tmux option @tx_status,
 followed by SIGWINCH), the text after the engine's prompt
 with a hanging indent and word wrap, a margin on the right, and a rule below carrying the
@@ -441,11 +441,11 @@ class InputBox:
         sys.stdout.flush()
 
     def set_border_label(self):
-        """The rules as pane borders: above the box (its own top border) the model and
-        context, or a one-off note; below it (the view's top border) which message the view
+        """The rules as pane borders: above the box (its own top border), on the right, the
+        model and context, or a one-off note; below it (the view's top border) which message the view
         shows (the window option @tx_message, kept by viewer.py) and the host."""
         details = self.message or self.details
-        above = f"{BORDER_TEXT} {escape(details)} " if details else ""
+        above = f"#[align=right]{BORDER_TEXT} {escape(details)} {BORDER_LINE}─" if details else ""
         below = (f"#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}"
                  f"#[align=right]{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─")
         if (above, below) != self.border_label:
@@ -456,8 +456,10 @@ class InputBox:
     def top_rule(self, columns):
         details = self.message or self.details
         label = f" {details} " if details else ""
-        fill = max(0, columns - 1 - len(label))
-        return f"{RULE}─{DIM}{label}{RULE}{'─' * fill}"
+        fill = columns - len(label) - 1
+        if fill < 1:
+            label, fill = "", columns
+        return f"{RULE}{'─' * fill}{DIM}{label}{RULE}{'─' if label else ''}"
 
     def bottom_rule(self, columns):
         host = f" {self.host} "
