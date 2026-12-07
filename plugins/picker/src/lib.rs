@@ -1,8 +1,9 @@
 //! tx-core plugin `picker`: the fzf session picker (prefix+t). It lists the running agents and
 //! the views but the home base in one flat list, newest activity first, without the roles the
 //! TAB panel hides. `_list` is its feed (fzf re-runs it to reload), `pick` is the interactive
-//! loop with its vim normal and search modes. A pick is shown as on every list of agents
-//! ([`Ui::show_session`]): Enter focuses it, `a` attaches it to a pane, `p` opens it in a popup.
+//! loop with its vim normal and search modes. Enter attaches the pick where the picker was opened
+//! ([`Ui::open_session`]); the other keys show it as other lists of agents do
+//! ([`Ui::show_session`]): `f` focuses it, `a` attaches it to a pane, `p` opens it in a popup.
 //! `_picker-key`, `_roles`, `_toggle-hide` and `_roles-panel` serve the fzf binds. Port of main's `tx attach` without `--host`/`--all` and without the digit
 //! picks. Publishes `keys/picker.tmux`.
 
@@ -110,8 +111,8 @@ impl Binds {
 /// The fzf argv, a port of main's `Attach::fzf_opts`: normal mode (`❯`) unless a query is
 /// given, search mode (`/`) then. `{1}`, `{2}`, `$TX_ARM_FILE` and `$FZF_PORT` stay literal for
 /// fzf and the shells it spawns; the file reaches them through the child's environment. Enter,
-/// `a` and `p` (alt-a and alt-p while searching, where they type) print the name of their
-/// [`Show`] ahead of the selection. `hidden` seeds the chips line.
+/// `f`, `a` and `p` (alt-f, alt-a and alt-p while searching, where they type) print the name of
+/// their [`Choice`] ahead of the selection. `hidden` seeds the chips line.
 ///
 /// Two command prefixes, each a program followed by the core's `cli_arguments()` (see
 /// `own_command` and `tx_command`): `own` runs the picker's own verbs (the reload, the key
@@ -131,7 +132,7 @@ pub fn fzf_args(
     let reload = format!("reload-sync({own} _list)");
     let edit_tag = format!("{tx} _edit-tag {{1}}");
     let chips = format!("{own} _roles --chips");
-    let show = |show: Show| format!("print({})+accept", show.name());
+    let choose = |choice: Choice| format!("print({})+accept", choice.name());
     let header_cols = format!(
         "{:<namew$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
         "NAME", "LOCATION", "STARTED", "IDLE", "ROLE"
@@ -182,11 +183,13 @@ pub fn fzf_args(
         ),
         format!("--bind=ctrl-r:{reload}"),
         format!("--bind=r:{reload}"),
-        format!("--bind=enter:{}", show(Show::Focus)),
-        format!("--bind=a:{}", show(Show::AttachTo)),
-        format!("--bind=alt-a:{}", show(Show::AttachTo)),
-        format!("--bind=p:{}", show(Show::Popup)),
-        format!("--bind=alt-p:{}", show(Show::Popup)),
+        format!("--bind=enter:{}", choose(Choice::Attach)),
+        format!("--bind=f:{}", choose(Choice::Show(Show::Focus))),
+        format!("--bind=alt-f:{}", choose(Choice::Show(Show::Focus))),
+        format!("--bind=a:{}", choose(Choice::Show(Show::AttachTo))),
+        format!("--bind=alt-a:{}", choose(Choice::Show(Show::AttachTo))),
+        format!("--bind=p:{}", choose(Choice::Show(Show::Popup))),
+        format!("--bind=alt-p:{}", choose(Choice::Show(Show::Popup))),
         format!("--bind=focus:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
         // The roles panel runs in the picker's own terminal (fzf hands it over for the
         // duration): a tmux popup cannot nest inside the prefix+t picker popup.
@@ -367,8 +370,8 @@ impl Verb for Pick {
             let Some(output) = select(&args, namew, &arm_file, &text)? else {
                 return Ok(0);
             };
-            let (show, selection) = split_show(&output);
-            // A pick on an empty list prints only the show line: nothing picked.
+            let (choice, selection) = split_choice(&output);
+            // A pick on an empty list prints only the choice line: nothing picked.
             if selection.trim().is_empty() {
                 return Ok(0);
             }
@@ -379,24 +382,48 @@ impl Verb for Pick {
                 continue;
             }
             drop(arm_file);
-            return show_pick(&ui, show, name);
+            return show_pick(&ui, choice, name);
         }
     }
 }
 
-/// fzf's output: the show line ahead of the selection. `--filter` (the tests) prints the
-/// selection alone, a focus.
-fn split_show(output: &str) -> (Show, &str) {
+/// What a pick does: Enter attaches it where the picker was opened, the other keys show it as
+/// other lists of agents do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Attach,
+    Show(Show),
+}
+
+impl Choice {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "attach" => Some(Self::Attach),
+            _ => Show::parse(text).map(Self::Show),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Attach => "attach",
+            Self::Show(show) => show.name(),
+        }
+    }
+}
+
+/// fzf's output: the choice line ahead of the selection. `--filter` (the tests) prints the
+/// selection alone, an attach.
+fn split_choice(output: &str) -> (Choice, &str) {
     let (first, rest) = output.split_once('\n').unwrap_or((output, ""));
-    match Show::parse(first) {
-        Some(show) => (show, rest),
-        None => (Show::Focus, output),
+    match Choice::parse(first) {
+        Some(choice) => (choice, rest),
+        None => (Choice::Attach, output),
     }
 }
 
 /// Shows the pick on the terminal this picker runs on, from the pane it was opened in; outside
 /// tmux this terminal attaches it.
-fn show_pick(ui: &Ui, show: Show, name: &str) -> Result<i32, VerbError> {
+fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
     if !ui.inside() {
         let _ = std::io::stdout().flush();
         return Err(ui_failed(ui.attach_exec(&format!("={name}"))));
@@ -405,7 +432,11 @@ fn show_pick(ui: &Ui, show: Show, name: &str) -> Result<i32, VerbError> {
         .display_message("#{client_name}", None)
         .unwrap_or_default();
     let pane = ui.current_pane_id();
-    match ui.show_session(&client, show, name, pane.as_deref()) {
+    let shown = match choice {
+        Choice::Attach => ui.open_session(&client, name, pane.as_deref()),
+        Choice::Show(show) => ui.show_session(&client, show, name, pane.as_deref()),
+    };
+    match shown {
         Ok(()) => Ok(0),
         Err(reason) => {
             ui.display_status(&client, &format!("prefix+t: {name}: {reason}"));
@@ -708,7 +739,9 @@ mod tests {
             ),
             format!("--bind=ctrl-r:{reload}"),
             format!("--bind=r:{reload}"),
-            "--bind=enter:print(focus)+accept".into(),
+            "--bind=enter:print(attach)+accept".into(),
+            "--bind=f:print(focus)+accept".into(),
+            "--bind=alt-f:print(focus)+accept".into(),
             "--bind=a:print(attach-to)+accept".into(),
             "--bind=alt-a:print(attach-to)+accept".into(),
             "--bind=p:print(popup)+accept".into(),
@@ -804,19 +837,27 @@ mod tests {
     }
 
     #[test]
-    fn the_show_line_is_split_from_the_selection() {
+    fn the_choice_line_is_split_from_the_selection() {
         let row = "sh\t\tL\t$4\tsh\n";
-        assert_eq!(split_show(&format!("popup\n{row}")), (Show::Popup, row));
+        let popup = Choice::Show(Show::Popup);
+        assert_eq!(split_choice(&format!("popup\n{row}")), (popup, row));
         assert_eq!(
-            split_show(&format!("attach-to\n{row}")),
-            (Show::AttachTo, row)
+            split_choice(&format!("attach-to\n{row}")),
+            (Choice::Show(Show::AttachTo), row)
         );
-        assert_eq!(split_show(&format!("focus\n{row}")), (Show::Focus, row));
-        assert_eq!(split_show(row), (Show::Focus, row));
-        assert_eq!(split_show("popup\n"), (Show::Popup, ""));
-        assert_eq!(split_show("popup"), (Show::Popup, ""));
-        // A session named `popup`, as `--filter` prints it, is a focus.
+        assert_eq!(
+            split_choice(&format!("focus\n{row}")),
+            (Choice::Show(Show::Focus), row)
+        );
+        assert_eq!(
+            split_choice(&format!("attach\n{row}")),
+            (Choice::Attach, row)
+        );
+        assert_eq!(split_choice(row), (Choice::Attach, row));
+        assert_eq!(split_choice("popup\n"), (popup, ""));
+        assert_eq!(split_choice("popup"), (popup, ""));
+        // A session named `popup`, as `--filter` prints it, is an attach.
         let named = "popup\t\tL\t$1\tpopup\n";
-        assert_eq!(split_show(named), (Show::Focus, named));
+        assert_eq!(split_choice(named), (Choice::Attach, named));
     }
 }
