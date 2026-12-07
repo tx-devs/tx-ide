@@ -21,6 +21,7 @@ use std::time::Duration;
 use tx_core::events::now;
 use tx_core::{Agent, ListFilter, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
+use tx_client::message::compose;
 use tx_client::render::{
     BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_namew, picker_rows, role_of,
 };
@@ -167,6 +168,8 @@ pub fn fzf_args(
         format!("--prompt={prompt}"),
         "--height=100%".to_owned(),
         "--reverse".to_owned(),
+        "--no-clear".to_owned(),
+        "--print-query".to_owned(),
         "--delimiter=\t".to_owned(),
         "--with-nth=5..".to_owned(),
         "--listen".to_owned(),
@@ -190,6 +193,8 @@ pub fn fzf_args(
         format!("--bind=alt-a:{}", choose(Choice::Show(Show::AttachTo))),
         format!("--bind=p:{}", choose(Choice::Show(Show::Popup))),
         format!("--bind=alt-p:{}", choose(Choice::Show(Show::Popup))),
+        format!("--bind=m:{}", choose(Choice::Message { searching: false })),
+        format!("--bind=alt-m:{}", choose(Choice::Message { searching: true })),
         format!("--bind=focus:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
         // The roles panel runs in the picker's own terminal (fzf hands it over for the
         // duration): a tmux popup cannot nest inside the prefix+t picker popup.
@@ -355,27 +360,84 @@ impl Verb for Pick {
             .tempfile()
             .map_err(|e| VerbError::Failed(format!("arm file: {e}")))?
             .into_temp_path();
-        let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
-        let args = fzf_args(
-            &own_command(core)?,
-            &tx_command(core),
-            core.socket_path(),
-            namew,
-            &query,
-            &hidden,
-            Binds::of(core),
+        let own = own_command(core)?;
+        let tx = tx_command(core);
+        let binds = Binds::of(core);
+        let mut query = query;
+        let mut start_in_search = !query.is_empty();
+        let mut focus_target: Option<String> = None;
+        let mut status_banner: Option<String> = None;
+        let header_cols = format!(
+            "{:<width$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
+            "NAME",
+            "LOCATION",
+            "STARTED",
+            "IDLE",
+            "ROLE",
+            width = namew.max(0) as usize,
         );
         loop {
+            let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
             let text = Listing::gather(core, &ui)?.feed(&ui, namew);
+            let mut args = fzf_args(&own, &tx, core.socket_path(), namew, &query, &hidden, binds);
+            let mut load_actions = Vec::new();
+            if start_in_search && query.is_empty() {
+                load_actions.push(format!(
+                    "change-prompt({SEARCH_PROMPT})+{}+change-footer({})",
+                    toggle_normal_keys("unbind"),
+                    search_footer()
+                ));
+            }
+            if let Some(target) = focus_target.take()
+                && let Some(index) = text
+                    .lines()
+                    .position(|line| line.split('\t').next() == Some(target.as_str()))
+            {
+                load_actions.push(format!("pos({})", index + 1));
+            }
+            if let Some(banner) = status_banner.take() {
+                load_actions.push("unbind(load)".to_owned());
+                load_actions.push(format!(
+                    "change-header:{banner}\n{}\n{header_cols}",
+                    chips_line(&hidden)
+                ));
+            } else if !load_actions.is_empty() {
+                load_actions.push("unbind(load)".to_owned());
+            }
+            if !load_actions.is_empty() {
+                args.push(format!("--bind=load:{}", load_actions.join("+")));
+            }
             let Some(output) = select(&args, namew, &arm_file, &text)? else {
+                if !ui.inside() {
+                    print!("\x1b[2J\x1b[H");
+                    let _ = std::io::stdout().flush();
+                }
                 return Ok(0);
             };
-            let (choice, selection) = split_choice(&output);
-            // A pick on an empty list prints only the choice line: nothing picked.
+            let (returned_query, choice, selection) = split_pick(&output);
+            // A pick on an empty list prints only the query and choice lines: nothing picked.
             if selection.trim().is_empty() {
                 return Ok(0);
             }
             let name = selection.split('\t').next().unwrap_or_default();
+            if let Choice::Message { searching } = choice {
+                query = returned_query.to_owned();
+                start_in_search = searching || !query.is_empty();
+                focus_target = Some(name.to_owned());
+                status_banner = match compose(core, name) {
+                    Ok(Some(confirmation)) => Some(format!(
+                        "{}{BOLD} {confirmation}{RESET}",
+                        active().ansi_fg(Role::Working)
+                    )),
+                    Ok(None) => None,
+                    Err(reason) => Some(format!(
+                        "{}{BOLD} {}  {reason}{RESET}",
+                        active().ansi_fg(Role::Signal),
+                        active().glyphs.needs_you
+                    )),
+                };
+                continue;
+            }
             if !ui.has_session(name) {
                 eprintln!("tx: session '{name}' does not exist");
                 std::thread::sleep(RETRY_PAUSE);
@@ -387,18 +449,21 @@ impl Verb for Pick {
     }
 }
 
-/// What a pick does: Enter attaches it where the picker was opened, the other keys show it as
-/// other lists of agents do.
+/// What a pick does: Enter attaches it where the picker was opened, `m`/`alt-m` opens the bottom
+/// message drawer, and the other keys show it as other lists of agents do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Attach,
     Show(Show),
+    Message { searching: bool },
 }
 
 impl Choice {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "attach" => Some(Self::Attach),
+            "message" => Some(Self::Message { searching: false }),
+            "message-search" => Some(Self::Message { searching: true }),
             _ => Show::parse(text).map(Self::Show),
         }
     }
@@ -407,8 +472,17 @@ impl Choice {
         match self {
             Self::Attach => "attach",
             Self::Show(show) => show.name(),
+            Self::Message { searching: false } => "message",
+            Self::Message { searching: true } => "message-search",
         }
     }
+}
+
+/// fzf's output with `--print-query`: query line, then choice line, then selection.
+fn split_pick(output: &str) -> (&str, Choice, &str) {
+    let (query, rest) = output.split_once('\n').unwrap_or(("", output));
+    let (choice, selection) = split_choice(rest);
+    (query, choice, selection)
 }
 
 /// fzf's output: the choice line ahead of the selection. `--filter` (the tests) prints the
@@ -435,6 +509,7 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
     let shown = match choice {
         Choice::Attach => ui.open_session(&client, name, pane.as_deref()),
         Choice::Show(show) => ui.show_session(&client, show, name, pane.as_deref()),
+        Choice::Message { .. } => unreachable!("message choices are handled in Pick"),
     };
     match shown {
         Ok(()) => Ok(0),
@@ -510,8 +585,7 @@ fn tx_command(core: &TxCore) -> String {
     )
 }
 
-/// `_picker-key esc`: back to normal mode while searching, else close; prints the fzf actions
-/// for `transform(...)`.
+/// `_picker-key esc`: the picker's Esc handler for `transform(...)`.
 pub struct PickerKey;
 
 impl Verb for PickerKey {
@@ -524,12 +598,8 @@ impl Verb for PickerKey {
     }
 
     fn run(&self, _core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [key] = argv else {
+        if argv != ["esc"] {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
-            return Ok(2);
-        };
-        if key != "esc" {
-            let _ = writeln!(io.stderr, "tx _picker-key: unknown key '{key}'");
             return Ok(2);
         }
         let searching = std::env::var("FZF_PROMPT").is_ok_and(|prompt| prompt == SEARCH_PROMPT);
@@ -725,6 +795,8 @@ mod tests {
             "--prompt=  › ".into(),
             "--height=100%".into(),
             "--reverse".into(),
+            "--no-clear".into(),
+            "--print-query".into(),
             "--delimiter=\t".into(),
             "--with-nth=5..".into(),
             "--listen".into(),
@@ -746,6 +818,8 @@ mod tests {
             "--bind=alt-a:print(attach-to)+accept".into(),
             "--bind=p:print(popup)+accept".into(),
             "--bind=alt-p:print(popup)+accept".into(),
+            "--bind=m:print(message)+accept".into(),
+            "--bind=alt-m:print(message-search)+accept".into(),
             format!("--bind=focus:transform-header({focus})+execute-silent(: >\"$TX_ARM_FILE\")"),
             format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({focus})"),
             format!(

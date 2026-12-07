@@ -6,7 +6,7 @@ needs: [tmux, nvim]
 
 verbs:
   - name: ui
-    usage: "ui attach | view <open|ls|close>   enter the IDE's server; manage views"
+    usage: "ui attach | view <open|ls|close> | message <agent>   enter the IDE's server; manage views or message an agent"
     bin: tx-ide
     args: [ui]
   - name: _resource

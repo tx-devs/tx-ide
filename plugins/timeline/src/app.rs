@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use tx_client::message::{MessageAction, MessageBox};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
@@ -74,8 +75,14 @@ pub struct App {
     pub goto: Option<(Show, usize)>,
     /// A one-shot message for the status line (a failed jump); the next key clears it.
     pub notice: Option<String>,
+    /// One-line confirmation shown in the status bar until the next key (e.g. `→ agent: sent`).
+    pub status: Option<String>,
     /// The `C` settings panel, while open.
     pub panel: Option<Panel>,
+    /// The `m` message drawer for `(lane_index, box)`, while open.
+    pub message_box: Option<(usize, MessageBox)>,
+    /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
+    pub send_message: Option<(String, String, String)>,
     /// A change made in the panel: the event loop saves it to `config.yaml`, then calls
     /// [`App::saved_setting`].
     pub save: Option<(&'static str, Value)>,
@@ -115,7 +122,10 @@ impl App {
             quit: false,
             goto: None,
             notice,
+            status: None,
             panel: None,
+            message_box: None,
+            send_message: None,
             save: None,
             edit_config: false,
             drag: None,
@@ -414,6 +424,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.notice = None;
+        self.status = None;
         if let Some(mut panel) = self.panel.take() {
             let declarations = self.declarations();
             match panel.handle_key(key, &declarations, &self.saved) {
@@ -426,6 +437,17 @@ impl App {
                 Action::Edit => {
                     self.edit_config = true;
                     self.panel = Some(panel);
+                }
+            }
+            return;
+        }
+        if let Some((lane_index, mut message_box)) = self.message_box.take() {
+            match message_box.handle_key(key) {
+                MessageAction::Stay => self.message_box = Some((lane_index, message_box)),
+                MessageAction::Cancel => {}
+                MessageAction::Submit(text) => {
+                    let lane = &self.payload.lanes[lane_index];
+                    self.send_message = Some((lane.sid.clone(), lane.name.clone(), text));
                 }
             }
             return;
@@ -453,6 +475,16 @@ impl App {
             KeyCode::Enter => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
             KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
+            KeyCode::Char('m') => {
+                if let Some(index) = self.cursor {
+                    let lane = &self.payload.lanes[index];
+                    if lane.live {
+                        self.message_box = Some((index, MessageBox::new(lane.name.clone())));
+                    } else {
+                        self.notice = Some(format!("{}: not running", lane.name));
+                    }
+                }
+            }
             KeyCode::Tab | KeyCode::Char('.') => self.select_message(1),
             KeyCode::BackTab | KeyCode::Char(',') => self.select_message(-1),
             KeyCode::Char('n') => self.jump_to_now(),
@@ -702,6 +734,9 @@ impl App {
         if let Some(notice) = &self.notice {
             return notice.clone();
         }
+        if let Some(status) = &self.status {
+            return status.clone();
+        }
         let Some(lane) = self.cursor_lane() else {
             return "no lanes in the window".to_owned();
         };
@@ -758,7 +793,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [ ] zoom  j/k lane  ⏎ focus  a/p attach/popup  tab msg  / search  s sys  i idle  n now  C settings  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
         )
     }
 }
@@ -1056,5 +1091,35 @@ mod tests {
         app.set_for_run("hide_ended", true.into());
         assert_eq!(app.visible_lanes(), vec![1]);
         assert_eq!(app.cursor, Some(1));
+    }
+
+    #[test]
+    fn m_opens_message_drawer_for_live_lane_and_refuses_ended() {
+        let mut app = app();
+        assert!(app.hint_line().contains("m message"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(app.message_box.is_some());
+        for character in "rebase".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.message_box.is_none());
+        assert!(app.send_message.is_none());
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        for character in "ship it".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.message_box.is_none());
+        assert_eq!(
+            app.send_message.take(),
+            Some(("sid-one".into(), "one".into(), "ship it".into()))
+        );
+
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(app.message_box.is_none());
+        assert_eq!(app.notice.as_deref(), Some("one: not running"));
     }
 }
