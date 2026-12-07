@@ -23,7 +23,8 @@ impl Plugin for IdePlugin {
     }
 
     fn register(&self, r: &mut Registry) -> Result<(), PluginError> {
-        r.verb(Arc::new(install::UiVerb));
+        let settings = install::Settings::from_value(r.settings())?;
+        r.verb(Arc::new(install::UiVerb { settings }));
         r.updater(Arc::new(install::IdeUpdater));
         r.verb(Arc::new(install::ResourceVerb));
         r.verb(Arc::new(install::ThemeApplyVerb));

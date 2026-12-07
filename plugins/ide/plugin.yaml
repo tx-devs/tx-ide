@@ -3,10 +3,11 @@ id: ide
 description: "The tmux IDE: the server config `tx update` composes, `ui attach` and `ui view`."
 tier: ide
 needs: [tmux, nvim]
+settings: { default_view: home }
 
 verbs:
   - name: ui
-    usage: "ui attach | view <open|ls|close>   enter the IDE's server; manage views"
+    usage: "ui attach [VIEW] | view <open|ls|close>   enter the IDE's server; manage views"
     bin: tx-ide
     args: [ui]
   - name: _resource

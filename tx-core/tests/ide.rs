@@ -149,7 +149,7 @@ fn ide_row(cli: &Cli) -> serde_json::Value {
 /// way the plugin runs.
 const HELP_LINES: [&str; 2] = [
     "  _resource NAME   print a plugin resource (internal)",
-    "  ui attach | view <open|ls|close>   enter the IDE's server; manage views",
+    "  ui attach [VIEW] | view <open|ls|close>   enter the IDE's server; manage views",
 ];
 
 /// The lines of `tx help` that start with one of the plugin's verbs.
@@ -363,7 +363,7 @@ fn ui_install_is_gone() {
     let cli = Cli::new();
     assert!(
         cli.fails(&["ui", "install"], 2)
-            .starts_with("usage: tx ui attach | view")
+            .starts_with("usage: tx ui attach [VIEW] | view")
     );
     cli.fails(&["update", "x"], 2);
     let conf = std::fs::read_to_string(cli.conf()).unwrap_or_default();
