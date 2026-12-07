@@ -119,7 +119,7 @@ ARGUMENTS=$(tmux show-option -gv @tx-arguments 2>/dev/null)
 if [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
   MESSAGE='attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels'
   STAY="switch-client -T tx-attach-to ; display-message -d 0 \"$MESSAGE\""
-  LEAVE="set -gu @tx-attach-to-session ; set -wu pane-active-border-style"
+  LEAVE="set -u @tx-attach-to-session ; set -wu pane-active-border-style"
   cat >>"$CONF" <<EOF2
 bind -T tx-attach-to h { select-pane -L ; $STAY }
 bind -T tx-attach-to j { select-pane -D ; $STAY }
