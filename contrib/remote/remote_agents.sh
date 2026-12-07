@@ -159,6 +159,11 @@ sync)
   done
   rm -f "$content/.sync"
   ;;
+kill)
+  # kill <host> <agent>: stops that agent through its machine's own tx (prefix+X on its view)
+  host=$2 name=$3
+  remote_ssh "$host" "PATH=\$HOME/.cargo/bin:\$PATH tx kill '$name'"
+  ;;
 send)
   # send <host> <agent id> <via>: the question on stdin, to that agent through its machine's
   # own tx send (tx-ask in a view of that machine's artifact)
@@ -181,7 +186,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | send <host> <agent id> <via> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | kill <host> <agent> | send <host> <agent id> <via> | open <host> <agent>" >&2
   exit 2
   ;;
 esac
