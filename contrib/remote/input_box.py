@@ -442,13 +442,12 @@ class InputBox:
 
     def set_border_label(self):
         """The rules as pane borders: above the box (its own top border), on the right, the
-        model and context, or a one-off note; below it (the view's top border), also on the
-        right, which message the view shows (the window option @tx_message, kept by viewer.py)
-        and the host."""
+        model and context, or a one-off note; below it (the view's top border) which message the view
+        shows (the window option @tx_message, kept by viewer.py) and the host."""
         details = self.message or self.details
         above = f"#[align=right]{BORDER_TEXT} {escape(details)} {BORDER_LINE}─" if details else ""
-        below = (f"#[align=right]#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} {BORDER_LINE}─,}}"
-                 f"{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─")
+        below = (f"#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}"
+                 f"#[align=right]{BORDER_TEXT} {escape(self.host)} {BORDER_LINE}─")
         if (above, below) != self.border_label:
             self.border_label = (above, below)
             self.tmux("set", "-p", "-t", self.own_pane, "pane-border-format", above)

@@ -483,12 +483,7 @@ class Viewer:
         """Which message the top line belongs to, of how many, for the view's border (the
         window option @tx_message, shown in the rule the input box draws as its border)."""
         current = sum(1 for index in messages if index <= self.frame_top)
-        if not messages:
-            label = ""
-        elif current:
-            label = f"message {current}/{len(messages)}"
-        else:
-            label = f"{len(messages)} messages"
+        label = f"{current}/{len(messages)}" if messages else ""
         if label != self.message_label:
             self.message_label = label
             self.tmux("set", "-w", "-t", os.environ["TMUX_PANE"], "@tx_message", label)
