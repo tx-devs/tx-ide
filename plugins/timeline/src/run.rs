@@ -41,11 +41,9 @@ pub const TICK: Duration = Duration::from_secs(3);
 pub const WHEEL_ZOOM_INTERVAL: Duration = Duration::from_millis(150);
 /// Session option on the resident's tmux session: `<mode> <session name>` a pick asked for.
 pub const GOTO_OPTION: &str = "@tx_timeline_goto";
-/// `detach-client -s`: every client viewing `session` (the popup's nested attach) lets go.
+/// The popup's nested attach on `session` that pressed the key lets go; another screen's stays.
 pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
-    tmux.run(&["detach-client", "-s", &format!("={session}")])
-        .map(drop)
-        .map_err(io::Error::other)
+    tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
 /// A payload over the current records; a store error becomes an I/O error for the loop.

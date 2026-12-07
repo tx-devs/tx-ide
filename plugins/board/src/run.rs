@@ -32,11 +32,9 @@ pub const GOTO_OPTION: &str = "@tx_board_goto";
 /// The agent definition `s` starts.
 pub const AGENT_DEFINITION: &str = "developer";
 
-/// `detach-client -s`: every client viewing `session` (the popup's nested attach) lets go.
+/// The popup's nested attach on `session` that pressed the key lets go; another screen's stays.
 pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
-    tmux.run(&["detach-client", "-s", &format!("={session}")])
-        .map(drop)
-        .map_err(io::Error::other)
+    tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
 /// What the loop runs on.

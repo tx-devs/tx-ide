@@ -327,6 +327,28 @@ impl Ui {
         walk_to_outer_client(&clients, &panes, client)
     }
 
+    /// `detach-client` of the client viewing `session` that was active last: the one whose key
+    /// asked for it. Another terminal viewing the same session stays.
+    /// shortcut: `client_activity` counts whole seconds, so two screens pressing in the same
+    /// second may detach the other's; a resident session per client would remove the guess.
+    pub fn detach_latest_client(&self, session: &str) -> Result<(), UiError> {
+        let listing = self.run(&[
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{client_activity} #{client_name}",
+        ])?;
+        match listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .max_by_key(|(activity, _)| activity.parse::<u64>().ok())
+        {
+            Some((_, client)) => self.run(&["detach-client", "-t", client]).map(drop),
+            None => Ok(()),
+        }
+    }
+
     pub fn select_window(&self, target: &str) -> bool {
         self.quiet(&["select-window", "-t", target]).0
     }
