@@ -13,7 +13,8 @@
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
 //! own server.
 
-use std::io;
+use std::io::{self, Read};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
@@ -42,6 +43,10 @@ pub const TICK: Duration = Duration::from_secs(3);
 pub const WHEEL_ZOOM_INTERVAL: Duration = Duration::from_millis(150);
 /// Session option on the resident's tmux session: `<mode> <session name>` a pick asked for.
 pub const GOTO_OPTION: &str = "@tx_timeline_goto";
+/// Session options on the resident's tmux session: the outer client and pane `_timeline-attach`
+/// attached from, so an in-place artifacts overlay targets the terminal that opened `prefix+T`.
+pub const CLIENT_OPTION: &str = "@tx_timeline_client";
+pub const PANE_OPTION: &str = "@tx_timeline_pane";
 /// `detach-client -s`: every client viewing `session` (the popup's nested attach) lets go.
 pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
     tmux.run(&["detach-client", "-s", &format!("={session}")])
@@ -169,6 +174,9 @@ fn event_loop(
         if let Some(pick) = app.goto.take() {
             jump(app, pick, tmux, resident)?;
         }
+        if let Some(index) = app.artifacts.take() {
+            open_artifacts(app, index, core, tmux, resident, terminal)?;
+        }
         if Instant::now() >= next_tick {
             reload(app, store);
             let now = tx_core::events::now();
@@ -254,6 +262,82 @@ fn show_here(tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
         .ok_or_else(|| "not inside tmux".to_owned())?;
     let pane = tmux.current_pane_id();
     tmux.show_session(&client, show, name, pane.as_deref())
+}
+
+/// Opens the highlighted lane's artifact list as a centered modal over the timeline (works for
+/// ended lanes too via `lane.sid`). Esc/q returns straight back to the timeline; picking a row
+/// detaches a resident popup so `_artifact-go` acts cleanly on the outer terminal.
+fn open_artifacts(
+    app: &mut App,
+    index: usize,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    terminal: &mut ratatui::DefaultTerminal,
+) -> io::Result<()> {
+    let lane = &app.payload.lanes[index];
+    let client = match resident {
+        Some(session) => tmux
+            .session_option(session, CLIENT_OPTION)
+            .or_else(|| tmux.display_message("#{client_name}", None)),
+        None => tmux.display_message("#{client_name}", None),
+    };
+    let Some(client) = client else {
+        app.notice = Some(format!("{}: not inside tmux", lane.name));
+        return Ok(());
+    };
+    let pane = match resident {
+        Some(session) => tmux.session_option(session, PANE_OPTION),
+        None => tmux.current_pane_id(),
+    };
+    execute!(io::stdout(), DisableMouseCapture)?;
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args(["ui", "artifacts", &lane.sid, "--overlay"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    if resident.is_some() {
+        command.arg("--after-popup");
+    }
+    command.args(["--client", &client]);
+    if let Some(pane) = pane.as_deref() {
+        command.args(["--pane", pane]);
+    }
+    let outcome = match command.spawn() {
+        Ok(mut child) => {
+            let mut stderr = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr);
+            }
+            match child.wait() {
+                Ok(status) => match status.code() {
+                    Some(0) => Ok(true),
+                    Some(3) => Ok(false),
+                    _ => Err(String::from_utf8_lossy(&stderr)
+                        .lines()
+                        .rfind(|line| !line.trim().is_empty())
+                        .unwrap_or("failed")
+                        .to_owned()),
+                },
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    let _ = execute!(io::stdout(), EnableMouseCapture);
+    terminal.clear()?;
+    match outcome {
+        Ok(true) => {
+            if let Some(session) = resident {
+                detach_session(tmux, session)?;
+            }
+        }
+        Ok(false) => {}
+        Err(reason) => app.notice = Some(format!("{}: {reason}", lane.name)),
+    }
+    Ok(())
 }
 
 fn is_wheel_zoom(mouse: &ratatui::crossterm::event::MouseEvent) -> bool {

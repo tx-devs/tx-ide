@@ -851,6 +851,41 @@ impl Verb for MenuVerb {
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        if argv.first().map(String::as_str) == Some("--agent") {
+            let Ok(parsed) = parse(
+                argv,
+                &["agent", "client", "pane"],
+                &["overlay", "after-popup"],
+            ) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
+                );
+                return Ok(2);
+            };
+            let Some(agent) = parsed.options.get("agent") else {
+                let _ = writeln!(
+                    io.stderr,
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
+                );
+                return Ok(2);
+            };
+            if !parsed.positionals.is_empty() {
+                let _ = writeln!(
+                    io.stderr,
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
+                );
+                return Ok(2);
+            }
+            return nav(core, &self.editor).agent_menu(
+                io,
+                agent,
+                parsed.options.get("client").map(String::as_str),
+                parsed.options.get("pane").map(String::as_str),
+                parsed.switches.iter().any(|switch| switch == "overlay"),
+                parsed.switches.iter().any(|switch| switch == "after-popup"),
+            );
+        }
         let [session, client] = argv else {
             let _ = writeln!(io.stderr, "usage: tx {MENU_VERB} <session> <client>");
             return Ok(2);
@@ -869,11 +904,18 @@ impl Verb for PickVerb {
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [session, client] = argv else {
-            let _ = writeln!(io.stderr, "usage: tx {PICK_VERB} <session> <client>");
-            return Ok(2);
+        let (session, client, pane) = match argv {
+            [session, client] => (session.as_str(), client.as_str(), None),
+            [session, client, pane] => (session.as_str(), client.as_str(), Some(pane.as_str())),
+            _ => {
+                let _ = writeln!(
+                    io.stderr,
+                    "usage: tx {PICK_VERB} <session> <client> [<pane>]"
+                );
+                return Ok(2);
+            }
         };
-        nav(core, &self.editor).pick(session, client)
+        nav(core, &self.editor).pick(session, client, pane)
     }
 }
 
@@ -891,21 +933,25 @@ impl Verb for GoVerb {
         let usage = |io: &mut VerbIo<'_>| {
             let _ = writeln!(
                 io.stderr,
-                "usage: tx {GO_VERB} <session> <client> focus|attach-to|popup artifact|session|view <id>"
+                "usage: tx {GO_VERB} <session> <client> focus|attach-to|popup artifact|session|view <id> [<pane>]"
             );
             Ok(2)
         };
-        let [session, client, show, kind, id] = words[..] else {
-            return usage(io);
+        let (session, client, show, kind, id, pane) = match words[..] {
+            [session, client, show, kind, id] => (session, client, show, kind, id, None),
+            [session, client, show, kind, id, pane] => {
+                (session, client, show, kind, id, Some(pane))
+            }
+            _ => return usage(io),
         };
         let Some(show) = Show::parse(show) else {
             return usage(io);
         };
         let nav = nav(core, &self.editor);
         match kind {
-            "artifact" => nav.go_artifact(session, client, show, id),
-            "session" => nav.go_session(session, client, show, id),
-            "view" => nav.go_view(session, client, show, id),
+            "artifact" => nav.go_artifact(session, client, pane, show, id),
+            "session" => nav.go_session(session, client, pane, show, id),
+            "view" => nav.go_view(session, client, pane, show, id),
             _ => usage(io),
         }
     }

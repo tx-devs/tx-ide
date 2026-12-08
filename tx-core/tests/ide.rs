@@ -149,7 +149,7 @@ fn ide_row(cli: &Cli) -> serde_json::Value {
 /// way the plugin runs.
 const HELP_LINES: [&str; 2] = [
     "  _resource NAME   print a plugin resource (internal)",
-    "  ui attach | view <open|ls|close> | message <agent>   enter the IDE's server; manage views or message an agent",
+    "  ui attach | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts",
 ];
 
 /// The lines of `tx help` that start with one of the plugin's verbs.

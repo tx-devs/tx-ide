@@ -742,13 +742,23 @@ impl Decoder {
 const STDIN: RawFd = 0;
 const STDOUT: RawFd = 1;
 
-/// Raw mode on stdin + alternate screen / keypad mode on stdout, undone on drop (`endwin`).
+/// Raw mode on stdin + keypad mode on stdout (and optional alternate screen), undone on drop.
 pub struct Terminal {
     saved: libc::termios,
+    alternate_screen: bool,
 }
 
 impl Terminal {
     pub fn open() -> io::Result<Self> {
+        Self::enter(true)
+    }
+
+    /// Raw + keypad mode without entering the alternate screen or clearing what is already drawn.
+    pub fn open_overlay() -> io::Result<Self> {
+        Self::enter(false)
+    }
+
+    fn enter(alternate_screen: bool) -> io::Result<Self> {
         // SAFETY: `termios` is plain data; tcgetattr fills it or fails.
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: valid fd number and a valid pointer to a termios.
@@ -762,8 +772,15 @@ impl Terminal {
         if unsafe { libc::tcsetattr(STDIN, libc::TCSANOW, &raw) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let terminal = Self { saved };
-        write_all(b"\x1b[?1049h\x1b[?1h\x1b=")?;
+        let terminal = Self {
+            saved,
+            alternate_screen,
+        };
+        if alternate_screen {
+            write_all(b"\x1b[?1049h\x1b[?1h\x1b=")?;
+        } else {
+            write_all(b"\x1b[?25l\x1b[?1h\x1b=")?;
+        }
         Ok(terminal)
     }
 
@@ -822,7 +839,11 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = write_all(b"\x1b[0m\x1b[0 q\x1b[?1l\x1b>\x1b[?1049l");
+        if self.alternate_screen {
+            let _ = write_all(b"\x1b[0m\x1b[0 q\x1b[?1l\x1b>\x1b[?1049l");
+        } else {
+            let _ = write_all(b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>");
+        }
         // SAFETY: restores the attributes read in `open`.
         unsafe { libc::tcsetattr(STDIN, libc::TCSANOW, &self.saved) };
     }

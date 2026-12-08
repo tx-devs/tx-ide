@@ -192,6 +192,23 @@ impl Ui {
             .map_err(|error| error.to_string())
     }
 
+    /// Runs `command` in a background `run-shell` after giving a caller inside a popup
+    /// [`CALLER_EXIT`] to finish and closing any popup still open on the terminal client.
+    pub fn run_after_popup(&self, client: &str, command: &str) -> Result<(), String> {
+        let target = self
+            .outer_client(client)
+            .map(|(outer, _)| outer)
+            .unwrap_or_else(|| client.to_owned());
+        let script = [
+            format!("sleep {CALLER_EXIT}"),
+            self.shell_command(&["display-popup", "-C", "-c", &target]),
+            command.to_owned(),
+        ]
+        .join("; ");
+        self.run_shell_background(&script)
+            .map_err(|error| error.to_string())
+    }
+
     /// `tmux -S <socket> -f <conf> <args>` as one shell command.
     fn shell_command(&self, args: &[&str]) -> String {
         std::iter::once("tmux".to_owned())

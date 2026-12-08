@@ -7,9 +7,9 @@ use tx_client::theme::{Role, active};
 pub const NORMAL_PROMPT: &str = "  › ";
 pub const SEARCH_PROMPT: &str = "  / ";
 
-const ACTION_KEYS: [&str; 18] = [
+const ACTION_KEYS: [&str; 19] = [
     "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "y", "n", "a", "p", "f",
-    "m",
+    "m", "A",
 ];
 
 /// Every printable key but the action keys, and space: bound to `ignore` in normal mode.
@@ -38,14 +38,14 @@ pub fn toggle_normal_keys(action: &str) -> String {
 pub fn normal_footer() -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k move · enter attach here · f focus · a attach · p popup · m message · / search · d kill · t tags · q quit"
+        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · m message · A artifacts · / search · d kill · t tags · q"
     )
 }
 
 pub fn search_footer() -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter attach here · alt-f focus · alt-a attach · alt-p popup · alt-m message"
+        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter here · alt-f focus · alt-a attach · alt-p popup · alt-m message · alt-A artifacts"
     )
 }
 
@@ -79,7 +79,7 @@ mod tests {
         for digit in '0'..='9' {
             assert!(ignored.contains(&digit.to_string()), "{digit}");
         }
-        for key in ["j", "/", "a", "p", "f", "m", "d", "y"] {
+        for key in ["j", "/", "a", "p", "f", "m", "A", "d", "y"] {
             assert!(!ignored.contains(&key.to_owned()), "{key}");
         }
         assert!(ignored.contains(&"space".to_owned()));
@@ -88,7 +88,7 @@ mod tests {
     #[test]
     fn toggling_puts_parens_in_brackets() {
         let unbind = toggle_normal_keys("unbind");
-        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,"));
+        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,A,"));
         assert!(unbind.ends_with("+unbind[(,)]"));
     }
 }
