@@ -46,6 +46,8 @@ const NAME_GAP: usize = 3;
 pub const MENU_VERB: &str = "_artifact-menu";
 pub const PICK_VERB: &str = "_artifact-pick";
 pub const GO_VERB: &str = "_artifact-go";
+/// Exit code returned by `--overlay` when the operator cancels with Esc/q without picking.
+pub const CANCELLED_EXIT: i32 = 3;
 
 /// What a row stands for, as `_artifact-go` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,14 +243,19 @@ impl Nav<'_> {
         self.open_popup(session, &record, client, None, "prefix+a")
     }
 
-    /// `tx ui artifacts <agent> [--client <client>] [--pane <pane>]`: opens the artifact popup
-    /// for `<agent>` directly, rejecting views and unknown targets.
+    /// `tx ui artifacts <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]`:
+    /// opens the artifact menu for `<agent>` directly, rejecting views and unknown targets.
+    /// With `overlay`, paints a centered modal on the current terminal (returning
+    /// [`CANCELLED_EXIT`] on Esc/q so the caller stays open); otherwise opens a centered tmux
+    /// popup on the outer terminal client.
     pub fn agent_menu(
         &self,
         io: &mut VerbIo<'_>,
         target: &str,
         client: Option<&str>,
         pane: Option<&str>,
+        overlay: bool,
+        after_popup: bool,
     ) -> Result<i32, VerbError> {
         let client = client
             .map(str::to_owned)
@@ -274,13 +281,63 @@ impl Nav<'_> {
         let pane = tm::pane_hosting_client(&self.ui, &client)
             .or_else(|| pane.map(str::to_owned))
             .or_else(|| self.ui.current_pane_id());
+        let outer_client = self
+            .ui
+            .outer_client(&client)
+            .map(|(outer, _)| outer)
+            .unwrap_or_else(|| client.clone());
+        if overlay {
+            return self.pick_overlay(
+                record.id.as_str(),
+                &record,
+                &outer_client,
+                pane.as_deref(),
+                after_popup,
+            );
+        }
         self.open_popup(
             record.id.as_str(),
             &record,
-            &client,
+            &outer_client,
             pane.as_deref(),
             "tx ui artifacts",
         )
+    }
+
+    fn pick_overlay(
+        &self,
+        session: &str,
+        record: &Agent,
+        client: &str,
+        pane: Option<&str>,
+        after_popup: bool,
+    ) -> Result<i32, VerbError> {
+        let (_, columns) = tx_client::editor::Terminal::size();
+        let listing = self.listing(record, columns)?;
+        let chosen = picker::pick_overlay(&record.name, &listing.header, &listing.items)
+            .map_err(|error| failed(format!("picker: {error}")))?;
+        let Some((show, index)) = chosen else {
+            return Ok(CANCELLED_EXIT);
+        };
+        let target = &listing.targets[index];
+        let mut go_argv = vec![
+            GO_VERB,
+            session,
+            client,
+            show.name(),
+            target.kind,
+            &target.id,
+        ];
+        if let Some(pane) = pane {
+            go_argv.push(pane);
+        }
+        let command = format!("{} || true", self.tx_command(&go_argv));
+        if after_popup {
+            self.ui.run_after_popup(client, &command).map_err(failed)?;
+        } else {
+            self.ui.run_shell_background(&command).map_err(failed)?;
+        }
+        Ok(0)
     }
 
     fn open_popup(

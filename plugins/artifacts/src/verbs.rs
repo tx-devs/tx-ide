@@ -852,24 +852,28 @@ impl Verb for MenuVerb {
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         if argv.first().map(String::as_str) == Some("--agent") {
-            let Ok(parsed) = parse(argv, &["agent", "client", "pane"], &[]) else {
+            let Ok(parsed) = parse(
+                argv,
+                &["agent", "client", "pane"],
+                &["overlay", "after-popup"],
+            ) else {
                 let _ = writeln!(
                     io.stderr,
-                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>]"
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
                 );
                 return Ok(2);
             };
             let Some(agent) = parsed.options.get("agent") else {
                 let _ = writeln!(
                     io.stderr,
-                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>]"
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
                 );
                 return Ok(2);
             };
             if !parsed.positionals.is_empty() {
                 let _ = writeln!(
                     io.stderr,
-                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>]"
+                    "usage: tx {MENU_VERB} --agent <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]"
                 );
                 return Ok(2);
             }
@@ -878,6 +882,8 @@ impl Verb for MenuVerb {
                 agent,
                 parsed.options.get("client").map(String::as_str),
                 parsed.options.get("pane").map(String::as_str),
+                parsed.switches.iter().any(|switch| switch == "overlay"),
+                parsed.switches.iter().any(|switch| switch == "after-popup"),
             );
         }
         let [session, client] = argv else {

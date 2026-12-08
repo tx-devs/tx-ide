@@ -38,7 +38,7 @@ pub fn toggle_normal_keys(action: &str) -> String {
 pub fn normal_footer() -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k · enter here · f focus · a attach · p popup · m message · A artifacts · / search · d kill · t tags · q"
+        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · m message · A artifacts · / search · d kill · t tags · q"
     )
 }
 

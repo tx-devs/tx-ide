@@ -349,42 +349,49 @@ impl Verb for TimelineAttach {
         lock.lock().map_err(failed)?;
         ensure_resident(core, &ui)?;
         drop(lock);
+        let attached_client = client
+            .clone()
+            .or_else(|| ui.display_message("#{client_name}", None));
+        let target_session = format!("={POPUP_SESSION}:");
+        match attached_client.as_deref() {
+            Some(attached_client) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::CLIENT_OPTION, attached_client);
+            }
+            None => {
+                ui.quiet(&[
+                    "set-option",
+                    "-u",
+                    "-t",
+                    &target_session,
+                    run::CLIENT_OPTION,
+                ]);
+            }
+        }
+        match pane {
+            Some(pane) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::PANE_OPTION, pane);
+            }
+            None => {
+                ui.quiet(&["set-option", "-u", "-t", &target_session, run::PANE_OPTION]);
+            }
+        }
         let status = ui
             .command(&["attach-session", "-t", &format!("={POPUP_SESSION}")])
             .stdin(Stdio::inherit())
             .env_remove("TMUX")
             .status()
             .map_err(failed)?;
-        // A pick in the resident left `<mode> <target>` behind and detached us.
+        // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
-            ui.quiet(&[
-                "set-option",
-                "-u",
-                "-t",
-                &format!("={POPUP_SESSION}:"),
-                run::GOTO_OPTION,
-            ]);
-            let (action, target) = pick
+            ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);
+            let (show, name) = pick
                 .split_once(' ')
                 .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
-            let client = client
-                .or_else(|| ui.display_message("#{client_name}", None))
-                .ok_or_else(|| failed("not inside tmux"))?;
-            if action == "artifacts" {
-                let mut argv = vec!["ui", "artifacts", target, "--client", &client];
-                if let Some(pane) = pane {
-                    argv.extend(["--pane", pane]);
-                }
-                let command = tx_command(core, &argv);
-                if let Err(reason) = ui.run_after_popup(&client, &command) {
-                    ui.display_status(&client, &format!("timeline: {target}: {reason}"));
-                }
-            } else {
-                let show = Show::parse(action)
-                    .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
-                if let Err(reason) = ui.show_session(&client, show, target, pane) {
-                    ui.display_status(&client, &format!("timeline: {target}: {reason}"));
-                }
+            let client = attached_client.ok_or_else(|| failed("not inside tmux"))?;
+            let show = Show::parse(show)
+                .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
+            if let Err(reason) = ui.show_session(&client, show, name, pane) {
+                ui.display_status(&client, &format!("timeline: {name}: {reason}"));
             }
         }
         Ok(status.code().unwrap_or(1))

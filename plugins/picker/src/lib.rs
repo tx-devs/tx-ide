@@ -27,7 +27,7 @@ use tx_client::render::{
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{Ui, shell_quote};
+use tx_client::tmux::Ui;
 use tx_client::views::{self, View};
 
 use picker_filter::{chips_line, hidden_path, panel_legend, panel_rows, read_hidden};
@@ -454,12 +454,12 @@ impl Verb for Pick {
                 continue;
             }
             if let Choice::Artifacts { searching } = choice {
+                query = returned_query.to_owned();
+                start_in_search = searching || !query.is_empty();
+                focus_target = Some(name.to_owned());
                 match core.resolve(name) {
                     Ok(agent_id) => {
                         if !ui.inside() {
-                            query = returned_query.to_owned();
-                            start_in_search = searching || !query.is_empty();
-                            focus_target = Some(name.to_owned());
                             status_banner = Some(format!(
                                 "{}{BOLD} {}  not inside tmux{RESET}",
                                 active().ansi_fg(Role::Signal),
@@ -467,13 +467,23 @@ impl Verb for Pick {
                             ));
                             continue;
                         }
-                        drop(arm_file);
-                        return open_artifacts_pick(core, &ui, agent_id.as_str(), name);
+                        match run_artifacts_overlay(core, &ui, agent_id.as_str()) {
+                            Ok(true) => {
+                                drop(arm_file);
+                                return Ok(0);
+                            }
+                            Ok(false) => continue,
+                            Err(reason) => {
+                                status_banner = Some(format!(
+                                    "{}{BOLD} {}  {reason}{RESET}",
+                                    active().ansi_fg(Role::Signal),
+                                    active().glyphs.needs_you
+                                ));
+                                continue;
+                            }
+                        }
                     }
                     Err(_) => {
-                        query = returned_query.to_owned();
-                        start_in_search = searching || !query.is_empty();
-                        focus_target = Some(name.to_owned());
                         status_banner = Some(format!(
                             "{}{BOLD} {}  {name} is not an agent{RESET}",
                             active().ansi_fg(Role::Signal),
@@ -573,41 +583,47 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
     }
 }
 
-/// Closes the picker popup and opens `tx ui artifacts <agent_id>` over the underlying client/pane.
-fn open_artifacts_pick(
-    core: &TxCore,
-    ui: &Ui,
-    agent_id: &str,
-    name: &str,
-) -> Result<i32, VerbError> {
+/// Runs `tx ui artifacts --overlay --after-popup` centered over the picker.
+/// Returns `Ok(true)` when the operator picked an entry (closing the picker), `Ok(false)` when
+/// cancelled with Esc/q (returning to the picker), or `Err` with the reason on failure.
+fn run_artifacts_overlay(core: &TxCore, ui: &Ui, agent_id: &str) -> Result<bool, String> {
     let client = ui
         .display_message("#{client_name}", None)
-        .unwrap_or_default();
+        .ok_or_else(|| "not inside tmux".to_owned())?;
     let pane = ui.current_pane_id();
-    let mut argv = vec!["ui", "artifacts", agent_id, "--client", &client];
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args([
+            "ui",
+            "artifacts",
+            agent_id,
+            "--overlay",
+            "--after-popup",
+            "--client",
+            &client,
+        ])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
     if let Some(pane) = pane.as_deref() {
-        argv.extend(["--pane", pane]);
+        command.args(["--pane", pane]);
     }
-    let command = tx_shell_command(core, &argv);
-    match ui.run_after_popup(&client, &command) {
-        Ok(()) => Ok(0),
-        Err(reason) => {
-            ui.display_status(&client, &format!("prefix+t: {name}: {reason}"));
-            Ok(1)
-        }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stderr = Vec::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
     }
-}
-
-fn tx_shell_command(core: &TxCore, argv: &[&str]) -> String {
-    let mut words = vec![shell_quote(&tx_core::sdk::tx_bin().to_string_lossy())];
-    words.extend(
-        core.config()
-            .cli_arguments()
-            .iter()
-            .map(|word| shell_quote(word)),
-    );
-    words.extend(argv.iter().map(|word| shell_quote(word)));
-    words.join(" ")
+    let status = child.wait().map_err(|error| error.to_string())?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(3) => Ok(false),
+        _ => Err(String::from_utf8_lossy(&stderr)
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap_or("failed")
+            .to_owned()),
+    }
 }
 
 /// Run fzf once over `feed`; `None` on abort or an empty selection.
