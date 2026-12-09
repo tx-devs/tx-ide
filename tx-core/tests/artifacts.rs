@@ -883,7 +883,13 @@ fn artifact_go_attach_to_starts_on_the_firing_pane() {
     ]);
     assert_eq!(terminal_table(&cli), "tx-attach-to");
     assert_eq!(
-        cli.tmux_out(&["show-options", "-gv", "@tx-attach-to-session"]),
+        cli.tmux_out(&[
+            "show-options",
+            "-v",
+            "-t",
+            "=home:",
+            "@tx-attach-to-session"
+        ]),
         "plan-md"
     );
     assert_eq!(
@@ -898,7 +904,13 @@ fn artifact_go_attach_to_starts_on_the_firing_pane() {
 
     cli.ok(&["_artifact-go", "a", &client, "attach-to", "session", &a]);
     assert_eq!(
-        cli.tmux_out(&["show-options", "-gv", "@tx-attach-to-session"]),
+        cli.tmux_out(&[
+            "show-options",
+            "-v",
+            "-t",
+            "=home:",
+            "@tx-attach-to-session"
+        ]),
         "a"
     );
     outer_keys(&cli, &["Escape"]);

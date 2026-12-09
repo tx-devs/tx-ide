@@ -144,7 +144,16 @@ impl Ui {
             "pane-active-border-style",
             &border,
         ])
-        .and_then(|_| self.run(&["set-option", "-g", SESSION_OPTION, session]))
+        // On the terminal's own session, so two screens picking at once keep their own target.
+        .and_then(|_| {
+            self.run(&[
+                "set-option",
+                "-t",
+                &format!("={outer_session}:"),
+                SESSION_OPTION,
+                session,
+            ])
+        })
         .and_then(|_| self.run(&["switch-client", "-c", &outer, "-T", TABLE]))
         .and_then(|_| self.run(&["display-message", "-c", &outer, "-d", "0", MESSAGE]))
         .map(drop)

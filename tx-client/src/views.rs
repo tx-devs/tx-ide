@@ -19,7 +19,7 @@ const BOUND_OPTION: &str = "@tx-view-bound";
 const TAGS_OPTION: &str = "@tx-view-tags";
 const CREATED_OPTION: &str = "@tx-view-created";
 /// What core sets on an agent's session.
-const CORE_ID_OPTION: &str = "@tx-id";
+pub const CORE_ID_OPTION: &str = "@tx-id";
 
 const LIST_FORMAT: &str = "#{session_name}\t#{@tx-view}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
 

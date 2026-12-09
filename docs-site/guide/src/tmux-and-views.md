@@ -90,7 +90,8 @@ core record and never shows in `tx ls`. Its fields are tmux session options:
 
 Because these live in tmux only, nothing goes stale when the server dies. Views are managed with
 `tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [-- program …]`,
-`tx ui view ls` (which first closes views whose parent agent is gone) and
+`tx ui view ls` (which first closes views whose parent agent is gone; `--attachable` lists only
+the home views `tx ui attach` takes) and
 `tx ui view close <name>`. Closing and renaming go through a guard that refuses any session
 carrying `@tx-id`: an agent is only ever stopped through core. This is the way to run a shell or
 any non-LLM program on tx's server; `tx create` starts agents only.
@@ -103,9 +104,12 @@ and border around it. The picker's Enter, the home screen's Enter and the artifa
 this way. Pane-navigation keys (`C-h`/`C-j`/`C-k`/`C-l`) bubble out of nested sessions, and the
 pane border shows the nested session's name and tags.
 
-`tx ui attach` from a bare terminal attaches to `home`. Inside another tmux whose socket is not
-tx's it nests and warns that the outer prefix wins (press it twice). Inside tx's own server it
-switches the current client to `home` instead.
+`tx ui attach [VIEW]` from a bare terminal attaches to the home view VIEW, creating it when it
+is missing; without a name it takes `plugins.ide.settings.default_view` (`home`). Each terminal
+on its own home view is a screen of its own: `tx ui attach home` on one, `tx ui attach
+home-right` on another. Inside another tmux whose socket is not tx's it nests and warns that the
+outer prefix wins (press it twice). Inside tx's own server it switches the current client
+instead.
 
 ## Showing a session: focus, attach-to, popup
 
