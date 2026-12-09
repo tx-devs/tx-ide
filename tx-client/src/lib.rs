@@ -5,6 +5,7 @@
 //! `ui attach` and `ui view`, is the package `tx-ide` (`plugins/ide`).
 
 pub mod editor;
+pub mod message;
 pub mod palette;
 pub mod prompt;
 pub mod render;

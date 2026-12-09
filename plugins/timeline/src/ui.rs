@@ -34,20 +34,23 @@ fn symbol_at(buffer: &Buffer, x: u16, y: u16) -> &str {
 /// Lay the frame out, remember the geometry for mouse hits, then draw every panel.
 pub fn render(app: &mut App, frame: &mut Frame) {
     let screen = frame.area();
-    // the `C` panel takes the bottom of the screen (at most half); the timeline keeps the rest
-    let drawer_height = app.panel.as_ref().map_or(0, |panel| {
-        panel
+    // the `C` panel or `m` message box takes the bottom of the screen (at most half)
+    let (area, drawer) = if let Some(panel) = &app.panel {
+        let height = panel
             .height(&app.declarations(), &app.saved, &app.run_notes())
-            .min(screen.height / 2)
-    });
-    let area = Rect::new(
-        screen.x,
-        screen.y,
-        screen.width,
-        screen.height - drawer_height,
-    );
-    // with the drawer open, its own description and hint replace the footer
-    let footer_rows = if app.panel.is_some() { 0 } else { FOOTER_ROWS };
+            .min(screen.height / 2);
+        let body = Rect::new(screen.x, screen.y, screen.width, screen.height - height);
+        (
+            body,
+            Rect::new(screen.x, body.y + body.height, screen.width, height),
+        )
+    } else if let Some((_, message_box)) = &app.message_box {
+        message_box.split(screen)
+    } else {
+        (screen, Rect::default())
+    };
+    // with a drawer open, its own footer replaces the timeline's footer
+    let footer_rows = if drawer.height > 0 { 0 } else { FOOTER_ROWS };
     let footer = Rect::new(
         area.x,
         area.y + area.height.saturating_sub(footer_rows),
@@ -86,12 +89,14 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     if let Some(panel) = &app.panel {
         panel.render(
             buffer,
-            Rect::new(screen.x, area.y + area.height, screen.width, drawer_height),
+            drawer,
             "Settings",
             &app.declarations(),
             &app.saved,
             &app.run_notes(),
         );
+    } else if let Some((_, message_box)) = &mut app.message_box {
+        message_box.render_drawer(buffer, drawer);
     }
 }
 
@@ -444,6 +449,8 @@ fn draw_footer(app: &App, buffer: &mut Buffer, rect: Rect) {
     let theme = active();
     let status_style = if app.notice.is_some() {
         theme.style(Role::Failed)
+    } else if app.status.is_some() {
+        theme.style(Role::Working)
     } else if app.message.is_some() {
         theme.style(Role::Signal)
     } else {

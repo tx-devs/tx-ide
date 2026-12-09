@@ -18,7 +18,7 @@ use tx_core::sdk::TX_BIN_ENV;
 use tx_core::updates::Outcome;
 use tx_core::{PluginError, TxCore, Updater, Verb, VerbError, VerbIo, validate_name};
 
-use crate::{PLUGIN_ID, view_verb};
+use crate::{PLUGIN_ID, artifacts_verb, message_verb, view_verb};
 
 /// The view `ui attach` lands on unless `plugins.ide.settings.default_view` names another.
 const HOME_SESSION: &str = "home";
@@ -196,7 +196,7 @@ fn fail(io: &mut VerbIo<'_>, message: &str) -> Result<i32, VerbError> {
 fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     let _ = writeln!(
         io.stderr,
-        "usage: tx ui attach [VIEW] | view <open|ls|close> …"
+        "usage: tx ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent> …"
     );
     Ok(2)
 }
@@ -239,7 +239,7 @@ impl Verb for UiVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "ui attach [VIEW] | view <open|ls|close>   enter the IDE's server; manage views"
+        "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -247,6 +247,8 @@ impl Verb for UiVerb {
             [sub] if sub == "attach" => attach(core, io, &self.settings.default_view),
             [sub, view] if sub == "attach" && !view.starts_with('-') => attach(core, io, view),
             [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "message" => message_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "artifacts" => artifacts_verb::run(core, io, rest),
             _ => usage(io),
         }
     }

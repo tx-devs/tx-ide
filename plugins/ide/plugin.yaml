@@ -7,7 +7,7 @@ settings: { default_view: home }
 
 verbs:
   - name: ui
-    usage: "ui attach [VIEW] | view <open|ls|close>   enter the IDE's server; manage views"
+    usage: "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
     bin: tx-ide
     args: [ui]
   - name: _resource
