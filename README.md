@@ -180,6 +180,14 @@ cd ~/tx-ide && git pull && ./install --upgrade
 `--upgrade` resolves your recorded preset again (so new plugins in `full` arrive), rebuilds, runs
 any pending update steps (`<data>/update-version`), republishes roles, harness and plugin
 resources, and reloads the IDE's tmux config — without linking a dotfile.
+**Upgrading from before the config split.** An older install wrote every default into
+`~/.config/tx-ide/config.yaml`, where they pin the values of their day; `tx update` says how many
+of its values are tx's, and `tx config --minimize` drops them, keeping your own and a backup of
+the file (`config.yaml.bak.<seconds>`, comments and all). tx now ships tmux's own keys (prefix
+`C-b`); the first `tx update` of an older install writes the keys it shipped before (prefix `C-a`,
+`|`/`-` splits, `hjkl` resize) into `~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless
+that file is already there.
+
 When developing locally, `tx update --bundles plugins --binaries target/debug --link` symlinks
 shipped plugins directly to your checkout and debug build.
 
@@ -258,7 +266,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 | `tx show TARGET`, `tx where TARGET`, `tx attach TARGET` | agent record JSON; tmux socket/session/pane; attach terminal |
 | `tx rename TARGET NEW`, `tx tag TARGET [TAG]…` | rename an agent; replace its tags |
 | `tx gc [--older-than 1d] [--dry-run]` | remove configured build outputs from ended agents' worktrees |
-| `tx config [--defaults \| --path]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file |
+| `tx config [--defaults \| --path \| --minimize]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file; `--minimize`: drop from your file the values an older install wrote there, keeping a backup |
 | `tx engines`, `tx plugins [--json]` | list enabled engines; list plugins and their status |
 | `tx harness ls`, `tx harness check [--engine E \| --plugins]` | inspect and validate agent definitions, skills, MCP servers and installed plugins |
 | `tx update [--bundles DIR --binaries DIR [--link]]` | install shipped plugins, run pending update steps, publish resources, reload server |

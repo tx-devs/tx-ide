@@ -9,7 +9,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
+use crate::config::{CONF_FILE, Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
 
 /// Under the data directory: the last update step applied, one integer and a newline.
 pub const STAMP_FILE: &str = "update-version";
@@ -39,6 +39,11 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
         version: 2,
         description: "plugins run as their own programs",
         run: plugins_run_as_their_own_programs,
+    },
+    UpdateStep {
+        version: 3,
+        description: "tx ships tmux's own keys: keep the C-a prefix, splits and resize keys in <config>/tmux.conf",
+        run: keep_the_old_keys,
     },
 ];
 
@@ -82,6 +87,36 @@ fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Outcome> {
     Ok(Outcome {
         respawn_agents: true,
     })
+}
+
+/// The prefix, split and resize keys tx shipped before it shipped tmux's own: the repository's
+/// `config/tx-ide/tmux.conf`, whose opening comment is about the repository and is left out.
+const OLD_KEYS: &str = include_str!("../../config/tx-ide/tmux.conf");
+
+/// Step 3: tx stopped setting its own prefix (C-a), splits and resize keys. An install that had
+/// them keeps them, in the user's own `<config>/tmux.conf`, which the IDE sources last; a file
+/// that is there is the user's and stays as it is. With one directory as config and data, that
+/// path is tx's own server config, so nothing is written.
+fn keep_the_old_keys(directories: &Directories) -> io::Result<Outcome> {
+    let file = directories.config.join(CONF_FILE);
+    if directories.config == directories.data || file.symlink_metadata().is_ok() {
+        return Ok(Outcome::default());
+    }
+    let keys = OLD_KEYS
+        .split_once("\n\n")
+        .expect("the old keys follow their opening comment")
+        .1;
+    std::fs::create_dir_all(&directories.config)?;
+    std::fs::write(
+        &file,
+        format!(
+            "# Your own keys for tx's tmux server, sourced after everything tx ships, so they win.\n\
+             # Written once by `tx update` (step 3) when tx began shipping tmux's own keys (prefix\n\
+             # C-b): these are the keys it shipped until then. Delete this file for tmux's own.\n\n\
+             {keys}"
+        ),
+    )?;
+    Ok(Outcome::default())
 }
 
 /// A step that ran, as `apply_pending` reports it.
@@ -331,14 +366,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "2\n");
+        assert_eq!(stamp(&directories), "3\n");
     }
 
     #[test]
@@ -486,7 +521,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -495,7 +530,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "2\n");
+        assert_eq!(stamp(&directories), "3\n");
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -508,7 +543,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 2);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 3);
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -566,5 +601,26 @@ mod tests {
         std::fs::create_dir_all(directories.config.join("roles")).unwrap();
         assert!(!is_fresh(&directories).unwrap());
         assert_eq!(behind_of(&directories, TWO).unwrap(), Some((0, 2)));
+    }
+
+    #[test]
+    fn step_three_keeps_the_old_keys_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
+        let (_root, directories) = used_layout();
+        keep_the_old_keys(&directories).unwrap();
+        let file = directories.config.join(CONF_FILE);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            written.contains("set -g prefix C-a\nbind C-a send-prefix"),
+            "{written}"
+        );
+        assert!(written.contains("bind | split-window"), "{written}");
+        assert!(
+            !written.contains("--link-dotfiles"),
+            "the repository's comment: {written}"
+        );
+
+        std::fs::write(&file, "mine").unwrap();
+        keep_the_old_keys(&directories).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
     }
 }

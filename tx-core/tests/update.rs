@@ -471,11 +471,13 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
         );
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "2\n"
+            "3\n"
         );
         let again = stdout(&sandbox.update(&["--link"]));
         assert!(
-            !again.contains("update 1:") && !again.contains("update 2:"),
+            !again.contains("update 1:")
+                && !again.contains("update 2:")
+                && !again.contains("update 3:"),
             "{again}"
         );
         assert!(!again.contains("respawn running agents"), "{again}");
@@ -486,7 +488,7 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.data().join("agents")).unwrap();
-    let warning = "tx: 2 update steps pending: run tx update";
+    let warning = "tx: 3 update steps pending: run tx update";
     assert!(stderr(&sandbox.run(&["plugins"])).contains(warning));
     assert!(sandbox.run(&["update"]).status.success());
     assert!(!stderr(&sandbox.run(&["plugins"])).contains(warning));
