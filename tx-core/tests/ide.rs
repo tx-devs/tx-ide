@@ -85,10 +85,13 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/kill.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/labels.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/nuke.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/picker.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/spawn.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/switch.tmux\"\n\
-         run-shell \"/usr/bin/env bash {state}/keys/timeline.tmux\"\n",
+         run-shell \"/usr/bin/env bash {state}/keys/timeline.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/tune.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/usage.tmux\"\n",
         exe = exe().display(),
         arguments = cli.arguments(),
     )
@@ -176,7 +179,7 @@ fn ide_row(cli: &Cli) -> serde_json::Value {
 /// way the plugin runs.
 const HELP_LINES: [&str; 2] = [
     "  _resource NAME   print a plugin resource (internal)",
-    "  ui attach | view <open|ls|close>   enter the IDE's server; manage views",
+    "  ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts",
 ];
 
 /// The lines of `tx help` that start with one of the plugin's verbs.
@@ -275,6 +278,7 @@ fn update_materialises_resources() {
         "harness/agents/layout-author.md",
         "roles/TX-ASSISTANT.md",
         "harness/skills/tx-sessions/SKILL.md",
+        "harness/skills/tx-tune/SKILL.md",
         "harness/mcp.json",
     ] {
         let path = state.join(role);
@@ -294,7 +298,9 @@ fn update_materialises_resources() {
         ("spawn", "keys=n"),
         ("artifacts", "keys=a"),
         ("timeline", "keys=T"),
+        ("tune", "keys=u"),
         ("graph", "keys=g"),
+        ("usage", "keys=U"),
         ("home", "keys=m"),
         ("board", "keys=b"),
         ("switch", "keys=P"),
@@ -413,7 +419,7 @@ fn ui_install_is_gone() {
     let cli = Cli::new();
     assert!(
         cli.fails(&["ui", "install"], 2)
-            .starts_with("usage: tx ui attach | view")
+            .starts_with("usage: tx ui attach [VIEW] | view")
     );
     cli.fails(&["update", "x"], 2);
     let conf = std::fs::read_to_string(cli.conf()).unwrap_or_default();
@@ -1493,10 +1499,9 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
 
 /// `tx _show <client> attach-to <session> <pane>` from a terminal attached through an outer
 /// tmux: the `tx-attach-to` table takes the terminal's keys under a gold border, a pane number
-/// selects (one with no pane, and a stray key, stay in the mode), Enter attaches the session in
-/// the selected pane and leaves the mode.
+/// attaches directly (one with no pane, and a stray key, stay in the mode).
 #[test]
-fn attach_to_picks_a_pane_by_number_and_enter_attaches_there() {
+fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
     require_tmux!();
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  assistant: { enabled: false }\n  home: { enabled: false }\n");
@@ -1583,27 +1588,27 @@ fn attach_to_picks_a_pane_by_number_and_enter_attaches_there() {
     let signal = cli.tmux_out(&["show-option", "-gv", "@tx-picking-style"]);
     assert!(!signal.is_empty(), "theme never set @tx-picking-style");
     assert_eq!(border(), signal);
-    press(second_index);
+
+    // A number for a pane that does not exist stays in the picker.
     press("9");
-    press("x");
-    assert!(
-        cli.wait_for(5, || cli.tmux_out(&[
-            "display-message",
-            "-p",
-            "-t",
-            "=host:",
-            "#{pane_id}"
-        ]) == second),
-        "the number never selected {second}"
+    assert_eq!(
+        table(),
+        "tx-attach-to",
+        "a missing pane number left the mode"
     );
+
+    // A stray key stays in the picker.
+    press("x");
     assert_eq!(table(), "tx-attach-to", "a stray key left the mode");
-    press("Enter");
+
+    // A number for an existing pane attaches directly (no Enter needed).
+    press(second_index);
     assert!(
         cli.wait_for(10, || cli
             .tmux_out(&["list-clients", "-F", "#{client_session}"])
             .lines()
             .any(|session| session == "target")),
-        "Enter never attached target"
+        "the pane number never attached target"
     );
     assert_eq!(
         cli.tmux_out(&[
@@ -1707,7 +1712,7 @@ fn the_users_tmux_conf_is_sourced_last_and_wins() {
     let conf = std::fs::read_to_string(cli.conf()).unwrap();
     assert!(
         conf.ends_with(&format!(
-            "keys/timeline.tmux\"\nsource-file -q \"{}/tmux.conf\"\n",
+            "keys/usage.tmux\"\nsource-file -q \"{}/tmux.conf\"\n",
             config.display()
         )),
         "{conf}"

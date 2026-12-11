@@ -4,18 +4,18 @@
 //! Pure list logic ([`Picker`]), keys in and the chosen action out, around tx-client's editor
 //! terminal layer. A row's key (`1`…`9`, then choose-tree's `M-a`…`M-z`, `M-A`…`M-Z`) moves the
 //! cursor to that row, as j/k and the arrows move it by one. Then, as on a timeline lane, the
-//! picks are tx-client's ways of showing a session ([`Show`]): a (or Enter) attaches the cursor's
-//! row into a pane the operator picks next (attach-to), p opens it in a popup. Esc, q or Ctrl-C
-//! close. A list taller than the popup scrolls with the cursor.
+//! picks are tx-client's ways of showing a session ([`Show`]): Enter focuses the cursor's row, a
+//! attaches it into a pane the operator picks next (attach-to), p opens it in a popup. Esc, q or
+//! Ctrl-C close. A list taller than the popup scrolls with the cursor.
 
 use std::io;
 
 use tx_client::editor::{Decoder, Key, Terminal, read_key, write_all};
 use tx_client::render::{BOLD, RESET};
 use tx_client::show::Show;
-use tx_client::theme::{Role, active};
+use tx_client::theme::{MARK, Role, active};
 
-pub const HINT: &str = "key go to row   a attach to a pane   p popup   Esc close";
+pub const HINT: &str = "key go to row   ⏎ focus   a attach to a pane   p popup   Esc close";
 /// Screen lines that are not list: the header, a blank line and the hint.
 pub const CHROME_ROWS: usize = 3;
 
@@ -97,9 +97,10 @@ impl<'a> Picker<'a> {
             Key::Down | Key::Char('j') => {
                 self.cursor = (self.cursor + 1).min(self.rows.saturating_sub(1));
             }
-            Key::Char('a') | Key::Enter | Key::Char('\r') | Key::Char('\n') => {
-                return Some(self.row().map(|index| (Show::AttachTo, index)));
+            Key::Enter | Key::Char('\r') | Key::Char('\n') => {
+                return Some(self.row().map(|index| (Show::Focus, index)));
             }
+            Key::Char('a') => return Some(self.row().map(|index| (Show::AttachTo, index))),
             Key::Char('p') => return Some(self.row().map(|index| (Show::Popup, index))),
             Key::Char('1'..='9') | Key::Alt(_) => {
                 if let Some(index) = row_index(key).filter(|index| *index < self.rows) {
@@ -170,6 +171,161 @@ impl<'a> Picker<'a> {
         }
         out
     }
+
+    /// A centered bordered modal painted directly over the existing screen (without clearing it),
+    /// matching the tmux popup look so Esc/q can return straight to the caller beneath.
+    pub fn render_overlay(&self, title: &str, screen_height: usize, screen_width: usize) -> String {
+        let content_max = self
+            .items
+            .iter()
+            .map(|item| visible_width(item.text()))
+            .chain([visible_width(self.header), HINT.chars().count()])
+            .max()
+            .unwrap_or(0);
+        let box_width = (content_max + 4).min(screen_width).max(4);
+        let box_height = (self.items.len().max(1) + CHROME_ROWS + 2)
+            .min(screen_height)
+            .max(3);
+        let top = screen_height.saturating_sub(box_height) / 2;
+        let left = screen_width.saturating_sub(box_width) / 2;
+        let inner_width = box_width.saturating_sub(2);
+        let content_width = inner_width.saturating_sub(2);
+        let inner_height = box_height.saturating_sub(2);
+
+        let theme = active();
+        let border = theme.ansi_fg(Role::RuleActive);
+        let muted = theme.ansi_fg(Role::Muted);
+        let accent = theme.ansi_fg(Role::Accent);
+        let text_fg = theme.ansi_fg(Role::Text);
+        let surface_bg = if theme.has_fills() {
+            theme.ansi_bg(Role::Surface)
+        } else {
+            String::new()
+        };
+        let selection_bg = theme.ansi_bg(Role::Selection);
+        let selection = if selection_bg.is_empty() {
+            "\x1b[7m"
+        } else {
+            &selection_bg
+        };
+
+        let mut out = String::new();
+        let position = |row: usize| format!("\x1b[{};{}H", top + row + 1, left + 1);
+
+        // Top border with `tx · <title>` matching `tx_client::theme::popup_title`.
+        let title_trimmed = title.trim();
+        let fixed_chrome = 2 + MARK.chars().count() + 4; // `─ ` + MARK + ` · ` + ` `
+        let label_room = inner_width.saturating_sub(fixed_chrome);
+        let mut shown_title: String = title_trimmed.chars().take(label_room).collect();
+        let header_used = if label_room > 0 {
+            let used = fixed_chrome + shown_title.chars().count();
+            if used <= inner_width {
+                used
+            } else {
+                shown_title.clear();
+                0
+            }
+        } else {
+            shown_title.clear();
+            0
+        };
+        let top_line = if !shown_title.is_empty() {
+            let dashes = "─".repeat(inner_width.saturating_sub(header_used));
+            format!(
+                "{RESET}{surface_bg}{border}╭─ {accent}{BOLD}{MARK}{RESET}{surface_bg}{border} · {text_fg}{shown_title}{border} {dashes}╮{RESET}"
+            )
+        } else {
+            let dashes = "─".repeat(inner_width);
+            format!("{RESET}{surface_bg}{border}╭{dashes}╮{RESET}")
+        };
+        out += &position(0);
+        out += &top_line;
+
+        let mut inner_rows: Vec<String> = vec![String::new(); inner_height];
+        if inner_height > 0 {
+            let (clipped, width) = clip_ansi(self.header, content_width);
+            let fill = " ".repeat(content_width.saturating_sub(width));
+            inner_rows[0] = format!("{muted}{clipped}{fill}");
+        }
+        let visible = inner_height.saturating_sub(CHROME_ROWS).max(1);
+        let first = (self.cursor_item() + 1).saturating_sub(visible);
+        let mut row = self.items[..first]
+            .iter()
+            .filter(|item| matches!(item, Item::Row(_)))
+            .count();
+        for (offset, item) in self.items[first..].iter().take(visible).enumerate() {
+            let target = 1 + offset;
+            if target >= inner_height {
+                break;
+            }
+            let body = match item {
+                Item::Section(section_title) => {
+                    let (clipped, width) = clip_ansi(section_title, content_width);
+                    let fill = " ".repeat(content_width.saturating_sub(width));
+                    format!("{accent}{BOLD}{clipped}{fill}")
+                }
+                Item::Row(line) if row == self.cursor => {
+                    let (clipped, width) = clip_ansi(line, content_width);
+                    let fill = " ".repeat(content_width.saturating_sub(width));
+                    format!("{selection}{clipped}{fill}")
+                }
+                Item::Row(line) => {
+                    let (clipped, width) = clip_ansi(line, content_width);
+                    let fill = " ".repeat(content_width.saturating_sub(width));
+                    format!("{clipped}{fill}")
+                }
+            };
+            if matches!(item, Item::Row(_)) {
+                row += 1;
+            }
+            inner_rows[target] = body;
+        }
+        if inner_height >= CHROME_ROWS {
+            let (clipped, width) = clip_ansi(HINT, content_width);
+            let fill = " ".repeat(content_width.saturating_sub(width));
+            inner_rows[inner_height - 1] = format!("{muted}{clipped}{fill}");
+        }
+
+        let blank_body = " ".repeat(content_width);
+        for (offset, body) in inner_rows.into_iter().enumerate() {
+            let body = if body.is_empty() {
+                blank_body.as_str()
+            } else {
+                body.as_str()
+            };
+            out += &position(1 + offset);
+            out += &format!(
+                "{RESET}{surface_bg}{border}│ {RESET}{surface_bg}{body}{RESET}{surface_bg} {border}│{RESET}"
+            );
+        }
+
+        let bottom_dashes = "─".repeat(inner_width);
+        out += &position(box_height - 1);
+        out += &format!("{RESET}{surface_bg}{border}╰{bottom_dashes}╯{RESET}");
+        out
+    }
+}
+
+/// Clips `text` to at most `max_width` visible characters, preserving SGR sequences verbatim.
+fn clip_ansi(text: &str, max_width: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut width = 0;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\x1b' && characters.peek() == Some(&'[') {
+            out.push(character);
+            for inner in characters.by_ref() {
+                out.push(inner);
+                if inner == 'm' {
+                    break;
+                }
+            }
+        } else if width < max_width {
+            out.push(character);
+            width += 1;
+        }
+    }
+    (out, width)
 }
 
 /// Columns a styled line occupies: SGR sequences (`ESC [ … m`) take none.
@@ -205,12 +361,27 @@ pub fn pick(header: &str, items: &[Item]) -> io::Result<Option<Pick>> {
     }
 }
 
+/// Run the picker as a centered bordered overlay on top of the caller's existing screen.
+pub fn pick_overlay(title: &str, header: &str, items: &[Item]) -> io::Result<Option<Pick>> {
+    let _terminal = Terminal::open_overlay()?;
+    let mut picker = Picker::new(header, items);
+    let mut decoder = Decoder::default();
+    loop {
+        let (height, width) = Terminal::size();
+        write_all(picker.render_overlay(title, height, width).as_bytes())?;
+        let key = read_key(&mut decoder, (height, width))?;
+        if let Some(chosen) = picker.handle(key) {
+            return Ok(chosen);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn keys_go_to_a_row_a_attaches_to_p_pops_up() {
+    fn keys_go_to_a_row_enter_focuses_a_attaches_to_p_pops_up() {
         let items = vec![
             Item::Section("X".to_owned()),
             Item::Row("a".to_owned()),
@@ -220,7 +391,7 @@ mod tests {
         ];
         let mut picker = Picker::new("H", &items);
         assert_eq!(picker.handle(Key::Down), None);
-        assert_eq!(picker.handle(Key::Enter), Some(Some((Show::AttachTo, 1))));
+        assert_eq!(picker.handle(Key::Enter), Some(Some((Show::Focus, 1))));
         assert_eq!(picker.handle(Key::Char('3')), None);
         assert_eq!(
             picker.handle(Key::Char('a')),
@@ -283,5 +454,39 @@ mod tests {
     #[test]
     fn visible_width_skips_sgr() {
         assert_eq!(visible_width("\x1b[38;5;1m[x]\x1b[39m y"), 5);
+    }
+
+    #[test]
+    fn overlay_renders_centered_box_with_title_and_hint() {
+        let items = vec![
+            Item::Section("ARTIFACTS".to_owned()),
+            Item::Row("plan".to_owned()),
+        ];
+        let picker = Picker::new("NAME", &items);
+        let screen = picker.render_overlay("alpha", 30, 118);
+        assert!(screen.contains("╭─"));
+        assert!(screen.contains("alpha"));
+        assert!(screen.contains("ARTIFACTS"));
+        assert!(screen.contains("plan"));
+        assert!(screen.contains(HINT));
+        assert!(screen.contains("╰─"));
+        assert!(
+            !screen.contains("\x1b[2J"),
+            "overlay must not clear the screen behind it"
+        );
+        // Every rendered row of the box has identical visible width.
+        let rows: Vec<usize> = screen
+            .split("\x1b[")
+            .filter(|part| part.contains('H'))
+            .map(|part| {
+                let after = part.split_once('H').unwrap().1;
+                visible_width(after)
+            })
+            .collect();
+        assert!(rows.len() >= 6, "{rows:?}");
+        assert!(
+            rows.iter().all(|width| *width == rows[0]),
+            "box rows must align: {rows:?}"
+        );
     }
 }

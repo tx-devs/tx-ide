@@ -47,15 +47,16 @@ line for every plugin program started.
 
 ## What lives where
 
-**config** holds what you write by hand, and tx never writes there: everything in it is laid
-over the defaults that come with the binary and the plugins, so it survives every update.
+**config** holds what you write by hand, and tx never writes there on its own: everything in it is
+laid over the defaults that come with the binary and the plugins, so it survives every update.
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
 delete in `worktree:`, the colours in `theme:`, and which plugins are on, with their settings, in
 `plugins:`) holds only the keys you change: `tx config` prints the result with your values
-marked, and `tx config --defaults` every default (the only thing that edits the file for you is
-`tx switch`, which you run to turn a plugin on or off). `tmux.conf` is sourced last by the IDE's
-tmux server, and `nvim/tx.lua` runs last in every nvim view, so what they set wins over what tx
-ships. `roles/` (your own
+marked, and `tx config --defaults` every default. The only things that edit the file for you are
+`tx switch`, which you run to turn a plugin on or off, and a settings panel, such as the
+timeline's `C` under `plugins.timeline.settings`, each rewriting just the setting it changed.
+`tmux.conf` is sourced last by the IDE's tmux server, and `nvim/tx.lua` runs last in every nvim
+view, so what they set wins over what tx ships. `roles/` (your own
 roles, never pruned, overriding a shipped role of the same name), `harness/` (your own
 `agents/`, `skills/` and `mcp.json`, each agent, skill or MCP server overriding a shipped one of the same name), `layouts/` (one `<name>.yaml` per
 saved pane layout, opened by `tx layout open <name>`; `tx layout path <name>` prints the file,

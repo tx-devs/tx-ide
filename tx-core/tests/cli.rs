@@ -65,7 +65,10 @@ fn usage_errors_exit_2_without_touching_state() {
 #[test]
 fn engines_are_registered() {
     let cli = Cli::new();
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     assert!(cli.state().join("tmux.conf").is_file());
 }
 
@@ -129,7 +132,10 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     let id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2";
     common_cli::plant_record(&cli, id, "old-codex", "codex");
     cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncursor\n"
+    );
     assert!(cli.ok(&["plugins"]).contains("engine-codex\tdisabled"));
     let listed = cli.ok(&["ls", "--ended"]);
     assert!(listed.contains("old-codex"), "{listed}");
@@ -141,7 +147,10 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     // Re-enabled, the engine check passes and the Codex adapter itself answers: this record
     // never got a conversation to resume.
     cli.write_yaml("plugins:\n  engine-codex: { enabled: true }\n");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     let stderr = cli.fails(&["respawn", "old-codex"], 1);
     assert!(stderr.contains("codex cannot resume old-codex"), "{stderr}");
 }
@@ -191,6 +200,88 @@ fn records_with_an_invalid_engine_kind_are_skipped_and_named_on_stderr() {
             .ends_with("no session \"odd\"\n")
     );
     assert!(path.is_file(), "nothing is deleted");
+}
+
+#[test]
+fn an_agent_keeps_its_environment_and_its_definitions_across_a_respawn() {
+    require_tmux!();
+    let cli = Cli::new();
+    let repository = cli.repository("w");
+    std::fs::write(
+        cli.state().join("harness/agents/lean.md"),
+        "---\nname: lean\ndescription: d\ntools: Bash, Agent\nroles: [COMMON]\n\
+         env: {FROM_DEFINITION: definition, BOTH: definition}\n---\n",
+    )
+    .unwrap();
+    // Each launch adds a line: what it was given, and the tools it may not use.
+    let path = cli.shim_path(&[(
+        "claude",
+        r#"previous=; for word; do [ "$previous" = --disallowedTools ] && denied=$word; previous=$word; done
+echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
+    )]);
+    let environment = [("PATH", path.as_str())];
+    let created = cli.run(
+        &[
+            "create",
+            "lean-1",
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--prompt",
+            "start",
+            "--agent",
+            "lean",
+            "--no-tool",
+            "Agent",
+            "--env",
+            "GREETING=hi",
+            "--env",
+            "BOTH=agent",
+        ],
+        &environment,
+        "",
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let launches = cwd_of(&cli, "lean-1").join("launches.txt");
+    assert_eq!(
+        wait_for(&launches, Duration::from_secs(5)),
+        "definition agent hi Agent\n"
+    );
+    let shown: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1"])).unwrap();
+    assert_eq!(
+        shown["env"],
+        serde_json::json!([["GREETING", "hi"], ["BOTH", "agent"]])
+    );
+    assert_eq!(
+        shown["definition"]["disallowed_tools"],
+        serde_json::json!(["Agent"])
+    );
+
+    cli.ok(&["stop", "lean-1"]);
+    std::fs::remove_file(&launches).unwrap();
+    let respawned = cli.run(&["respawn", "lean-1"], &environment, "");
+    assert!(
+        respawned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&respawned.stderr)
+    );
+    assert_eq!(
+        wait_for(&launches, Duration::from_secs(5)),
+        "definition agent hi Agent\n"
+    );
+
+    let forked = cli.run(&["fork", "lean-1", "--prompt", "branch"], &environment, "");
+    assert!(
+        forked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+    let fork: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1-fork"])).unwrap();
+    assert_eq!(fork["env"], shown["env"]);
+    assert_eq!(fork["definition"], shown["definition"]);
 }
 
 #[test]
@@ -606,7 +697,7 @@ fn without_a_plugin_tx_has_its_built_ins_and_no_engine() {
     std::fs::create_dir_all(&empty).unwrap();
     cli.plugin_dirs = vec![empty];
     assert_eq!(cli.ok(&["plugins"]), "");
-    assert_eq!(cli.ok(&["engines"]), "");
+    assert_eq!(cli.ok_with_engine_clis(&["engines"]), "");
     assert_eq!(cli.ok(&["ls"]), "");
     assert!(!cli.ok(&["help"]).contains("plugin verbs:"));
     let stderr = cli.fails(&["home"], 2);

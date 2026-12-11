@@ -275,6 +275,7 @@ mod tests {
             last_modified_at: created_at,
             last_activity_at: None,
             tags: vec![],
+            env: Vec::new(),
             parent_id: None,
             ext: std::collections::BTreeMap::new(),
             other: serde_json::Map::new(),

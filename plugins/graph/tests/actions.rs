@@ -2,7 +2,7 @@ mod world;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tx_graph::actions;
-use tx_graph::app::{App, Mode, Purpose, Request, Source};
+use tx_graph::app::{App, Mode, Request, Source};
 use tx_graph::model::Filter;
 use tx_graph::run;
 use world::HOUR;
@@ -44,25 +44,23 @@ fn select(app: &mut App, name: &str) {
 fn send_prompts_then_sends_the_line_as_typed() {
     let mut app = app();
     select(&mut app, "pv-pr4");
-    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('m'));
     type_text(&mut app, "hello qx");
     key(&mut app, KeyCode::Backspace);
-    assert_eq!(
-        app.mode,
-        Mode::Prompt {
-            purpose: Purpose::Send,
-            text: "hello q".into()
-        },
-        "q is typed, not quit"
+    assert!(
+        matches!(&app.mode, Mode::Message(message_box) if message_box.text() == "hello q"),
+        "q is typed, not quit: {:?}",
+        app.mode
     );
     assert!(!app.quit);
     let frame = run::snapshot(&mut app, 140, 40);
+    assert!(frame.contains("message pv-pr4 › hello q▏"), "{frame}");
     assert!(
         frame
             .lines()
             .last()
             .unwrap()
-            .contains("send to pv-pr4 › hello q▏"),
+            .contains("enter send · esc cancel"),
         "{frame}"
     );
     key(&mut app, KeyCode::Enter);
@@ -80,10 +78,10 @@ fn send_prompts_then_sends_the_line_as_typed() {
 fn an_empty_send_and_escape_send_nothing() {
     let mut app = app();
     select(&mut app, "pv-pr4");
-    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('m'));
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.request, None);
-    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('m'));
     type_text(&mut app, "never");
     key(&mut app, KeyCode::Esc);
     assert_eq!(
@@ -143,7 +141,7 @@ fn stop_waits_for_y() {
 fn refusals_say_why() {
     let mut app = app();
     select(&mut app, "you");
-    for code in ['s', 'f', 'a', 'x', 'r'] {
+    for code in ['m', 'f', 'a', 'x', 'r'] {
         key(&mut app, KeyCode::Char(code));
         assert_eq!(app.request, None);
         assert!(
@@ -154,7 +152,7 @@ fn refusals_say_why() {
     key(&mut app, KeyCode::Enter);
     assert!(app.notice.as_deref().unwrap().contains("the operator"));
     select(&mut app, "finished");
-    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('m'));
     assert_eq!(
         app.notice.as_deref(),
         Some("finished has ended · r respawns it")

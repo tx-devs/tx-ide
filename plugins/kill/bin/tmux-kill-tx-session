@@ -16,6 +16,8 @@ TX="$(tmux show-option -gv @tx-bin) $(tmux show-option -gv @tx-arguments)"
 
 pane_id="${1:-}"
 outer="${2:-}"
+# The terminal that pressed the key: its prompt and messages go there, not to another screen.
+client="${3:-}"
 [[ -z "$pane_id" || -z "$outer" ]] && exit 0
 
 # The pane's tty is the nested client's tty.
@@ -26,7 +28,7 @@ inner=$(tmux list-clients -F '#{client_tty} #{client_session}' 2>/dev/null |
 target="${inner:-$outer}"
 
 if [[ "$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null)" == home ]]; then
-  tmux display-message "tx: '$target' is the home base, not a tx session — nothing to kill here"
+  tmux display-message ${client:+-c "$client"} "tx: '$target' is the home base, not a tx session — nothing to kill here"
   exit 0
 fi
 
@@ -44,5 +46,5 @@ if [[ -n "$tx_id" ]]; then
 fi
 
 # Silence successful kills, keep errors visible, and treat `n` as cancellation.
-tmux confirm-before -p "kill \"$name\"? (y/n)" \
+tmux confirm-before ${client:+-t "$client"} -p "kill \"$name\"? (y/n)" \
   "run-shell \"$TX kill '$target' 2>&1 >/dev/null\"" || true

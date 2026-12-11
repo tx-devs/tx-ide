@@ -14,7 +14,7 @@ usage: tx [--config-dir DIR] [--data-dir DIR] [--state-dir DIR] [--cache-dir DIR
 verbs:
   create NAME --cwd DIR --prompt T [--engine ENGINE] [--role R]... [--option KEY=VALUE]... [--model M]
                 [--effort E] [--parent ID] [--tag T]... [--env KEY=VALUE]...
-                [--agent A [--skill S]... [--mcp M]... [--tool T]...] [--engine-args ARGS]
+                [--agent A [--skill S]... [--mcp M]... [--tool T]... [--no-tool T]...] [--engine-args ARGS]
                                                                     start an agent; prints its id. It runs in its own
                                                                     worktree of the checkout DIR (name NAME, else NAME-2 …).
                                                                     --model M and --effort E are --option model=M / effort=E;
@@ -23,8 +23,9 @@ verbs:
                                                                     comes from `agent:` in the config file.
                                                                     --agent A runs the agent definition A (see
                                                                     `harness ls`): its prompt, tools, MCP servers and
-                                                                    skills, plus the --skill/--mcp/--tool extras, all kept
-                                                                    on the record and resolved again at every respawn;
+                                                                    skills, plus the --skill/--mcp/--tool extras and
+                                                                    minus the --no-tool ones, all kept on the record
+                                                                    and resolved again at every respawn;
                                                                     with --agent, the roles are the --roles given, else
                                                                     the definition's `roles:`.
                                                                     --engine-args ARGS: arguments passed to the engine
@@ -66,7 +67,8 @@ verbs:
                                                                     minutes); size freed per worktree, then the total.
                                                                     Worktree, branch, record and conversation stay, so
                                                                     respawn works. --dry-run: the same, nothing deleted
-  engines                                                           the kinds of the active engines, one per line
+  engines                                                           the kinds of the active engines, one per line;
+                                                                    `(not installed)` after one whose CLI is not on PATH
   harness ls [agents|skills|mcp|tools]                              name and description of each agent, skill and MCP
                                                                     server of the harness, every kind or one; yours
                                                                     (<config>/harness) win by name over the shipped ones
@@ -554,6 +556,7 @@ fn parse_create(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
             "--skill" => extras.skills.push(cursor.value(flag)?.to_owned()),
             "--mcp" => extras.mcp_servers.push(cursor.value(flag)?.to_owned()),
             "--tool" => extras.tools.push(cursor.value(flag)?.to_owned()),
+            "--no-tool" => extras.disallowed_tools.push(cursor.value(flag)?.to_owned()),
             "--parent" => parent = Some(cursor.value(flag)?.to_owned()),
             "--tag" => tags.push(cursor.value(flag)?.to_owned()),
             "--env" => env.push(env_pair(cursor.value(flag)?)?),
@@ -572,7 +575,11 @@ fn parse_create(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let definition = match agent {
         Some(agent) => Some(Box::new(crate::DefinitionChoice { agent, ..extras })),
         None if extras == crate::DefinitionChoice::default() => None,
-        None => return Err(usage("--skill, --mcp and --tool extend an --agent")),
+        None => {
+            return Err(usage(
+                "--skill, --mcp, --tool and --no-tool extend an --agent",
+            ));
+        }
     };
     Ok(Verb::Create {
         name,
@@ -836,7 +843,7 @@ mod tests {
     #[test]
     fn create_with_an_agent_definition_and_extras() {
         let Verb::Create { definition, .. } = parse_str(
-            "create w --cwd /w --prompt go --agent pm --skill s1 --mcp probe --tool WebFetch --skill s2",
+            "create w --cwd /w --prompt go --agent pm --skill s1 --mcp probe --tool WebFetch --skill s2 --no-tool Agent",
         )
         .unwrap()
         .verb
@@ -850,13 +857,14 @@ mod tests {
                 skills: vec!["s1".into(), "s2".into()],
                 mcp_servers: vec!["probe".into()],
                 tools: vec!["WebFetch".into()],
+                disallowed_tools: vec!["Agent".into()],
             }))
         );
         assert_eq!(
             parse_str("create w --cwd /w --prompt go --skill s")
                 .unwrap_err()
                 .0,
-            "--skill, --mcp and --tool extend an --agent"
+            "--skill, --mcp, --tool and --no-tool extend an --agent"
         );
     }
 

@@ -4,7 +4,8 @@
 //! `_new-agent` then creates the agent session and reports on the firing client's status line.
 //!
 //! The project is the firing pane's directory (the poc has no projects config). The engines are
-//! the active ones, each offering the models and efforts its plugin declares. The agents are
+//! the active ones whose CLI is installed (on `PATH`), each offering the models and efforts its
+//! plugin declares. The agents are
 //! the agent definitions (`tx harness ls agents`), the configured default (`agent.definition`)
 //! preselected; each brings its own prompt, tools, skills and roles.
 
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tx_client::tmux::Ui;
 use tx_core::harness::{Harness, HarnessError};
+use tx_core::program::on_path;
 use tx_core::{
     CreateOptions, DefinitionChoice, EngineKind, LaunchOptions, LlmEngine, Plugin, PluginError,
     Registry, TxCore, Verb, VerbError, VerbIo,
@@ -266,11 +268,15 @@ impl Verb for NewAgent {
             .engine_kinds()
             .into_iter()
             .filter_map(|kind| core.engine(kind))
+            .filter(|engine| engine.needs().iter().all(|program| on_path(program)))
             .map(EngineOffer::of)
             .collect();
         let label = tx_core::keys::label(core, PLUGIN_ID, "new_agent");
         if engines.is_empty() {
-            ui.display_status(client, &format!("{label}: no engine plugin is active"));
+            ui.display_status(
+                client,
+                &format!("{label}: no active engine has its CLI installed (see `tx engines`)"),
+            );
             return Ok(1);
         }
         let agents = match agent_names(core.config().directories.harness_roots()) {

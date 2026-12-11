@@ -4,6 +4,7 @@ description: "The tmux IDE: the server config `tx update` composes, `ui attach` 
 tier: ide
 needs: [tmux, nvim]
 settings:
+  default_view: home             # the view `tx ui attach` lands on without a name
   # The IDE's root-table keys: they work without the prefix, so a shell or an agent in a pane
   # never receives them. `null` gives one back.
   keys:
@@ -19,7 +20,7 @@ settings:
 
 verbs:
   - name: ui
-    usage: "ui attach | view <open|ls|close>   enter the IDE's server; manage views"
+    usage: "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
     bin: tx-ide
     args: [ui]
   - name: _resource

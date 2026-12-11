@@ -241,6 +241,8 @@ pub struct AgentSummary {
     pub tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
     /// The 1-based line of the file on which each frontmatter key starts.
     pub lines: BTreeMap<String, usize>,
 }
@@ -529,6 +531,13 @@ pub trait LlmEngine: Send + Sync {
     /// The `effort` values the new-agent form offers. Pure. The default offers none: the engine
     /// has no effort.
     fn efforts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The programs this engine's agents run (its CLI), as the plugin's manifest names them
+    /// under `needs`: one missing from `PATH` means the engine is not installed. Pure. The
+    /// default names none.
+    fn needs(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -948,6 +957,7 @@ mod tests {
             last_modified_at: 0.0,
             last_activity_at: None,
             tags: Vec::new(),
+            env: Vec::new(),
             parent_id: None,
             ext: BTreeMap::new(),
             other: serde_json::Map::new(),

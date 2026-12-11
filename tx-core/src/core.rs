@@ -15,6 +15,7 @@ use crate::harness::Harness;
 use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, Profiles, ResolvedProfile};
+use crate::program;
 use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
 use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
@@ -713,7 +714,7 @@ impl TxCore {
             cwd: source.working_directory.clone(),
             parent: Some(source.id.clone()),
             tags: options.tags.unwrap_or_else(|| source.tags.clone()),
-            env: Vec::new(),
+            env: source.env.clone(),
             launch,
         };
         self.create_locked(opts, Some(&source))
@@ -821,6 +822,7 @@ impl TxCore {
             last_modified_at: created_at,
             last_activity_at: None,
             tags: opts.tags,
+            env: opts.env,
             parent_id: opts.parent,
             ext,
             other: serde_json::Map::new(),
@@ -844,7 +846,7 @@ impl TxCore {
                 },
             },
         };
-        let exited_at_once = self.start_locked(&mut session, engine, &opts.env)?;
+        let exited_at_once = self.start_locked(&mut session, engine)?;
         let mut events = vec![match fork_of {
             Some(source) => event(EventType::Forked, &session, None, source.id.as_str()),
             None => event(EventType::Created, &session, None, ""),
@@ -858,8 +860,9 @@ impl TxCore {
     /// The shared launch path, under the create lock: `session` is the record to run, already
     /// `Running` (and `Starting`), under a free name, in its `cwd`. The profile is written,
     /// the engine's plan taken and its workspace applied; then tmux starts the program with
-    /// `extra_env` on top of core's environment, `@tx-id` links the session, and the record is
-    /// saved. A program that exits at once takes its session (and, if it was the
+    /// the definition's `env` and then the agent's own on top of core's environment, `@tx-id`
+    /// links the session, and the record is
+    /// saved. A program that is not there is refused before tmux is asked. A program that exits at once takes its session (and, if it was the
     /// last one, the server) with it before `@tx-id` can be set: that is a session that ran and
     /// exited, not a failure to start one; the record says so and `true` comes back. A failure
     /// leaves no tmux session and no profile behind.
@@ -867,7 +870,6 @@ impl TxCore {
         &self,
         session: &mut Agent,
         engine: EngineLaunch<'_>,
-        extra_env: &[(String, String)],
     ) -> Result<bool, CoreError> {
         let profile_file = self.profile_path(&session.id);
         let cleanup_profile = || {
@@ -887,7 +889,9 @@ impl TxCore {
             env.push((key.to_owned(), directory.to_string_lossy().into_owned()));
         }
         merge_env(&mut env, &self.config.env);
-        merge_env(&mut env, extra_env);
+        validate_env(&engine.resolved.env)?;
+        merge_env(&mut env, &engine.resolved.env);
+        merge_env(&mut env, &session.env);
 
         // The secrets the MCP servers name come from the caller, explicitly: the session would
         // otherwise see only the tmux server's environment from whenever it started.
@@ -929,6 +933,13 @@ impl TxCore {
         if plan.program.is_empty() {
             cleanup_profile();
             return Err(CoreError::InvalidName(plan.program));
+        }
+        if !program::resolves(&plan.program, &session.working_directory) {
+            cleanup_profile();
+            return Err(CoreError::ProgramNotFound {
+                engine: session.engine,
+                program: plan.program,
+            });
         }
         if let Some(engine_data) = plan.engine_data {
             session
@@ -1019,7 +1030,7 @@ impl TxCore {
             resolved,
             opening: Opening::Resume,
         };
-        let exited_at_once = self.start_locked(&mut session, engine, &[])?;
+        let exited_at_once = self.start_locked(&mut session, engine)?;
         let mut events = vec![event(EventType::Respawned, &session, None, "")];
         if exited_at_once {
             events.push(exited_before_registration(&session));
@@ -1253,6 +1264,24 @@ impl TxCore {
             (session, tagged)
         };
         self.emit(vec![tagged]);
+        Ok(session)
+    }
+
+    /// Replaces what the agent's next launch is given on top of its definition: its environment,
+    /// and its definition choice with the extras and the tools it does not get. The running
+    /// process is not touched: a respawn picks the change up.
+    pub fn set_launch_overrides(
+        &self,
+        id: &AgentId,
+        env: Vec<(String, String)>,
+        definition: Option<DefinitionChoice>,
+    ) -> Result<Agent, CoreError> {
+        validate_env(&env)?;
+        let _session = self.locks.agent(id).map_err(CoreError::Lock)?;
+        let mut session = self.get_agent(id)?;
+        session.env = env;
+        session.definition = definition;
+        self.save(&mut session)?;
         Ok(session)
     }
 
@@ -1710,6 +1739,7 @@ mod tests {
             last_modified_at: 1.0,
             last_activity_at: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            env: Vec::new(),
             parent_id: parent.map(|p| p.parse().unwrap()),
             ext: std::collections::BTreeMap::new(),
             other: serde_json::Map::new(),

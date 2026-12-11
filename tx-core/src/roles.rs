@@ -189,6 +189,10 @@ pub const SHIPPED: &[(&str, &[u8])] = &[
         include_bytes!("../../config/tx/skills/tx-sessions/SKILL.md"),
     ),
     (
+        "harness/skills/tx-tune/SKILL.md",
+        include_bytes!("../../config/tx/skills/tx-tune/SKILL.md"),
+    ),
+    (
         "harness/skills/update-config/SKILL.md",
         include_bytes!("../../config/tx/skills/update-config/SKILL.md"),
     ),

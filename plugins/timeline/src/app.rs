@@ -9,9 +9,15 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use tx_client::message::{MessageAction, MessageBox};
+use tx_client::settings::{Setting, Values, display, value_of};
+use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
 use super::model::{Edge, EdgeKind, Lane, Payload};
+use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
 pub const ZOOM_LEVELS: [f64; 12] = [
@@ -20,9 +26,6 @@ pub const ZOOM_LEVELS: [f64; 12] = [
 /// At or below this many minutes per column the exact turn spans (`work`) are drawn instead of
 /// the coarse 3 h-gap segments — the HTML view's 60 px/h switch.
 pub const FINE_TIER_MAX: f64 = 10.0;
-/// The default rolling observation window: the last 4.5 h, glued to now (`--last` overrides).
-pub const DEFAULT_WINDOW_MIN: f64 = 270.0;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowItem {
     Group(usize),
@@ -43,8 +46,12 @@ pub struct App {
     pub payload: Payload,
     /// Minutes from the payload epoch.
     pub now: f64,
-    /// Rolling observation window, minutes — also what `fit_initial` makes fit.
-    pub window: f64,
+    /// The settings `config.yaml` holds for the timeline (only the keys written there).
+    pub saved: Values,
+    /// This run's values: the saved ones, then what flags and keys changed for the run.
+    pub values: Values,
+    /// `values` parsed: what the view uses.
+    pub settings: Settings,
     pub zoom: usize,
     /// The user zoomed by hand: a resize keeps that zoom instead of re-fitting the window.
     pub custom_zoom: bool,
@@ -56,7 +63,9 @@ pub struct App {
     /// Edge index into `payload.edges`: the selected message.
     pub message: Option<usize>,
     pub row_scroll: usize,
+    /// `s`: system lanes shown, for this run.
     pub show_sys: bool,
+    /// `i`: lanes with no activity in view hidden, for this run.
     pub hide_idle: bool,
     pub search: String,
     pub searching: bool,
@@ -64,18 +73,42 @@ pub struct App {
     pub quit: bool,
     /// Enter / a / p on a lane: the event loop shows that session that way, then clears it.
     pub goto: Option<(Show, usize)>,
+    /// `A` on a lane: the event loop opens that agent's artifacts popup, then clears it.
+    pub artifacts: Option<usize>,
     /// A one-shot message for the status line (a failed jump); the next key clears it.
     pub notice: Option<String>,
+    /// One-line confirmation shown in the status bar until the next key (e.g. `→ agent: sent`).
+    pub status: Option<String>,
+    /// The `C` settings panel, while open.
+    pub panel: Option<Panel>,
+    /// The `m` message drawer for `(lane_index, box)`, while open.
+    pub message_box: Option<(usize, MessageBox)>,
+    /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
+    pub send_message: Option<(String, String, String)>,
+    /// A change made in the panel: the event loop saves it to `config.yaml`, then calls
+    /// [`App::saved_setting`].
+    pub save: Option<(&'static str, Value)>,
+    /// `e` in the panel: the event loop opens `config.yaml` in the operator's editor.
+    pub edit_config: bool,
     drag: Option<(u16, f64)>,
 }
 
 impl App {
-    pub fn new(payload: Payload, now_seconds: f64, window: f64) -> Self {
+    /// `saved` is the config file's block; `run` holds the flags given for this run.
+    pub fn new(payload: Payload, now_seconds: f64, saved: Values, run: Values) -> Self {
         let now = payload.minutes(now_seconds);
+        let mut values = saved.clone();
+        values.extend(run);
+        let (settings, notice) = match Settings::parse(&declarations(), &values) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Settings::defaults(), Some(error)),
+        };
         let mut app = Self {
             payload,
             now,
-            window,
+            saved,
+            values,
+            settings,
             zoom: 4,
             custom_zoom: false,
             left: 0.0,
@@ -90,17 +123,29 @@ impl App {
             geometry: Geometry::default(),
             quit: false,
             goto: None,
-            notice: None,
+            artifacts: None,
+            notice,
+            status: None,
+            panel: None,
+            message_box: None,
+            send_message: None,
+            save: None,
+            edit_config: false,
             drag: None,
         };
         app.cursor = app.visible_lanes().first().copied();
         app
     }
 
+    /// The rolling observation window, minutes: also what `fit_initial` makes fit.
+    pub fn window(&self) -> f64 {
+        self.settings.window
+    }
+
     // ----- time ↔ column ---------------------------------------------------------------------
 
     pub fn minutes_per_column(&self) -> f64 {
-        let fitted = self.window / self.canvas_width();
+        let fitted = self.window() / self.canvas_width();
         if self.custom_zoom {
             ZOOM_LEVELS[self.zoom].min(fitted)
         } else {
@@ -136,7 +181,7 @@ impl App {
     }
 
     pub fn observation_start(&self) -> f64 {
-        self.now - self.window
+        self.now - self.window()
     }
 
     pub fn observes(&self, minute: f64) -> bool {
@@ -161,7 +206,7 @@ impl App {
         self.custom_zoom = false;
         self.zoom = ZOOM_LEVELS
             .iter()
-            .position(|level| level * width >= self.window)
+            .position(|level| level * width >= self.window())
             .unwrap_or(ZOOM_LEVELS.len() - 1);
         self.jump_to_now();
     }
@@ -186,7 +231,7 @@ impl App {
 
     fn zoom_to(&mut self, zoom: usize, anchor_minute: f64, anchor_column: f64) {
         self.zoom = zoom.min(ZOOM_LEVELS.len() - 1);
-        if ZOOM_LEVELS[self.zoom] * self.canvas_width() >= self.window {
+        if ZOOM_LEVELS[self.zoom] * self.canvas_width() >= self.window() {
             self.fit_initial();
             return;
         }
@@ -255,6 +300,7 @@ impl App {
                 .filter(|(_, lane)| lane.b >= self.observation_start() && lane.a <= self.now)
                 .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
                 .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
+                .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
                 .map(|(index, _)| index)
                 .collect();
             if lanes.is_empty() {
@@ -381,6 +427,34 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.notice = None;
+        self.status = None;
+        if let Some(mut panel) = self.panel.take() {
+            let declarations = self.declarations();
+            match panel.handle_key(key, &declarations, &self.saved) {
+                Action::Stay => self.panel = Some(panel),
+                Action::Close => {}
+                Action::Set(key, value) => {
+                    self.save = Some((key, value));
+                    self.panel = Some(panel);
+                }
+                Action::Edit => {
+                    self.edit_config = true;
+                    self.panel = Some(panel);
+                }
+            }
+            return;
+        }
+        if let Some((lane_index, mut message_box)) = self.message_box.take() {
+            match message_box.handle_key(key) {
+                MessageAction::Stay => self.message_box = Some((lane_index, message_box)),
+                MessageAction::Cancel => {}
+                MessageAction::Submit(text) => {
+                    let lane = &self.payload.lanes[lane_index];
+                    self.send_message = Some((lane.sid.clone(), lane.name.clone(), text));
+                }
+            }
+            return;
+        }
         if self.searching {
             self.handle_search_key(key);
             return;
@@ -404,6 +478,17 @@ impl App {
             KeyCode::Enter => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
             KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
+            KeyCode::Char('A') => self.artifacts = self.cursor,
+            KeyCode::Char('m') => {
+                if let Some(index) = self.cursor {
+                    let lane = &self.payload.lanes[index];
+                    if lane.live {
+                        self.message_box = Some((index, MessageBox::new(lane.name.clone())));
+                    } else {
+                        self.notice = Some(format!("{}: not running", lane.name));
+                    }
+                }
+            }
             KeyCode::Tab | KeyCode::Char('.') => self.select_message(1),
             KeyCode::BackTab | KeyCode::Char(',') => self.select_message(-1),
             KeyCode::Char('n') => self.jump_to_now(),
@@ -417,15 +502,96 @@ impl App {
             }
             KeyCode::Char('s') => self.show_sys = !self.show_sys,
             KeyCode::Char('i') => self.hide_idle = !self.hide_idle,
+            KeyCode::Char('C') => self.panel = Some(Panel::default()),
             KeyCode::Char('/') => self.searching = true,
             _ => {}
         }
-        if let Some(cursor) = self.cursor
-            && !self.visible_lanes().contains(&cursor)
-        {
-            self.cursor = self.visible_lanes().first().copied();
-            self.message = None;
+        self.keep_cursor_visible();
+    }
+
+    fn keep_cursor_visible(&mut self) {
+        let visible = self.visible_lanes();
+        match self.cursor {
+            Some(cursor) if visible.contains(&cursor) => {}
+            _ => {
+                self.cursor = visible.first().copied();
+                self.message = None;
+            }
         }
+    }
+
+    // ----- settings --------------------------------------------------------------------------
+
+    pub fn declarations(&self) -> Vec<Setting> {
+        declarations()
+    }
+
+    /// Change a setting for this run only (a key, not the panel): `config.yaml` keeps its value.
+    pub fn set_for_run(&mut self, key: &str, value: Value) {
+        let mut values = self.values.clone();
+        values.insert(key.to_owned(), value);
+        self.apply_values(values, &[key.to_owned()]);
+    }
+
+    /// The panel's change landed in `config.yaml`: it is saved and in effect.
+    pub fn saved_setting(&mut self, key: &str, value: Value) {
+        self.saved.insert(key.to_owned(), value.clone());
+        self.set_for_run(key, value);
+    }
+
+    /// `config.yaml` changed on disk (a hand edit): the keys that changed there take their new
+    /// saved value, or their default when removed; the rest keep this run's value.
+    pub fn reloaded(&mut self, saved: Values, changed: &[String]) {
+        let mut values = self.values.clone();
+        for key in changed {
+            match saved.get(key) {
+                Some(value) => values.insert(key.clone(), value.clone()),
+                None => values.remove(key),
+            };
+        }
+        self.saved = saved;
+        self.apply_values(values, changed);
+    }
+
+    /// Take `values` if they parse (else keep the current ones and say why), then bring the
+    /// view in line with the `changed` keys.
+    fn apply_values(&mut self, values: Values, changed: &[String]) {
+        match Settings::parse(&self.declarations(), &values) {
+            Ok(settings) => {
+                self.values = values;
+                self.settings = settings;
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                return;
+            }
+        }
+        if changed.iter().any(|key| key == "window") {
+            self.resized();
+        }
+        self.keep_cursor_visible();
+        let height = usize::from(self.geometry.lanes.height.max(1));
+        self.row_scroll = self
+            .row_scroll
+            .min(self.rows().len().saturating_sub(height));
+    }
+
+    /// Settings whose value for this run differs from the saved one, with this run's value.
+    pub fn run_notes(&self) -> BTreeMap<&'static str, String> {
+        let declarations = self.declarations();
+        declarations
+            .iter()
+            .filter(|setting| {
+                value_of(&declarations, &self.values, setting.key)
+                    != value_of(&declarations, &self.saved, setting.key)
+            })
+            .map(|setting| {
+                (
+                    setting.key,
+                    display(value_of(&declarations, &self.values, setting.key)),
+                )
+            })
+            .collect()
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
@@ -530,7 +696,7 @@ impl App {
 
     /// The terminal changed size: re-fit the window (unless zoomed by hand), re-glue to now.
     pub fn resized(&mut self) {
-        if !self.custom_zoom || ZOOM_LEVELS[self.zoom] * self.canvas_width() >= self.window {
+        if !self.custom_zoom || ZOOM_LEVELS[self.zoom] * self.canvas_width() >= self.window() {
             self.fit_initial();
         } else if self.follow {
             self.jump_to_now();
@@ -571,6 +737,9 @@ impl App {
     pub fn status_line(&self) -> String {
         if let Some(notice) = &self.notice {
             return notice.clone();
+        }
+        if let Some(status) = &self.status {
+            return status.clone();
         }
         let Some(lane) = self.cursor_lane() else {
             return "no lanes in the window".to_owned();
@@ -628,7 +797,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [ ] zoom  j/k lane  ⏎ focus  a/p attach/popup  tab msg  / search  s sys  i idle  n now  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
         )
     }
 }
@@ -723,8 +892,14 @@ mod tests {
         }
     }
 
+    fn window(duration: &str) -> Values {
+        let mut values = Values::new();
+        values.insert("window".to_owned(), duration.into());
+        values
+    }
+
     fn app() -> App {
-        let mut app = App::new(payload(), 700.0 * 60.0, DEFAULT_WINDOW_MIN);
+        let mut app = App::new(payload(), 700.0 * 60.0, Values::new(), window("270m"));
         app.geometry.canvas = Rect::new(20, 3, 60, 10);
         app.geometry.lanes = Rect::new(0, 3, 80, 10);
         app.fit_initial();
@@ -782,7 +957,7 @@ mod tests {
 
     #[test]
     fn a_thirty_minute_window_fits_exactly() {
-        let mut app = App::new(payload(), 700.0 * 60.0, 30.0);
+        let mut app = App::new(payload(), 700.0 * 60.0, Values::new(), window("30m"));
         app.geometry.canvas = Rect::new(28, 3, 88, 10);
         app.fit_initial();
         assert_eq!(app.minutes_per_column(), 30.0 / 88.0);
@@ -796,7 +971,7 @@ mod tests {
 
     #[test]
     fn resize_refits_until_zoomed_by_hand() {
-        let mut app = App::new(payload(), 700.0 * 60.0, 30.0);
+        let mut app = App::new(payload(), 700.0 * 60.0, Values::new(), window("30m"));
         app.geometry.canvas = Rect::new(20, 3, 60, 10);
         app.fit_initial();
         assert_eq!(app.minutes_per_column(), 0.5);
@@ -876,5 +1051,91 @@ mod tests {
         app.refresh(next, 710.0 * 60.0);
         assert_eq!(app.cursor_lane().unwrap().name, "two");
         assert_eq!(app.selected_message().unwrap().at, selected_at);
+    }
+
+    #[test]
+    fn keys_change_the_run_and_the_panel_asks_to_save() {
+        let mut app = app();
+        app.set_for_run("arrows", false.into());
+        assert!(!app.settings.arrows);
+        assert!(app.saved.is_empty());
+        assert_eq!(
+            app.run_notes().get("arrows").map(String::as_str),
+            Some("off")
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        assert!(app.panel.is_some());
+        // the cursor starts on window; space steps the saved value (the 30m default), not the
+        // run's 270m flag
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        let (key, value) = app.save.take().unwrap();
+        assert_eq!((key, value.as_str()), ("window", Some("1h")));
+        app.saved_setting(key, value);
+        assert_eq!(app.window(), 60.0);
+        assert!(!app.run_notes().contains_key("window"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.panel.is_none());
+    }
+
+    #[test]
+    fn a_bad_hand_edit_keeps_the_last_good_settings() {
+        let mut app = app();
+        let mut saved = Values::new();
+        saved.insert("arrows".into(), "sideways".into());
+        app.reloaded(saved, &["arrows".to_owned()]);
+        assert!(app.settings.arrows);
+        assert!(app.notice.as_deref().unwrap().contains("arrows"));
+    }
+
+    #[test]
+    fn hide_ended_keeps_lanes_with_a_live_record() {
+        let mut app = app();
+        app.payload.lanes[0].live = false;
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(app.visible_lanes(), vec![1]);
+        assert_eq!(app.cursor, Some(1));
+    }
+
+    #[test]
+    fn m_opens_message_drawer_for_live_lane_and_refuses_ended() {
+        let mut app = app();
+        assert!(app.hint_line().contains("m message"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(app.message_box.is_some());
+        for character in "rebase".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.message_box.is_none());
+        assert!(app.send_message.is_none());
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        for character in "ship it".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.message_box.is_none());
+        assert_eq!(
+            app.send_message.take(),
+            Some(("sid-one".into(), "one".into(), "ship it".into()))
+        );
+
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(app.message_box.is_none());
+        assert_eq!(app.notice.as_deref(), Some("one: not running"));
+    }
+
+    #[test]
+    fn shift_a_requests_artifacts_for_live_and_ended_lanes() {
+        let mut app = app();
+        assert!(app.hint_line().contains("A artifacts"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+        assert_eq!(app.artifacts.take(), Some(0));
+
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+        assert_eq!(app.artifacts.take(), Some(0));
     }
 }

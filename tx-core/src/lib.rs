@@ -28,6 +28,9 @@ pub mod messaging;
 pub mod mirror;
 pub mod plugin;
 pub mod profile;
+/// Internal; no stability promise for plugin authors.
+#[doc(hidden)]
+pub mod program;
 pub mod roles;
 pub mod sdk;
 pub mod state;

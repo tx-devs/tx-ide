@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use tx_client::message::{MessageAction, MessageBox};
 use tx_core::{Agent, AgentId};
 
 use crate::layout::{self, Placement};
@@ -52,8 +53,6 @@ pub enum Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// A message to the selected agent.
-    Send,
     /// The fork's name.
     Fork,
 }
@@ -61,6 +60,8 @@ pub enum Purpose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Browse,
+    /// Shared one-line message drawer (`m`).
+    Message(MessageBox),
     /// A one-line prompt in the footer.
     Prompt {
         purpose: Purpose,
@@ -202,6 +203,13 @@ impl App {
         self.notice = None;
         match std::mem::replace(&mut self.mode, Mode::Browse) {
             Mode::Browse => self.browse(key.code),
+            Mode::Message(mut message_box) => match message_box.handle_key(key) {
+                MessageAction::Stay => self.mode = Mode::Message(message_box),
+                MessageAction::Cancel => {}
+                MessageAction::Submit(text) => {
+                    self.request = self.agent_request(|id, name| Request::Send { id, name, text });
+                }
+            },
             Mode::Prompt { purpose, text } => self.prompt(purpose, text, key.code),
             Mode::ConfirmStop => {
                 if key.code == KeyCode::Char('y') {
@@ -227,11 +235,9 @@ impl App {
                 let name = self.graph.nodes[self.selected].name.clone();
                 self.request = Some(Request::Focus { name });
             }
-            KeyCode::Char('s') if self.running("send to") => {
-                self.mode = Mode::Prompt {
-                    purpose: Purpose::Send,
-                    text: String::new(),
-                };
+            KeyCode::Char('m') if self.running("message") => {
+                let name = self.graph.nodes[self.selected].name.clone();
+                self.mode = Mode::Message(MessageBox::new(name));
             }
             KeyCode::Char('x') if self.running("stop") => self.mode = Mode::ConfirmStop,
             KeyCode::Char('f') if self.agent("fork") => {
@@ -261,12 +267,6 @@ impl App {
             KeyCode::Enter => {
                 let line = text.trim().to_owned();
                 self.request = match purpose {
-                    Purpose::Send if line.is_empty() => None,
-                    Purpose::Send => self.agent_request(|id, name| Request::Send {
-                        id,
-                        name,
-                        text: line,
-                    }),
                     Purpose::Fork => self.agent_request(|id, name| Request::Fork {
                         id,
                         name,

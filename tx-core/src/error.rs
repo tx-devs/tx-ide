@@ -42,6 +42,10 @@ pub enum CoreError {
     /// Not the name of an engine kind, whichever engines are installed.
     #[error("engine kind {0:?} must match [a-z0-9-]{{1,31}}")]
     InvalidEngineKind(String),
+    /// The program an engine's plan starts (its CLI, or the `command` option that replaces it)
+    /// is not there: tmux would start a session that dies at once.
+    #[error("engine {engine}: program {program:?} not found on PATH")]
+    ProgramNotFound { engine: EngineKind, program: String },
     #[error("an agent needs an initial prompt")]
     PromptRequired,
     #[error("an engine of kind {0} is already registered")]

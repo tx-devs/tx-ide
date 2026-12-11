@@ -293,7 +293,11 @@ An engine turns a launch into a command line and a hook into a state. A plugin p
 naming a program in the `engine` section of its manifest; the program speaks the protocol below,
 in any language. `kind` is the name that `--engine`, `agent.engine` in `config.yaml` and the
 records use, `[a-z0-9-]{1,31}`; `ext_key` (by default the kind) is the key of a record's `ext`
-that holds the engine's own data. `tx engines` lists the kinds of the active engines.
+that holds the engine's own data. `tx engines` lists the kinds of the active engines, with
+`(not installed)` after one whose CLI (the manifest's `needs`) is not on `PATH`; the new-agent form
+leaves such an engine out. Every launch checks the program the engine's plan starts (its CLI, or a
+`command` option that replaces it) before anything is created, and refuses one that is not there:
+`engine codex: program "codex" not found on PATH`.
 
 Like a verb, a kind belongs to the first plugin in plugin order that declares it, and so does an
 `ext` key. A later plugin stays `active` without its engine, and `tx plugins` says why:

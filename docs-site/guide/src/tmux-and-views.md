@@ -109,7 +109,8 @@ core record and never shows in `tx ls`. Its fields are tmux session options:
 
 Because these live in tmux only, nothing goes stale when the server dies. Views are managed with
 `tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [-- program …]`,
-`tx ui view ls` (which first closes views whose parent agent is gone) and
+`tx ui view ls` (which first closes views whose parent agent is gone; `--attachable` lists only
+the home views `tx ui attach` takes) and
 `tx ui view close <name>`. Closing and renaming go through a guard that refuses any session
 carrying `@tx-id`: an agent is only ever stopped through core. This is the way to run a shell or
 any non-LLM program on tx's server; `tx create` starts agents only.
@@ -122,27 +123,37 @@ and border around it. The picker's Enter, the home screen's Enter and the artifa
 this way. Pane-navigation keys (`C-h`/`C-j`/`C-k`/`C-l`) bubble out of nested sessions, and the
 pane border shows the nested session's name and tags.
 
-`tx ui attach` from a bare terminal attaches to `home`. Inside another tmux whose socket is not
-tx's it nests and warns that the outer prefix wins (press it twice). Inside tx's own server it
-switches the current client to `home` instead.
+`tx ui attach [VIEW]` from a bare terminal attaches to the home view VIEW, creating it when it
+is missing; without a name it takes `plugins.ide.settings.default_view` (`home`). Each terminal
+on its own home view is a screen of its own: `tx ui attach home` on one, `tx ui attach
+home-right` on another. Inside another tmux whose socket is not tx's it nests and warns that the
+outer prefix wins (press it twice). Inside tx's own server it switches the current client
+instead.
 
 ## Showing a session: focus, attach-to, popup
 
 A plugin that lets the operator pick a session shows it through tx-client, either with
 `Ui::show_session(client, show, session, pane)` in-process or with
-`tx _show <client> focus|attach-to|popup <session> [<pane>]`. The timeline and prefix+a do;
+`tx _show <client> focus|attach-to|popup <session> [<pane>]`. Every list of agents does, with
+the same keys: Enter focuses, a attaches to, p pops up, in the timeline (prefix+T), the board
+(prefix+b) and prefix+a; the graph's Enter focuses too. The picker (prefix+t) differs on Enter:
+it always attaches where the picker was opened (`Ui::open_session`: a nested attach into that
+pane when it is a host view's shell, else the terminal switched to the session), and f focuses.
 prefix+a titles its popup with `Ui::show_popup`.
 
-- **focus** moves the terminal to the pane already showing the session.
+- **focus** moves the terminal to the pane already showing the session. When no pane it can
+  reach shows it, the session is nest-attached into `pane` if that is a shell of a view built to
+  host nested attaches (the home base, the tutor), else the terminal is switched to it.
 - **attach-to** lets the operator pick the pane. The `tx-attach-to` key table (in `keys/ide.tmux`)
   takes over the terminal's keys with the window's active border turned gold. h/j/k/l, the
   arrows, a pane number or a click select a pane, starting on `pane`. Enter attaches the session
   there (`tx _attach-into`, which never replaces an agent's own pane), and Esc or q cancel.
-- **popup** nest-attaches the session in a popup over the terminal.
+- **popup** nest-attaches the session in a popup covering the whole terminal.
 
 `client` may be a nested client: the terminal it is shown on is the one that moves. All three are
-safe to call from inside the caller's own popup. The popup waits in a background `run-shell` until
-the caller's popup is gone, because a client shows one popup at a time.
+safe to call from inside the caller's own popup. The popup is opened from a background
+`run-shell` that first closes the caller's popup, because a client shows one popup at a time and
+tmux silently drops a popup asked for while another is up.
 
 ## Keys
 
@@ -153,7 +164,7 @@ disabling the plugin removes them. These are the defaults (`plugin` · `keys.<ac
 | keys | does | setting |
 |---|---|---|
 | prefix+m | the home screen in a popup | `home` · `open` |
-| prefix+t | the session picker; Enter nests into the session | `picker` · `open` |
+| prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
 | prefix+n | new agent: the form, then the agent | `spawn` · `new_agent` |
 | prefix+e | edit the session's name, tags and group | `edit` · `edit` |
 | prefix+X | `tx kill` the agent or view in the pane, after a confirmation | `kill` · `kill` |
@@ -162,6 +173,9 @@ disabling the plugin removes them. These are the defaults (`plugin` · `keys.<ac
 | prefix+a | the artifacts an agent touched; in an artifact's view, back to the agent | `artifacts` · `menu` |
 | prefix+T | the resident timeline in a popup | `timeline` · `open` |
 | prefix+g | the resident agent graph in a popup | `graph` · `open` |
+| prefix+U | each engine's usage limits in a popup | `usage` · `open` |
+| prefix+u | the tune screen for the agent in the pane | `tune` · `open` |
+| prefix+Q | `tx nuke`: stop every agent, restart the server, a new assistant, after a confirmation | `nuke` · `nuke` |
 | prefix+b | the resident GitHub issue board of the pane's checkout in a popup | `board` · `open` |
 | prefix+P | the plugins, to switch on and off, in a popup | `switch` · `open` |
 | prefix+Space | the next agent that needs you: its pane, else a popup | `attention` · `next` |

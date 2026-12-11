@@ -7,10 +7,10 @@
 //! popup over the pane running `_artifact-pick`: the artifacts the session touched, its parent,
 //! its live children. The popup fits inside the pane, scrolling a long list; a pane too small
 //! for any list gets it over the terminal instead. A pick is shown through tx-client's
-//! [`Ui::show_session`], as the timeline's are: a row's key moves the cursor to it, then a (or
-//! Enter) lets the operator pick the pane to attach the chosen view into, starting on the pane
-//! prefix+a fired in (attach-to); p nest-attaches it in a popup over the terminal, titled with its
-//! tags and owner.
+//! [`Ui::show_session`], as the timeline's are: a row's key moves the cursor to it, then Enter
+//! focuses the chosen view (else opens it from the pane prefix+a fired in), a lets the operator
+//! pick the pane to attach it into, starting on that pane (attach-to); p nest-attaches it in a
+//! full-screen popup, titled with its tags and owner.
 //! In an artifact's view (a tx-client view bound to it) the key goes back to the controlling
 //! session: the artifact's most recent live non-`user` toucher, else its creator, else the view's
 //! parent agent; in another view, to its parent agent.
@@ -46,6 +46,8 @@ const NAME_GAP: usize = 3;
 pub const MENU_VERB: &str = "_artifact-menu";
 pub const PICK_VERB: &str = "_artifact-pick";
 pub const GO_VERB: &str = "_artifact-go";
+/// Exit code returned by `--overlay` when the operator cancels with Esc/q without picking.
+pub const CANCELLED_EXIT: i32 = 3;
 
 /// What a row stands for, as `_artifact-go` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,8 +246,116 @@ impl Nav<'_> {
         let Some(record) = self.record(session, client) else {
             return Ok(1);
         };
+        self.open_popup(session, &record, client, None, &self.label())
+    }
+
+    /// `tx ui artifacts <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]`:
+    /// opens the artifact menu for `<agent>` directly, rejecting views and unknown targets.
+    /// With `overlay`, paints a centered modal on the current terminal (returning
+    /// [`CANCELLED_EXIT`] on Esc/q so the caller stays open); otherwise opens a centered tmux
+    /// popup on the outer terminal client.
+    pub fn agent_menu(
+        &self,
+        io: &mut VerbIo<'_>,
+        target: &str,
+        client: Option<&str>,
+        pane: Option<&str>,
+        overlay: bool,
+        after_popup: bool,
+    ) -> Result<i32, VerbError> {
+        let client = client
+            .map(str::to_owned)
+            .or_else(|| self.ui.display_message("#{client_name}", None));
+        let record = self
+            .core
+            .resolve(target)
+            .and_then(|id| self.core.get_agent(&id))
+            .ok();
+        let Some(record) = record else {
+            let message = format!("tx ui artifacts: '{target}' is not a tx agent");
+            let _ = writeln!(io.stderr, "{message}");
+            if let Some(client) = client.as_deref() {
+                self.ui
+                    .quiet(&["display-message", "-c", client, "-d", "4000", &message]);
+            }
+            return Ok(1);
+        };
+        let Some(client) = client else {
+            let _ = writeln!(io.stderr, "tx ui artifacts: not inside tmux");
+            return Ok(1);
+        };
+        let pane = tm::pane_hosting_client(&self.ui, &client)
+            .or_else(|| pane.map(str::to_owned))
+            .or_else(|| self.ui.current_pane_id());
+        let outer_client = self
+            .ui
+            .outer_client(&client)
+            .map(|(outer, _)| outer)
+            .unwrap_or_else(|| client.clone());
+        if overlay {
+            return self.pick_overlay(
+                record.id.as_str(),
+                &record,
+                &outer_client,
+                pane.as_deref(),
+                after_popup,
+            );
+        }
+        self.open_popup(
+            record.id.as_str(),
+            &record,
+            &outer_client,
+            pane.as_deref(),
+            "tx ui artifacts",
+        )
+    }
+
+    fn pick_overlay(
+        &self,
+        session: &str,
+        record: &Agent,
+        client: &str,
+        pane: Option<&str>,
+        after_popup: bool,
+    ) -> Result<i32, VerbError> {
+        let (_, columns) = tx_client::editor::Terminal::size();
+        let listing = self.listing(record, columns)?;
+        let chosen = picker::pick_overlay(&record.name, &listing.header, &listing.items)
+            .map_err(|error| failed(format!("picker: {error}")))?;
+        let Some((show, index)) = chosen else {
+            return Ok(CANCELLED_EXIT);
+        };
+        let target = &listing.targets[index];
+        let mut go_argv = vec![
+            GO_VERB,
+            session,
+            client,
+            show.name(),
+            target.kind,
+            &target.id,
+        ];
+        if let Some(pane) = pane {
+            go_argv.push(pane);
+        }
+        let command = format!("{} || true", self.tx_command(&go_argv));
+        if after_popup {
+            self.ui.run_after_popup(client, &command).map_err(failed)?;
+        } else {
+            self.ui.run_shell_background(&command).map_err(failed)?;
+        }
+        Ok(0)
+    }
+
+    fn open_popup(
+        &self,
+        session: &str,
+        record: &Agent,
+        client: &str,
+        pane: Option<&str>,
+        prefix: &str,
+    ) -> Result<i32, VerbError> {
         let (popup_client, columns, rows) = self.popup_area(client);
-        let listing = self.listing(&record, columns)?;
+        let listing = self.listing(record, columns)?;
         let content = listing
             .items
             .iter()
@@ -255,16 +365,20 @@ impl Nav<'_> {
             .unwrap_or(0);
         let width = (content + POPUP_FRAME).min(columns);
         let height = (listing.items.len().max(1) + CHROME_ROWS + POPUP_BORDER_ROWS).min(rows);
+        let mut pick_argv = vec![PICK_VERB, session, client];
+        if let Some(pane) = pane {
+            pick_argv.push(pane);
+        }
         let shown = self.ui.display_popup(
             &popup_client,
             &width.to_string(),
             &height.to_string(),
             &listing.title,
-            &self.tx_command(&[PICK_VERB, session, client]),
+            &self.tx_command(&pick_argv),
         );
         if let Err(error) = shown {
             self.ui
-                .display_status(client, &format!("{}: {error}", self.label()));
+                .display_status(client, &format!("{prefix}: {error}"));
             return Ok(1);
         }
         Ok(0)
@@ -310,7 +424,7 @@ impl Nav<'_> {
 
     /// Inside the popup: run the list, then hand the choice to a background `_artifact-go` so the
     /// popup is gone before the view is shown.
-    pub fn pick(&self, session: &str, client: &str) -> Result<i32, VerbError> {
+    pub fn pick(&self, session: &str, client: &str, pane: Option<&str>) -> Result<i32, VerbError> {
         let Some(record) = self.record(session, client) else {
             return Ok(1);
         };
@@ -322,14 +436,18 @@ impl Nav<'_> {
             return Ok(0);
         };
         let target = &listing.targets[index];
-        let command = self.tx_command(&[
+        let mut go_argv = vec![
             GO_VERB,
             session,
             client,
             show.name(),
             target.kind,
             &target.id,
-        ]);
+        ];
+        if let Some(pane) = pane {
+            go_argv.push(pane);
+        }
+        let command = self.tx_command(&go_argv);
         self.ui
             .run_shell_background(&format!("{command} || true"))
             .map_err(failed)?;
@@ -392,6 +510,7 @@ impl Nav<'_> {
         &self,
         session: &str,
         client: &str,
+        pane: Option<&str>,
         show: Show,
         artifact_id: &str,
     ) -> Result<i32, VerbError> {
@@ -408,7 +527,7 @@ impl Nav<'_> {
                     else {
                         return Ok(1);
                     };
-                    return self.show(session, client, show, &shown);
+                    return self.show(session, client, pane, show, &shown);
                 }
                 let opener = Opener {
                     id: Some(record.id.clone()),
@@ -426,7 +545,7 @@ impl Nav<'_> {
                 .into()
             }
         };
-        self.show(session, client, show, &shown)
+        self.show(session, client, pane, show, &shown)
     }
 
     /// Open-by-convention, as `artifact open` does: runs `tx <kind> open <id> [--tag …]`
@@ -482,19 +601,21 @@ impl Nav<'_> {
         &self,
         session: &str,
         client: &str,
+        pane: Option<&str>,
         show: Show,
         target_id: &str,
     ) -> Result<i32, VerbError> {
         let Some(target) = self.running(client, target_id) else {
             return Ok(1);
         };
-        self.show(session, client, show, &target.into())
+        self.show(session, client, pane, show, &target.into())
     }
 
     pub fn go_view(
         &self,
         session: &str,
         client: &str,
+        pane: Option<&str>,
         show: Show,
         name: &str,
     ) -> Result<i32, VerbError> {
@@ -503,7 +624,7 @@ impl Nav<'_> {
                 .display_status(client, &format!("{}: {name} has ended", self.label()));
             return Ok(1);
         };
-        self.show(session, client, show, &view.into())
+        self.show(session, client, pane, show, &view.into())
     }
 
     /// The target record when it runs and its tmux session exists; otherwise reported.
@@ -549,12 +670,13 @@ impl Nav<'_> {
         Ok(self.reported(client, &target.name, outcome))
     }
 
-    /// Show `target` through tx-client: attach-to starts on the pane the firing client paints
-    /// into; the popup is titled with the view's tags and the session prefix+a fired in.
+    /// Show `target` through tx-client: attach-to starts on `pane` (else the pane the firing
+    /// client paints into); the popup is titled with the view's tags and the target agent.
     fn show(
         &self,
         session: &str,
         client: &str,
+        pane: Option<&str>,
         show: Show,
         target: &Shown,
     ) -> Result<i32, VerbError> {
@@ -568,7 +690,9 @@ impl Nav<'_> {
                 self.ui.show_popup(client, &target.name, &title)
             }
             Show::Focus | Show::AttachTo => {
-                let pane = tm::pane_hosting_client(&self.ui, client);
+                let pane = pane
+                    .map(str::to_owned)
+                    .or_else(|| tm::pane_hosting_client(&self.ui, client));
                 self.ui
                     .show_session(client, show, &target.name, pane.as_deref())
             }

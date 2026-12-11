@@ -29,9 +29,12 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `home-themes` | ide | none: hosted by `tx-home` |
 | `ide` | ide | `tx-ide` |
 | `layouts` | ide | `tx-layouts` |
+| `nuke` | ide | `tx-nuke` |
 | `picker` | ide | `tx-picker` |
 | `spawn` | ide | `tx-spawn` |
 | `timeline` | ide | `tx-timeline` |
+| `tune` | ide | `tx-tune` |
+| `usage` | ide | `tx-usage` |
 | `mockup` | extra | `tx-mockup` |
 | `tour` | extra | `tx-tour` |
 | `tutor` | extra | `tx-tutor` |
@@ -54,15 +57,16 @@ sections of the first engine that can list MCP tools (`tools`; here Codex, throu
 
 **`engine-claude`** registers the Claude Code adapter. It launches a minimal session,
 `claude --session-id <tx id> --strict-mcp-config --setting-sources "" --tools
-Bash,Read,Edit,Write,Skill,ToolSearch --append-system-prompt <profile> --dangerously-skip-permissions …`
+Bash,Read,Edit,Write --append-system-prompt <profile> --dangerously-skip-permissions …`
 (or `--resume`, or `--resume … --fork-session` for a fork): the profile is appended to Claude
 Code's own system prompt, and no setting source is read, so no user or project settings, CLAUDE.md,
 auto-memory, MCP servers, claude.ai connectors, or synced or bundled skills reach the session.
 Granted skills are delivered as a per-agent plugin named `tx` (`tx:<skill>`) under
 `.claude/tx-plugin/`, passed with `--plugin-dir`. An agent created with `--agent` gets its
-definition's `tools` instead of Bash, Read, Edit and Write. Every agent also gets the one baseline,
-`BASELINE_TOOLS`: `Skill` (so granted skills are listed) and `ToolSearch` (so MCP schemas stay
-deferred); `tx harness ls` and `tx harness check` show it, and nothing else is ever added. The definition's
+definition's `tools` instead of Bash, Read, Edit and Write. Claude adds `Skill` only when the
+launch has granted skills and `ToolSearch` only when it has MCP servers (without stripping either
+if the definition lists it); `tx harness ls` and `tx harness check` show what is added, and
+nothing else is ever added. The definition's
 `disallowedTools` go as `--disallowedTools`, and its MCP servers as inline `--mcp-config` JSON.
 `tx harness check --engine claude` lists what every launch carries that no flag removes. The plugin's
 own settings (`plugins.engine-claude.settings.claude_settings` in `config.yaml`) are Claude
@@ -176,12 +180,24 @@ program for the border label directly, not through `tx`.
 same for the active pane after a confirmation, and refuses the `home` base.
 Tier `core`; its program is `tx-kill`.
 
+**`nuke`**: `nuke` starts the IDE again from scratch: every running agent is stopped through
+core (its record ends, its worktree and conversation stay, so `tx respawn` can bring it back),
+tx's own tmux server is killed with every view in it, a new tx-assistant is created, and the
+terminal is attached to the home view of the fresh server, which loads the current tmux config
+and plugin keys. prefix+Q does the same after a confirmation. Inside the IDE the work runs outside
+the server it kills: the terminal client is detached with `detach-client -E` and runs the
+internal `_nuke-run` in its place. `--dry-run` prints what would be stopped and closed.
+`install --upgrade` offers it when `tx update` says running agents need a respawn.
+Tier `ide` (it requires `ide`); its program is `tx-nuke`.
+
 **`picker`**: `pick` is the fzf session picker on prefix+t: running agents and views in one list,
-newest activity first, with vim-style normal and search modes, a roles panel on TAB, Ctrl-T to tag
-and alt-p to open a pick in a popup. Enter nests the pick into the launching view's pane.
+newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
+tag. A pick is shown as a timeline lane is: Enter focuses it (the pane already showing it, else
+nested into the launching view's pane, else the terminal switched to it), a picks a pane to attach
+it into, p opens it in a full-screen popup (alt-a and alt-p while searching).
 Tier `ide` (it requires `ide` and needs `fzf`); its program is `tx-picker`. The picker's own verbs that fzf runs as children (the reload once a
-second, the key handler, the roles) run `tx-picker` directly, one process each, not through `tx`;
-`kill`, `_edit-tag` and the popup of alt-p start with `tx`.
+second, the Esc handler, the roles) run `tx-picker` directly, one process each, not through `tx`;
+`kill` and `_edit-tag` start with `tx`.
 
 **`edit`**: prefix+e opens a modal form for the session's name, tags and group (`ext.edit`).
 Tier `ide` (it requires `ide` and needs `fzf`); its program is `tx-edit`.
@@ -220,8 +236,8 @@ a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` r
 session's effort group. prefix+a lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
 over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then, as on a timeline
-lane, a (or Enter) picks a pane to attach its view into (attach-to, starting on that pane) and p
-opens it in a popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
+lane, Enter focuses its view, a picks a pane to attach it into (attach-to, starting on that pane)
+and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
 **`tour`**: `tour create <stops.lua> --title T` registers a code tour as an artifact of kind
 `tour`; `tour open <id>` starts a `tour` view, nvim in the worktree walking the stops as
@@ -230,10 +246,27 @@ diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour.
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
-(q detaches, it stays warm). On a lane, as prefix+a: Enter focuses the pane showing its agent,
+(q detaches, it stays warm). On a lane, as in prefix+a: Enter focuses its agent,
 a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
-on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a popup.
+on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
+popup.
+`C` opens its settings panel: the window, whether lanes whose agents have all ended
+hide, and whether message arrows draw; it opens over the bottom of
+the screen, the timeline above it. j/k move, space
+changes a value, h/l step a choice, d restores the default, e opens
+`config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to
+`plugins.timeline.settings` in `config.yaml` (only that key is rewritten; comments and the rest
+of the file stay as they are), and a hand edit of that block is picked up while it runs. `--last`
+changes only the running timeline; the panel marks it "this run: …".
 Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
+
+**`tune`**: `tune probe <definition>` starts the engine as tx would for that agent definition,
+against a stand-in endpoint that records the requests and answers with a stub, and prints what is
+sent, part by part: no model, no cost. `tune diagnose <agent>` reads a real agent's session: how
+large its prompts grew, how much came from cache, how long steps took, how much was thinking,
+whether a step ended with nothing done. Both are read-only and take `--json`; see
+[Tune](tune.md). No key. Tier `ide`. Its verb runs as the program `tx-tune`
+(`plugins/tune/plugin.yaml`).
 
 **`board`**: `board` draws the GitHub issue board of the checkout you are in, through `gh`. The
 repository is `--repo OWNER/NAME`, else the checkout's `git config tx.board.repository` (for a
@@ -302,6 +335,16 @@ you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `a` opens it
 jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
 stays warm). `--snapshot` prints one frame as text. Tier `ide`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.
+
+**`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
+model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
+keychain and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
+refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
+usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
+used". Readings are cached under the plugin's data directory, so the screen draws at once and
+asks each stale engine (older than a minute) in parallel; `r` asks again, q quits. `--json`
+prints the readings. prefix+U opens it in a popup. Tier `ide` (it requires `ide`); its program is
+`tx-usage`.
 
 **`home`**: `home` opens the session manager in a popup; prefix+m is its key, and it is the floor
 of the `home` view. See [Startup and the home](home.md).

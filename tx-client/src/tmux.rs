@@ -354,6 +354,28 @@ impl Ui {
         walk_to_outer_client(&clients, &panes, client)
     }
 
+    /// `detach-client` of the client viewing `session` that was active last: the one whose key
+    /// asked for it. Another terminal viewing the same session stays.
+    /// shortcut: `client_activity` counts whole seconds, so two screens pressing in the same
+    /// second may detach the other's; a resident session per client would remove the guess.
+    pub fn detach_latest_client(&self, session: &str) -> Result<(), UiError> {
+        let listing = self.run(&[
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{client_activity} #{client_name}",
+        ])?;
+        match listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .max_by_key(|(activity, _)| activity.parse::<u64>().ok())
+        {
+            Some((_, client)) => self.run(&["detach-client", "-t", client]).map(drop),
+            None => Ok(()),
+        }
+    }
+
     pub fn select_window(&self, target: &str) -> bool {
         self.quiet(&["select-window", "-t", target]).0
     }
@@ -493,35 +515,6 @@ impl Ui {
         let args = popup_args(client, width, height, title, command);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&args).map(drop)
-    }
-
-    /// Nest-attaches `session` (an agent or a view) in a popup covering most of `client`'s
-    /// terminal. While it is open the session's status line shows `footer`, a plain dim hint; it
-    /// is hidden again when the popup closes.
-    pub fn popup_attach(
-        &self,
-        client: &str,
-        title: &str,
-        footer: &str,
-        session: &str,
-    ) -> Result<(), UiError> {
-        self.set_session_option(session, "status", "on")?;
-        self.set_session_option(session, "status-style", "bg=default,fg=default")?;
-        self.set_session_option(session, "status-format[0]", footer)?;
-        let command = popup_attach_command(&self.socket.to_string_lossy(), session);
-        let shown = self.display_popup(client, "90%", "90%", title, &command);
-        // The whole `status-format` array: unsetting only `[0]` leaves an empty local array
-        // that blanks the global status line.
-        for option in ["status", "status-style", "status-format"] {
-            self.quiet(&[
-                "set-option",
-                "-u",
-                "-t",
-                &exact_session_pane(session),
-                option,
-            ]);
-        }
-        shown
     }
 }
 

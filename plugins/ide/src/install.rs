@@ -16,10 +16,11 @@ use tx_core::host::setup::ROLES_DIR;
 use tx_core::plugin::manifest::RESOURCE_KINDS;
 use tx_core::sdk::TX_BIN_ENV;
 use tx_core::updates::Outcome;
-use tx_core::{TxCore, Updater, Verb, VerbError, VerbIo, keys};
+use tx_core::{PluginError, TxCore, Updater, Verb, VerbError, VerbIo, keys, validate_name};
 
-use crate::view_verb;
+use crate::{PLUGIN_ID, artifacts_verb, message_verb, view_verb};
 
+/// The view `ui attach` lands on unless `plugins.ide.settings.default_view` names another.
 const HOME_SESSION: &str = "home";
 const IDE_FRAGMENT: &str = "ide";
 /// Under the data directory: the key fragments `tx update` published, `<id>.tmux` each.
@@ -317,11 +318,49 @@ fn fail(io: &mut VerbIo<'_>, message: &str) -> Result<i32, VerbError> {
 }
 
 fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
-    let _ = writeln!(io.stderr, "usage: tx ui attach | view <open|ls|close> …");
+    let _ = writeln!(
+        io.stderr,
+        "usage: tx ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent> …"
+    );
     Ok(2)
 }
 
-pub struct UiVerb;
+/// `plugins.ide.settings`: `default_view`, the home view `ui attach` lands on without a name.
+#[derive(Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub default_view: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            default_view: HOME_SESSION.to_owned(),
+        }
+    }
+}
+
+impl Settings {
+    /// No settings (`null`) are the defaults; an unknown key or a wrong type is refused. `keys`,
+    /// the key table, is read by the updater (`tx_core::keys`) and is left alone here.
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, PluginError> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        let mut value = value.clone();
+        if let Some(settings) = value.as_object_mut() {
+            settings.remove(keys::KEYS);
+        }
+        serde_json::from_value(value).map_err(|error| PluginError::Register {
+            plugin: PLUGIN_ID.to_owned(),
+            reason: format!("settings: {error}"),
+        })
+    }
+}
+
+pub struct UiVerb {
+    pub settings: Settings,
+}
 
 impl Verb for UiVerb {
     fn name(&self) -> &'static str {
@@ -329,13 +368,16 @@ impl Verb for UiVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "ui attach | view <open|ls|close>   enter the IDE's server; manage views"
+        "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         match argv {
-            [sub] if sub == "attach" => attach(core, io),
+            [sub] if sub == "attach" => attach(core, io, &self.settings.default_view),
+            [sub, view] if sub == "attach" && !view.starts_with('-') => attach(core, io, view),
             [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "message" => message_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "artifacts" => artifacts_verb::run(core, io, rest),
             _ => usage(io),
         }
     }
@@ -655,10 +697,10 @@ fn install(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
 /// pane keeps the home TUI, which starts the assistant itself. Its stderr is passed through; a
 /// failure is reported and never stops the attach. Without the plugin the home is a plain shell:
 /// a floor the plugin left before it was disabled is taken apart.
-fn install_floor(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>) {
+fn install_floor(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, view: &str) {
     let Some(verb) = core.verb(HOME_INSTALL_VERB) else {
-        if let Err(error) = remove_floor(ui) {
-            let _ = writeln!(io.stderr, "tx ui attach: home: {error}");
+        if let Err(error) = remove_floor(ui, view) {
+            let _ = writeln!(io.stderr, "tx ui attach: {view}: {error}");
         }
         return;
     };
@@ -672,18 +714,18 @@ fn install_floor(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>) {
             stdout: &mut stdout,
             stderr: &mut stderr,
         },
-        &[HOME_SESSION.to_owned()],
+        &[view.to_owned()],
     );
     let _ = io.stderr.write_all(&stderr);
     if let Err(error) = result {
-        let _ = writeln!(io.stderr, "tx ui attach: home: {error}");
+        let _ = writeln!(io.stderr, "tx ui attach: {view}: {error}");
     }
 }
 
 /// The floor pane of `home` back to tmux's defaults: its `pane-died` hook would run a verb that
 /// is gone, and `remain-on-exit` would keep it dead. A dead one gets the shell.
-fn remove_floor(ui: &Ui) -> Result<(), UiError> {
-    for pane in views::home_panes(ui, HOME_SESSION)?
+fn remove_floor(ui: &Ui, view: &str) -> Result<(), UiError> {
+    for pane in views::home_panes(ui, view)?
         .iter()
         .filter(|pane| pane.floor)
     {
@@ -704,17 +746,24 @@ fn remove_floor(ui: &Ui) -> Result<(), UiError> {
     Ok(())
 }
 
-/// Creates the `home` view on the core's server unless it is already there: a shell in a window
-/// named `home`, with the status bar and the pane-border labels on.
-fn ensure_home(ui: &Ui) -> Result<(), VerbError> {
-    if ui.has_session(HOME_SESSION) {
+/// Creates the home view `view` on the core's server unless it is already there: a shell in a
+/// window named after it, with the status bar and the pane-border labels on. An agent's session
+/// or another kind of view of that name is refused; a plain session is an older install's home.
+fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
+    validate_name(view)?;
+    if ui.has_session(view) {
+        if ui.session_option(view, views::CORE_ID_OPTION).is_some()
+            || (ui.is_view(view) && !ui.is_home(view))
+        {
+            return Err(VerbError::Failed(format!("'{view}' is not a home view")));
+        }
         return Ok(());
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
     views::open(
         ui,
         &ViewRequest {
-            name: HOME_SESSION,
+            name: view,
             kind: ViewKind::Home,
             program: &views::default_shell(),
             arguments: &[],
@@ -725,7 +774,7 @@ fn ensure_home(ui: &Ui) -> Result<(), VerbError> {
         },
     )
     .map_err(|e| VerbError::Failed(e.to_string()))?;
-    let target = format!("={HOME_SESSION}:");
+    let target = format!("={view}:");
     let steps: [&[&str]; 3] = [
         &["set-option", "-t", &target, "status", "on"],
         &[
@@ -735,7 +784,7 @@ fn ensure_home(ui: &Ui) -> Result<(), VerbError> {
             "pane-border-status",
             "top",
         ],
-        &["rename-window", "-t", &target, HOME_SESSION],
+        &["rename-window", "-t", &target, view],
     ];
     for step in steps {
         ui.run(step).map_err(|e| VerbError::Failed(e.to_string()))?;
@@ -747,11 +796,11 @@ fn ensure_home(ui: &Ui) -> Result<(), VerbError> {
 /// leaving tmux (`detach-on-destroy on` detaches every other client).
 const TERMINAL_FLAG: &str = "no-detach-on-destroy";
 
-fn attach(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
+fn attach(core: &TxCore, io: &mut VerbIo<'_>, view: &str) -> Result<i32, VerbError> {
     let ui = Ui::from_core(core);
-    ensure_home(&ui)?;
+    ensure_home(&ui, view)?;
     // Every attach: a home from an older install, or one whose floor was lost, gets it back.
-    install_floor(core, &ui, io);
+    install_floor(core, &ui, io, view);
     let env = std::env::var("TMUX").ok();
     match tmux_env_socket(env.as_deref()) {
         Some(socket) if Path::new(socket) == core.socket_path() => {
@@ -759,7 +808,7 @@ fn attach(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
                 .terminal_client()
                 .map_err(|e| VerbError::Failed(e.to_string()))?;
             ui.run(&["refresh-client", "-t", &terminal, "-f", TERMINAL_FLAG])
-                .and_then(|_| ui.switch_client(HOME_SESSION))
+                .and_then(|_| ui.switch_client(view))
                 .map_err(|e| VerbError::Failed(e.to_string()))?;
             return Ok(0);
         }
@@ -778,7 +827,7 @@ fn attach(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
             "-f",
             TERMINAL_FLAG,
             "-t",
-            &format!("={HOME_SESSION}"),
+            &format!("={view}"),
         ])
         .stdin(Stdio::inherit())
         .env_remove("TMUX")
