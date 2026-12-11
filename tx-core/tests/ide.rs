@@ -51,10 +51,13 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ide-pane_left 'C-h'\n\
      set -g @tx-key-keymap-open '?'\n\
      set -g @tx-key-kill-kill 'X'\n\
      set -g @tx-key-labels-sessions 's'\n\
+     set -g @tx-key-nuke-nuke 'Q'\n\
      set -g @tx-key-picker-open 't'\n\
      set -g @tx-key-spawn-new_agent 'n'\n\
      set -g @tx-key-switch-open 'P'\n\
-     set -g @tx-key-timeline-open 'T'\n";
+     set -g @tx-key-timeline-open 'T'\n\
+     set -g @tx-key-tune-open 'u'\n\
+     set -g @tx-key-usage-open 'U'\n";
 
 /// The composed conf. The config and data directories are one here, so `<config>/tmux.conf` is
 /// this file and is not sourced into itself.
