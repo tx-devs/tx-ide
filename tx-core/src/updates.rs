@@ -42,8 +42,8 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
     },
     UpdateStep {
         version: 3,
-        description: "tx ships tmux's own keys: keep the C-a prefix, splits and resize keys in <config>/tmux.conf",
-        run: keep_the_old_keys,
+        description: "tx ships tmux's own keys: keep the C-a prefix in <config>/tmux.conf",
+        run: keep_the_old_prefix,
     },
 ];
 
@@ -89,31 +89,27 @@ fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Outcome> {
     })
 }
 
-/// The prefix, split and resize keys tx shipped before it shipped tmux's own: the repository's
-/// `config/tx-ide/tmux.conf`, whose opening comment is about the repository and is left out.
-const OLD_KEYS: &str = include_str!("../../config/tx-ide/tmux.conf");
+/// The prefix tx set before it shipped tmux's own (`C-b`).
+const OLD_PREFIX: &str = "unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n";
 
-/// Step 3: tx stopped setting its own prefix (C-a), splits and resize keys. An install that had
-/// them keeps them, in the user's own `<config>/tmux.conf`, which the IDE sources last; a file
-/// that is there is the user's and stays as it is. With one directory as config and data, that
-/// path is tx's own server config, so nothing is written.
-fn keep_the_old_keys(directories: &Directories) -> io::Result<Outcome> {
+/// Step 3: tx stopped setting its own prefix, C-a. An install that had it keeps it, in the user's
+/// own `<config>/tmux.conf`, which the IDE sources last; only the prefix, since a key written
+/// there would beat a plugin's binding of the same key. A file that is there is the user's and
+/// stays as it is. With one directory as config and data, that path is tx's own server config,
+/// so nothing is written.
+fn keep_the_old_prefix(directories: &Directories) -> io::Result<Outcome> {
     let file = directories.config.join(CONF_FILE);
     if directories.config == directories.data || file.symlink_metadata().is_ok() {
         return Ok(Outcome::default());
     }
-    let keys = OLD_KEYS
-        .split_once("\n\n")
-        .expect("the old keys follow their opening comment")
-        .1;
     std::fs::create_dir_all(&directories.config)?;
     std::fs::write(
         &file,
         format!(
-            "# Your own keys for tx's tmux server, sourced after everything tx ships, so they win.\n\
-             # Written once by `tx update` (step 3) when tx began shipping tmux's own keys (prefix\n\
-             # C-b): these are the keys it shipped until then. Delete this file for tmux's own.\n\n\
-             {keys}"
+            "# Your own settings for tx's tmux server, sourced after everything tx ships, so they\n\
+             # win. Written once by `tx update` (step 3) when tx began shipping tmux's own keys:\n\
+             # this keeps the prefix tx set until then. Delete it for tmux's own, C-b.\n\
+             {OLD_PREFIX}"
         ),
     )?;
     Ok(Outcome::default())
@@ -604,23 +600,15 @@ mod tests {
     }
 
     #[test]
-    fn step_three_keeps_the_old_keys_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
+    fn step_three_keeps_the_old_prefix_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
         let (_root, directories) = used_layout();
-        keep_the_old_keys(&directories).unwrap();
+        keep_the_old_prefix(&directories).unwrap();
         let file = directories.config.join(CONF_FILE);
         let written = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            written.contains("set -g prefix C-a\nbind C-a send-prefix"),
-            "{written}"
-        );
-        assert!(written.contains("bind | split-window"), "{written}");
-        assert!(
-            !written.contains("--link-dotfiles"),
-            "the repository's comment: {written}"
-        );
+        assert!(written.ends_with(OLD_PREFIX), "{written}");
 
         std::fs::write(&file, "mine").unwrap();
-        keep_the_old_keys(&directories).unwrap();
+        keep_the_old_prefix(&directories).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
     }
 }

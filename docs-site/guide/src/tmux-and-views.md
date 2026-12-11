@@ -159,10 +159,11 @@ tmux silently drops a popup asked for while another is up.
 
 tx ships tmux's own keys unchanged: the prefix is `C-b`, and splits, layouts, copy mode and the
 rest are tmux's defaults. On top of them each plugin binds the keys of its functions, and
-disabling the plugin removes them. An install older than this kept tx's own prefix (`C-a`),
-splits and resize keys: its first `tx update` (update step 3) writes them into
-`<config>/tmux.conf`, unless that file is already there, so they stay until you delete it. These
-are the defaults (`plugin` · `keys.<action>`):
+disabling the plugin removes them. An install older than this had tx's own prefix, `C-a`: its
+first `tx update` (update step 3) keeps it in `<config>/tmux.conf`, unless that file is already
+there, until you delete it. Only the prefix is kept, since a key bound there would beat a plugin's
+binding of the same key; the splits and resize keys tx shipped before are in the repository's
+`config/tx-ide/tmux.conf`. These are the defaults (`plugin` · `keys.<action>`):
 
 | keys | does | setting |
 |---|---|---|

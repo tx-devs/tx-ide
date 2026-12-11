@@ -184,9 +184,10 @@ resources, and reloads the IDE's tmux config — without linking a dotfile.
 `~/.config/tx-ide/config.yaml`, where they pin the values of their day; `tx update` says how many
 of its values are tx's, and `tx config --minimize` drops them, keeping your own and a backup of
 the file (`config.yaml.bak.<seconds>`, comments and all). tx now ships tmux's own keys (prefix
-`C-b`); the first `tx update` of an older install writes the keys it shipped before (prefix `C-a`,
-`|`/`-` splits, `hjkl` resize) into `~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless
-that file is already there.
+`C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
+`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there. The
+splits (`|`/`-`) and `hjkl` resize keys tx shipped before are in this repository's
+`config/tx-ide/tmux.conf`: copy the ones you want into that file.
 
 When developing locally, `tx update --bundles plugins --binaries target/debug --link` symlinks
 shipped plugins directly to your checkout and debug build.
