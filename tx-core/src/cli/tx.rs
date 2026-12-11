@@ -149,8 +149,9 @@ fn plugins(global: &Global, json: bool) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `tx config [--defaults|--path]`: the config as tx reads it. The config file, the index and
-/// the manifests say it all, so no core is opened and nothing is written.
+/// `tx config [--defaults|--path|--minimize]`: the config as tx reads it. The config file, the
+/// index and the manifests say it all, so no core is opened; only `--minimize` writes, and only
+/// the user's file, after a backup.
 fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> {
     let core = core_config(global)?;
     let path = config_file(global, &core);
@@ -161,28 +162,50 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     // What every other verb reads first: the file parses, and its key settings name keys. So a
     // file `tx config` shows is one tx accepts.
     let installation = Installation::read_with(global, core)?;
-    let defaults = config_view::defaults_text(&installation.index);
-    let text = match view {
-        args::ConfigView::Defaults => defaults,
-        _ => {
-            let user = match std::fs::read_to_string(&path) {
-                Ok(text) => config_view::value(&text, &path).map_err(Failure::Usage)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    serde_json::Value::Null
-                }
-                Err(error) => {
-                    return Err(Failure::Usage(UsageError(format!(
-                        "{}: {error}",
-                        path.display()
-                    ))));
-                }
-            };
-            let defaults = config_view::value(&defaults, Path::new("the built-in defaults"))
-                .map_err(Failure::Usage)?;
-            config_view::effective_text(&defaults, user, &path)
-        }
-    };
-    print!("{text}");
+    if view == args::ConfigView::Defaults {
+        print!("{}", config_view::defaults_text(&installation.index));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let user = config_view::read_user(&path).map_err(Failure::Usage)?;
+    let defaults = config_view::defaults_value(&installation.index).map_err(Failure::Usage)?;
+    if view == args::ConfigView::Minimize {
+        return minimize(&path, user, &defaults);
+    }
+    print!("{}", config_view::effective_text(&defaults, user, &path));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tx config --minimize`: the user's file without the values that are tx's. The file before is
+/// kept beside it as `<file>.bak.<seconds>`, comments and all.
+fn minimize(
+    path: &Path,
+    user: serde_json::Value,
+    defaults: &serde_json::Value,
+) -> Result<ExitCode, Failure> {
+    let failed =
+        |error: std::io::Error| Failure::Usage(UsageError(format!("{}: {error}", path.display())));
+    let before = config_view::count(&user);
+    let minimized = config_view::minimized(user, defaults);
+    let kept = config_view::count(&minimized);
+    if kept == before {
+        println!("{}: every value is yours; nothing to drop", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs();
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(format!(".bak.{seconds}"));
+    let backup = std::path::PathBuf::from(backup);
+    std::fs::copy(path, &backup).map_err(failed)?;
+    std::fs::write(path, config_view::minimized_text(&minimized, &backup)).map_err(failed)?;
+    println!(
+        "{}: dropped {} values tx wrote there, kept {kept} of yours; the file before is {}",
+        path.display(),
+        before - kept,
+        backup.display()
+    );
     Ok(ExitCode::SUCCESS)
 }
 

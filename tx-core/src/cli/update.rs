@@ -18,8 +18,9 @@ use crate::sdk::{RESPAWN_LINE, RETIRE_ENV};
 use crate::updates::{self, Applied};
 use crate::{CoreConfig, Directories, PluginStatus, roles};
 
+use crate::cli::config_view;
 use crate::host::args::{Global, UsageError};
-use crate::host::setup::{Failure, Installation, absolute, core_config, exec_context};
+use crate::host::setup::{Failure, Installation, absolute, config_file, core_config, exec_context};
 
 const RESPAWN: &str = "respawn running agents to pick this up";
 /// What a program is run with once after it was written, and the role the trace gives that run.
@@ -148,7 +149,32 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
             run_program(&launcher, update, retire, &mut out, &mut summary);
         }
     }
+    seeded_notice(global, &installation, &mut out)?;
     Ok(summary.finish(&mut out))
+}
+
+/// A `config.yaml` an older install seeded still pins the defaults of its day: name how many of
+/// its values are tx's and the verb that drops them; nothing when every value is the user's.
+fn seeded_notice(
+    global: &Global,
+    installation: &Installation,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let path = config_file(global, &installation.config);
+    let user = config_view::read_user(&path).map_err(Failure::Usage)?;
+    let defaults = config_view::defaults_value(&installation.index).map_err(Failure::Usage)?;
+    let before = config_view::count(&user);
+    let tx_values = before - config_view::count(&config_view::minimized(user, &defaults));
+    if tx_values > 0 {
+        writeln!(
+            out,
+            "{}: {tx_values} of its values are tx's defaults, written there by an older install, \
+             and pin them: `tx config --minimize` drops them and keeps a backup",
+            path.display()
+        )
+        .ok();
+    }
+    Ok(())
 }
 
 /// Publishes the resources under `<data>`. The sources, in order: core's own roles and

@@ -16,6 +16,10 @@ use crate::plugin::{Index, MANIFEST_FILE};
 /// The core's own defaults, with the comments that document each key.
 pub const CORE_DEFAULTS: &str = include_str!("../../defaults.yaml");
 
+/// Every value tx wrote into a new `config.yaml` before the split, per key: the list of values the
+/// key was ever given. Frozen.
+const SEEDED: &str = include_str!("../../seeded.yaml");
+
 const PLUGINS_KEY: &str = "plugins";
 const SETTINGS_KEY: &str = "settings";
 
@@ -119,6 +123,75 @@ pub fn value(text: &str, path: &Path) -> Result<Value, UsageError> {
     serde_norway::from_str(text).map_err(|error| UsageError(format!("{}: {error}", path.display())))
 }
 
+/// The user's `config.yaml` as a value: `Null` when there is none, or it is empty.
+pub fn read_user(path: &Path) -> Result<Value, UsageError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => value(&text, path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(UsageError(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// The defaults as one value, from [`defaults_text`].
+pub fn defaults_value(index: &Index) -> Result<Value, UsageError> {
+    value(&defaults_text(index), Path::new("the built-in defaults"))
+}
+
+/// `user` without the values that are tx's rather than the user's: one equal to today's default,
+/// or to a value tx wrote into that key of a new file before the split ([`SEEDED`]). A mapping
+/// left empty goes too; `Null` when nothing is left.
+pub fn minimized(user: Value, defaults: &Value) -> Value {
+    let seeded = value(SEEDED, Path::new("seeded.yaml")).expect("the frozen seeded values parse");
+    strip(user, Some(defaults), Some(&seeded)).unwrap_or(Value::Null)
+}
+
+fn strip(user: Value, default: Option<&Value>, seeded: Option<&Value>) -> Option<Value> {
+    match user {
+        Value::Object(entries) => {
+            let kept: serde_json::Map<String, Value> = entries
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    let default = default.and_then(|default| default.get(&key));
+                    let seeded = seeded.and_then(|seeded| seeded.get(&key));
+                    strip(value, default, seeded).map(|value| (key, value))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(Value::Object(kept))
+        }
+        value => {
+            let is_default = default == Some(&value);
+            let was_seeded = seeded
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.contains(&value));
+            (!is_default && !was_seeded).then_some(value)
+        }
+    }
+}
+
+/// How many values a config holds: its leaves, a list counting as one.
+pub fn count(config: &Value) -> usize {
+    match config {
+        Value::Object(entries) => entries.values().map(count).sum(),
+        Value::Null => 0,
+        _ => 1,
+    }
+}
+
+/// The text `tx config --minimize` writes: a header naming the file it replaced, then what is left.
+pub fn minimized_text(minimized: &Value, backup: &Path) -> String {
+    let mut text = format!(
+        "# Your changes to tx's defaults (`tx config --defaults` lists them all). Written by\n\
+         # `tx config --minimize`; the file before, comments and all, is {}.\n",
+        backup.display()
+    );
+    if !minimized.is_null() {
+        text.push_str(
+            &serde_norway::to_string(minimized).expect("a config read from YAML writes as YAML"),
+        );
+    }
+    text
+}
+
 /// The user's config laid over the defaults, one line per value; a value the user's file sets is
 /// marked as theirs, and as redundant when it only repeats the default.
 pub fn effective_text(defaults: &Value, mut user: Value, path: &Path) -> String {
@@ -210,6 +283,7 @@ fn scalar(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::host::user_config::{self, AgentDefaults, ThemeSettings, WorktreeSettings};
+    use serde_json::json;
 
     fn path() -> &'static Path {
         Path::new("/c/config.yaml")
@@ -294,5 +368,35 @@ mod tests {
         assert!(!text.contains("# yours"), "{text}");
         assert!(text.contains("  definition: developer\n"), "{text}");
         assert!(text.contains("  build_outputs: [target]\n"), "{text}");
+    }
+
+    #[test]
+    fn minimizing_drops_what_tx_wrote_and_keeps_what_the_user_changed() {
+        let defaults = json!({
+            "agent": {"engine": "claude", "roles": [], "effort": 3},
+            "plugins": {"assistant": {"enabled": true, "settings": {"effort": 3}}},
+        });
+        let user = json!({
+            "agent": {"engine": "claude", "roles": ["COMMON", "DEVELOPER"], "effort": 4},
+            "plugins": {
+                "assistant": {"enabled": true, "settings": {"effort": 2, "model": "sonnet"}},
+                "engine-codex": {"enabled": false},
+                "kill": {"enabled": true},
+            },
+        });
+        assert_eq!(
+            minimized(user, &defaults),
+            json!({
+                "agent": {"effort": 4},
+                "plugins": {
+                    "assistant": {"settings": {"model": "sonnet"}},
+                    "engine-codex": {"enabled": false},
+                },
+            })
+        );
+        assert_eq!(
+            minimized(json!({"agent": {"engine": "claude"}}), &defaults),
+            Value::Null
+        );
     }
 }

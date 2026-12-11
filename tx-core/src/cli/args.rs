@@ -89,11 +89,13 @@ verbs:
                                                                     of {id, status, detail, origin, directory, description,
                                                                     tier, requires, needs, verbs, engine}, origin being
                                                                     shipped or user
-  config [--defaults | --path]                                      the config in use: your config.yaml laid over tx's
+  config [--defaults | --path | --minimize]                         the config in use: your config.yaml laid over tx's
                                                                     defaults, your values marked; --defaults: every
                                                                     default with its documentation (the core's, and the
                                                                     settings of each installed plugin's manifest);
-                                                                    --path: your file
+                                                                    --path: your file; --minimize: drop from your file the
+                                                                    values tx wrote there before (a default, or what an
+                                                                    older install seeded), keeping a backup
   update [--bundles DIR --binaries DIR [--link]]                    bring this machine up to this tx: run the update steps
                                                                     it has not had yet (<data>/update-version), then each
                                                                     plugin's updater (the IDE's tmux config, keys, shipped
@@ -143,6 +145,8 @@ pub enum ConfigView {
     Defaults,
     /// Where the user's file is.
     Path,
+    /// Not a view: the user's file rewritten without the values that are tx's.
+    Minimize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,9 +397,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                 None => ConfigView::Effective,
                 Some("--defaults") => ConfigView::Defaults,
                 Some("--path") => ConfigView::Path,
+                Some("--minimize") => ConfigView::Minimize,
                 Some(other) => {
                     return Err(usage(format!(
-                        "config takes --defaults or --path, got {other:?}"
+                        "config takes --defaults, --path or --minimize, got {other:?}"
                     )));
                 }
             },

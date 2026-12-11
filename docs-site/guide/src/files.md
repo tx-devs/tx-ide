@@ -54,7 +54,11 @@ delete in `worktree:`, the colours in `theme:`, and which plugins are on, with t
 `plugins:`) holds only the keys you change: `tx config` prints the result with your values
 marked, and `tx config --defaults` every default. The only things that edit the file for you are
 `tx switch`, which you run to turn a plugin on or off, and a settings panel, such as the
-timeline's `C` under `plugins.timeline.settings`, each rewriting just the setting it changed.
+timeline's `C` under `plugins.timeline.settings`, each rewriting just the setting it changed,
+and `tx config --minimize`, which you run once after upgrading an install older than the split:
+that install wrote every default into the file, and `--minimize` drops each value equal to
+today's default or to one an older install wrote there (the list is frozen in
+`tx-core/seeded.yaml`), keeping the file before as `config.yaml.bak.<seconds>`.
 `tmux.conf` is sourced last by the IDE's tmux server, and `nvim/tx.lua` runs last in every nvim
 view, so what they set wins over what tx ships. `roles/` (your own
 roles, never pruned, overriding a shipped role of the same name), `harness/` (your own
