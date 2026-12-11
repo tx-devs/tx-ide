@@ -168,8 +168,8 @@ fn seeded_notice(
     if tx_values > 0 {
         writeln!(
             out,
-            "{}: {tx_values} of its values are tx's defaults, written there by an older install, \
-             and pin them: `tx config --minimize` drops them and keeps a backup",
+            "{}: {tx_values} of its values only repeat tx's defaults, or what an older install \
+             wrote there, and pin them: `tx config --minimize` drops them and keeps a backup",
             path.display()
         )
         .ok();

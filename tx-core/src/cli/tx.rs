@@ -201,7 +201,7 @@ fn minimize(
     std::fs::copy(path, &backup).map_err(failed)?;
     std::fs::write(path, config_view::minimized_text(&minimized, &backup)).map_err(failed)?;
     println!(
-        "{}: dropped {} values tx wrote there, kept {kept} of yours; the file before is {}",
+        "{}: dropped {} values that only repeat tx's defaults, kept {kept} of yours; the file before is {}",
         path.display(),
         before - kept,
         backup.display()
