@@ -201,8 +201,25 @@ them when the shipped plugins are chosen:
   the block as the manifest has it, comments included, so write it in block style with a comment
   per key. A plugin that binds keys puts its key table there, `keys:`, action name to tmux key
   (see [A key](developing.md)); core checks a user's `keys` against it (an unknown action, or a
-  value that is not a tmux key, is refused by name). A plugin whose own code reads its settings
-  strictly must accept `keys` without reading it.
+  value that is not a tmux key, is refused by name). Settings that fail these checks put that
+  plugin in error, the reason shown by `tx plugins` and `tx harness check`; every other plugin
+  runs. A plugin whose own code reads its settings strictly must accept `keys` without reading
+  it.
+
+### Upgrading a plugin you wrote before the config split
+
+Before the split, a manifest's `settings:` were only copied into a new `config.yaml`, and only
+for the shipped plugins `tx setup` selected: a plugin of your own under `<config>/plugins` got
+just what `config.yaml` held. Now a plugin's manifest settings are its defaults on every run, so:
+
+- Make the `settings:` block the defaults your code really uses. A block that was a template, or
+  documentation that differs from the code, now changes what the plugin gets.
+- Keys still work as they were: a `keys/<name>.tmux` that binds a fixed key keeps binding it,
+  and the user's `<config>/tmux.conf`, sourced after it, can rebind it. To make a key a setting
+  (moved or dropped in `config.yaml`, listed by `tx config`), add `keys: { <action>: <key> }` to
+  `settings:` and have the fragment read `@tx-key-<id>-<action>`, binding nothing when it is
+  empty, as the shipped `keys/*.tmux` do.
+- If your code parses its settings strictly, drop `keys` before parsing.
 
 Rules checked when the manifest is read:
 
