@@ -7,22 +7,18 @@
 use serde_json::Value;
 
 use crate::core::TxCore;
-use crate::plugin::PluginError;
 
 /// The settings key that holds a plugin's key table.
 pub const KEYS: &str = "keys";
 
 /// Refuses a user settings block whose `keys` names an action `defaults` does not have, or holds
 /// a value that is not a tmux key (or, for a modifier family, not modifiers). No `keys`: nothing
-/// to check.
-pub fn check(plugin: &str, defaults: &Value, user: &Value) -> Result<(), PluginError> {
+/// to check. `Err`: why, naming the key from `settings` on.
+pub fn check(defaults: &Value, user: &Value) -> Result<(), String> {
     let Some(table) = user.get(KEYS) else {
         return Ok(());
     };
-    let refuse = |reason: String| PluginError::Register {
-        plugin: plugin.to_owned(),
-        reason,
-    };
+    let refuse = |reason: String| reason;
     let Value::Object(table) = table else {
         return Err(refuse(format!(
             "settings.{KEYS} must map an action to a tmux key, got {table}"
@@ -219,16 +215,13 @@ mod tests {
     #[test]
     fn a_user_table_is_checked_against_the_defaults() {
         let defaults = json!({"keys": {"open": "t", "pane": "M-"}});
-        let ok = |user| check("picker", &defaults, &user);
+        let ok = |user| check(&defaults, &user);
         assert!(ok(json!(null)).is_ok());
         assert!(ok(json!({"other": 1})).is_ok());
         assert!(ok(json!({"keys": {"open": "p", "pane": "C-M-"}})).is_ok());
         assert!(ok(json!({"keys": {"open": null, "pane": null}})).is_ok());
         let error = ok(json!({"keys": {"opne": "p"}})).unwrap_err().to_string();
-        assert!(
-            error.contains("picker") && error.contains("keys.opne"),
-            "{error}"
-        );
+        assert!(error.contains("keys.opne"), "{error}");
         assert!(error.contains("open, pane"), "{error}");
         let error = ok(json!({"keys": {"open": "two words"}}))
             .unwrap_err()
@@ -241,6 +234,6 @@ mod tests {
         assert!(ok(json!({"keys": {"open": "M-"}})).is_err());
         assert!(ok(json!({"keys": {"open": 1}})).is_err());
         assert!(ok(json!({"keys": null})).is_err());
-        assert!(check("x", &json!(null), &json!({"keys": {"a": "b"}})).is_err());
+        assert!(check(&json!(null), &json!({"keys": {"a": "b"}})).is_err());
     }
 }

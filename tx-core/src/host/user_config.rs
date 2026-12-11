@@ -225,6 +225,7 @@ pub fn entries(plugins: &BTreeMap<String, Entry>) -> BTreeMap<String, crate::plu
             let entry = crate::plugin::Entry {
                 enabled: entry.enabled,
                 settings: entry.settings.clone().unwrap_or_default(),
+                refused: None,
             };
             (id.clone(), entry)
         })

@@ -1665,7 +1665,7 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
 }
 
 #[test]
-fn a_key_setting_tx_cannot_bind_is_refused_naming_plugin_and_key() {
+fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
     let cli = Cli::new();
     for (yaml, plugin, names) in [
         (
@@ -1685,15 +1685,24 @@ fn a_key_setting_tx_cannot_bind_is_refused_naming_plugin_and_key() {
         ),
     ] {
         cli.write_yaml(yaml);
-        for args in [&["ls"][..], &["config"][..], &["update"][..]] {
-            let output = cli.run(args, &[], "");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success(), "{args:?} {yaml}");
-            assert!(
-                stderr.contains(plugin) && stderr.contains(names),
-                "{args:?}: {stderr}"
-            );
-        }
+        // One plugin's mistake: every other verb still runs.
+        cli.ok(&["ls"]);
+        let plugins = cli.ok(&["plugins"]);
+        let line = plugins
+            .lines()
+            .find(|line| line.starts_with(&format!("{plugin}\t")))
+            .unwrap_or_default();
+        assert!(
+            line.contains("\terror") && line.contains(names),
+            "{yaml}: {plugins}"
+        );
+        let others = plugins
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{plugin}\t")));
+        assert!(
+            others.clone().all(|line| !line.contains("\terror")),
+            "{plugins}"
+        );
     }
 }
 

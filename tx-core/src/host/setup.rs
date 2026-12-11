@@ -486,8 +486,7 @@ impl Installation {
         let entries = crate::plugin::index::entries_with_defaults(
             &index,
             crate::host::user_config::entries(&file.plugins),
-        )
-        .map_err(Failure::Plugin)?;
+        );
         let activation = Activation::new(&index, &entries, crate::plugin::RESERVED_VERBS);
         Ok(Self {
             config,
