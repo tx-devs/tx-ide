@@ -203,8 +203,9 @@ them when the shipped plugins are chosen:
   (see [A key](developing.md)), and nothing else: `keys` is the key table's name. Core checks a
   user's `keys` against it (an unknown action, or a value that is not a tmux key, is refused by
   name). Settings that fail these checks put that plugin in error, the reason shown by
-  `tx plugins` and `tx harness check`; every other plugin runs. A plugin whose own code reads
-  its settings strictly must accept `keys` without reading it.
+  `tx plugins` and `tx harness check`; every other plugin runs, and `tx update` stops before it
+  publishes anything until the file is fixed. A plugin whose own code reads its settings strictly
+  must accept `keys` without reading it.
 
 ### Upgrading a plugin you wrote before the config split
 

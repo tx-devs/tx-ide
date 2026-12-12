@@ -1731,6 +1731,51 @@ fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
     }
 }
 
+/// Settings the ide plugin cannot take put it in error, and an update publishes only what the
+/// active plugins list: it would prune the ide's files from under a running server. So the update
+/// stops first, naming the plugin, the file and the setting, and what is installed stays.
+#[test]
+fn update_stops_on_refused_settings_and_leaves_what_is_installed() {
+    let cli = Cli::new();
+    cli.ok(&["update"]);
+    let installed_files = [
+        "keys/ide.tmux",
+        "bin/tmux-nav",
+        "conf/tmux.conf",
+        "nvim/plugin/tx.lua",
+    ];
+    let conf = std::fs::read_to_string(cli.conf()).unwrap();
+    let record = installed(&cli);
+    cli.write_yaml("plugins:\n  ide: { settings: { keys: { pane_lft: M-h } } }\n");
+    let output = cli.run(&["update"], &[], "");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "tx: update: {}: plugins.ide.settings.keys.pane_lft: no such action",
+            cli.state().join("config.yaml").display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("run tx update again"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("ide: "), "no updater ran: {stdout}");
+    for file in installed_files {
+        assert!(cli.state().join(file).is_file(), "{file} is gone");
+    }
+    assert_eq!(std::fs::read_to_string(cli.conf()).unwrap(), conf);
+    assert_eq!(installed(&cli), record);
+    // Only the update stops: every other verb runs with the one plugin in error.
+    cli.ok(&["ls"]);
+    // With the file fixed the update goes through.
+    cli.write_yaml("plugins:\n  ide: { settings: { keys: { pane_left: M-h } } }\n");
+    let out = cli.ok(&["update"]);
+    assert!(
+        out.contains(&format!("ide: {}", cli.conf().display())),
+        "{out}"
+    );
+}
+
 /// A sandbox whose config directory is a directory of its own, `<dir>/config`: the flag that
 /// says so, and the directory.
 fn own_config(cli: &Cli) -> (String, PathBuf) {

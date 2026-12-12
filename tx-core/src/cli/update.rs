@@ -91,9 +91,10 @@ fn source(arguments: &[String]) -> Result<Option<Source>, UsageError> {
 /// In order. With `--bundles`, the shipped plugins are laid out in `<data>/shipped` first: a
 /// source that lacks something stops the update before a byte is written. Then the core's
 /// update steps, before an updater opens the core: opening it creates `<data>/agents`, which
-/// would make a fresh install look used. A failed step stops there. Then the resources are
-/// published; when that is refused no updater runs, since an updater works on what was
-/// published. Then the updaters: the plugins' `update` programs in plugin order, an active
+/// would make a fresh install look used. A failed step stops there. A plugin whose settings in
+/// `config.yaml` are refused stops the update next, before anything is published
+/// ([`refused_settings`]). Then the resources are published; when that is refused no updater
+/// runs, since an updater works on what was published. Then the updaters: the plugins' `update` programs in plugin order, an active
 /// one to update and a disabled one to retire; what each prints is prefixed with its plugin id.
 /// A failed updater is named and the others still run, since they are independent. Exit 1 on
 /// any failure. `arguments` are the words after `update`.
@@ -129,6 +130,10 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         .ok();
     }
     let installation = Installation::read_with(global, config)?;
+    if refused_settings(global, &installation) {
+        summary.failed = true;
+        return Ok(summary.finish(&mut out));
+    }
     installation.cache();
     if !publish(&installation, &mut summary) {
         summary.failed = true;
@@ -151,6 +156,33 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
     }
     seeded_notice(global, &installation, &mut out)?;
     Ok(summary.finish(&mut out))
+}
+
+/// A plugin whose settings in `config.yaml` are refused ([`Entry::refused`]) is in error, and an
+/// update publishes only what the active plugins list: going on would prune the files that
+/// plugin installed, out from under a server that still runs on them, and its updater would have
+/// nothing to say. So each such plugin is named on stderr with the file and the setting, and
+/// `true` tells the update to stop while what is installed is still whole. Every other verb
+/// runs with that one plugin in error.
+///
+/// [`Entry::refused`]: crate::plugin::index::Entry::refused
+fn refused_settings(global: &Global, installation: &Installation) -> bool {
+    let path = config_file(global, &installation.config);
+    let mut any = false;
+    for (id, entry) in &installation.entries {
+        if let Some(reason) = &entry.refused {
+            eprintln!("tx: update: {}: plugins.{id}.{reason}", path.display());
+            any = true;
+        }
+    }
+    if any {
+        eprintln!(
+            "tx: update: stopped before publishing, so what is installed stays as it is: fix {} \
+             and run tx update again",
+            path.display()
+        );
+    }
+    any
 }
 
 /// A `config.yaml` an older install seeded still pins the defaults of its day: name how many of

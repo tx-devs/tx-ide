@@ -173,7 +173,11 @@ role. `bin/` and `keys/` files are executable. A file in those directories that 
 accounts for is removed (only `keys/.installed`, the `ide` updater's record, stays), so keep
 nothing of your own there; a symbolic link is removed itself and never followed, and when one of
 the six directories is itself a symbolic link `tx update` refuses, publishes nothing and runs no
-updater.
+updater. It refuses the same way while `config.yaml` holds settings a plugin cannot take (an
+unknown key action, say): that plugin is in error, and publishing without it would remove its
+files from under a running server. `tx update` names the plugin and the setting
+(`tx: update: <config>/config.yaml: plugins.<id>.settings…`) and exits 1; fix the file and run it
+again.
 
 **Updaters and retiring.** After that, each active plugin's updater runs: for an installed
 plugin, its `update` program, whose lines are shown as `<id>: <line>`; the line
