@@ -425,14 +425,19 @@ fn a_key_that_a_bare_comment_character_emptied_is_a_warning() {
 
 /// A setting the plugin's own settings do not name is marked as the user's and may do nothing:
 /// a warning, with the name it is close to or the names there are. A plugin whose manifest has
-/// no mapping of settings takes any.
+/// no mapping of settings takes any, and one whose mapping is empty has no names to list.
 #[test]
 fn a_setting_the_plugins_defaults_do_not_name_is_a_warning() {
     let cli = clean();
     plugin_t(&cli, "settings: { greeting: hello, shout: false }\n", &[]);
     cli.plugin("free", "api: 1\nid: free\ndescription: test\n", &[]);
+    cli.plugin(
+        "bare",
+        "api: 1\nid: bare\ndescription: test\nsettings: {}\n",
+        &[],
+    );
     cli.write_yaml(
-        "plugins:\n  t: { settings: { greting: hi, volume: 3, shout: true } }\n  free: { settings: { anything: 1 } }\n",
+        "plugins:\n  t: { settings: { greting: hi, volume: 3, shout: true } }\n  free: { settings: { anything: 1 } }\n  bare: { settings: { anything: 1 } }\n",
     );
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 0, "{}", outcome.out);
@@ -445,6 +450,10 @@ fn a_setting_the_plugins_defaults_do_not_name_is_a_warning() {
     assert_eq!(
         warnings,
         [
+            format!(
+                "{}: warning: plugins.bare.settings.anything: the plugin's defaults have no such setting",
+                config.display()
+            ),
             format!(
                 "{}: warning: plugins.t.settings.greting: the plugin's defaults have no such setting (did you mean \"greeting\"?)",
                 config.display()

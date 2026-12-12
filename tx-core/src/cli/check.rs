@@ -281,7 +281,8 @@ pub fn config_warnings(installation: &Installation, file: &Path) -> Vec<String> 
         };
         for name in settings.keys().filter(|name| !defaults.contains_key(*name)) {
             let mut hint = did_you_mean(name, defaults.keys().map(String::as_str));
-            if hint.is_empty() {
+            // A plugin with no settings at all has no names to offer.
+            if hint.is_empty() && !defaults.is_empty() {
                 let names: Vec<&str> = defaults.keys().map(String::as_str).collect();
                 hint = format!(" (it has: {})", names.join(", "));
             }
