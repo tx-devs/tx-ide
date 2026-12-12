@@ -218,11 +218,12 @@ plugins:
 ```
 
 A key is `t`, `C-t`, `M-Left`, `F5`, `C-S-Tab` and the like: modifiers (`C-`, `M-`, `S-`) and one
-character or a tmux key name. An unknown action, or a value that is not a key, puts that one
-plugin in error (`tx plugins` names the setting) and every other `tx` command still runs. Only
-`tx update` stops: it names the plugin, the file and the setting, exits 1 and publishes nothing,
-so the keys that are installed stay as they are until you fix the file. `tx update` on a running
-server unbinds the old key at once.
+character or a tmux key name; quote YAML punctuation keys such as `"?"`, `"#"` or `"*"`. An
+unknown action, or a value that is not a key, puts that one plugin in error (`tx plugins` and
+`tx config` name the setting) and every other `tx` command still runs. Only `tx update` stops: it
+names the plugin, the file and the setting, exits 1 and publishes nothing, so the keys that are
+installed stay as they are until you fix the file. `tx update` on a running server unbinds the
+old key at once.
 
 \* What tmux had on that key before tx took it comes back only when the server restarts (the last
 session ends, or `tmux -S <socket> kill-server`); until then the key does nothing.

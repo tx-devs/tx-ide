@@ -657,7 +657,8 @@ ${B}Your own config:${X}
                       shipped before (prefix C-a, | and - splits, h j k l resize) copy
                       $REPO/config/tx-ide/tmux.conf there, or run install --link-dotfiles.
       nvim/tx.lua     run last in every nvim view: mappings over tx's own
-      harness/, roles/, layouts/, themes/    your agents, skills, MCP servers, roles, layouts
+      harness/, roles/, layouts/, themes/, presets/, plugins/
+                      your agents, skills, MCP servers, roles, layouts, themes, presets, plugins
   - restart your default tmux server once (tmux kill-server on the default socket) so it stops
     sourcing the old fragment; the IDE's server is unaffected.
   - terminal profile: unchanged. The IDE's M-1..9 / Cmd-Opt-digit keys come from the keymap

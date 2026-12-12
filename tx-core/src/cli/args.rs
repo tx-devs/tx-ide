@@ -132,6 +132,9 @@ changes later reaches you:
     effort: 3                   1-5 (or the engine's own word); null: the engine's own default
   worktree:
     build_outputs: [target]     paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
+  theme:                        colours of everything tx draws (`update` applies a change); or a name alone
+    name: terminal              terminal | tokyo-night | <themes/name>
+    glyphs: unicode             unicode | ascii
   plugins:                      one entry per plugin id (see `plugins`)
     <id>: { enabled: true, settings: {...} }    settings are laid over the plugin's own, key by key
 ";
