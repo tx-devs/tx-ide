@@ -119,12 +119,12 @@ impl Ui {
         }
     }
 
-    /// The directory every nvim view puts first on its runtimepath.
     /// The server's socket, as text for a shell command.
     pub(crate) fn socket_text(&self) -> String {
         self.socket.to_string_lossy().into_owned()
     }
 
+    /// The directory every nvim view puts first on its runtimepath.
     pub fn nvim_runtime(&self) -> &Path {
         &self.nvim_runtime
     }

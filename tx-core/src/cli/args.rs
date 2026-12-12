@@ -235,7 +235,8 @@ pub enum Verb {
     Plugins {
         json: bool,
     },
-    /// `config [--defaults|--path]`: the config as tx reads it.
+    /// `config [--defaults|--path|--minimize]`: the config as tx reads it, or with `--minimize`
+    /// the user's file rewritten.
     Config {
         view: ConfigView,
     },
