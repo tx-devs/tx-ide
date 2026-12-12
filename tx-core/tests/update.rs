@@ -528,6 +528,44 @@ fn a_config_that_cannot_be_written_gets_the_prefix_lines_and_the_update_goes_on(
     assert_eq!(stderr(&again), "", "said once");
 }
 
+/// A `<config>` synced to a machine where no tx ran: step 3 has no prefix to keep there, also
+/// after a verb has written core's own server config under `<data>`.
+#[test]
+fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
+    for verb_first in [false, true] {
+        let sandbox = Sandbox::new();
+        sandbox.bundle("hello");
+        let config = sandbox.path("config");
+        std::fs::create_dir_all(config.join("harness")).unwrap();
+        std::fs::create_dir_all(config.join("nvim")).unwrap();
+        if verb_first {
+            sandbox.run(&["ls"]);
+            assert!(sandbox.data().join("tmux.conf").exists());
+        }
+        let output = sandbox.update(&["--link"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains("update 3: "), "the steps ran");
+        assert!(!config.join("tmux.conf").exists());
+    }
+}
+
+/// An install an older IDE ran on: step 3 keeps its prefix.
+#[test]
+fn an_older_install_keeps_its_prefix_in_a_tmux_conf_of_the_users() {
+    let sandbox = Sandbox::new();
+    sandbox.bundle("hello");
+    std::fs::create_dir_all(sandbox.data().join("keys")).unwrap();
+    std::fs::write(sandbox.data().join("keys/.installed"), "").unwrap();
+    std::fs::write(sandbox.data().join("update-version"), "2\n").unwrap();
+    let output = sandbox.update(&["--link"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let written = std::fs::read_to_string(sandbox.path("config/tmux.conf")).unwrap();
+    assert!(
+        written.ends_with("unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n"),
+        "{written}"
+    );
+}
+
 #[test]
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();

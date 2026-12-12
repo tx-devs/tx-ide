@@ -161,11 +161,13 @@ tx ships tmux's own keys unchanged: the prefix is `C-b`, and splits, layouts, co
 rest are tmux's defaults. On top of them each plugin binds the keys of its functions, and
 disabling the plugin removes them. An install older than this had tx's own prefix, `C-a`: its
 first `tx update` (update step 3) keeps it in `<config>/tmux.conf`, unless that file is already
-there, until you delete it. When the file can't be written (a read-only `<config>`), the step
-prints the three lines for you to add yourself and is done. Only the prefix is kept, since a key
-bound there would beat a plugin's binding of the same key; the splits and resize keys tx shipped
-before are in the repository's `config/tx-ide/tmux.conf`. These are the defaults (`plugin` ·
-`keys.<action>`):
+there, until you delete it. The step knows such an install by what its IDE left under `<data>`
+(`keys/.installed`, or the server config it composed, `tmux.conf`), so a `<config>` synced to a
+machine where no IDE ran gets nothing. When the file can't be written (a read-only `<config>`),
+the step prints the three lines for you to add yourself and is done. Only the prefix is kept,
+since a key bound there would beat a plugin's binding of the same key; the splits and resize keys
+tx shipped before are in the repository's `config/tx-ide/tmux.conf`. These are the defaults
+(`plugin` · `keys.<action>`):
 
 | keys | does | setting |
 |---|---|---|
