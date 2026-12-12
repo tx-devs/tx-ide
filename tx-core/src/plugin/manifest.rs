@@ -360,8 +360,10 @@ fn check_bin(owner: &str, bin: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `<kind>/<path>`, where a key fragment is `keys/<name>.tmux`.
-fn check_resource(name: &str) -> Result<(), String> {
+/// `<kind>/<path>`, where the key fragment of the plugin `id` is `keys/<id>.tmux`: the `ide`
+/// updater and the home's key sheet take a published fragment's name for its plugin's id, and
+/// read the key table from that plugin's settings.
+fn check_resource(id: &str, name: &str) -> Result<(), String> {
     super::validate_resource_name(name).map_err(|error| error.to_string())?;
     let (kind, path) = name.split_once('/').unwrap_or((name, ""));
     if !RESOURCE_KINDS.contains(&kind) || path.is_empty() {
@@ -370,11 +372,9 @@ fn check_resource(name: &str) -> Result<(), String> {
             RESOURCE_KINDS.join(", ")
         ));
     }
-    if kind == "keys"
-        && (path.contains('/') || path.len() <= ".tmux".len() || !path.ends_with(".tmux"))
-    {
+    if kind == "keys" && path != format!("{id}.tmux") {
         return Err(format!(
-            "resource {name:?}: a key fragment is keys/<name>.tmux"
+            "resource {name:?}: a key fragment is keys/<id>.tmux, here keys/{id}.tmux"
         ));
     }
     Ok(())
@@ -484,7 +484,7 @@ impl Manifest {
             check_bin("update", &update.bin)?;
         }
         for resource in &self.resources {
-            check_resource(resource)?;
+            check_resource(&self.id, resource)?;
         }
         Ok(())
     }
@@ -1012,7 +1012,7 @@ resources:
     #[test]
     fn resource_names_are_a_kind_and_a_path() {
         for name in [
-            "keys/kill.tmux",
+            "keys/hello.tmux",
             "conf/tmux.conf",
             "bin/tmux-nav",
             "nvim/lua/tx/init.lua",
@@ -1036,9 +1036,14 @@ resources:
                 "must be a file under one of keys, conf, bin, nvim, agents, harness",
             ),
             ("keys/", "must be a file under one of"),
-            ("keys/kill.conf", "a key fragment is keys/<name>.tmux"),
-            ("keys/sub/kill.tmux", "a key fragment is keys/<name>.tmux"),
-            ("keys/.tmux", "a key fragment is keys/<name>.tmux"),
+            ("keys/hello.conf", "a key fragment is keys/<id>.tmux"),
+            ("keys/sub/hello.tmux", "a key fragment is keys/<id>.tmux"),
+            ("keys/.tmux", "a key fragment is keys/<id>.tmux"),
+            // Named for another plugin, or for none: the name is how its key table is found.
+            (
+                "keys/kill.tmux",
+                "a key fragment is keys/<id>.tmux, here keys/hello.tmux",
+            ),
         ] {
             let message = refused(&format!("{MINIMAL}resources: [{name}]\n"));
             assert!(message.contains(needle), "{name}: {message}");

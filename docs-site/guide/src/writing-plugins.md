@@ -295,7 +295,10 @@ just what `config.yaml` held. Now a plugin's manifest settings are its defaults 
 
 - Make the `settings:` block the defaults your code really uses. A block that was a template, or
   documentation that differs from the code, now changes what the plugin gets.
-- Keys still work as they were: a `keys/<name>.tmux` that binds a fixed key keeps binding it,
+- A key fragment has to be named for its plugin, `keys/<id>.tmux`: the IDE finds the key table
+  by that name, so a manifest that lists another name is refused, and the plugin is an `error`
+  row. Rename the file and the resource.
+- Keys still work as they were: a `keys/<id>.tmux` that binds a fixed key keeps binding it,
   and the user's `<config>/tmux.conf`, sourced after it, can rebind it. To make a key a setting
   (moved or dropped in `config.yaml`, listed by `tx config`), add `keys: { <action>: <key> }` to
   `settings:` and have the fragment read `@tx-key-<id>-<action>`, binding nothing when it is
@@ -311,7 +314,7 @@ Rules checked when the manifest is read:
   when it is run.
 - A resource name is `<kind>/<path>` with `kind` one of `keys`, `conf`, `bin`, `nvim`, `agents`,
   `harness`; `[A-Za-z0-9_./-]+`, no leading `/`, no `..` segment; a key fragment is
-  `keys/<name>.tmux`.
+  `keys/<id>.tmux`, named for its plugin, which is how its key table is found.
 - `settings.keys`, the key table, maps action names matching `[a-z_]+` to a tmux key (`t`, `C-t`,
   `M-Left`, `F5`: no quote, no space), to modifiers alone for an action that binds them with
   each digit 1-9 (`M-`), or to `null` for an action that is unbound until the user gives it a
