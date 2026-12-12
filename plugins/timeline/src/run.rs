@@ -172,8 +172,14 @@ fn event_loop(
         }
         if app.edit_config {
             app.edit_config = false;
-            edit_config(terminal, store.path())?;
-            reload(app, store);
+            // a fresh install has no config directory, and an editor would fail to save
+            match store.create_directory() {
+                Ok(()) => {
+                    edit_config(terminal, store.path())?;
+                    reload(app, store);
+                }
+                Err(error) => app.notice = Some(error.to_string()),
+            }
         }
         if let Some(pick) = app.goto.take() {
             jump(app, pick, tmux, resident)?;

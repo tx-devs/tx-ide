@@ -320,7 +320,15 @@ and a default tx changes later still reaches you for every key you left alone.
 
 `tx config` prints the settings in use with your values marked, `tx config --defaults` every
 default with its documentation, `tx config --path` your file (`tx help` and `--config FILE` name
-it too). Every key is optional:
+it too). A fresh install has no `~/.config/tx-ide` yet, so make it before you write your first
+file:
+
+```sh
+mkdir -p ~/.config/tx-ide
+$EDITOR "$(tx config --path)"
+```
+
+Every key is optional:
 
 ```yaml
 agent:                         # defaults for `tx create`; CLI flags override

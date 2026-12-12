@@ -119,6 +119,16 @@ impl Store {
         &self.saved
     }
 
+    /// Create the file's directory, which a fresh install does not have, so that an editor
+    /// opened on the file can save it.
+    pub fn create_directory(&self) -> Result<(), SettingsError> {
+        let directory = self.path.parent().expect("a config file has a directory");
+        std::fs::create_dir_all(directory).map_err(|source| SettingsError::Io {
+            path: directory.to_owned(),
+            source,
+        })
+    }
+
     fn modified_on_disk(&self) -> Option<SystemTime> {
         std::fs::metadata(&self.path)
             .and_then(|metadata| metadata.modified())
@@ -352,6 +362,19 @@ theme: terminal
         store.save("window", &Value::from("1h")).unwrap();
         let reread = Store::at(store.path().to_owned(), "timeline").unwrap();
         assert_eq!(reread.saved().get("window"), Some(&Value::from("1h")));
+    }
+
+    #[test]
+    fn create_directory_makes_room_for_a_first_config_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing/tx-ide/config.yaml");
+        let store = Store::at(path.clone(), "timeline").unwrap();
+        assert!(!path.parent().unwrap().exists());
+        store.create_directory().unwrap();
+        // what an editor does on save
+        std::fs::write(&path, "theme: { name: terminal }\n").unwrap();
+        store.create_directory().unwrap();
+        assert!(path.exists());
     }
 
     #[test]
