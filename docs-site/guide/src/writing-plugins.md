@@ -63,7 +63,7 @@ piped
 $ tx help | grep hello
   hello [WORDS]   print the words and where I run
 $ tx plugins | grep hello
-hello	active
+hello	active	(user)
 ```
 
 To act on tx, the program runs `"$TX_BIN" …`: `"$TX_BIN" ls --json`, `"$TX_BIN" send …`. That is
@@ -316,10 +316,10 @@ Rules checked when the manifest is read:
   `harness`; `[A-Za-z0-9_./-]+`, no leading `/`, no `..` segment; a key fragment is
   `keys/<id>.tmux`, named for its plugin, which is how its key table is found.
 - `settings.keys`, the key table, maps action names matching `[a-z_]+` to a tmux key (`t`, `C-t`,
-  `M-Left`, `F5`: no quote, no space), to modifiers alone for an action that binds them with
-  each digit 1-9 (`M-`), or to `null` for an action that is unbound until the user gives it a
-  key. `tx update` writes the table into the server's `tmux.conf`, so settings of another kind
-  need another name.
+  `M-Left`, `F5`, or punctuation, a quote or a backslash included: no space), to modifiers alone
+  for an action that binds them with each digit 1-9 (`M-`), or to `null` for an action that is
+  unbound until the user gives it a key. `tx update` writes the table into the server's
+  `tmux.conf`, so settings of another kind need another name.
 - `engine.methods` is a subset of `prepare`, `receive_message`, `interrupt`, `archive`, `restore`,
   `warnings`, `check`, `tools`. `interrupt:` and the `interrupt` method exclude each other; its
   `key` is `Escape`, `Enter`, `C-c` or `C-d`.
@@ -332,7 +332,7 @@ the line, where the YAML parser gives one); nothing of the plugin is loaded:
 
 ```console
 $ tx plugins | grep hello
-hello	error	api 2 is not supported (this tx: 1)
+hello	error	api 2 is not supported (this tx: 1)	(user)
 ```
 
 So does a second directory of an id that an earlier root already holds:
