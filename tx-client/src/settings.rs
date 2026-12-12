@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use tx_core::TxCore;
 use tx_core::host::setup::CONFIG_FILE_ENV;
 use tx_core::host::user_config::FILE_NAME;
-use yaml_edit::path::YamlPath;
+use yaml_edit::path::{PathError, YamlPath};
 use yaml_edit::{ScalarValue, YamlFile, YamlValue};
 
 /// Setting values by key: a toggle is a bool, a choice a string, several choices a list of
@@ -214,6 +214,52 @@ impl Store {
         Ok(())
     }
 
+    /// Remove `key` from the plugin's block and prune any parent mappings (`settings`, `<id>`,
+    /// `plugins`) left empty, leaving the rest of the file untouched.
+    pub fn remove(&mut self, key: &str) -> Result<(), SettingsError> {
+        let text = self.read_text()?;
+        let file = YamlFile::from_str(&text).map_err(|error| self.yaml_error(error))?;
+        let Some(document) = file.document() else {
+            return Ok(());
+        };
+        let path = format!("plugins.{}.settings.{key}", self.plugin);
+        match document.try_remove_path(&path) {
+            Ok(_) => {}
+            Err(PathError::NotFound { .. } | PathError::NoRoot) => return Ok(()),
+            Err(error) => return Err(self.yaml_error(format!("{path}: {error}"))),
+        }
+        for ancestor in [
+            format!("plugins.{}.settings", self.plugin),
+            format!("plugins.{}", self.plugin),
+            "plugins".to_owned(),
+        ] {
+            let empty = match document.try_get_path(&ancestor) {
+                Ok(node) => node.as_mapping().is_some_and(|mapping| mapping.is_empty())
+                    || node
+                        .as_scalar()
+                        .is_some_and(|scalar| scalar.as_string().is_empty()),
+                Err(_) => false,
+            };
+            if !empty {
+                break;
+            }
+            document
+                .try_remove_path(&ancestor)
+                .map_err(|error| self.yaml_error(format!("{ancestor}: {error}")))?;
+        }
+        let written = file.to_string();
+        let block = self.block(&written)?;
+        if block.contains_key(key) {
+            return Err(self.yaml_error(format!(
+                "{path}: the edit would still read back; file left as it was"
+            )));
+        }
+        self.replace(&written)?;
+        self.saved = block;
+        self.modified = self.modified_on_disk();
+        Ok(())
+    }
+
     /// The new text lands by a rename next to the real file (a symlinked `config.yaml` keeps
     /// its link), with the old file's permissions.
     fn replace(&self, text: &str) -> Result<(), SettingsError> {
@@ -323,5 +369,61 @@ theme: terminal
         .unwrap();
         assert_eq!(store.reload().unwrap(), vec!["hide_idle", "window"]);
         assert_eq!(store.saved().get("window"), None);
+    }
+
+    #[test]
+    fn remove_deletes_the_key_and_prunes_empty_mappings() {
+        // Other plugins stay when timeline becomes empty.
+        let (_directory, mut settings_store) = store(CONFIG);
+        settings_store.remove("window").unwrap();
+        let text = std::fs::read_to_string(settings_store.path()).unwrap();
+        assert!(text.contains("# my config\n"), "{text}");
+        assert!(
+            text.contains("home: { enabled: true }   # keep me"),
+            "{text}"
+        );
+        assert!(text.contains("theme: terminal"), "{text}");
+        assert!(!text.contains("timeline"), "{text}");
+        assert!(!text.contains("window"), "{text}");
+        assert!(settings_store.saved().is_empty());
+        assert!(settings_store.reload().unwrap().is_empty());
+
+        // When timeline was the only plugin, `plugins:` is pruned too.
+        let (_directory, mut settings_store) = store(
+            "# top\nplugins:\n  timeline:\n    settings:\n      window: 2h\ntheme: terminal\n",
+        );
+        settings_store.remove("window").unwrap();
+        let text = std::fs::read_to_string(settings_store.path()).unwrap();
+        assert!(!text.contains("plugins"), "{text}");
+        assert!(text.contains("# top\n"), "{text}");
+        assert!(text.contains("theme: terminal"), "{text}");
+
+        // Sibling settings keep the block intact.
+        let (_directory, mut settings_store) =
+            store("plugins:\n  timeline:\n    settings:\n      window: 2h\n      arrows: false\n");
+        settings_store.remove("window").unwrap();
+        let text = std::fs::read_to_string(settings_store.path()).unwrap();
+        assert!(!text.contains("window"), "{text}");
+        assert!(text.contains("arrows: false"), "{text}");
+        assert_eq!(settings_store.saved().get("arrows"), Some(&Value::Bool(false)));
+
+        // Sibling plugin fields (`enabled: false`) keep the plugin entry when `settings:` goes.
+        let (_directory, mut settings_store) = store(
+            "plugins:\n  timeline:\n    enabled: false\n    settings:\n      window: 2h\n",
+        );
+        settings_store.remove("window").unwrap();
+        let text = std::fs::read_to_string(settings_store.path()).unwrap();
+        assert!(!text.contains("settings"), "{text}");
+        assert!(!text.contains("window"), "{text}");
+        assert!(text.contains("enabled: false"), "{text}");
+
+        // Flow mapping and sole-entry file both prune cleanly.
+        let (_directory, mut settings_store) =
+            store("plugins: { timeline: { settings: { window: 2h } } }\n");
+        settings_store.remove("window").unwrap();
+        let text = std::fs::read_to_string(settings_store.path()).unwrap();
+        assert!(!text.contains("window"), "{text}");
+        assert!(!text.contains("plugins"), "{text}");
+        assert!(settings_store.saved().is_empty());
     }
 }

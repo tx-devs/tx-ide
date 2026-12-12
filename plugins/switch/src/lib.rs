@@ -118,10 +118,9 @@ fn write_changes(path: &Path, changes: &[(String, bool)]) -> Result<(), VerbErro
             .map_err(failed)?
             .plugins,
     );
-    if let Some((id, _)) = changes
-        .iter()
-        .find(|(id, enabled)| entries[id].enabled != *enabled)
-    {
+    if let Some((id, _)) = changes.iter().find(|(id, enabled)| {
+        entries.get(id).is_none_or(|entry| entry.enabled) != *enabled
+    }) {
         return Err(failed(format!(
             "{}: could not switch {id}; edit it by hand",
             path.display()
@@ -146,5 +145,7 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "plugins:\n  timeline: { enabled: false }\n"
         );
+        write_changes(&path, &[("timeline".to_owned(), true)]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 }
