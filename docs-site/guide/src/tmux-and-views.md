@@ -76,8 +76,10 @@ or hooks it sets (`# unset: …`, `# unhook: …`). The updater looks each actio
 key table and records the tmux keys in `<data>/keys/.installed` (the `keymap` plugin reads the
 prefix keys there to tell tx's keys from tmux's). On a running server it compares the previous
 record with the new one, unbinds every key that is no longer bound (a key you moved, a key you set
-to `null`, every key of a now disabled plugin), clears options and removes hooks of a disabled
-plugin, writes the new record, re-sources the configuration and prints `reloaded`. An error in
+to `null`, every key of a now disabled plugin) and gives each one tmux's own binding back when
+tmux has one, clears options and removes hooks of a disabled plugin, writes the new record,
+re-sources the configuration and prints `reloaded`. tmux's own bindings are read from a server
+started for the question with no config, which ends once it has answered. An error in
 your own `tmux.conf` stops the reload with tmux's own message, file and line; what came before it
 is applied and recorded. A server set up before `.installed` existed, or before it recorded the
 root-table keys, gets a hint to restart.
@@ -86,7 +88,8 @@ root-table keys, gets a hint to restart.
 config any more, so `tx update` has the plugin take it back: it runs the same program with
 `TX_PLUGIN_RETIRE=1`. If `<data>/keys/.installed` exists, the retire writes core's default
 `tmux.conf` back, unbinds, unsets and unhooks in a running server everything the record lists
-(whichever plugin's fragment declared it), unsets what the composed config itself had set
+(whichever plugin's fragment declared it), gives the keys tmux's own bindings back, unsets what
+the composed config itself had set
 (`@tx-bin`, `@tx-data`, `@tx-arguments`, every `@tx-key-…` option, and `TX_BIN` in the server's
 environment), loads the new config, removes the record, and prints `ide: tmux.conf reset to the
 core default`. With a server running it adds `ide: restart the server to drop the rest of the
@@ -212,7 +215,7 @@ In `~/.config/tx-ide/config.yaml` (`tx config --path`), write only what you chan
 ```yaml
 plugins:
   picker: { settings: { keys: { open: p } } }    # the picker moves to prefix+p
-  spawn:  { settings: { keys: { new_agent: null } } }   # prefix+n is tmux's next-window again*
+  spawn:  { settings: { keys: { new_agent: null } } }   # prefix+n is tmux's next-window again
   ide:
     settings:
       keys:
@@ -226,10 +229,7 @@ unknown action, or a value that is not a key, puts that one plugin in error (`tx
 `tx config` name the setting) and every other `tx` command still runs. Only `tx update` stops: it
 names the plugin, the file and the setting, exits 1 and publishes nothing, so the keys that are
 installed stay as they are until you fix the file. `tx update` on a running server unbinds the
-old key at once.
-
-\* What tmux had on that key before tx took it comes back only when the server restarts (the last
-session ends, or `tmux -S <socket> kill-server`); until then the key does nothing.
+old key at once, and what tmux itself binds on that key comes back with it: no restart is needed.
 
 ### Your own tmux.conf
 

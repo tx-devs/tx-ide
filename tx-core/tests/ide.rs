@@ -1974,3 +1974,72 @@ fn a_record_without_root_keys_gets_the_restart_hint() {
     assert!(!cli.ok(&["update"]).contains("legacy"));
     cli.tmux(&["kill-server"]);
 }
+
+/// tx ships tmux's own keys, so a key an action leaves is tmux's again at once: the update gives
+/// the running server tmux's own binding back, and leaves nothing beside the socket.
+#[test]
+fn a_key_an_action_leaves_gets_the_binding_of_tmux_back_without_a_restart() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.ok(&["update"]);
+    start_server(&cli);
+    let bound = |key: &str| cli.tmux_out(&["list-keys", "-T", "prefix", key]);
+    assert!(bound("c").ends_with(" new-window"), "tmux's own");
+
+    cli.write_yaml("plugins:\n  spawn: { settings: { keys: { new_agent: N } } }\n");
+    let out = cli.ok(&["update"]);
+    assert_eq!(
+        out,
+        updated(&[&cli.conf().display().to_string(), "reloaded"])
+    );
+    assert!(cli.wait_for(5, || bound("N").contains("tmux-new-agent")));
+    assert!(bound("n").ends_with(" next-window"), "{:?}", bound("n"));
+
+    // Onto one of tmux's keys and off it again: both get tmux's binding back.
+    cli.write_yaml("plugins:\n  spawn: { settings: { keys: { new_agent: c } } }\n");
+    cli.ok(&["update"]);
+    assert!(cli.wait_for(5, || bound("c").contains("tmux-new-agent")));
+    assert!(bound("N").is_empty(), "tmux binds nothing there");
+    cli.write_yaml("");
+    cli.ok(&["update"]);
+    assert!(cli.wait_for(5, || bound("n").contains("tmux-new-agent")));
+    assert!(bound("c").ends_with(" new-window"), "{:?}", bound("c"));
+
+    // A key set to null, and one whose binding tmux writes with braces and quotes.
+    cli.write_yaml("plugins:\n  assistant: { settings: { keys: { ask: null } } }\n");
+    cli.ok(&["update"]);
+    assert!(
+        bound("/").contains("command-prompt") && bound("/").contains("list-keys -1N"),
+        "{:?}",
+        bound("/")
+    );
+    for left in ["stock.sock", "stock.tmux"] {
+        assert!(!cli.sock().with_file_name(left).exists(), "{left}");
+    }
+    cli.tmux(&["kill-server"]);
+}
+
+/// A retired IDE leaves the prefix table of a running server as tmux ships it.
+#[test]
+fn retiring_the_ide_gives_the_prefix_table_back_to_tmux() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.ok(&["update"]);
+    start_server(&cli);
+    let stock_socket = cli.state().join("stock-of-the-test.sock");
+    let stock = Command::new("tmux")
+        .args(["-f", "/dev/null", "-S"])
+        .arg(&stock_socket)
+        .args(["start-server", ";", "list-keys", "-T", "prefix"])
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(stock.status.success());
+    cli.write_yaml(&config_disabling("ide"));
+    cli.ok(&["update"]);
+    assert_eq!(
+        cli.tmux_out(&["list-keys", "-T", "prefix"]),
+        String::from_utf8(stock.stdout).unwrap().trim()
+    );
+    cli.tmux(&["kill-server"]);
+}
