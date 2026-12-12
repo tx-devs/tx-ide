@@ -199,13 +199,15 @@ them when the shipped plugins are chosen:
   result is what the plugin's programs get. Where the manifest's settings are a mapping the
   user's must be one too. Nothing writes them into `config.yaml`; `tx config --defaults` prints
   the block as the manifest has it, comments included, so write it in block style with a comment
-  per key. A plugin that binds keys puts its key table there, `keys:`, action name to tmux key
-  (see [A key](developing.md)), and nothing else: `keys` is the key table's name. Core checks a
-  user's `keys` against it (an unknown action, or a value that is not a tmux key, is refused by
-  name). Settings that fail these checks put that plugin in error, the reason shown by
-  `tx plugins` and `tx harness check`; every other plugin runs, and `tx update` stops before it
-  publishes anything until the file is fixed. A plugin whose own code reads its settings strictly
-  must accept `keys` without reading it.
+  per key; settings written another way, such as a flow mapping over several lines, are still the
+  defaults, and are printed there as their values without the comments. A plugin that binds keys
+  puts its key table there, `keys:`, action name to tmux key (see [A key](developing.md)), and
+  nothing else: `keys` is the key table's name. Core checks a user's `keys` against it (an
+  unknown action, or a value that is not a tmux key, is refused by name). Settings that fail
+  these checks put that plugin in error, the reason shown by `tx plugins` and `tx harness check`;
+  every other plugin runs, and `tx update` stops before it publishes anything until the file is
+  fixed. A plugin whose own code reads its settings strictly must accept `keys` without reading
+  it.
 
 ### Upgrading a plugin you wrote before the config split
 

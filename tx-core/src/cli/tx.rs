@@ -167,7 +167,7 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
         return Ok(ExitCode::SUCCESS);
     }
     let user = config_view::read_user(&path).map_err(Failure::Usage)?;
-    let defaults = config_view::defaults_value(&installation.index).map_err(Failure::Usage)?;
+    let defaults = config_view::defaults_value(&installation.index);
     if view == args::ConfigView::Minimize {
         return minimize(&path, user, &defaults);
     }

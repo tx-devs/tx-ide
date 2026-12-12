@@ -22,10 +22,14 @@ const SEEDED: &str = include_str!("../../seeded.yaml");
 
 const PLUGINS_KEY: &str = "plugins";
 const SETTINGS_KEY: &str = "settings";
+const ENABLED_KEY: &str = "enabled";
 
 /// Every default spelled out, as one commented config file: what `tx config --defaults` prints.
 /// A plugin's settings are the `settings:` block of its `plugin.yaml` as written, comments and
-/// all.
+/// all, when that block alone reads as the settings the manifest parsed to; any other way of
+/// writing them (a flow mapping that goes on over several lines, an alias to an anchor elsewhere
+/// in the file) is printed as the parsed value, without its comments. Only this printout reads
+/// the manifests' text: the defaults tx works with are [`defaults_value`].
 pub fn defaults_text(index: &Index) -> String {
     let mut text = format!(
         "# tx's defaults, for this build and the plugins installed here. Your own config.yaml\n\
@@ -48,7 +52,8 @@ pub fn defaults_text(index: &Index) -> String {
         write!(text, "\n  {}:\n    enabled: true", installed.id).unwrap();
         let written = std::fs::read_to_string(installed.directory.join(MANIFEST_FILE))
             .ok()
-            .and_then(|manifest| settings_block(&manifest));
+            .and_then(|text| settings_block(&text))
+            .filter(|block| block.value().as_ref() == Some(&manifest.settings));
         match written {
             Some(Block::Inline(value)) => write!(text, "\n    {SETTINGS_KEY}: {value}").unwrap(),
             Some(Block::Lines(lines)) => {
@@ -61,7 +66,8 @@ pub fn defaults_text(index: &Index) -> String {
                     }
                 }
             }
-            // The file changed under the index: the values without their comments.
+            // The block is not the settings on its own, or the file changed under the index: the
+            // values without their comments.
             None => {
                 write!(text, "\n    {SETTINGS_KEY}:").unwrap();
                 let settings = serde_norway::to_string(&manifest.settings)
@@ -86,6 +92,24 @@ enum Block {
     Inline(String),
     /// On the lines under the key, with their common indentation removed.
     Lines(Vec<String>),
+}
+
+impl Block {
+    /// What the block reads as when it stands alone under `settings:`; `None` when that is not
+    /// YAML.
+    fn value(&self) -> Option<Value> {
+        let mut text = format!("{SETTINGS_KEY}:");
+        match self {
+            Block::Inline(value) => write!(text, " {value}").unwrap(),
+            Block::Lines(lines) => {
+                for line in lines {
+                    write!(text, "\n  {line}").unwrap();
+                }
+            }
+        }
+        let mut read: Value = serde_norway::from_str(&text).ok()?;
+        Some(read[SETTINGS_KEY].take())
+    }
 }
 
 /// The top-level `settings:` of a manifest's text: its value as written, comments included.
@@ -132,9 +156,27 @@ pub fn read_user(path: &Path) -> Result<Value, UsageError> {
     }
 }
 
-/// The defaults as one value, from [`defaults_text`].
-pub fn defaults_value(index: &Index) -> Result<Value, UsageError> {
-    value(&defaults_text(index), Path::new("the built-in defaults"))
+/// The defaults as one value: the core's own, and for every installed plugin whose manifest
+/// loaded, `enabled: true` and the settings that manifest parsed to. This is what the user's file
+/// is compared with and laid over, so it never reads a manifest's text: however a plugin writes
+/// its `settings:`, a manifest that loaded has defaults.
+pub fn defaults_value(index: &Index) -> Value {
+    let mut defaults = value(CORE_DEFAULTS, Path::new("the built-in defaults"))
+        .expect("the core's own defaults parse");
+    let plugins: serde_json::Map<String, Value> = index
+        .plugins
+        .iter()
+        .filter_map(|installed| {
+            let manifest = installed.manifest.as_ref().ok()?;
+            let mut entry = serde_json::json!({ ENABLED_KEY: true });
+            if !manifest.settings.is_null() {
+                entry[SETTINGS_KEY] = manifest.settings.clone();
+            }
+            Some((installed.id.clone(), entry))
+        })
+        .collect();
+    defaults[PLUGINS_KEY] = Value::Object(plugins);
+    defaults
 }
 
 /// `user` without the values that are tx's rather than the user's: one equal to today's default,
@@ -323,6 +365,35 @@ mod tests {
         );
         assert_eq!(settings_block("id: a\nverbs: []\n"), None);
         assert_eq!(settings_block("id: a\nsettings:\nverbs: []\n"), None);
+    }
+
+    /// A block is printed as written only when it alone reads as the settings: one cut out of a
+    /// value that goes on elsewhere does not.
+    #[test]
+    fn a_block_reads_as_the_settings_or_is_not_one() {
+        let read = |manifest: &str| settings_block(manifest).unwrap().value();
+        assert_eq!(
+            read("id: a\nsettings: { editor: nvim }   # the editor\nverbs: []\n"),
+            Some(json!({"editor": "nvim"}))
+        );
+        assert_eq!(
+            read("id: a\nsettings:\n  # what it runs\n  editor: nvim\n\n  keys:\n    open: t\n"),
+            Some(json!({"editor": "nvim", "keys": {"open": "t"}}))
+        );
+        // A flow mapping over several lines: the key's own line holds only its opening brace.
+        assert_eq!(
+            settings_block("id: a\nsettings: {\n  editor: nvim,\n  depth: 2 }\nverbs: []\n"),
+            Some(Block::Inline("{".to_owned()))
+        );
+        assert_eq!(
+            read("id: a\nsettings: {\n  editor: nvim,\n  depth: 2 }\nverbs: []\n"),
+            None
+        );
+        // An alias reads, but not as the settings without the anchor it names.
+        assert_eq!(
+            read("id: a\nshared: &shared { editor: nvim }\nsettings: *shared\n"),
+            None
+        );
     }
 
     #[test]

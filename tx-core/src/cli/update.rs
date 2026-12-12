@@ -154,7 +154,7 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
             run_program(&launcher, update, retire, &mut out, &mut summary);
         }
     }
-    seeded_notice(global, &installation, &mut out)?;
+    seeded_notice(global, &installation, &mut out);
     Ok(summary.finish(&mut out))
 }
 
@@ -187,14 +187,15 @@ fn refused_settings(global: &Global, installation: &Installation) -> bool {
 
 /// A `config.yaml` an older install seeded still pins the defaults of its day: name how many of
 /// its values are tx's and the verb that drops them; nothing when every value is the user's.
-fn seeded_notice(
-    global: &Global,
-    installation: &Installation,
-    out: &mut impl Write,
-) -> Result<(), Failure> {
+/// The update is over by the time this runs, and a notice is not what it is judged by: a file
+/// that no longer reads (it did when the update began) costs only the notice, never the exit
+/// code.
+fn seeded_notice(global: &Global, installation: &Installation, out: &mut impl Write) {
     let path = config_file(global, &installation.config);
-    let user = config_view::read_user(&path).map_err(Failure::Usage)?;
-    let defaults = config_view::defaults_value(&installation.index).map_err(Failure::Usage)?;
+    let Ok(user) = config_view::read_user(&path) else {
+        return;
+    };
+    let defaults = config_view::defaults_value(&installation.index);
     let before = config_view::count(&user);
     let tx_values = before - config_view::count(&config_view::minimized(user, &defaults));
     if tx_values > 0 {
@@ -206,7 +207,6 @@ fn seeded_notice(
         )
         .ok();
     }
-    Ok(())
 }
 
 /// Publishes the resources under `<data>`. The sources, in order: core's own roles and

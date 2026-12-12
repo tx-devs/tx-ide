@@ -261,6 +261,54 @@ fn malformed_yaml_is_a_usage_error() {
     }
 }
 
+/// A manifest may write its settings any way YAML allows: here as a flow mapping that goes on
+/// over several lines, which cannot be cut out of the file by its lines. The defaults are the
+/// settings the manifest parsed to, so `tx config`, `--minimize` and the notice of `tx update`
+/// work as for any plugin, and `--defaults` prints the parsed value in place of the text.
+#[test]
+fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_other() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "odd",
+        "api: 1\nid: odd\ndescription: Odd.\nsettings: {\n  editor: nvim,   # what it runs\n  depth: 2 }\n",
+        &[],
+    );
+    assert!(cli.ok(&["plugins"]).contains("odd\tactive"));
+    cli.write_yaml("plugins:\n  odd: { settings: { editor: nvim, depth: 3 } }\n");
+    let printed = cli.ok(&["config", "--defaults"]);
+    let defaults: serde_json::Value = serde_norway::from_str(&printed).unwrap();
+    assert_eq!(
+        defaults["plugins"]["odd"],
+        serde_json::json!({"enabled": true, "settings": {"editor": "nvim", "depth": 2}}),
+        "{printed}"
+    );
+    let config = cli.ok(&["config"]);
+    let marked = |start: &str, mark: &str| {
+        config
+            .lines()
+            .any(|line| line.trim_start().starts_with(start) && line.ends_with(mark))
+    };
+    assert!(
+        marked("editor: nvim", "# yours, same as the default"),
+        "{config}"
+    );
+    assert!(marked("depth: 3", "# yours"), "{config}");
+    let out = cli.ok(&["update"]);
+    assert!(
+        out.contains("config.yaml: 1 of its values only repeat tx's defaults"),
+        "{out}"
+    );
+    cli.ok(&["config", "--minimize"]);
+    let minimized: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(cli.state().join("config.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        minimized,
+        serde_json::json!({"plugins": {"odd": {"settings": {"depth": 3}}}})
+    );
+}
+
 #[test]
 fn config_flag_overrides_the_default_file() {
     let cli = Cli::new();
