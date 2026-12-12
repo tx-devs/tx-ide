@@ -90,6 +90,27 @@ your own, see [The look and the theme](theme.md)), `presets/` (your own presets,
 directory `<id>/` with a `plugin.yaml` each: the second plugin root, which tx reads and never
 writes).
 
+**`nvim/tx.lua`** is plain Lua, run last in every nvim that a tx view starts (an editor view
+whose program is `nvim`, a diff, a tour): after your own nvim config and after tx's runtime.
+tx's `<leader>aq` and `<leader>aQ` (questions for an agent) are set by then, so the file can
+replace or delete them. Plugins that your own config loads lazily still load after it, and a
+tour sets its own keys (`]n`, `[n`, `<leader>cn`, `<leader>cN`, `<leader>cl`) when it opens,
+which is after the file too. An example:
+
+```lua
+-- ~/.config/tx-ide/nvim/tx.lua
+vim.opt.relativenumber = true                             -- an option, for tx's views only
+
+-- A mapping of your own.
+vim.keymap.set("n", "<leader>w", "<cmd>write<cr>", { desc = "Save" })
+
+-- tx's own mappings are set by now, so one can be dropped or moved.
+vim.keymap.del({ "n", "x" }, "<leader>aQ")                -- tx-ask: queue a question
+```
+
+The file applies to newly opened nvim views: `tx update` does not reload it in an nvim that is
+already running, so reopen the view, or run `:luafile ~/.config/tx-ide/nvim/tx.lua` there.
+
 **data** holds everything durable tx writes:
 
 ```text
