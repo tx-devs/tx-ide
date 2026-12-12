@@ -239,8 +239,8 @@ impl Checking<'_> {
 /// a setting the plugin's own settings do not have, when its manifest gives it a mapping of them:
 /// such a setting is marked as the user's and may well do nothing. Never an error: a plugin may be
 /// installed on another machine, and a plugin may read settings its manifest does not list.
-/// And a key that is empty because `file`, the config's text, has it as a bare `#` or `~`
-/// ([`bare_key`]). `tx config`, `tx harness check` and `tx update` print these.
+/// And a key of the plugin's that is empty because `file`, the config's text, has it as a bare
+/// `#` or `~` ([`bare_key`]). `tx config`, `tx harness check` and `tx update` print these.
 pub fn config_warnings(installation: &Installation, file: &Path) -> Vec<String> {
     let index = &installation.index;
     // No file is no entries: nothing below asks for its text.
@@ -253,7 +253,7 @@ pub fn config_warnings(installation: &Installation, file: &Path) -> Vec<String> 
             .flatten()
             .filter(|(_, key)| key.is_null())
         {
-            if let Some(key) = bare_key(&text, action) {
+            if let Some(key) = bare_key(&text, &id, action) {
                 warnings.push(format!(
                     "plugins.{id}.settings.{KEYS}.{action}: the value is empty: quote \"{key}\""
                 ));
@@ -293,15 +293,34 @@ pub fn config_warnings(installation: &Installation, file: &Path) -> Vec<String> 
     warnings
 }
 
-/// The key a line of the config's `text` gives `action` when that key is one YAML reads as
-/// nothing: `#` opens a comment and `~` is null, so `open: #` unbinds the action without a word.
-/// Only a line that holds the action and that one character counts; whose `keys` the line is
-/// under is not looked at, the caller knows the action is null.
-fn bare_key(text: &str, action: &str) -> Option<&'static str> {
-    text.lines().find_map(|line| {
-        let value = line.trim().strip_prefix(action)?.strip_prefix(':')?.trim();
-        ["#", "~"].into_iter().find(|key| *key == value)
-    })
+/// The key the config's `text` gives `plugins.<id>.settings.keys.<action>` when that key is one
+/// YAML reads as nothing: `#` opens a comment and `~` is null, so `open: #` unbinds the action
+/// without a word. Only a line that holds the action and that one character counts, and only
+/// under that plugin's own `keys`: the lines above it that are indented less, each less than the
+/// next, name the mappings it is in. Another plugin's `open: #` is not this one's, and neither is
+/// a setting of that name elsewhere in the file.
+fn bare_key(text: &str, id: &str, action: &str) -> Option<&'static str> {
+    let table = ["plugins", id, "settings", KEYS];
+    // The mappings the line being read is in, outermost first: the indentation and the name of
+    // the key that opens each.
+    let mut above: Vec<(usize, &str)> = Vec::new();
+    for line in text.lines() {
+        let entry = line.trim_start();
+        if entry.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = entry.split_once(':') else {
+            continue;
+        };
+        let indentation = line.len() - entry.len();
+        above.retain(|(outer, _)| *outer < indentation);
+        if name == action && above.iter().map(|(_, name)| *name).eq(table) {
+            let value = value.trim();
+            return ["#", "~"].into_iter().find(|key| *key == value);
+        }
+        above.push((indentation, name));
+    }
+    None
 }
 
 /// ` (did you mean "<candidate>"?)` for the one of `candidates` a mistyped `name` most likely
@@ -365,11 +384,47 @@ mod tests {
     #[test]
     fn a_bare_comment_or_null_character_is_found_on_the_actions_line() {
         let text = "plugins:\n  timeline:\n    settings:\n      keys:\n        open: #\n        close:   ~  \n        other: null\n        said: # unbound on purpose\n";
-        assert_eq!(bare_key(text, "open"), Some("#"));
-        assert_eq!(bare_key(text, "close"), Some("~"));
-        assert_eq!(bare_key(text, "other"), None);
-        assert_eq!(bare_key(text, "said"), None);
-        assert_eq!(bare_key(text, "absent"), None);
+        let key = |action: &str| bare_key(text, "timeline", action);
+        assert_eq!(key("open"), Some("#"));
+        assert_eq!(key("close"), Some("~"));
+        assert_eq!(key("other"), None);
+        assert_eq!(key("said"), None);
+        assert_eq!(key("absent"), None);
+    }
+
+    /// Two plugins have an action of one name: the bare `#` of one is not the other's, whose key
+    /// is null in so many words. A setting of that name outside a key table is no key either.
+    #[test]
+    fn a_bare_key_is_only_the_plugin_whose_keys_hold_its_line() {
+        let text = "\
+agent:
+  open: ~
+plugins:
+  # open: #
+  timeline:
+    enabled: true
+    settings:
+      window: 3
+      keys:
+        open: #
+      open: ~
+  picker:
+    settings:
+      keys:
+        open: null
+        close: ~
+  board:
+    settings:
+      keys: { open: null }
+keys:
+  open: #
+";
+        assert_eq!(bare_key(text, "timeline", "open"), Some("#"));
+        assert_eq!(bare_key(text, "picker", "open"), None);
+        assert_eq!(bare_key(text, "picker", "close"), Some("~"));
+        assert_eq!(bare_key(text, "timeline", "close"), None);
+        assert_eq!(bare_key(text, "board", "open"), None);
+        assert_eq!(bare_key(text, "agent", "open"), None);
     }
 
     #[test]

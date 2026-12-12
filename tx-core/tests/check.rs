@@ -394,13 +394,18 @@ fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
 
 /// A bare `#` is YAML's comment: the key reads as null and the action is unbound without a word.
 /// The warning names the setting and what to quote. A key that is null in so many words is not
-/// one.
+/// one, in that plugin or in another whose action has the same name.
 #[test]
 fn a_key_that_a_bare_comment_character_emptied_is_a_warning() {
     let cli = clean();
     plugin_t(&cli, "settings: { keys: { open: t, close: c } }\n", &[]);
+    cli.plugin(
+        "u",
+        "api: 1\nid: u\ndescription: test\nsettings: { keys: { open: u } }\n",
+        &[],
+    );
     cli.write_yaml(
-        "plugins:\n  t:\n    settings:\n      keys:\n        open: #\n        close: null\n",
+        "plugins:\n  t:\n    settings:\n      keys:\n        open: #\n        close: null\n  u:\n    settings:\n      keys:\n        open: null\n",
     );
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 0, "{}", outcome.out);
