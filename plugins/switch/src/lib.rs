@@ -6,6 +6,7 @@
 pub mod edit;
 pub mod list;
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -79,28 +80,7 @@ impl Verb for Switch {
 /// Writes `changes` into the config file, then runs `tx update` and passes its output on.
 fn apply(core: &TxCore, io: &mut VerbIo<'_>, changes: &[(String, bool)]) -> Result<i32, VerbError> {
     let path = tx_core::host::setup::config_file(&Global::default(), core.config());
-    let mut text = match std::fs::read_to_string(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        read => read.map_err(|error| failed(format!("{}: {error}", path.display())))?,
-    };
-    for (id, enabled) in changes {
-        text = edit::set_enabled(&text, id, *enabled);
-    }
-    let entries = tx_core::host::user_config::entries(
-        &tx_core::host::user_config::parse(&text, &path)
-            .map_err(failed)?
-            .plugins,
-    );
-    if let Some((id, _)) = changes
-        .iter()
-        .find(|(id, enabled)| entries[id].enabled != *enabled)
-    {
-        return Err(failed(format!(
-            "{}: could not switch {id}; edit it by hand",
-            path.display()
-        )));
-    }
-    std::fs::write(&path, text).map_err(|error| failed(format!("{}: {error}", path.display())))?;
+    write_changes(&path, changes)?;
     for (id, enabled) in changes {
         let _ = writeln!(io.stdout, "{id}: {}", if *enabled { "on" } else { "off" });
     }
@@ -113,4 +93,48 @@ fn apply(core: &TxCore, io: &mut VerbIo<'_>, changes: &[(String, bool)]) -> Resu
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stdout.write_all(&output.stderr);
     Ok(output.status.code().unwrap_or(1))
+}
+
+fn write_changes(path: &Path, changes: &[(String, bool)]) -> Result<(), VerbError> {
+    let mut text = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read.map_err(|error| failed(format!("{}: {error}", path.display())))?,
+    };
+    for (id, enabled) in changes {
+        text = edit::set_enabled(&text, id, *enabled);
+    }
+    let entries = tx_core::host::user_config::entries(
+        &tx_core::host::user_config::parse(&text, path)
+            .map_err(failed)?
+            .plugins,
+    );
+    if let Some((id, _)) = changes
+        .iter()
+        .find(|(id, enabled)| entries[id].enabled != *enabled)
+    {
+        return Err(failed(format!(
+            "{}: could not switch {id}; edit it by hand",
+            path.display()
+        )));
+    }
+    let directory = path.parent().expect("a config file has a directory");
+    std::fs::create_dir_all(directory)
+        .map_err(|error| failed(format!("{}: {error}", directory.display())))?;
+    std::fs::write(path, text).map_err(|error| failed(format!("{}: {error}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_changes;
+
+    #[test]
+    fn switching_creates_a_missing_config_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing/config.yaml");
+        write_changes(&path, &[("timeline".to_owned(), false)]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "plugins:\n  timeline: { enabled: false }\n"
+        );
+    }
 }

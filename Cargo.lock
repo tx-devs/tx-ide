@@ -2089,6 +2089,7 @@ name = "tx-switch"
 version = "0.1.0"
 dependencies = [
  "ratatui",
+ "tempfile",
  "tx-core",
 ]
 
