@@ -27,8 +27,8 @@ const IDE_FRAGMENT: &str = "ide";
 const KEYS_DIR: &str = "keys";
 const FRAGMENT_EXTENSION: &str = "tmux";
 const LEGACY_HINT: &str = "legacy bindings may remain; restart the server to drop them";
-/// Beside the core's socket: the socket of the server asked for tmux's own bindings
-/// ([`stock_bindings`]), and the file a running server reads them back from ([`restore_stock`]).
+/// In a directory of the update's own ([`restore_stock`]): the socket of the server asked for
+/// tmux's own bindings ([`stock_bindings`]), and the file a running server reads them back from.
 const STOCK_SOCKET: &str = "stock.sock";
 const STOCK_FILE: &str = "stock.tmux";
 /// What an update says when it could not give tmux's own bindings back, before the reason.
@@ -311,19 +311,16 @@ fn take_back(ui: &Ui, declared: &Declared) {
 }
 
 /// tmux's own key bindings, one `bind-key` line each, as `list-keys` prints them on a server that
-/// read no config: one started for the question on a socket of its own, which holds no session
-/// and so ends once it has answered.
-fn stock_bindings(core: &TxCore) -> Result<String, UiError> {
-    let socket = core.socket_path().with_file_name(STOCK_SOCKET);
+/// read no config: one started for the question on a socket of its own under `scratch`, which
+/// holds no session and so ends once it has answered.
+fn stock_bindings(scratch: &Path) -> Result<String, UiError> {
     let stock = Ui::new(
-        socket.clone(),
+        scratch.join(STOCK_SOCKET),
         PathBuf::from("/dev/null"),
         PathBuf::new(),
         PathBuf::new(),
     );
-    let listed = stock.run(&["start-server", ";", "list-keys"]);
-    let _ = std::fs::remove_file(&socket);
-    listed
+    stock.run(&["start-server", ";", "list-keys"])
 }
 
 /// The table and the key of a `bind-key` line as `list-keys` prints it:
@@ -368,25 +365,28 @@ fn stock_lines<'a>(stock: &'a str, taken: &[&Declared]) -> Vec<&'a str> {
 /// Called after [`take_back`] and before the config is sourced, so a key another action took in
 /// the same update, or one the user's own `tmux.conf` binds, still ends up with that binding.
 /// tmux is asked only when a key was taken back, and reads its own lines back from a file, since
-/// only its parser splits them as it wrote them.
-fn restore_stock(core: &TxCore, ui: &Ui, taken: &[&Declared]) -> Result<(), String> {
+/// only its parser splits them as it wrote them. The socket and the file are in a temporary
+/// directory of this run's own, which goes when it returns: two updates at once share neither,
+/// and one that was killed leaves nothing a later one would trip over.
+fn restore_stock(ui: &Ui, taken: &[&Declared]) -> Result<(), String> {
     if taken
         .iter()
         .all(|declared| declared.keys.is_empty() && declared.root.is_empty())
     {
         return Ok(());
     }
-    let stock = stock_bindings(core).map_err(|error| error.to_string())?;
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let stock = stock_bindings(scratch.path()).map_err(|error| error.to_string())?;
     let lines = stock_lines(&stock, taken);
     if lines.is_empty() {
         return Ok(());
     }
-    let file = core.socket_path().with_file_name(STOCK_FILE);
+    let file = scratch.path().join(STOCK_FILE);
     std::fs::write(&file, lines.join("\n") + "\n")
         .map_err(|error| format!("{}: {error}", file.display()))?;
-    let sourced = ui.run(&["source-file", &file.to_string_lossy()]);
-    let _ = std::fs::remove_file(&file);
-    sourced.map(|_| ()).map_err(|error| error.to_string())
+    ui.run(&["source-file", &file.to_string_lossy()])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The words of `before` that `now` no longer lists; all of them when the fragment is gone.
@@ -524,6 +524,19 @@ fn io_failed(path: &Path) -> impl FnOnce(io::Error) -> VerbError {
     move |e| VerbError::Failed(format!("{}: {e}", path.display()))
 }
 
+/// Writes `text` to `path` through a temporary file beside it and a rename: a tmux server that
+/// starts meanwhile, or a `tx keymap` that reads, finds the old file or the new one, never half
+/// of one.
+fn write_whole(path: &Path, text: &str) -> Result<(), VerbError> {
+    let directory = path.parent().expect("a file under the data directory");
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(io_failed(directory))?;
+    io::Write::write_all(&mut temporary, text.as_bytes()).map_err(io_failed(temporary.path()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| io_failed(path)(error.error))?;
+    Ok(())
+}
+
 /// The key fragments `tx update` published under `<data>/keys`, as `(id, text)` pairs in the
 /// order the server config runs them: `ide` first, the others by name.
 fn published_fragments(data: &Path) -> Result<Vec<(String, String)>, VerbError> {
@@ -652,7 +665,7 @@ fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
         Err(error) => return Err(io_failed(&installed)(error)),
     };
     let conf = core.config().tmux_conf_path();
-    std::fs::write(&conf, DEFAULT_TMUX_CONF).map_err(io_failed(&conf))?;
+    write_whole(&conf, DEFAULT_TMUX_CONF)?;
     let mut out = format!("{RESET}\n");
     let ui = Ui::from_core(core);
     if ui.quiet(&["list-sessions"]).0 {
@@ -660,7 +673,7 @@ fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
             take_back(&ui, declared);
         }
         let taken: Vec<&Declared> = entries.iter().map(|(_, declared)| declared).collect();
-        if let Err(error) = restore_stock(core, &ui, &taken) {
+        if let Err(error) = restore_stock(&ui, &taken) {
             out.push_str(&format!("{STOCK_HINT}: {error}\n"));
         }
         for option in CONF_OPTIONS {
@@ -746,11 +759,10 @@ fn install(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
         &run_order,
         (user_conf != conf).then_some(user_conf.as_path()),
     );
-    std::fs::write(&conf, text).map_err(io_failed(&conf))?;
+    write_whole(&conf, &text)?;
     // Recorded before the reload: a reload that fails in the user's own file has still applied
     // everything before it, and the next run must know what is bound.
-    let installed = data.join(KEYS_INSTALLED);
-    std::fs::write(&installed, render_installed(&fragments)).map_err(io_failed(&installed))?;
+    write_whole(&data.join(KEYS_INSTALLED), &render_installed(&fragments))?;
 
     let mut out = format!("{}\n", conf.display());
     if server_running {
@@ -774,7 +786,7 @@ fn install(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
         for declared in &taken {
             take_back(&ui, declared);
         }
-        let stock = restore_stock(core, &ui, &taken.iter().collect::<Vec<_>>());
+        let stock = restore_stock(&ui, &taken.iter().collect::<Vec<_>>());
         ui.run(&["source-file", &conf.to_string_lossy()])
             .map_err(|e| VerbError::Failed(e.to_string()))?;
         out.push_str("reloaded\n");

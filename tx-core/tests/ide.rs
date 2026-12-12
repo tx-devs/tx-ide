@@ -2083,6 +2083,63 @@ fn a_key_an_action_leaves_gets_the_binding_of_tmux_back_without_a_restart() {
     cli.tmux(&["kill-server"]);
 }
 
+/// tmux is asked for its own bindings on a socket in a directory of the update's own, so what
+/// another update holds or left beside the core's socket is not in its way: here a directory
+/// where the socket used to be made.
+#[test]
+fn what_sits_beside_the_socket_is_not_in_the_way_of_the_bindings_of_tmux() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.ok(&["update"]);
+    start_server(&cli);
+    let squatter = cli.sock().with_file_name("stock.sock");
+    std::fs::create_dir(&squatter).unwrap();
+    let bound = |key: &str| cli.tmux_out(&["list-keys", "-T", "prefix", key]);
+
+    cli.write_yaml("plugins:\n  spawn: { settings: { keys: { new_agent: N } } }\n");
+    let out = cli.ok(&["update"]);
+    assert_eq!(
+        out,
+        updated(&[&cli.conf().display().to_string(), "reloaded"])
+    );
+    assert!(bound("n").ends_with(" next-window"), "{:?}", bound("n"));
+    assert!(squatter.is_dir(), "left as it was");
+    cli.tmux(&["kill-server"]);
+}
+
+/// The server config and the record of the key fragments land by a rename, so a server that
+/// starts meanwhile reads a whole file: each update leaves a new file in their place, and no
+/// temporary one beside them.
+#[test]
+fn the_server_config_and_the_record_are_replaced_whole() {
+    use std::os::unix::fs::MetadataExt;
+
+    let cli = Cli::new();
+    cli.ok(&["update"]);
+    let files = [cli.conf(), cli.state().join("keys/.installed")];
+    let inodes = || files.clone().map(|file| file.metadata().unwrap().ino());
+    let listing = |directory: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = (
+        inodes(),
+        files.clone().map(|file| listing(file.parent().unwrap())),
+    );
+    cli.ok(&["update"]);
+    let after = (
+        inodes(),
+        files.clone().map(|file| listing(file.parent().unwrap())),
+    );
+    assert_ne!(before.0[0], after.0[0], "tmux.conf was written in place");
+    assert_ne!(before.0[1], after.0[1], ".installed was written in place");
+    assert_eq!(before.1, after.1, "nothing new beside them");
+}
+
 /// A retired IDE leaves the prefix table of a running server as tmux ships it.
 #[test]
 fn retiring_the_ide_gives_the_prefix_table_back_to_tmux() {
