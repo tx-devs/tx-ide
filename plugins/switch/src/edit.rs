@@ -1,224 +1,75 @@
-//! Switches `plugins.<id>.enabled` in the text of `config.yaml`, line by line, so the user's
-//! comments and layout survive. Only overrides are written: switching a plugin off writes
-//! `enabled: false`, while switching it back on removes `enabled:` and prunes the plugin entry
-//! (and `plugins:`) when that leaves them empty. Both entry forms are handled: flow
-//! (`id: { enabled: false }`) and block (`id:` with `enabled:` on a line below). The result is
-//! parsed back by the caller.
+//! Switches `plugins.<id>.enabled` in the text of `config.yaml`. `yaml-edit` edits the text in
+//! place, so the user's comments and layout survive, in block style and in flow style alike, and
+//! only the plugin's own `enabled` is touched: a setting named `enabled` under `settings:` is
+//! another key. Only overrides are written: switching a plugin off writes `enabled: false`, while
+//! switching it back on removes `enabled:` and prunes the plugin entry (and `plugins:`) when that
+//! leaves them empty. The result is parsed back by the caller.
 
-/// The text with `id` switched to `enabled`.
-pub fn set_enabled(text: &str, id: &str, enabled: bool) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let Some(block) = lines
-        .iter()
-        .position(|line| without_comment(line) == "plugins:")
-    else {
-        if enabled {
-            return joined(lines);
-        }
-        lines.push("plugins:".to_owned());
-        lines.push(format!("  {id}: {{ enabled: false }}"));
-        return joined(lines);
-    };
-    // The block: every line after `plugins:` up to the next one at column 0.
-    let end = (block + 1..lines.len())
-        .find(|&index| {
-            let line = &lines[index];
-            !line.starts_with([' ', '\t']) && !without_comment(line).is_empty()
-        })
-        .unwrap_or(lines.len());
-    let indent = (block + 1..end)
-        .map(|index| &lines[index])
-        .find(|line| !without_comment(line).is_empty())
-        .map_or(2, |line| line.len() - line.trim_start().len());
-    let key = format!("{id}:");
-    let entry = (block + 1..end).find(|&index| {
-        let line = &lines[index];
-        line.len() - line.trim_start().len() == indent && line.trim_start().starts_with(&key)
-    });
-    let Some(entry) = entry else {
-        if enabled {
-            return joined(lines);
-        }
-        let last = (block..end)
-            .rev()
-            .find(|&index| !without_comment(&lines[index]).is_empty())
-            .unwrap_or(block);
-        lines.insert(
-            last + 1,
-            format!("{}{id}: {{ enabled: false }}", " ".repeat(indent)),
-        );
-        return joined(lines);
-    };
-    let value = without_comment(&lines[entry])[key.len()..]
-        .trim()
-        .to_owned();
-    if value.starts_with('{') {
-        if enabled {
-            match remove_flow_enabled(&lines[entry]) {
-                FlowRemoval::Updated(line) => lines[entry] = line,
-                FlowRemoval::Empty => {
-                    lines.remove(entry);
-                    prune_empty_plugins(&mut lines, block, end - 1);
-                }
-                FlowRemoval::Unchanged => {}
+use std::str::FromStr;
+
+use yaml_edit::{Document, Mapping, YamlError, YamlFile};
+
+/// The text with `id` switched to `enabled`. `text` is a config that reads, so `plugins:` and
+/// the plugin's entry are each a mapping, empty or missing.
+pub fn set_enabled(text: &str, id: &str, enabled: bool) -> Result<String, YamlError> {
+    let file = YamlFile::from_str(text)?;
+    let document = file.ensure_document();
+    let plugins = document
+        .get_mapping("plugins")
+        .filter(|plugins| !plugins.is_empty());
+    let entry = plugins
+        .as_ref()
+        .and_then(|plugins| plugins.get_mapping(id))
+        .filter(|entry| !entry.is_empty());
+    if !enabled {
+        match (plugins, entry) {
+            (_, Some(entry)) => entry.set("enabled", false),
+            (Some(plugins), None) => plugins.set(id, switched_off()),
+            (None, None) => {
+                let plugins = Mapping::new();
+                plugins.set(id, switched_off());
+                document.set("plugins", plugins);
             }
-            return joined(lines);
         }
-        lines[entry] = match replaced(&lines[entry], false) {
-            Some(line) => line,
-            None if value == "{}" => lines[entry].replacen("{}", "{ enabled: false }", 1),
-            None => lines[entry].replacen('{', "{ enabled: false,", 1),
-        };
-        return joined(lines);
+        return Ok(file.to_string());
     }
-    // Block form: `enabled:` among the lines indented under the entry.
-    let children_end = (entry + 1..end)
-        .find(|&index| {
-            let line = &lines[index];
-            !without_comment(line).is_empty() && line.len() - line.trim_start().len() <= indent
-        })
-        .unwrap_or(end);
-    if enabled {
-        let Some(enabled_line) = (entry + 1..children_end)
-            .find(|&index| lines[index].trim_start().starts_with("enabled:"))
-        else {
-            return joined(lines);
-        };
-        lines.remove(enabled_line);
-        let new_children_end = children_end - 1;
-        let has_remaining_children = (entry + 1..new_children_end)
-            .any(|index| !without_comment(&lines[index]).is_empty());
-        if !has_remaining_children {
-            lines.remove(entry);
-            prune_empty_plugins(&mut lines, block, end - 2);
-        }
-        return joined(lines);
-    }
-    for index in entry + 1..children_end {
-        if lines[index].trim_start().starts_with("enabled:") {
-            lines[index] = replaced(&lines[index], false).expect("an enabled: line");
-            return joined(lines);
-        }
-    }
-    lines.insert(
-        entry + 1,
-        format!("{}enabled: false", " ".repeat(indent + 2)),
-    );
-    joined(lines)
-}
-
-/// Removes `plugins:` at `block` when no non-comment entries remain in `block + 1..end`.
-fn prune_empty_plugins(lines: &mut Vec<String>, block: usize, end: usize) {
-    let has_entries = (block + 1..end).any(|index| !without_comment(&lines[index]).is_empty());
-    if !has_entries {
-        lines.remove(block);
-    }
-}
-
-enum FlowRemoval {
-    Updated(String),
-    Empty,
-    Unchanged,
-}
-
-/// Removes a top-level `enabled: <word>` key from a single-line flow mapping `id: { ... }`.
-fn remove_flow_enabled(line: &str) -> FlowRemoval {
-    let code_end = line.find(" #").unwrap_or(line.len());
-    let code = &line[..code_end];
-    let Some(open) = code.find('{') else {
-        return FlowRemoval::Unchanged;
+    let (Some(plugins), Some(entry)) = (plugins, entry) else {
+        return Ok(text.to_owned());
     };
-    let Some(close) = code.rfind('}') else {
-        return FlowRemoval::Unchanged;
-    };
-    let inner = &line[open + 1..close];
-    let Some((key_start, value_end)) = find_top_level_enabled(inner) else {
-        return FlowRemoval::Unchanged;
-    };
-    let before = inner[..key_start].trim_end();
-    let after = inner[value_end..].trim_start();
-    let updated_inner = match (before.strip_suffix(','), after.strip_prefix(',')) {
-        (_, Some(rest)) => {
-            let leading = if before.is_empty() {
-                " "
-            } else {
-                &inner[..key_start]
-            };
-            format!("{leading}{}", rest.trim_start())
+    if entry.remove("enabled").is_some() && entry.is_empty() {
+        plugins.remove(id);
+        if plugins.is_empty() {
+            document.remove("plugins");
         }
-        (Some(head), None) => format!("{head} "),
-        (None, None) => return FlowRemoval::Empty,
-    };
-    if updated_inner.trim().is_empty() {
-        return FlowRemoval::Empty;
     }
-    FlowRemoval::Updated(format!(
-        "{}{{{}}}{}",
-        &line[..open],
-        updated_inner,
-        &line[close + 1..]
-    ))
+    let mut text = file.to_string();
+    if document.is_empty() {
+        // `yaml-edit` writes a document that lost its last key as `{}`: the file keeps only
+        // its comments.
+        let root = document
+            .as_mapping()
+            .expect("a config is a mapping")
+            .byte_range();
+        let end = root.end as usize;
+        let end = end + usize::from(text[end..].starts_with('\n'));
+        text.replace_range(root.start as usize..end, "");
+    }
+    Ok(text)
 }
 
-/// Byte span of `enabled: <word>` at brace depth 0 inside a flow mapping body.
-fn find_top_level_enabled(inner: &str) -> Option<(usize, usize)> {
-    let bytes = inner.as_bytes();
-    let mut depth = 0usize;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && inner[index..].starts_with("enabled:") => {
-                let boundary = index == 0
-                    || matches!(bytes[index - 1], b' ' | b'\t' | b',');
-                if boundary {
-                    let after_colon = index + "enabled:".len();
-                    let rest = &inner[after_colon..];
-                    let word_start = after_colon + rest.len() - rest.trim_start().len();
-                    let word_end = inner[word_start..]
-                        .find(|character: char| !character.is_ascii_alphanumeric())
-                        .map_or(inner.len(), |offset| word_start + offset);
-                    return Some((index, word_end));
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-/// `line` with the word after its `enabled:` replaced, `None` without one.
-fn replaced(line: &str, enabled: bool) -> Option<String> {
-    let start = line.find("enabled:")? + "enabled:".len();
-    let rest = &line[start..];
-    let word_start = start + rest.len() - rest.trim_start().len();
-    let word_end = line[word_start..]
-        .find(|character: char| !character.is_ascii_alphanumeric())
-        .map_or(line.len(), |offset| word_start + offset);
-    Some(format!("{} {enabled}{}", &line[..start], &line[word_end..]))
-}
-
-fn without_comment(line: &str) -> &str {
-    let line = line.trim();
-    if line.starts_with('#') {
-        return "";
-    }
-    line.find(" #")
-        .map_or(line, |index| line[..index].trim_end())
-}
-
-fn joined(lines: Vec<String>) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    lines.join("\n") + "\n"
+/// The entry of a plugin that had none, in the style the rest of tx writes one.
+fn switched_off() -> Mapping {
+    Document::from_str("{ enabled: false }")
+        .expect("YAML that reads")
+        .as_mapping()
+        .expect("a mapping")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::set_enabled;
+    fn set_enabled(text: &str, id: &str, enabled: bool) -> String {
+        super::set_enabled(text, id, enabled).unwrap()
+    }
 
     #[test]
     fn every_form_of_entry_is_switched_and_the_rest_is_kept() {
@@ -234,12 +85,21 @@ mod tests {
         assert_eq!(
             text,
             "# mine\nagent:\n  engine: claude\nplugins:\n  board: { enabled: false }   # b\n  \
-             home: { enabled: false }\n  tour: { enabled: false, settings: { a: 1 } }\n  assistant:\n    \
-             enabled: false\n    settings: { model: opus }\n  mockup:\n    enabled: false\n    \
-             settings: {}\n  graph: { enabled: false }\n"
+             home: { enabled: false }\n  tour: { settings: { a: 1 }, enabled: false }\n  assistant:\n    \
+             enabled: false\n    settings: { model: opus }\n  mockup:\n    settings: {}\n    \
+             enabled: false\n  graph: { enabled: false }\n"
         );
         // Switching on a plugin that has no entry writes nothing.
         assert_eq!(set_enabled("agent: {}\n", "board", true), "agent: {}\n");
+        // An entry or a `plugins:` without a value is filled in.
+        assert_eq!(
+            set_enabled("plugins:\n  board:\ntheme: x\n", "board", false),
+            "plugins:\n  board: { enabled: false }\ntheme: x\n"
+        );
+        assert_eq!(
+            set_enabled("plugins:\ntheme: x\n", "board", false),
+            "plugins:\n  board: { enabled: false }\ntheme: x\n"
+        );
     }
 
     #[test]
@@ -259,13 +119,22 @@ mod tests {
             text,
             "# mine\nagent:\n  engine: claude\nplugins:\n  \
              tour: { settings: { a: 1 } }\n  \
-             labels: { settings: { x: 1 } }   # l\n  \
+             labels: { settings: { x: 1 }}   # l\n  \
              assistant:\n    settings: { model: opus }\n"
         );
-        // Removing the last disabled plugin prunes `plugins:` too.
+        // Removing the last disabled plugin prunes `plugins:` too, and what is left of the
+        // file is its comments.
         assert_eq!(
             set_enabled("plugins:\n  timeline: { enabled: false }\n", "timeline", true),
             ""
+        );
+        assert_eq!(
+            set_enabled(
+                "# mine\n\nplugins:\n  timeline: { enabled: false }\n# end\n",
+                "timeline",
+                true
+            ),
+            "# mine\n\n# end\n"
         );
         assert_eq!(
             set_enabled(
@@ -274,6 +143,128 @@ mod tests {
                 true
             ),
             "agent:\n  model: sonnet\n"
+        );
+    }
+
+    #[test]
+    fn a_setting_named_enabled_in_block_style_is_never_touched() {
+        let nested = "plugins:\n  mytool:\n    settings:\n      enabled: false   # mine\n";
+        // Nothing switches the plugin off here, so switching it on changes nothing.
+        assert_eq!(set_enabled(nested, "mytool", true), nested);
+        let off = set_enabled(nested, "mytool", false);
+        assert_eq!(
+            off,
+            "plugins:\n  mytool:\n    settings:\n      enabled: false   # mine\n    \
+             enabled: false\n"
+        );
+        assert_eq!(set_enabled(&off, "mytool", true), nested);
+        // The plugin's own `enabled` above its settings.
+        assert_eq!(
+            set_enabled(
+                "plugins:\n  mytool:\n    enabled: false\n    settings:\n      enabled: true\n",
+                "mytool",
+                true
+            ),
+            "plugins:\n  mytool:\n    settings:\n      enabled: true\n"
+        );
+        assert_eq!(
+            set_enabled(
+                "plugins:\n  mytool:\n    enabled: true\n    settings:\n      enabled: true\n",
+                "mytool",
+                false
+            ),
+            "plugins:\n  mytool:\n    enabled: false\n    settings:\n      enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn a_setting_named_enabled_in_flow_style_is_never_touched() {
+        let nested = "plugins:\n  mytool: { settings: { enabled: true } }   # mine\n";
+        assert_eq!(set_enabled(nested, "mytool", true), nested);
+        let off = set_enabled(nested, "mytool", false);
+        assert_eq!(
+            off,
+            "plugins:\n  mytool: { settings: { enabled: true }, enabled: false }   # mine\n"
+        );
+        assert_eq!(
+            set_enabled(&off, "mytool", true),
+            "plugins:\n  mytool: { settings: { enabled: true }}   # mine\n"
+        );
+        // The plugin's own `enabled` before its settings.
+        assert_eq!(
+            set_enabled(
+                "plugins:\n  mytool: { enabled: false, settings: { enabled: false } }\n",
+                "mytool",
+                true
+            ),
+            "plugins:\n  mytool: { settings: { enabled: false } }\n"
+        );
+        assert_eq!(
+            set_enabled(
+                "plugins:\n  mytool: { enabled: true, settings: { enabled: true } }\n",
+                "mytool",
+                false
+            ),
+            "plugins:\n  mytool: { enabled: false, settings: { enabled: true } }\n"
+        );
+    }
+
+    #[test]
+    fn a_flow_style_plugins_is_switched_off_in_place() {
+        let text = "# mine\nplugins: { timeline: { enabled: false } }   # p\ntheme: x\n";
+        assert_eq!(
+            set_enabled(text, "board", false),
+            "# mine\nplugins: { timeline: { enabled: false }, board: { enabled: false } }   # p\n\
+             theme: x\n"
+        );
+        assert_eq!(
+            set_enabled(
+                "plugins: { timeline: { enabled: true, settings: { window: 2h } } }\n",
+                "timeline",
+                false
+            ),
+            "plugins: { timeline: { enabled: false, settings: { window: 2h } } }\n"
+        );
+        assert_eq!(
+            set_enabled("plugins: {}\ntheme: x\n", "board", false),
+            "plugins:\n  board: { enabled: false }\ntheme: x\n"
+        );
+    }
+
+    #[test]
+    fn a_flow_style_plugins_is_switched_on_and_pruned() {
+        assert_eq!(
+            set_enabled(
+                "# mine\nplugins: { timeline: { enabled: false }, board: { enabled: false } }   # p\n",
+                "timeline",
+                true
+            ),
+            "# mine\nplugins: { board: { enabled: false } }   # p\n"
+        );
+        assert_eq!(
+            set_enabled(
+                "plugins: { timeline: { enabled: false, settings: { window: 2h } } }\n",
+                "timeline",
+                true
+            ),
+            "plugins: { timeline: { settings: { window: 2h } } }\n"
+        );
+        // The last plugin switched back on takes `plugins:` with it.
+        assert_eq!(
+            set_enabled(
+                "# mine\nplugins: { timeline: { enabled: false } }\ntheme: x\n",
+                "timeline",
+                true
+            ),
+            "# mine\ntheme: x\n"
+        );
+        assert_eq!(
+            set_enabled(
+                "plugins: { timeline: { enabled: false } }\n",
+                "timeline",
+                true
+            ),
+            ""
         );
     }
 }

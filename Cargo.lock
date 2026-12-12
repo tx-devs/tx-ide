@@ -2091,6 +2091,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tx-core",
+ "yaml-edit",
 ]
 
 [[package]]
