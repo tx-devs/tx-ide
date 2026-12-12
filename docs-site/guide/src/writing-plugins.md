@@ -200,11 +200,11 @@ them when the shipped plugins are chosen:
   user's must be one too. Nothing writes them into `config.yaml`; `tx config --defaults` prints
   the block as the manifest has it, comments included, so write it in block style with a comment
   per key. A plugin that binds keys puts its key table there, `keys:`, action name to tmux key
-  (see [A key](developing.md)); core checks a user's `keys` against it (an unknown action, or a
-  value that is not a tmux key, is refused by name). Settings that fail these checks put that
-  plugin in error, the reason shown by `tx plugins` and `tx harness check`; every other plugin
-  runs. A plugin whose own code reads its settings strictly must accept `keys` without reading
-  it.
+  (see [A key](developing.md)), and nothing else: `keys` is the key table's name. Core checks a
+  user's `keys` against it (an unknown action, or a value that is not a tmux key, is refused by
+  name). Settings that fail these checks put that plugin in error, the reason shown by
+  `tx plugins` and `tx harness check`; every other plugin runs. A plugin whose own code reads
+  its settings strictly must accept `keys` without reading it.
 
 ### Upgrading a plugin you wrote before the config split
 
@@ -220,6 +220,8 @@ just what `config.yaml` held. Now a plugin's manifest settings are its defaults 
   `settings:` and have the fragment read `@tx-key-<id>-<action>`, binding nothing when it is
   empty, as the shipped `keys/*.tmux` do.
 - If your code parses its settings strictly, drop `keys` before parsing.
+- If your `settings:` used `keys` for something that is not a key table (API keys, say), give
+  it another name: the manifest is refused otherwise, and the plugin is an `error` row.
 
 Rules checked when the manifest is read:
 
@@ -228,6 +230,11 @@ Rules checked when the manifest is read:
 - A resource name is `<kind>/<path>` with `kind` one of `keys`, `conf`, `bin`, `nvim`, `agents`,
   `harness`; `[A-Za-z0-9_./-]+`, no leading `/`, no `..` segment; a key fragment is
   `keys/<name>.tmux`.
+- `settings.keys`, the key table, maps action names matching `[a-z_]+` to a tmux key (`t`, `C-t`,
+  `M-Left`, `F5`: no quote, no space), to modifiers alone for an action that binds them with
+  each digit 1-9 (`M-`), or to `null` for an action that is unbound until the user gives it a
+  key. `tx update` writes the table into the server's `tmux.conf`, so settings of another kind
+  need another name.
 - `engine.methods` is a subset of `prepare`, `receive_message`, `interrupt`, `archive`, `restore`,
   `warnings`, `check`, `tools`. `interrupt:` and the `interrupt` method exclude each other; its
   `key` is `Escape`, `Enter`, `C-c` or `C-d`.

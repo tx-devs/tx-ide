@@ -5,7 +5,8 @@
 //! user's value is modifiers too. The default decides it, never the spelling of a key: `-`, `C--`
 //! and `M--` are keys, and no key is modifiers alone, so a table that passed [`check`] holds
 //! modifiers for a family and for nothing else. The front end turns the table into tmux
-//! bindings; core only checks the user's block.
+//! bindings; core only checks the table, the plugin's own when its manifest is read
+//! ([`check_defaults`]) and the user's block against it ([`check`]).
 
 use serde_json::Value;
 
@@ -13,6 +14,47 @@ use crate::core::TxCore;
 
 /// The settings key that holds a plugin's key table.
 pub const KEYS: &str = "keys";
+
+/// Refuses a plugin's own settings whose `keys` is not a key table: every action name must
+/// match `[a-z_]+` and every value be a tmux key, modifiers (a family) or `null`. The front end
+/// makes each action a part of a tmux option's name and splices its key into single-quoted tmux
+/// config, so a plugin that keeps anything else under `keys` would break the server's config
+/// or put its values into the server's options. No `keys`, or a `null` one: nothing to check.
+/// `Err`: why, naming the key from `settings` on.
+pub fn check_defaults(settings: &Value) -> Result<(), String> {
+    let table = match settings.get(KEYS) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(table)) => table,
+        Some(other) => {
+            return Err(format!(
+                "settings.{KEYS} must map an action to a tmux key, got {other}"
+            ));
+        }
+    };
+    for (action, value) in table {
+        let named = !action.is_empty()
+            && action
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+        if !named {
+            return Err(format!(
+                "settings.{KEYS}: the action name {action:?} must match [a-z_]+"
+            ));
+        }
+        let valid = match value {
+            Value::Null => true,
+            Value::String(key) => is_tmux_key(key) || is_modifiers(key),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "settings.{KEYS}.{action}: {value} is not a tmux key such as t, C-t, M-Left or \
+                 F5, modifiers such as M- (the digits 1-9 are added), or null"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Refuses a user settings block whose `keys` names an action `defaults` does not have, or holds
 /// a value that is not a tmux key (or, for a modifier family, not modifiers). No `keys`: nothing
@@ -214,6 +256,40 @@ mod tests {
         assert_eq!(expand("M-").len(), 9);
         assert_eq!(expand("M-")[0], "M-1");
         assert_eq!(expand("C-Tab"), ["C-Tab"]);
+    }
+
+    #[test]
+    fn a_plugins_own_table_is_checked() {
+        for settings in [
+            json!(null),
+            json!("text"),
+            json!({"editor": "nvim"}),
+            json!({"keys": null}),
+            json!({"keys": {}}),
+            json!({"keys": {"open": "t", "new_agent": "C-S-Tab", "pane": "C-M-", "off": null}}),
+        ] {
+            assert_eq!(check_defaults(&settings), Ok(()), "{settings}");
+        }
+        for (settings, names) in [
+            (json!({"keys": ["a", "b"]}), "settings.keys must map"),
+            (json!({"keys": "sk-secret"}), "settings.keys must map"),
+            (json!({"keys": {"open picker": "t"}}), "\"open picker\""),
+            (json!({"keys": {"open'": "t"}}), "\"open'\""),
+            (json!({"keys": {"Open": "t"}}), "[a-z_]+"),
+            (json!({"keys": {"open-it": "t"}}), "[a-z_]+"),
+            (json!({"keys": {"": "t"}}), "[a-z_]+"),
+            (json!({"keys": {"open": "'"}}), "settings.keys.open"),
+            (json!({"keys": {"open": "two words"}}), "\"two words\""),
+            (json!({"keys": {"open": ""}}), "settings.keys.open"),
+            (json!({"keys": {"open": 1}}), "settings.keys.open: 1"),
+            (
+                json!({"keys": {"api": {"token": "sk-secret"}}}),
+                "settings.keys.api",
+            ),
+        ] {
+            let error = check_defaults(&settings).unwrap_err();
+            assert!(error.contains(names), "{settings}: {error}");
+        }
     }
 
     /// A key that ends in `-` is a key: the default of its action is one, so it is never a

@@ -653,6 +653,70 @@ fn the_same_id_in_a_later_root_is_in_error_and_the_first_one_runs() {
     );
 }
 
+/// A plugin's own key table is spliced into the server's tmux.conf, so one tx could not write
+/// there (a quote, a space, something that is no key table at all) puts that plugin in error,
+/// naming the manifest's key; every other plugin and command runs.
+#[test]
+fn a_plugin_whose_own_key_table_cannot_be_bound_is_in_error_naming_the_key() {
+    for (keys, reason) in [
+        (
+            "{ open: \"it's\" }",
+            "the manifest's settings.keys.open: \"it's\" is not a tmux key",
+        ),
+        (
+            "{ open: two words }",
+            "the manifest's settings.keys.open: \"two words\" is not a tmux key",
+        ),
+        (
+            "{ open picker: t }",
+            "the manifest's settings.keys: the action name \"open picker\" must match [a-z_]+",
+        ),
+        (
+            "{ api: { token: sk-secret } }",
+            "the manifest's settings.keys.api: {\"token\":\"sk-secret\"} is not a tmux key",
+        ),
+    ] {
+        let cli = Cli::new();
+        write_plugin(
+            cli.plugins_dir(),
+            "hello",
+            &format!("{}settings:\n  keys: {keys}\n", manifest("hello")),
+            &[("hello", HELLO)],
+        );
+        let listing = cli.ok(&["plugins"]);
+        let row = listing
+            .lines()
+            .find(|line| line.starts_with("hello\t"))
+            .unwrap();
+        assert!(
+            row.starts_with(&format!("hello\terror\t{reason}")),
+            "{keys}: {row}"
+        );
+        assert_eq!(
+            listing
+                .lines()
+                .filter(|line| line.contains("\terror"))
+                .count(),
+            1,
+            "{listing}"
+        );
+        cli.fails(&["hello"], 2);
+        cli.ok(&["ls"]);
+    }
+    // A table tx can bind loads, a modifier family included.
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!(
+            "{}settings:\n  keys: {{ open: N, pane: C-M-, off: null }}\n",
+            manifest("hello")
+        ),
+        &[("hello", HELLO)],
+    );
+    position(&rows(&cli.ok(&["plugins"])), "hello\tactive");
+}
+
 #[test]
 fn a_program_that_cannot_run_is_named_and_exits_1() {
     let cli = Cli::new();

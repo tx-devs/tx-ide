@@ -19,8 +19,9 @@ use crate::engine::EngineKind;
 
 /// Under the cache directory: the scan of the plugin roots.
 pub const INDEX_FILE: &str = "plugins-index.json";
-/// The layout of the index file; a file of another format is scanned again.
-const FORMAT: u32 = 2;
+/// The layout of the index file and the rules its manifests were read by; a file of another
+/// format is scanned again. 3: a manifest's key table is checked ([`crate::keys::check_defaults`]).
+const FORMAT: u32 = 3;
 /// In the shipped root: the build its plugins were laid out from, written by `tx update`.
 pub const SHIPPED_STAMP_FILE: &str = ".stamp";
 
