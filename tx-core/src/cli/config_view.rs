@@ -237,11 +237,24 @@ fn strip(user: Value, default: Option<&Value>) -> Option<Value> {
 /// The values of `config` that an older install wrote there ([`SEEDED`]) and that are not today's
 /// default, one line each: `<dotted.key>: <value>`, then what it is and what to do. Such a value
 /// changes what tx does, and tx cannot tell whether the user left it on purpose, so
-/// `--minimize` keeps it and prints these lines.
-pub fn seeded_lines(config: &Value, defaults: &Value) -> Vec<String> {
+/// `--minimize` keeps it and prints these lines. Most are a matter of taste. One that names
+/// something that no longer exists is not: `breaks` says, by dotted key, what such a value
+/// breaks (`breaks tx create: …`), and its line leads with that.
+pub fn seeded_lines(
+    config: &Value,
+    defaults: &Value,
+    breaks: &BTreeMap<&str, String>,
+) -> Vec<String> {
     let seeded = value(SEEDED, Path::new("seeded.yaml")).expect("the frozen seeded values parse");
     let mut lines = Vec::new();
-    seeded_under(&mut lines, "", config, Some(defaults), Some(&seeded));
+    seeded_under(
+        &mut lines,
+        "",
+        config,
+        Some(defaults),
+        Some(&seeded),
+        breaks,
+    );
     lines
 }
 
@@ -251,6 +264,7 @@ fn seeded_under(
     config: &Value,
     default: Option<&Value>,
     seeded: Option<&Value>,
+    breaks: &BTreeMap<&str, String>,
 ) {
     if let Value::Object(entries) = config {
         for (name, value) in entries {
@@ -265,6 +279,7 @@ fn seeded_under(
                 value,
                 default.and_then(|default| default.get(name)),
                 seeded.and_then(|seeded| seeded.get(name)),
+                breaks,
             );
         }
         return;
@@ -279,10 +294,16 @@ fn seeded_under(
         Some(default) => format!("today's default is {}", flow(default)),
         None => "tx has no default for it today".to_owned(),
     };
-    lines.push(format!(
-        "{key}: {} — an older install wrote this; {today}; delete the line to follow tx",
-        flow(config)
-    ));
+    lines.push(match breaks.get(key) {
+        Some(breaks) => format!(
+            "{key}: {} — {breaks}; an older install wrote this; {today}; delete the line",
+            flow(config)
+        ),
+        None => format!(
+            "{key}: {} — an older install wrote this; {today}; delete the line to follow tx",
+            flow(config)
+        ),
+    });
 }
 
 /// How many values a config holds: its leaves, a list counting as one and a `null` under a key
@@ -704,7 +725,7 @@ mod tests {
         assert_eq!(count(&kept), 6);
         // The user's own values (the assistant's model, the switched-off engine) are not named.
         assert_eq!(
-            seeded_lines(&kept, &defaults),
+            seeded_lines(&kept, &defaults, &BTreeMap::new()),
             [
                 "agent.roles: [COMMON, DEVELOPER] — an older install wrote this; today's default \
                  is []; delete the line to follow tx",
@@ -720,6 +741,36 @@ mod tests {
             minimized(json!({"agent": {"engine": "claude"}}), &defaults),
             Value::Null
         );
-        assert_eq!(seeded_lines(&Value::Null, &defaults), [""; 0]);
+        assert_eq!(
+            seeded_lines(&Value::Null, &defaults, &BTreeMap::new()),
+            [""; 0]
+        );
+    }
+
+    /// A value an older install wrote that names something gone is no matter of taste: its line
+    /// leads with what it breaks. A key that breaks something but was never seeded is the
+    /// user's own, and is not named.
+    #[test]
+    fn a_seeded_value_that_breaks_something_says_so() {
+        let defaults = json!({"agent": {"roles": [], "effort": 3, "model": "claude-opus-5-5"}});
+        let config = json!({
+            "agent": {"roles": ["COMMON", "DEVELOPER"], "effort": "high", "model": "mine"},
+        });
+        let breaks = BTreeMap::from([
+            (
+                "agent.roles",
+                "breaks tx create: there is no role DEVELOPER".to_owned(),
+            ),
+            ("agent.model", "breaks something".to_owned()),
+        ]);
+        assert_eq!(
+            seeded_lines(&config, &defaults, &breaks),
+            [
+                "agent.roles: [COMMON, DEVELOPER] — breaks tx create: there is no role DEVELOPER; \
+                 an older install wrote this; today's default is []; delete the line",
+                "agent.effort: high — an older install wrote this; today's default is 3; delete \
+                 the line to follow tx",
+            ]
+        );
     }
 }

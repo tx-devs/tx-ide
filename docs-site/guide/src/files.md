@@ -62,6 +62,9 @@ nothing tx does. A value the older install wrote that is no longer the default (
 it wrote is frozen in `tx-core/seeded.yaml`) stays in your file, since tx cannot tell whether you
 kept it on purpose, and `--minimize` names each one:
 `agent.effort: high — an older install wrote this; today's default is 3; delete the line to follow tx`.
+A value that names a role that no longer exists, as the old `agent.roles: [COMMON, DEVELOPER]`
+does, is no matter of taste: its line starts with `breaks tx create: there is no role DEVELOPER`,
+and `tx create` fails until you delete it.
 `tx update` says how many values of the file only repeat a default, until none does.
 `tmux.conf` is sourced last by the IDE's tmux server, and `nvim/tx.lua` runs last in every nvim
 view, so what they set wins over what tx ships. `roles/` (your own

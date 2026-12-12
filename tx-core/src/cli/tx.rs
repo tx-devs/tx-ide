@@ -14,6 +14,7 @@ use crate::host::args::{Global, UsageError};
 use crate::host::user_config::ConfigError;
 use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
+use crate::profile::RoleError;
 use crate::program::on_path;
 use crate::{
     AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
@@ -217,7 +218,7 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     let user = config_view::read_user(&path).map_err(Failure::Config)?;
     let defaults = config_view::defaults_value(&installation.index);
     if view == args::ConfigView::Minimize {
-        return minimize(&path, user, &defaults);
+        return minimize(&path, user, &defaults, &installation.config);
     }
     let mut errors: BTreeMap<&str, String> = unreadable
         .iter()
@@ -254,11 +255,12 @@ fn failed_if(failed: bool) -> ExitCode {
 /// tx does stays the same. The file before is kept beside it as `<file>.bak.<seconds>`, comments
 /// and all. A value an older install wrote that today's default no longer is stays too, and is
 /// named after the summary ([`config_view::seeded_lines`]): whether to follow tx there is the
-/// user's call.
+/// user's call, unless the value names a role that is gone ([`missing_roles`]).
 fn minimize(
     path: &Path,
     user: serde_json::Value,
     defaults: &serde_json::Value,
+    config: &crate::CoreConfig,
 ) -> Result<ExitCode, Failure> {
     let before = config_view::count(&user);
     let minimized = config_view::minimized(user, defaults);
@@ -271,10 +273,37 @@ fn minimize(
     } else {
         write_minimized(path, &minimized, before - kept, kept)?;
     }
-    for line in config_view::seeded_lines(&minimized, defaults) {
+    let breaks = missing_roles(config, &minimized);
+    for line in config_view::seeded_lines(&minimized, defaults, &breaks) {
         println!("{line}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the `agent.roles` of a config file break, for [`config_view::seeded_lines`]: every
+/// `tx create` without `--role` or `--agent` launches with them, and a role with no file under
+/// the profile directories refuses the launch. An older install wrote `[COMMON, DEVELOPER]`
+/// there, and `DEVELOPER` has since become an agent definition. Empty when every role resolves.
+fn missing_roles(
+    config: &crate::CoreConfig,
+    file: &serde_json::Value,
+) -> BTreeMap<&'static str, String> {
+    let profiles =
+        crate::profile::Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone());
+    let missing: Vec<&str> = file["agent"]["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|role| !profiles.has_role(role))
+        .collect();
+    if missing.is_empty() {
+        return BTreeMap::new();
+    }
+    BTreeMap::from([(
+        "agent.roles",
+        format!("breaks tx create: there is no role {}", missing.join(", ")),
+    )])
 }
 
 /// Replaces the user's file with `minimized` after a backup beside it, and says what went.
@@ -519,6 +548,8 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 }
             }
             let definition = definition.map(|choice| *choice);
+            // Without --role and --agent the roles are `agent.roles` of the config file.
+            let configured_roles = roles.is_empty() && definition.is_none();
             let mut launch = defaults.launch(engine, roles, definition, options, prompt);
             if !engine_args.is_empty() {
                 launch = launch.option(crate::ENGINE_ARGS_OPTION, engine_args);
@@ -530,7 +561,20 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             for (key, value) in env {
                 opts = opts.env(key, value);
             }
-            let id = core.create_agent(opts)?;
+            let id = match core.create_agent(opts) {
+                // A role nobody named on the command line: the error says where it is from.
+                Err(error @ CoreError::Profile(RoleError::UnknownRole { .. }))
+                    if configured_roles =>
+                {
+                    let file = config_file(&invocation.global, core.config());
+                    eprintln!(
+                        "tx: {error}: the role is from agent.roles in {}",
+                        file.display()
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+                created => created?,
+            };
             writeln!(out, "{id}").ok();
         }
         Verb::Fork {

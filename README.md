@@ -185,7 +185,9 @@ resources, and reloads the IDE's tmux config — without linking a dotfile.
 of its values only repeat today's defaults, and `tx config --minimize` drops those, keeping a
 backup of the file (`config.yaml.bak.<seconds>`, comments and all). A value the older install
 wrote that is no longer the default stays, and `--minimize` lists each with today's default:
-delete the line to follow tx, or keep it if it is your choice. tx now ships tmux's own keys (prefix
+delete the line to follow tx, or keep it if it is your choice. One marked `breaks tx create`, as
+the old `agent.roles: [COMMON, DEVELOPER]` is, names a role that no longer exists: delete that
+line. tx now ships tmux's own keys (prefix
 `C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
 `~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there, and
 says which of the two it did (when your own file sets no prefix, or it can't write the file, it
