@@ -225,7 +225,7 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
         config_view::effective_text(&defaults, user, &path, &refused, &user_plugins)
     );
     // After the text, where a terminal leaves them in sight.
-    for warning in crate::cli::check::config_warnings(&installation) {
+    for warning in crate::cli::check::config_warnings(&installation, &path) {
         eprintln!("tx: config: {}: warning: {warning}", path.display());
     }
     Ok(ExitCode::SUCCESS)

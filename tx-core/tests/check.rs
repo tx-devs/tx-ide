@@ -392,6 +392,32 @@ fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
     );
 }
 
+/// A bare `#` is YAML's comment: the key reads as null and the action is unbound without a word.
+/// The warning names the setting and what to quote. A key that is null in so many words is not
+/// one.
+#[test]
+fn a_key_that_a_bare_comment_character_emptied_is_a_warning() {
+    let cli = clean();
+    plugin_t(&cli, "settings: { keys: { open: t, close: c } }\n", &[]);
+    cli.write_yaml(
+        "plugins:\n  t:\n    settings:\n      keys:\n        open: #\n        close: null\n",
+    );
+    let outcome = check(&cli, &["harness", "check", "--plugins"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.out);
+    let warnings: Vec<&str> = outcome
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("warning"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [format!(
+            "{}: warning: plugins.t.settings.keys.open: the value is empty: quote \"#\"",
+            cli.state().join("config.yaml").display()
+        )]
+    );
+}
+
 /// A setting the plugin's own settings do not name is marked as the user's and may do nothing:
 /// a warning, with the name it is close to or the names there are. A plugin whose manifest has
 /// no mapping of settings takes any.

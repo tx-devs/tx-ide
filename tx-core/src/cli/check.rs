@@ -7,10 +7,13 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::config::SHIPPED_PLUGINS_DIR;
 use crate::host::bundle::Stamp;
 use crate::host::setup::{Failure, Installation};
 use crate::host::user_config::RETIRED;
+use crate::keys::KEYS;
 use crate::plugin::manifest::{BIN_DIR, MANIFEST_FILE};
 use crate::plugin::{Manifest, PluginStatus};
 use crate::program::on_path;
@@ -198,7 +201,7 @@ impl Checking<'_> {
                 ),
             );
         }
-        for warning in config_warnings(installation) {
+        for warning in config_warnings(installation, file) {
             self.warning(file, warning);
         }
     }
@@ -236,11 +239,26 @@ impl Checking<'_> {
 /// a setting the plugin's own settings do not have, when its manifest gives it a mapping of them:
 /// such a setting is marked as the user's and may well do nothing. Never an error: a plugin may be
 /// installed on another machine, and a plugin may read settings its manifest does not list.
-/// `tx config`, `tx harness check` and `tx update` print these.
-pub fn config_warnings(installation: &Installation) -> Vec<String> {
+/// And a key that is empty because `file`, the config's text, has it as a bare `#` or `~`
+/// ([`bare_key`]). `tx config`, `tx harness check` and `tx update` print these.
+pub fn config_warnings(installation: &Installation, file: &Path) -> Vec<String> {
     let index = &installation.index;
+    // No file is no entries: nothing below asks for its text.
+    let text = std::fs::read_to_string(file).unwrap_or_default();
     let mut warnings = Vec::new();
     for (id, entry) in crate::host::user_config::entries(&installation.file.plugins) {
+        let unbound = entry.settings.get(KEYS).and_then(Value::as_object);
+        for (action, _) in unbound
+            .into_iter()
+            .flatten()
+            .filter(|(_, key)| key.is_null())
+        {
+            if let Some(key) = bare_key(&text, action) {
+                warnings.push(format!(
+                    "plugins.{id}.settings.{KEYS}.{action}: the value is empty: quote \"{key}\""
+                ));
+            }
+        }
         let Some(installed) = index.plugins.iter().find(|installed| installed.id == id) else {
             let hint = if RETIRED.contains(&id.as_str()) {
                 format!(" (retired: {})", retirement(&id))
@@ -273,6 +291,17 @@ pub fn config_warnings(installation: &Installation) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// The key a line of the config's `text` gives `action` when that key is one YAML reads as
+/// nothing: `#` opens a comment and `~` is null, so `open: #` unbinds the action without a word.
+/// Only a line that holds the action and that one character counts; whose `keys` the line is
+/// under is not looked at, the caller knows the action is null.
+fn bare_key(text: &str, action: &str) -> Option<&'static str> {
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(action)?.strip_prefix(':')?.trim();
+        ["#", "~"].into_iter().find(|key| *key == value)
+    })
 }
 
 /// ` (did you mean "<candidate>"?)` for the one of `candidates` a mistyped `name` most likely
@@ -331,6 +360,16 @@ mod tests {
         assert_eq!(hint("tone"), " (did you mean \"tune\"?)");
         assert_eq!(hint("tuor"), "");
         assert_eq!(hint("focus-timer"), "");
+    }
+
+    #[test]
+    fn a_bare_comment_or_null_character_is_found_on_the_actions_line() {
+        let text = "plugins:\n  timeline:\n    settings:\n      keys:\n        open: #\n        close:   ~  \n        other: null\n        said: # unbound on purpose\n";
+        assert_eq!(bare_key(text, "open"), Some("#"));
+        assert_eq!(bare_key(text, "close"), Some("~"));
+        assert_eq!(bare_key(text, "other"), None);
+        assert_eq!(bare_key(text, "said"), None);
+        assert_eq!(bare_key(text, "absent"), None);
     }
 
     #[test]

@@ -1689,6 +1689,66 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
     cli.tmux(&["kill-server"]);
 }
 
+/// A quote and a backslash are keys tmux binds. No fragment knows of them: each splices its key
+/// option between single quotes, and the option's value is written so that this reads as the
+/// key (`tx_core::keys::option_word`). Asked of tmux's own parser, in the prefix and the root
+/// table, when the server starts and when it reloads; and a reload unbinds them again.
+#[test]
+fn a_quote_or_a_backslash_is_a_key_that_binds_and_unbinds() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.write_yaml(
+        "plugins:\n  picker: { settings: { keys: { open: \"'\" } } }\n  \
+         kill: { settings: { keys: { kill: '\"' } } }\n  \
+         edit: { settings: { keys: { edit: \\ } } }\n  \
+         timeline: { settings: { keys: { open: \"M-'\" } } }\n  \
+         ide: { settings: { keys: { pane_left: \"C-'\", scroll_up: 'C-\\' } } }\n",
+    );
+    cli.ok(&["update"]);
+    assert!(
+        cli.tmux_with_conf(&["new-session", "-d", "-s", "probe", "sleep", "60"])
+            .status
+            .success()
+    );
+    let bound = |table: &str, key: &str| cli.tmux_out(&["list-keys", "-T", table, key]);
+    let all_bound = || {
+        bound("prefix", "'").contains("pick")
+            && bound("prefix", "\"").contains("kill")
+            && bound("prefix", "\\").contains("edit")
+            && bound("prefix", "M-'").contains("_timeline-open")
+            && bound("root", "C-'").contains("tmux-nav")
+            && bound("prefix", "C-'").contains("send-prefix")
+            && bound("root", "C-\\").contains("PageUp")
+    };
+    assert!(cli.wait_for(5, all_bound), "on start");
+    assert_eq!(
+        cli.tmux_out(&["show-option", "-gv", "@tx-key-kill-kill"]),
+        "\""
+    );
+    let installed = installed(&cli);
+    assert!(installed.contains("picker\tkeys='\t"), "{installed:?}");
+    assert!(installed.contains("edit\tkeys=\\\t"), "{installed:?}");
+    let out = cli.ok(&["update"]);
+    assert!(out.contains("reloaded"), "{out:?}");
+    assert!(all_bound(), "after a reload");
+    cli.write_yaml("");
+    let out = cli.ok(&["update"]);
+    assert!(out.contains("reloaded"), "{out:?}");
+    assert!(cli.wait_for(5, || bound("prefix", "t").contains("pick")));
+    for (table, key) in [
+        ("prefix", "'"),
+        ("prefix", "\""),
+        ("prefix", "\\"),
+        ("prefix", "M-'"),
+        ("root", "C-'"),
+        ("prefix", "C-'"),
+        ("root", "C-\\"),
+    ] {
+        assert_eq!(bound(table, key), "", "{table} {key}");
+    }
+    cli.tmux(&["kill-server"]);
+}
+
 #[test]
 fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
     let cli = Cli::new();

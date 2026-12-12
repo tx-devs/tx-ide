@@ -200,8 +200,15 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
     }) {
         return Ok(Config::default());
     }
-    serde_norway::from_str(text)
-        .map_err(|error| ConfigError(format!("{}: {error}", path.display())))
+    serde_norway::from_str(text).map_err(|error| {
+        // Text that is no YAML at all, where the same text with other values would load: most
+        // often a key such as `?` written bare.
+        let hint = match serde_norway::from_str::<serde_json::Value>(text) {
+            Err(_) => " (quote punctuation keys such as \"?\" or \"#\")",
+            Ok(_) => "",
+        };
+        ConfigError(format!("{}: {error}{hint}", path.display()))
+    })
 }
 
 /// Ids of plugins that no longer exist. Their `config.yaml` entries are ignored like any entry
@@ -412,6 +419,24 @@ mod tests {
     fn malformed_yaml_names_the_file() {
         let error = parse_text("agent: [1, 2\n").unwrap_err();
         assert!(error.0.starts_with("/c/config.yaml: "), "{error}");
+    }
+
+    /// A key such as `?` written bare is not YAML: the error says to quote it. A file that is
+    /// YAML and holds a wrong key or value gets no such hint.
+    #[test]
+    fn yaml_that_does_not_parse_gets_the_hint_to_quote_punctuation() {
+        let hint = "(quote punctuation keys such as \"?\" or \"#\")";
+        for key in ["?", "-", "*", "[", "@"] {
+            let text =
+                format!("plugins:\n  keymap:\n    settings:\n      keys:\n        open: {key}\n");
+            let error = parse_text(&text).unwrap_err();
+            assert!(error.0.starts_with("/c/config.yaml: "), "{error}");
+            assert!(error.0.ends_with(hint), "{key}: {error}");
+        }
+        for text in ["agnet: {}\n", "agent:\n  effort: [3]\n"] {
+            let error = parse_text(text).unwrap_err();
+            assert!(!error.0.contains(hint), "{error}");
+        }
     }
 
     #[test]

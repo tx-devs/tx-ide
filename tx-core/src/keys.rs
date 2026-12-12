@@ -17,9 +17,9 @@ pub const KEYS: &str = "keys";
 
 /// Refuses a plugin's own settings whose `keys` is not a key table: every action name must
 /// match `[a-z_]+` and every value be a tmux key, modifiers (a family) or `null`. The front end
-/// makes each action a part of a tmux option's name and splices its key into single-quoted tmux
-/// config, so a plugin that keeps anything else under `keys` would break the server's config
-/// or put its values into the server's options. No `keys`, or a `null` one: nothing to check.
+/// makes each action a part of a tmux option's name and splices its key into quoted tmux config
+/// ([`option_word`]), so a plugin that keeps anything else under `keys` would break the server's
+/// config or put its values into the server's options. No `keys`, or a `null` one: nothing to check.
 /// `Err`: why, naming the key from `settings` on.
 pub fn check_defaults(settings: &Value) -> Result<(), String> {
     let table = match settings.get(KEYS) {
@@ -113,7 +113,7 @@ const NAMED: &[&str] = &[
 ];
 
 /// Modifiers (`C-`, `M-`, `S-`) and then one key: a printable ASCII character, a named key, or
-/// F1-F12. A quote or backslash is refused: the key is spliced into single-quoted tmux config.
+/// F1-F12. A quote or a backslash is a key like any other: [`option_word`] quotes it for tmux.
 pub fn is_tmux_key(text: &str) -> bool {
     let mut base = text;
     while let Some(rest) = strip_modifier(base).filter(|rest| !rest.is_empty()) {
@@ -125,7 +125,7 @@ pub fn is_tmux_key(text: &str) -> bool {
         _ => None,
     };
     match single {
-        Some(character) => character.is_ascii_graphic() && !"'\"\\".contains(character),
+        Some(character) => character.is_ascii_graphic(),
         None => {
             NAMED.iter().any(|name| name.eq_ignore_ascii_case(base))
                 || base
@@ -177,6 +177,21 @@ pub fn canonical(key: &str) -> String {
         .collect()
 }
 
+/// The word of tmux config that sets a key option to `key`: `set -g @tx-key-<plugin>-<action>
+/// <word>`. A key fragment splices the option's value between single quotes (`bind '$KEY' …`),
+/// and tmux's single quotes hold every character but `'` itself. So the value spells a `'` as
+/// `'"'"'`: that ends the fragment's quotes, gives the `'` in double quotes and opens single
+/// quotes again, and tmux joins the pieces into one word as a shell does. No fragment has to
+/// know. The word is the value in single quotes, or in double quotes when it holds a `'`; a key
+/// holds one character besides its modifiers, so such a value has nothing else to escape.
+pub fn option_word(key: &str) -> String {
+    if key.contains('\'') {
+        format!("\"{}\"", key.replace('\'', "'\\\"'\\\"'"))
+    } else {
+        format!("'{key}'")
+    }
+}
+
 /// How a message names what the user pressed for a plugin's prefix-table action: `prefix+t` with
 /// the key the settings give it, or the plugin's id when the action is unbound (it ran some other
 /// way).
@@ -221,7 +236,7 @@ mod tests {
     fn plausible_keys() {
         for key in [
             "t", "T", "/", "-", "|", ";", "#", "C-t", "M-Left", "C-S-Tab", "c-h", "F5", "f12",
-            "C--", "Space", "pageup", "M-C-x",
+            "C--", "Space", "pageup", "M-C-x", "'", "\"", "\\", "C-'", "M-\\",
         ] {
             assert!(is_tmux_key(key), "{key:?}");
         }
@@ -232,10 +247,7 @@ mod tests {
             "C-",
             "F13",
             "F0",
-            "'",
-            "\"",
-            "\\",
-            "C-'",
+            "''",
             "é",
             "open picker",
             "X-t",
@@ -243,6 +255,19 @@ mod tests {
         ] {
             assert!(!is_tmux_key(key), "{key:?}");
         }
+    }
+
+    /// What a fragment splices between single quotes reads as the key: tmux's own parser is
+    /// asked in `tests/ide.rs`.
+    #[test]
+    fn a_key_option_is_written_as_a_word_of_tmux_config() {
+        assert_eq!(option_word("t"), "'t'");
+        assert_eq!(option_word(""), "''");
+        assert_eq!(option_word("\""), "'\"'");
+        assert_eq!(option_word("\\"), "'\\'");
+        assert_eq!(option_word("#"), "'#'");
+        assert_eq!(option_word("'"), r#""'\"'\"'""#);
+        assert_eq!(option_word("C-'"), r#""C-'\"'\"'""#);
     }
 
     #[test]
@@ -278,7 +303,7 @@ mod tests {
             (json!({"keys": {"Open": "t"}}), "[a-z_]+"),
             (json!({"keys": {"open-it": "t"}}), "[a-z_]+"),
             (json!({"keys": {"": "t"}}), "[a-z_]+"),
-            (json!({"keys": {"open": "'"}}), "settings.keys.open"),
+            (json!({"keys": {"open": "''"}}), "settings.keys.open"),
             (json!({"keys": {"open": "two words"}}), "\"two words\""),
             (json!({"keys": {"open": ""}}), "settings.keys.open"),
             (json!({"keys": {"open": 1}}), "settings.keys.open: 1"),

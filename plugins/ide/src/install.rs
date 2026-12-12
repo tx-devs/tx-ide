@@ -89,7 +89,7 @@ fn conf_text(
          set-environment -g TX_BIN \"{exe}\"\n",
     );
     for (option, key) in keys {
-        text.push_str(&format!("set -g {option} '{key}'\n"));
+        text.push_str(&format!("set -g {option} {}\n", keys::option_word(key)));
     }
     text.push_str(&format!(
         "source-file \"{data}/conf/tmux.conf\"\n\
@@ -123,8 +123,8 @@ fn key_table<'a>(core: &'a TxCore, id: &str) -> Option<&'a serde_json::Value> {
 }
 
 /// The key table of every published fragment's plugin as tmux options, fragment order: the key,
-/// or empty for an action the user unbound. Values were checked when the plugins loaded (no
-/// quote can break the single-quoted option value).
+/// or empty for an action the user unbound. Values were checked when the plugins loaded, and
+/// [`keys::option_word`] quotes each for the config, a quote or a backslash included.
 fn key_options(core: &TxCore, fragments: &[(String, String)]) -> Vec<(String, String)> {
     fragments
         .iter()
