@@ -627,8 +627,9 @@ fi
 # === Final ===
 # What step 5 said of an install from before tx shipped tmux's own keys and kept its defaults out
 # of config.yaml: the line of update step 3, which ends in what it did with the old prefix, and
-# the notice that counts the values `tx config --minimize` drops. A dry run ran no update, and a
-# fresh install has neither line.
+# the notice that counts the values `tx config --minimize` drops. Every ending an older install
+# gets has a note, since its | - and h j k l keys went whatever became of the prefix. A dry run
+# ran no update, and a fresh install has neither line.
 UPGRADE_NOTES=()
 # The one file under <config> an update writes unasked, named only when this run wrote it.
 KEPT_PREFIX=""
@@ -652,6 +653,10 @@ case "$(grep -m 1 '^update 3: ' <<<"${UPDATE_OUTPUT:-}")" in
   UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. $TX_CONFIG/tmux.conf could not
     be written, so the IDE's prefix is now C-b: the three lines that keep C-a are under
     \`tx update\` above, for you to add to that file." "$OLD_KEYS")
+  ;;
+*"was left as it is")
+  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. Your own $TX_CONFIG/tmux.conf
+    was left as it is, and the prefix it sets is still the IDE's." "$OLD_KEYS")
   ;;
 esac
 repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeats\{0,1\} tx.s default.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
@@ -712,7 +717,8 @@ cat <<EOF
 ${B}Your own config:${X}
   - $DOTFILES
   - $TX_CONFIG is yours, and tx never writes there on its own: only what you run does
-    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`)$KEPT_PREFIX.
+    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`,
+    \`tx tune apply\`)$KEPT_PREFIX.
     What you put there wins over tx's defaults:
       config.yaml     settings, only the keys you change (\`tx config\` shows the result,
                       \`tx config --defaults\` every key)

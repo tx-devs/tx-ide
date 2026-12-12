@@ -702,6 +702,10 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
             "{closing}"
         );
         assert!(
+            closing.contains("`tx layout save`,\n    `tx tune apply`)."),
+            "{closing}"
+        );
+        assert!(
             closing.contains("Undo:\n  cargo uninstall tx-core\n"),
             "{closing}"
         );
@@ -802,4 +806,36 @@ fn after_an_upgrade_that_left_the_users_tmux_conf_the_closing_text_says_the_pref
         "the lines to add:\n{output}"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "set -g mouse on\n");
+}
+
+/// An upgrade that found a `tmux.conf` of the user's with a prefix of its own keeps both, and
+/// still says where the keys tx shipped before went.
+#[test]
+fn after_an_upgrade_that_left_a_tmux_conf_with_a_prefix_the_closing_text_names_the_old_keys() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    stand_ins(home.path());
+    older_install(home.path());
+    let file = home.path().join(".config/tx-ide/tmux.conf");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "set -g prefix C-s\n").unwrap();
+
+    let output = real_run(home.path());
+    let closing = closing_text(&output);
+    assert!(closing.contains("\nThis upgrade:\n"), "{closing}");
+    assert!(
+        closing.contains(&format!(
+            "Your own {}\n    was left as it is, and the prefix it sets is still the IDE's.",
+            file.display()
+        )),
+        "{closing}"
+    );
+    assert!(
+        closing.contains("The | and - splits and the h j k l resize keys tx shipped before"),
+        "{closing}"
+    );
+    assert!(!closing.contains("is now C-b"), "{closing}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "set -g prefix C-s\n");
 }
