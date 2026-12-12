@@ -575,7 +575,7 @@ fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
     );
     cli.write_yaml("plugins:\n  hello:\n    settings:\n      keys:\n        open: y\n");
     let output = cli.command(&["config"]).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "an error printed is exit 1");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -601,6 +601,59 @@ fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
         !verb_stderr.contains("usage:"),
         "must not dump USAGE\n{verb_stderr}"
     );
+}
+
+/// A plugin whose `plugin.yaml` does not read is no longer left out: `tx config` and
+/// `tx config --defaults` list it as in error with the reason, name its file on stderr and exit
+/// 1, whether or not `config.yaml` has an entry for it; `tx update` names it and goes on.
+#[test]
+fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_update() {
+    let cli = Cli::new();
+    let directory = write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!("{}verbz: []\n", manifest("hello")),
+        &[("hello", HELLO)],
+    );
+    let file = directory.join("plugin.yaml");
+    for yaml in ["", "plugins:\n  hello: { settings: { greeting: hi } }\n"] {
+        cli.write_yaml(yaml);
+        for view in [&["config"][..], &["config", "--defaults"]] {
+            let output = cli.command(view).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{view:?} {yaml:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.starts_with("  hello:"))
+                .unwrap_or_else(|| panic!("{view:?} {yaml:?}: no hello\n{stdout}"));
+            assert!(
+                line.contains("# error: plugin.yaml: line ")
+                    && line.contains("unknown field `verbz`"),
+                "{line}"
+            );
+            assert!(
+                !stdout.contains("greeting"),
+                "no settings of a plugin in error\n{stdout}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.starts_with(&format!("tx: config: {}: line ", file.display())),
+                "{stderr}"
+            );
+        }
+    }
+    let output = cli.command(&["update"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("tx: update: {}: line ", file.display()))
+            && stderr.contains("unknown field `verbz`"),
+        "{stderr}"
+    );
+    // Mended, both views are whole again.
+    std::fs::write(&file, manifest("hello")).unwrap();
+    cli.ok(&["config"]);
+    cli.ok(&["config", "--defaults"]);
 }
 
 #[test]

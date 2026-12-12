@@ -276,6 +276,18 @@ impl Index {
         self.plugins.iter().any(|installed| installed.id == id)
     }
 
+    /// The plugins whose manifest does not read, each with the reason, in plugin order. A second
+    /// directory of an id is in error too, but it is no plugin: the first one is, and only that
+    /// one is here.
+    pub fn unreadable(&self) -> Vec<(&Installed, &str)> {
+        let mut seen = BTreeSet::new();
+        self.plugins
+            .iter()
+            .filter(|installed| seen.insert(installed.id.as_str()))
+            .filter_map(|installed| Some((installed, installed.manifest.as_ref().err()?.as_str())))
+            .collect()
+    }
+
     /// Whether `installed` came from a root after the first (the user's own, not shipped).
     pub fn is_user(&self, installed: &Installed) -> bool {
         self.roots.first() != Some(&installed.root)

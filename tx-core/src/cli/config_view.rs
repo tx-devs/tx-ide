@@ -30,7 +30,8 @@ const ENABLED_KEY: &str = "enabled";
 /// all, when that block alone reads as the settings the manifest parsed to; any other way of
 /// writing them (a flow mapping that goes on over several lines, an alias to an anchor elsewhere
 /// in the file) is printed as the parsed value, without its comments. Only this printout reads
-/// the manifests' text: the defaults tx works with are [`defaults_value`].
+/// the manifests' text: the defaults tx works with are [`defaults_value`]. A plugin whose manifest
+/// does not read has no defaults to print: it is listed as in error, with the reason.
 pub fn defaults_text(index: &Index) -> String {
     let mut text = format!(
         "# tx's defaults, for this build and the plugins installed here. Your own config.yaml\n\
@@ -42,15 +43,26 @@ pub fn defaults_text(index: &Index) -> String {
     );
     let mut any = false;
     let mut in_user = false;
-    for installed in &index.plugins {
-        let Ok(manifest) = &installed.manifest else {
-            continue;
-        };
+    let mut seen = BTreeSet::new();
+    // A second directory of an id is not the plugin.
+    for installed in index
+        .plugins
+        .iter()
+        .filter(|installed| seen.insert(installed.id.as_str()))
+    {
         if index.is_user(installed) && !in_user {
             in_user = true;
             text.push_str("\n  # your plugins");
         }
         any = true;
+        let manifest = match &installed.manifest {
+            Ok(manifest) => manifest,
+            Err(reason) => {
+                let line = format!("  {}:", installed.id);
+                write!(text, "\n{line:<44} # error: {}", manifest_error(reason)).unwrap();
+                continue;
+            }
+        };
         if manifest.settings.is_null() {
             write!(text, "\n  {}: {{ enabled: true }}", installed.id).unwrap();
             continue;
@@ -89,6 +101,12 @@ pub fn defaults_text(index: &Index) -> String {
     }
     text.push('\n');
     text
+}
+
+/// What a view says after `# error: ` for a plugin whose manifest does not read; the file is the
+/// `plugin.yaml` of the plugin the line names.
+pub fn manifest_error(reason: &str) -> String {
+    format!("{MANIFEST_FILE}: {reason}")
 }
 
 /// The `settings:` of a manifest as its file has it.
@@ -166,20 +184,27 @@ pub fn read_user(path: &Path) -> Result<Value, ConfigError> {
 /// The defaults as one value: the core's own, and for every installed plugin whose manifest
 /// loaded, `enabled: true` and the settings that manifest parsed to. This is what the user's file
 /// is compared with and laid over, so it never reads a manifest's text: however a plugin writes
-/// its `settings:`, a manifest that loaded has defaults.
+/// its `settings:`, a manifest that loaded has defaults. A plugin whose manifest does not read
+/// has none: it is there as an empty mapping, which keeps its place among the plugins for
+/// [`effective_text`] to show it in error and gives the user's file nothing to repeat.
 pub fn defaults_value(index: &Index) -> Value {
     let mut defaults = value(CORE_DEFAULTS, Path::new("the built-in defaults"))
         .expect("the core's own defaults parse");
+    let mut seen = BTreeSet::new();
     let plugins: serde_json::Map<String, Value> = index
         .plugins
         .iter()
-        .filter_map(|installed| {
-            let manifest = installed.manifest.as_ref().ok()?;
-            let mut entry = serde_json::json!({ ENABLED_KEY: true });
-            if !manifest.settings.is_null() {
-                entry[SETTINGS_KEY] = manifest.settings.clone();
+        // A second directory of an id is not the plugin.
+        .filter(|installed| seen.insert(installed.id.as_str()))
+        .map(|installed| {
+            let mut entry = serde_json::json!({});
+            if let Ok(manifest) = &installed.manifest {
+                entry[ENABLED_KEY] = Value::Bool(true);
+                if !manifest.settings.is_null() {
+                    entry[SETTINGS_KEY] = manifest.settings.clone();
+                }
             }
-            Some((installed.id.clone(), entry))
+            (installed.id.clone(), entry)
         })
         .collect();
     defaults[PLUGINS_KEY] = Value::Object(plugins);
@@ -289,14 +314,15 @@ pub fn minimized_text(minimized: &Value, backup: &Path) -> String {
 }
 
 /// The user's config laid over the defaults, one line per value; a value the user's file sets is
-/// marked as theirs, and as redundant when it only repeats the default. A plugin in `refused` is
-/// shown as in error with the reason instead of its merged settings; plugins in `user_plugins`
+/// marked as theirs, and as redundant when it only repeats the default. A plugin in `errors` is
+/// shown as in error with what the map says of it (the setting `config.yaml` got wrong, or why
+/// its `plugin.yaml` does not read) instead of its merged settings; plugins in `user_plugins`
 /// are separated under `# your plugins`.
 pub fn effective_text(
     defaults: &Value,
     mut user: Value,
     path: &Path,
-    refused: &BTreeMap<&str, &str>,
+    errors: &BTreeMap<&str, String>,
     user_plugins: &BTreeSet<&str>,
 ) -> String {
     if let Some(plugins) = user.get_mut(PLUGINS_KEY).and_then(Value::as_object_mut) {
@@ -316,7 +342,7 @@ pub fn effective_text(
         path.display()
     );
     for (key, value) in merged.as_object().into_iter().flatten() {
-        let section = (key == PLUGINS_KEY).then_some((refused, user_plugins));
+        let section = (key == PLUGINS_KEY).then_some((errors, user_plugins));
         emit(
             &mut text,
             0,
@@ -337,7 +363,7 @@ fn emit(
     merged: &Value,
     default: Option<&Value>,
     user: Option<&Value>,
-    plugins: Option<(&BTreeMap<&str, &str>, &BTreeSet<&str>)>,
+    plugins: Option<(&BTreeMap<&str, String>, &BTreeSet<&str>)>,
 ) {
     let indent = "  ".repeat(depth);
     let key = scalar(&Value::String(key.to_owned()));
@@ -356,14 +382,10 @@ fn emit(
                     writeln!(text, "  {indent}# not installed").unwrap();
                 }
             }
-            if let Some(reason) = plugins.and_then(|(refused, _)| refused.get(name.as_str())) {
+            if let Some(error) = plugins.and_then(|(errors, _)| errors.get(name.as_str())) {
                 let plugin_key = scalar(&Value::String(name.to_owned()));
                 let line = format!("  {indent}{plugin_key}:");
-                writeln!(
-                    text,
-                    "{line:<44} # error: config.yaml: plugins.{name}.{reason}"
-                )
-                .unwrap();
+                writeln!(text, "{line:<44} # error: {error}").unwrap();
                 continue;
             }
             emit(
@@ -539,11 +561,12 @@ mod tests {
             path(),
         )
         .unwrap();
-        let refused = BTreeMap::from([(
+        let errors = BTreeMap::from([(
             "assistant",
-            "settings.keys.open: no such action (this plugin has: ask)",
+            "config.yaml: plugins.assistant.settings.keys.open: no such action (this plugin has: ask)"
+                .to_owned(),
         )]);
-        let text = effective_text(&defaults, user, path(), &refused, &BTreeSet::new());
+        let text = effective_text(&defaults, user, path(), &errors, &BTreeSet::new());
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -551,6 +574,43 @@ mod tests {
                 "plugins:",
                 "  assistant:                                 # error: config.yaml: plugins.assistant.settings.keys.open: no such action (this plugin has: ask)",
                 "  chat:",
+                "    enabled: true",
+            ],
+            "{text}"
+        );
+    }
+
+    /// A plugin whose manifest does not read has no defaults, only its place among the plugins:
+    /// it is in error there, whether or not the user's file names it.
+    #[test]
+    fn a_plugin_whose_manifest_does_not_read_is_marked_in_error_in_its_place() {
+        let defaults = value(
+            "plugins:\n  chat: { enabled: true }\n  broken: {}\n  mytool: {}\n  other: { enabled: true }\n",
+            path(),
+        )
+        .unwrap();
+        let user = value(
+            "plugins:\n  mytool: { settings: { greeting: hey } }\n",
+            path(),
+        )
+        .unwrap();
+        let errors = BTreeMap::from([
+            ("broken", manifest_error("line 2: unknown field `verbz`")),
+            ("mytool", manifest_error("line 1: missing field `api`")),
+        ]);
+        let user_plugins = BTreeSet::from(["mytool", "other"]);
+        let text = effective_text(&defaults, user, path(), &errors, &user_plugins);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "plugins:",
+                "  chat:",
+                "    enabled: true",
+                "  broken:                                    # error: plugin.yaml: line 2: unknown field `verbz`",
+                "  # your plugins",
+                "  mytool:                                    # error: plugin.yaml: line 1: missing field `api`",
+                "  other:",
                 "    enabled: true",
             ],
             "{text}"

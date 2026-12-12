@@ -12,8 +12,8 @@ use crate::cli::config_view;
 use crate::cli::harness::Engines;
 use crate::host::args::{Global, UsageError};
 use crate::host::user_config::ConfigError;
-use crate::plugin::Index;
 use crate::plugin::external::TRACE_VERB;
+use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
 use crate::{
     AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
@@ -191,7 +191,9 @@ fn plugins(global: &Global, json: bool) -> Result<ExitCode, Failure> {
 /// `tx config [--defaults|--path|--minimize]`: the config as tx reads it. The config file, the
 /// index and the manifests say it all, so no core is opened; only `--minimize` writes, and only
 /// the user's file, after a backup. The merged view ends with a warning for each entry that looks
-/// like a slip ([`crate::cli::check::config_warnings`]).
+/// like a slip ([`crate::cli::check::config_warnings`]). A plugin in error, by its settings in
+/// the file or by a manifest that does not read, is named on stderr and in the view, and the
+/// exit code is 1.
 fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> {
     let core = core_config(global)?;
     let path = config_file(global, &core);
@@ -202,33 +204,50 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     // What every other verb reads first: the file parses, and each plugin's settings are checked
     // against its manifest (refused ones are marked in error below).
     let installation = Installation::read_with(global, core)?;
+    // A plugin whose manifest does not read is in error in both views, and the exit code says so.
+    let unreadable = installation.index.unreadable();
+    for (installed, reason) in &unreadable {
+        let manifest = installed.directory.join(MANIFEST_FILE);
+        eprintln!("tx: config: {}: {reason}", manifest.display());
+    }
     if view == args::ConfigView::Defaults {
         print!("{}", config_view::defaults_text(&installation.index));
-        return Ok(ExitCode::SUCCESS);
+        return Ok(failed_if(!unreadable.is_empty()));
     }
     let user = config_view::read_user(&path).map_err(Failure::Config)?;
     let defaults = config_view::defaults_value(&installation.index);
     if view == args::ConfigView::Minimize {
         return minimize(&path, user, &defaults);
     }
-    let refused: BTreeMap<&str, &str> = installation
-        .entries
+    let mut errors: BTreeMap<&str, String> = unreadable
         .iter()
-        .filter_map(|(id, entry)| Some((id.as_str(), entry.refused.as_deref()?)))
+        .map(|(installed, reason)| (installed.id.as_str(), config_view::manifest_error(reason)))
         .collect();
-    for (id, reason) in &refused {
-        eprintln!("tx: config: {}: plugins.{id}.{reason}", path.display());
+    for (id, entry) in &installation.entries {
+        if let Some(reason) = &entry.refused {
+            eprintln!("tx: config: {}: plugins.{id}.{reason}", path.display());
+            errors.insert(id, format!("config.yaml: plugins.{id}.{reason}"));
+        }
     }
     let user_plugins = installation.index.user_plugin_ids();
     print!(
         "{}",
-        config_view::effective_text(&defaults, user, &path, &refused, &user_plugins)
+        config_view::effective_text(&defaults, user, &path, &errors, &user_plugins)
     );
     // After the text, where a terminal leaves them in sight.
     for warning in crate::cli::check::config_warnings(&installation, &path) {
         eprintln!("tx: config: {}: warning: {warning}", path.display());
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(failed_if(!errors.is_empty()))
+}
+
+/// Exit 1 when the command printed an error, 0 otherwise.
+fn failed_if(failed: bool) -> ExitCode {
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// `tx config --minimize`: the user's file without the values equal to today's defaults, so what

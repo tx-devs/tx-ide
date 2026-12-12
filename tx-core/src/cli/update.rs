@@ -130,6 +130,11 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         .ok();
     }
     let installation = Installation::read_with(global, config)?;
+    // A plugin whose manifest does not read takes no part in the update: say so, and go on.
+    for (installed, reason) in installation.index.unreadable() {
+        let manifest = installed.directory.join(crate::plugin::MANIFEST_FILE);
+        eprintln!("tx: update: {}: {reason}", manifest.display());
+    }
     if refused_settings(global, &installation) {
         summary.failed = true;
         return Ok(summary.finish(&mut out));
