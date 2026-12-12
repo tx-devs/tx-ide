@@ -1,8 +1,8 @@
 //! The settings panel a tool opens with `C`, a drawer over the bottom of its screen: every
 //! declared [`Setting`] under its section, the saved value beside it and the cursor row's
 //! description below. Changes made here are lasting:
-//! the panel hands each one back as an [`Action::Set`], which the tool saves to `config.yaml`
-//! and applies at once.
+//! the panel hands each override back as [`Action::Set`] and each return to a default as
+//! [`Action::Reset`], so `config.yaml` keeps only overrides.
 //!
 //! Keys: j/k move; space flips a toggle or steps a choice, h/l step a choice back or forward;
 //! on a several-choices row space opens its checklist (space checks, Enter or Esc go back);
@@ -29,6 +29,8 @@ pub enum Action {
     Close,
     /// Save `key: value` and apply it.
     Set(&'static str, Value),
+    /// Remove `key` from `config.yaml` and restore its default.
+    Reset(&'static str),
     /// Suspend and open the config file in the operator's editor.
     Edit,
 }
@@ -45,6 +47,14 @@ fn options(setting: &Setting) -> &[String] {
     match &setting.kind {
         Kind::Toggle => &[],
         Kind::Choice(options) | Kind::Several(options) => options,
+    }
+}
+
+fn set_or_reset(setting: &Setting, next: Value) -> Action {
+    if next == setting.default {
+        Action::Reset(setting.key)
+    } else {
+        Action::Set(setting.key, next)
     }
 }
 
@@ -84,7 +94,7 @@ impl Panel {
                         }
                         None => chosen.push(item),
                     }
-                    return Action::Set(setting.key, Value::Array(chosen));
+                    return set_or_reset(setting, Value::Array(chosen));
                 }
                 _ => {}
             }
@@ -101,9 +111,7 @@ impl Panel {
                 Action::Stay
             }
             KeyCode::Char('e') => Action::Edit,
-            KeyCode::Char('d') if *value != setting.default => {
-                Action::Set(setting.key, setting.default.clone())
-            }
+            KeyCode::Char('d') if values.contains_key(setting.key) => Action::Reset(setting.key),
             KeyCode::Char(' ') | KeyCode::Char('l') | KeyCode::Right => {
                 self.change(setting, value, 1)
             }
@@ -115,7 +123,7 @@ impl Panel {
     fn change(&mut self, setting: &Setting, value: &Value, step: i64) -> Action {
         match &setting.kind {
             Kind::Toggle => {
-                Action::Set(setting.key, Value::Bool(!value.as_bool().expect("a bool")))
+                set_or_reset(setting, Value::Bool(!value.as_bool().expect("a bool")))
             }
             Kind::Choice(options) => {
                 let count = options.len() as i64;
@@ -127,7 +135,7 @@ impl Panel {
                     // a value written by hand: the first option either way
                     None => 0,
                 } as usize;
-                Action::Set(setting.key, Value::String(options[next].clone()))
+                set_or_reset(setting, Value::String(options[next].clone()))
             }
             Kind::Several(_) if step > 0 => {
                 self.list = Some(0);
@@ -274,5 +282,67 @@ impl Panel {
         let hint = if self.list.is_some() { LIST_HINT } else { HINT };
         buffer.set_stringn(area.x + 1, bottom - 1, description, inner_width, muted);
         buffer.set_stringn(area.x + 1, bottom, hint, inner_width, muted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_settings() -> Vec<Setting> {
+        vec![
+            Setting {
+                key: "arrows",
+                section: "view",
+                label: "Arrows",
+                description: "Show arrows.",
+                kind: Kind::Toggle,
+                default: Value::Bool(true),
+            },
+            Setting {
+                key: "window",
+                section: "view",
+                label: "Window",
+                description: "Observation window.",
+                kind: Kind::Choice(vec!["30m".to_owned(), "1h".to_owned()]),
+                default: Value::from("30m"),
+            },
+        ]
+    }
+
+    #[test]
+    fn default_key_and_returning_to_default_emit_reset() {
+        let settings = sample_settings();
+        let mut panel = Panel::default();
+        let mut saved = Values::new();
+
+        // `d` does nothing when the key is not saved.
+        assert_eq!(
+            panel.handle_key(KeyEvent::from(KeyCode::Char('d')), &settings, &saved),
+            Action::Stay
+        );
+
+        // Changing away from default sets; changing back resets.
+        assert_eq!(
+            panel.handle_key(KeyEvent::from(KeyCode::Char(' ')), &settings, &saved),
+            Action::Set("arrows", Value::Bool(false))
+        );
+        saved.insert("arrows".to_owned(), Value::Bool(false));
+        assert_eq!(
+            panel.handle_key(KeyEvent::from(KeyCode::Char(' ')), &settings, &saved),
+            Action::Reset("arrows")
+        );
+        assert_eq!(
+            panel.handle_key(KeyEvent::from(KeyCode::Char('d')), &settings, &saved),
+            Action::Reset("arrows")
+        );
+
+        // Even a redundant saved value equal to default is removable with `d`.
+        saved.insert("window".to_owned(), Value::from("30m"));
+        panel.cursor = 1;
+        assert_eq!(
+            panel.handle_key(KeyEvent::from(KeyCode::Char('d')), &settings, &saved),
+            Action::Reset("window")
+        );
     }
 }

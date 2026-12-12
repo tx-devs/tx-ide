@@ -9,7 +9,9 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
+use crate::config::{CONF_FILE, Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
+use crate::core::DEFAULT_TMUX_CONF;
+use crate::host::bundle::KEYS_INSTALLED;
 
 /// Under the data directory: the last update step applied, one integer and a newline.
 pub const STAMP_FILE: &str = "update-version";
@@ -39,6 +41,11 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
         version: 2,
         description: "plugins run as their own programs",
         run: plugins_run_as_their_own_programs,
+    },
+    UpdateStep {
+        version: 3,
+        description: "tx ships tmux's own keys: keep the C-a prefix in <config>/tmux.conf",
+        run: keep_the_old_prefix,
     },
 ];
 
@@ -82,6 +89,81 @@ fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Outcome> {
     Ok(Outcome {
         respawn_agents: true,
     })
+}
+
+/// The prefix tx set before it shipped tmux's own (`C-b`).
+const OLD_PREFIX: &str = "unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n";
+
+/// Step 3: tx stopped setting its own prefix, C-a. An install that had it keeps it, in the user's
+/// own `<config>/tmux.conf`, which the IDE sources last; only the prefix, since a key written
+/// there would beat a plugin's binding of the same key. A file that is there is the user's and
+/// stays as it is. With one directory as config and data, that path is tx's own server config,
+/// so nothing is written. Nor is anything written on a machine where no older IDE ran
+/// ([`an_older_ide_ran`]): its user never had C-a. A `<config>` that cannot be written (read-only, or a link into a store
+/// that is) gets a warning with the lines to add instead, and the step still counts as applied:
+/// failing would stop this `tx update` and every later one at the same place.
+fn keep_the_old_prefix(directories: &Directories) -> io::Result<Outcome> {
+    let file = directories.config.join(CONF_FILE);
+    if directories.config == directories.data
+        || file.symlink_metadata().is_ok()
+        || !an_older_ide_ran(directories)?
+    {
+        return Ok(Outcome::default());
+    }
+    if let Err(error) = write_the_old_prefix(&file) {
+        eprint!("{}", prefix_not_kept(&file, &error));
+    }
+    Ok(Outcome::default())
+}
+
+/// Whether the IDE of an older tx ran on this machine, and so set C-a here: it left the record of
+/// its key fragments, `<data>/keys/.installed`, or the server config it composed,
+/// `<data>/tmux.conf`. Core's own default in that place is no sign, since any verb writes it.
+/// `<config>` is no sign either: it may be synced from another machine, or hold files the user
+/// made before installing.
+fn an_older_ide_ran(directories: &Directories) -> io::Result<bool> {
+    if directories
+        .data
+        .join(KEYS_INSTALLED)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return Ok(true);
+    }
+    match std::fs::read(directories.data.join(CONF_FILE)) {
+        Ok(text) => Ok(text != DEFAULT_TMUX_CONF.as_bytes()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The file step 3 writes: [`OLD_PREFIX`] under a comment that says where it came from.
+fn write_the_old_prefix(file: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    std::fs::write(
+        file,
+        format!(
+            "# Your own settings for tx's tmux server, sourced after everything tx ships, so they\n\
+             # win. Written once by `tx update` (step 3) when tx began shipping tmux's own keys:\n\
+             # this keeps the prefix tx set until then. Delete it for tmux's own, C-b.\n\
+             {OLD_PREFIX}"
+        ),
+    )
+}
+
+/// What step 3 says when it could not write `file`: why, and the lines of [`OLD_PREFIX`] for the
+/// user to add themselves. It is said once, since the step counts as applied.
+fn prefix_not_kept(file: &Path, error: &io::Error) -> String {
+    let mut warning = format!(
+        "tx: update: step 3 could not write {}: {error}\n\
+         tx: update: tx now ships tmux's own prefix, C-b. To keep C-a, add these lines to that \
+         file yourself:\n",
+        file.display()
+    );
+    for line in OLD_PREFIX.lines() {
+        warning.push_str(&format!("    {line}\n"));
+    }
+    warning
 }
 
 /// A step that ran, as `apply_pending` reports it.
@@ -331,14 +413,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "2\n");
+        assert_eq!(stamp(&directories), "3\n");
     }
 
     #[test]
@@ -486,7 +568,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -495,7 +577,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "2\n");
+        assert_eq!(stamp(&directories), "3\n");
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -508,7 +590,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 2);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 3);
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -566,5 +648,110 @@ mod tests {
         std::fs::create_dir_all(directories.config.join("roles")).unwrap();
         assert!(!is_fresh(&directories).unwrap());
         assert_eq!(behind_of(&directories, TWO).unwrap(), Some((0, 2)));
+    }
+
+    /// Used by an older tx with its IDE: the record of the IDE's key fragments exists.
+    fn older_ide_layout() -> (tempfile::TempDir, Directories) {
+        let (root, directories) = used_layout();
+        let installed = directories.data.join(KEYS_INSTALLED);
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(installed, "ide\tkeys=\tunset=\tunhook=\n").unwrap();
+        (root, directories)
+    }
+
+    #[test]
+    fn step_three_keeps_the_old_prefix_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
+        let (_root, directories) = older_ide_layout();
+        keep_the_old_prefix(&directories).unwrap();
+        let file = directories.config.join(CONF_FILE);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.ends_with(OLD_PREFIX), "{written}");
+
+        std::fs::write(&file, "mine").unwrap();
+        keep_the_old_prefix(&directories).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn step_three_with_a_read_only_config_warns_with_the_prefix_lines_and_counts_as_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, directories) = older_ide_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        std::fs::set_permissions(&directories.config, std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::write(stamp_path(&directories), "2\n").unwrap();
+        let file = directories.config.join(CONF_FILE);
+
+        let error = write_the_old_prefix(&file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let warning = prefix_not_kept(&file, &error);
+        assert!(warning.contains(&file.display().to_string()), "{warning}");
+        for line in OLD_PREFIX.lines() {
+            assert!(warning.contains(&format!("    {line}\n")), "{warning}");
+        }
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(
+            applied.iter().map(|one| one.version).collect::<Vec<_>>(),
+            [3]
+        );
+        assert_eq!(stamp(&directories), "3\n");
+        assert!(file.symlink_metadata().is_err(), "nothing was written");
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+    }
+
+    /// A `<config>` whose path runs through a file: the directory cannot be made, and the step
+    /// goes on all the same.
+    #[test]
+    fn step_three_with_a_config_that_cannot_be_made_counts_as_applied() {
+        let (root, directories) = older_ide_layout();
+        let blocker = root.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let directories = Directories {
+            config: blocker.join("config"),
+            ..directories
+        };
+        assert_eq!(
+            keep_the_old_prefix(&directories).unwrap(),
+            Outcome::default()
+        );
+        assert!(!directories.config.exists());
+    }
+
+    /// A `<config>` synced to a new machine, or one the user filled before installing: its
+    /// subdirectories make the install not fresh, so the steps run, and step 3 writes nothing.
+    #[test]
+    fn step_three_writes_nothing_for_a_synced_config_with_an_empty_data() {
+        let (_root, directories) = layout();
+        for name in ["harness", "nvim", "roles"] {
+            std::fs::create_dir_all(directories.config.join(name)).unwrap();
+        }
+        let file = directories.config.join(CONF_FILE);
+
+        assert!(!is_fresh(&directories).unwrap());
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 3);
+        assert!(file.symlink_metadata().is_err());
+        assert_eq!(stamp(&directories), "3\n");
+
+        // What any verb leaves under `<data>` before the first `tx update`: no sign either.
+        std::fs::create_dir_all(directories.data.join("agents")).unwrap();
+        std::fs::write(directories.data.join(CONF_FILE), DEFAULT_TMUX_CONF).unwrap();
+        keep_the_old_prefix(&directories).unwrap();
+        assert!(file.symlink_metadata().is_err());
+    }
+
+    /// An install from before the record of key fragments: the composed config alone is the sign.
+    #[test]
+    fn step_three_takes_a_composed_server_config_as_the_sign_of_an_older_ide() {
+        let (_root, directories) = used_layout();
+        std::fs::write(
+            directories.data.join(CONF_FILE),
+            "# tx-core server config, written by `tx update`. Re-run to update.\n",
+        )
+        .unwrap();
+        keep_the_old_prefix(&directories).unwrap();
+        let written = std::fs::read_to_string(directories.config.join(CONF_FILE)).unwrap();
+        assert!(written.ends_with(OLD_PREFIX), "{written}");
     }
 }

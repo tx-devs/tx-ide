@@ -159,9 +159,15 @@ fn event_loop(
             }
         }
         if let Some((key, value)) = app.save.take() {
-            match store.save(key, &value) {
-                Ok(()) => app.saved_setting(key, value),
-                Err(error) => app.notice = Some(error.to_string()),
+            match value {
+                Some(value) => match store.save(key, &value) {
+                    Ok(()) => app.saved_setting(key, value),
+                    Err(error) => app.notice = Some(error.to_string()),
+                },
+                None => match store.remove(key) {
+                    Ok(()) => app.reset_setting(key),
+                    Err(error) => app.notice = Some(error.to_string()),
+                },
             }
         }
         if app.edit_config {

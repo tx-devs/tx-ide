@@ -65,6 +65,14 @@ pub fn plugins(
             continue;
         };
         loaded += 1;
+        // Its settings in config.yaml were refused: the plugin is in error, the file is to fix.
+        if let Some(reason) = installation
+            .entries
+            .get(&installed.id)
+            .and_then(|entry| entry.refused.as_ref())
+        {
+            checking.problem(config_file, format!("plugins.{}.{reason}", installed.id));
+        }
         if state.status != PluginStatus::Active {
             continue;
         }

@@ -47,11 +47,24 @@ line for every plugin program started.
 
 ## What lives where
 
-**config** holds what you write by hand: `config.yaml` (the defaults for `tx create` in its
-`agent:` block, the build output `tx gc` may delete in `worktree:`, the colours in `theme:`,
-and which plugins are on, with their settings, in `plugins:`; `tx setup` writes it once, when there is none; after that only a
-settings panel writes it, rewriting just the setting it changed, such as the timeline's `C`
-under `plugins.timeline.settings`), `roles/` (your own
+**config** holds what you write by hand, and tx never writes there on its own: everything in it is
+laid over the defaults that come with the binary and the plugins, so it survives every update.
+`config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
+delete in `worktree:`, the colours in `theme:`, and which plugins are on, with their settings, in
+`plugins:`) holds only the keys you change: `tx config` prints the result with your values
+marked, and `tx config --defaults` every default. The only things that edit the file for you are
+`tx switch`, which you run to turn a plugin on or off, and a settings panel, such as the
+timeline's `C` under `plugins.timeline.settings`, each rewriting just the setting it changed,
+and `tx config --minimize`, which you run once after upgrading an install older than the split:
+that install wrote every default into the file, and `--minimize` drops each value equal to
+today's default, keeping the file before as `config.yaml.bak.<seconds>`. Dropping those changes
+nothing tx does. A value the older install wrote that is no longer the default (the list of what
+it wrote is frozen in `tx-core/seeded.yaml`) stays in your file, since tx cannot tell whether you
+kept it on purpose, and `--minimize` names each one:
+`agent.effort: high — an older install wrote this; today's default is 3; delete the line to follow tx`.
+`tx update` says how many values of the file only repeat a default, until none does.
+`tmux.conf` is sourced last by the IDE's tmux server, and `nvim/tx.lua` runs last in every nvim
+view, so what they set wins over what tx ships. `roles/` (your own
 roles, never pruned, overriding a shipped role of the same name), `harness/` (your own
 `agents/`, `skills/` and `mcp.json`, each agent, skill or MCP server overriding a shipped one of the same name), `layouts/` (one `<name>.yaml` per
 saved pane layout, opened by `tx layout open <name>`; `tx layout path <name>` prints the file,
@@ -116,7 +129,7 @@ stderr; a requirement without a bundle is only named. `--list` prints
 With none of these flags, and stdin and stderr both terminals, it shows a checklist on stderr:
 one row per bundle (a tick box, the id, the tier, the description, and `needs <program> (not
 found)` for each program of its `needs` that is not on `PATH`) and a last row offering to link
-`~/.config/nvim` and `~/.tmux.conf` to the checkout, unticked. It starts with `full` ticked.
+`~/.config/nvim`, `~/.tmux.conf` and the IDE keys (`<config>/tmux.conf`) to the checkout, unticked. It starts with `full` ticked.
 `j`/`k` or the arrows move, `g` and `G` jump to the first and last row, space toggles a row
 (ticking a plugin ticks what it requires, unticking one unticks what requires it), `1`, `2` and
 `3` tick exactly `headless`, `ide` and `full`, Enter accepts, and `q` or Escape leaves without
@@ -130,12 +143,10 @@ The result is recorded as `{"preset": <name>, "plugins": [<the resolved ids, sor
 `"preset": null` for `--plugins` and for ticks that are no preset's exact set; of two presets
 that hold the same plugins the checklist records the one last picked with `1`, `2` or `3`. It is
 also printed, for the installer: `plugin<TAB><id>` per id, then `option<TAB>link-dotfiles<TAB>true`
-when that row was ticked. And when `<config>/config.yaml` does not exist it is written: the
-`agent:` and `worktree:` defaults of the repository's `config/tx-ide/config.yaml`, then
-`plugins:` with one entry per selected plugin, `<id>: { enabled: true }`, or with the `settings`
-of its manifest spelled out. A file that is there is never opened for writing.
+when that row was ticked. `<config>/config.yaml` is never written: a plugin's defaults are the
+`settings` of its manifest, read when tx runs.
 
-`--upgrade` asks nothing and never writes `config.yaml`. It resolves the recorded preset again
+`--upgrade` asks nothing. It resolves the recorded preset again
 against `DIR`, so a plugin new in a later version arrives with `full`; a recorded list
 (`"preset": null`) is kept, without the ids that have no bundle any more, each named on stderr;
 an install that recorded nothing becomes `full`. A recorded preset whose file is gone does not
@@ -166,7 +177,11 @@ role. `bin/` and `keys/` files are executable. A file in those directories that 
 accounts for is removed (only `keys/.installed`, the `ide` updater's record, stays), so keep
 nothing of your own there; a symbolic link is removed itself and never followed, and when one of
 the six directories is itself a symbolic link `tx update` refuses, publishes nothing and runs no
-updater.
+updater. It refuses the same way while `config.yaml` holds settings a plugin cannot take (an
+unknown key action, say): that plugin is in error, and publishing without it would remove its
+files from under a running server. `tx update` names the plugin and the setting
+(`tx: update: <config>/config.yaml: plugins.<id>.settings…`) and exits 1; fix the file and run it
+again.
 
 **Updaters and retiring.** After that, each active plugin's updater runs: for an installed
 plugin, its `update` program, whose lines are shown as `<id>: <line>`; the line

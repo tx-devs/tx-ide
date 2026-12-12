@@ -14,22 +14,33 @@
 //!   assistant:
 //!     settings: { model: opus, effort: 2 }
 //! ```
-//! Every key is optional; a missing or empty file is every default. An unknown key, a bad value
-//! or malformed YAML is a usage error naming the file.
+//! Every key is optional, and the file holds only what the user changes: a missing or empty
+//! file is every default. The defaults are never written into it: the core's are in
+//! `defaults.yaml`, a plugin's are the `settings` of its manifest, and the user's `settings` are
+//! laid over those key by key (`tx config` prints the result). An unknown key, a bad value
+//! or malformed YAML is a config error naming the file.
 //!
 //! In `plugins:`, no entry enables a plugin. An entry that names no plugin is ignored at run
 //! time, whatever its id, so a file written for another set of plugins keeps loading;
 //! `tx plugins` lists it as `missing`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 pub use crate::AgentDefaults;
 use serde::Deserialize;
 
-use crate::host::args::UsageError;
-
 pub const FILE_NAME: &str = "config.yaml";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,17 +180,17 @@ impl TryFrom<String> for BuildOutput {
 }
 
 /// Reads `path`; a missing file is every default.
-pub fn load(path: &Path) -> Result<Config, UsageError> {
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(UsageError(format!("{}: {error}", path.display()))),
+        Err(error) => return Err(ConfigError(format!("{}: {error}", path.display()))),
     };
     parse(&text, path)
 }
 
 /// `path` only names the file in errors.
-pub fn parse(text: &str, path: &Path) -> Result<Config, UsageError> {
+pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
     // An empty document (or only comments) is null to serde, not an empty mapping.
     if text.lines().all(|line| {
         let line = line.trim();
@@ -187,7 +198,8 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, UsageError> {
     }) {
         return Ok(Config::default());
     }
-    serde_norway::from_str(text).map_err(|error| UsageError(format!("{}: {error}", path.display())))
+    serde_norway::from_str(text)
+        .map_err(|error| ConfigError(format!("{}: {error}", path.display())))
 }
 
 /// Ids of plugins that no longer exist. Their `config.yaml` entries are ignored like any entry
@@ -203,6 +215,8 @@ pub const RETIRED: &[&str] = &["hooks", "history", "menu"];
 pub struct Entry {
     #[serde(default = "yes")]
     enabled: bool,
+    /// Laid over the settings of the plugin's manifest key by key
+    /// ([`crate::plugin::index::entries_with_defaults`]).
     #[serde(default)]
     settings: Option<serde_json::Value>,
 }
@@ -220,6 +234,7 @@ pub fn entries(plugins: &BTreeMap<String, Entry>) -> BTreeMap<String, crate::plu
             let entry = crate::plugin::Entry {
                 enabled: entry.enabled,
                 settings: entry.settings.clone().unwrap_or_default(),
+                refused: None,
             };
             (id.clone(), entry)
         })
@@ -230,19 +245,6 @@ pub fn entries(plugins: &BTreeMap<String, Entry>) -> BTreeMap<String, crate::plu
 mod tests {
     use super::*;
     use crate::EngineKind;
-
-    /// The repository's file spells out exactly the built-in defaults of `agent` and `worktree`,
-    /// as a missing file has them. It lists no plugin: `tx setup` adds the selected ones when it
-    /// seeds the file.
-    #[test]
-    fn the_installed_file_is_the_built_in_defaults() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/tx-ide/config.yaml");
-        let config = load(&path).unwrap();
-        assert_eq!(config.agent, AgentDefaults::default());
-        assert_eq!(config.worktree, WorktreeSettings::default());
-        assert_eq!(config.theme, ThemeSettings::default());
-        assert!(config.plugins.is_empty(), "{:?}", config.plugins);
-    }
 
     #[test]
     fn theme_accepts_a_name_or_a_table() {
@@ -265,7 +267,7 @@ mod tests {
         assert!(error.0.starts_with("/c/config.yaml: "), "{error}");
     }
 
-    fn parse_text(text: &str) -> Result<Config, UsageError> {
+    fn parse_text(text: &str) -> Result<Config, ConfigError> {
         parse(text, Path::new("/c/config.yaml"))
     }
 
