@@ -85,7 +85,8 @@ fn disabled_plugin_hides_the_verbs() {
     let stderr = cli.fails(&["artifact", "ls"], 2);
     assert_eq!(
         stderr,
-        "tx: verb \"artifact\" belongs to plugin \"artifacts\", which is disabled\n"
+        "tx: verb \"artifact\" belongs to plugin \"artifacts\", which is disabled: `tx switch artifacts on` turns \
+         it back on\n"
     );
 }
 

@@ -176,7 +176,8 @@ fn disabled_plugin_hides_verb() {
     let stderr = cli.fails(&["mockup", "stop", "--for", "a"], 2);
     assert_eq!(
         stderr,
-        "tx: verb \"mockup\" belongs to plugin \"mockup\", which is disabled\n"
+        "tx: verb \"mockup\" belongs to plugin \"mockup\", which is disabled: `tx switch mockup on` turns \
+         it back on\n"
     );
     let help = cli.ok(&["help"]);
     assert!(!lists_verb(&help, "mockup"), "{help}");

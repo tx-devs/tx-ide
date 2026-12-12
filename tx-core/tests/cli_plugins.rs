@@ -686,11 +686,23 @@ fn a_disabled_installed_plugin_has_no_verb() {
     let stderr = cli.fails(&["hello"], 2);
     assert_eq!(
         stderr,
-        "tx: verb \"hello\" belongs to plugin \"hello\", which is disabled\n"
+        "tx: verb \"hello\" belongs to plugin \"hello\", which is disabled: `tx switch hello on` turns \
+         it back on\n"
     );
     assert!(!lists_verb(&cli.ok(&["help"]), "hello"));
     position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled\t(user)");
     assert_eq!(cli.json_row("hello")["status"], "disabled");
+    // With `tx switch` off as well, the way back on is the file: for `switch` itself too.
+    cli.write_yaml("plugins:\n  hello: { enabled: false }\n  switch: { enabled: false }\n");
+    for (verb, plugin) in [("hello", "hello"), ("switch", "switch")] {
+        assert_eq!(
+            cli.fails(&[verb], 2),
+            format!(
+                "tx: verb {verb:?} belongs to plugin {plugin:?}, which is disabled: delete \
+                 `enabled: false` under plugins.{plugin} in config.yaml to turn it back on\n"
+            )
+        );
+    }
 }
 
 #[test]

@@ -115,7 +115,8 @@ fn help(global: &Global) {
 /// A verb that is not built in: an active plugin's, or unknown. `tx` becomes that plugin's
 /// program: its standard streams, terminal, signals and exit code are the plugin's own, and
 /// neither a plugin nor the core is set up here. When a verb belongs to a plugin that is in error
-/// or disabled, that is reported directly without the usage text.
+/// or disabled, that is reported directly without the usage text, with how to turn a disabled
+/// one back on.
 fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode, Failure> {
     let installation = Installation::read(global)?;
     let Some(verb) = installation.activation.verbs.get(name) else {
@@ -141,7 +142,8 @@ fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode,
 }
 
 /// If `name` is declared by an installed plugin whose manifest loaded, but that plugin is in error
-/// or disabled, the message naming the plugin and its state.
+/// or disabled, the message naming the plugin and its state, and for a disabled one how to turn
+/// it back on ([`turning_on`]).
 fn inactive_verb(installation: &Installation, name: &str) -> Option<String> {
     for state in &installation.activation.plugins {
         let Some(position) = state.installed else {
@@ -159,13 +161,24 @@ fn inactive_verb(installation: &Installation, name: &str) -> Option<String> {
                 state.id
             )),
             PluginStatus::Disabled => Some(format!(
-                "verb {name:?} belongs to plugin {:?}, which is disabled",
-                state.id
+                "verb {name:?} belongs to plugin {:?}, which is disabled: {}",
+                state.id,
+                turning_on(installation, &state.id)
             )),
             PluginStatus::Active | PluginStatus::Missing => None,
         };
     }
     None
+}
+
+/// How to turn the disabled plugin `id` back on: `tx switch`, or, when that verb is itself
+/// switched off, the line of `config.yaml` that disables the plugin.
+fn turning_on(installation: &Installation, id: &str) -> String {
+    if installation.activation.verbs.contains_key("switch") {
+        format!("`tx switch {id} on` turns it back on")
+    } else {
+        format!("delete `enabled: false` under plugins.{id} in config.yaml to turn it back on")
+    }
 }
 
 /// `tx plugins [--json]`: every plugin and its status. The index and `config.yaml` say it all,
