@@ -96,23 +96,47 @@ const OLD_PREFIX: &str = "unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n"
 /// own `<config>/tmux.conf`, which the IDE sources last; only the prefix, since a key written
 /// there would beat a plugin's binding of the same key. A file that is there is the user's and
 /// stays as it is. With one directory as config and data, that path is tx's own server config,
-/// so nothing is written.
+/// so nothing is written. A `<config>` that cannot be written (read-only, or a link into a store
+/// that is) gets a warning with the lines to add instead, and the step still counts as applied:
+/// failing would stop this `tx update` and every later one at the same place.
 fn keep_the_old_prefix(directories: &Directories) -> io::Result<Outcome> {
     let file = directories.config.join(CONF_FILE);
     if directories.config == directories.data || file.symlink_metadata().is_ok() {
         return Ok(Outcome::default());
     }
-    std::fs::create_dir_all(&directories.config)?;
+    if let Err(error) = write_the_old_prefix(&file) {
+        eprint!("{}", prefix_not_kept(&file, &error));
+    }
+    Ok(Outcome::default())
+}
+
+/// The file step 3 writes: [`OLD_PREFIX`] under a comment that says where it came from.
+fn write_the_old_prefix(file: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(file.parent().unwrap())?;
     std::fs::write(
-        &file,
+        file,
         format!(
             "# Your own settings for tx's tmux server, sourced after everything tx ships, so they\n\
              # win. Written once by `tx update` (step 3) when tx began shipping tmux's own keys:\n\
              # this keeps the prefix tx set until then. Delete it for tmux's own, C-b.\n\
              {OLD_PREFIX}"
         ),
-    )?;
-    Ok(Outcome::default())
+    )
+}
+
+/// What step 3 says when it could not write `file`: why, and the lines of [`OLD_PREFIX`] for the
+/// user to add themselves. It is said once, since the step counts as applied.
+fn prefix_not_kept(file: &Path, error: &io::Error) -> String {
+    let mut warning = format!(
+        "tx: update: step 3 could not write {}: {error}\n\
+         tx: update: tx now ships tmux's own prefix, C-b. To keep C-a, add these lines to that \
+         file yourself:\n",
+        file.display()
+    );
+    for line in OLD_PREFIX.lines() {
+        warning.push_str(&format!("    {line}\n"));
+    }
+    warning
 }
 
 /// A step that ran, as `apply_pending` reports it.
@@ -610,5 +634,52 @@ mod tests {
         std::fs::write(&file, "mine").unwrap();
         keep_the_old_prefix(&directories).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn step_three_with_a_read_only_config_warns_with_the_prefix_lines_and_counts_as_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        std::fs::set_permissions(&directories.config, std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::write(stamp_path(&directories), "2\n").unwrap();
+        let file = directories.config.join(CONF_FILE);
+
+        let error = write_the_old_prefix(&file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let warning = prefix_not_kept(&file, &error);
+        assert!(warning.contains(&file.display().to_string()), "{warning}");
+        for line in OLD_PREFIX.lines() {
+            assert!(warning.contains(&format!("    {line}\n")), "{warning}");
+        }
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(
+            applied.iter().map(|one| one.version).collect::<Vec<_>>(),
+            [3]
+        );
+        assert_eq!(stamp(&directories), "3\n");
+        assert!(file.symlink_metadata().is_err(), "nothing was written");
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+    }
+
+    /// A `<config>` whose path runs through a file: the directory cannot be made, and the step
+    /// goes on all the same.
+    #[test]
+    fn step_three_with_a_config_that_cannot_be_made_counts_as_applied() {
+        let (root, directories) = used_layout();
+        let blocker = root.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let directories = Directories {
+            config: blocker.join("config"),
+            ..directories
+        };
+        assert_eq!(
+            keep_the_old_prefix(&directories).unwrap(),
+            Outcome::default()
+        );
+        assert!(!directories.config.exists());
     }
 }

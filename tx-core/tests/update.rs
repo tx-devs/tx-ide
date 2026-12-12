@@ -484,6 +484,50 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
     }
 }
 
+/// Step 3 on a `<config>` that cannot be written, as one linked into a read-only store is: the
+/// update gives the lines to add and goes on, and the step is not tried again.
+#[test]
+fn a_config_that_cannot_be_written_gets_the_prefix_lines_and_the_update_goes_on() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.bundle("hello");
+    // What the IDE of an older install left.
+    std::fs::create_dir_all(sandbox.data().join("keys")).unwrap();
+    std::fs::write(sandbox.data().join("keys/.installed"), "").unwrap();
+    std::fs::write(sandbox.data().join("update-version"), "2\n").unwrap();
+    let config = sandbox.path("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = sandbox.update(&["--link"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let warning = stderr(&output);
+    assert!(
+        warning.contains(&format!(
+            "tx: update: step 3 could not write {}: ",
+            config.join("tmux.conf").display()
+        )),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("    unbind C-b\n    set -g prefix C-a\n    bind C-a send-prefix\n"),
+        "{warning}"
+    );
+    let out = stdout(&output);
+    assert!(out.contains("update 3: "), "{out}");
+    assert!(out.contains("shipped: hello"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
+        "3\n"
+    );
+    assert!(!config.join("tmux.conf").exists());
+
+    let again = sandbox.update(&["--link"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(stderr(&again), "", "said once");
+}
+
 #[test]
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();

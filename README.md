@@ -187,7 +187,8 @@ backup of the file (`config.yaml.bak.<seconds>`, comments and all). A value the 
 wrote that is no longer the default stays, and `--minimize` lists each with today's default:
 delete the line to follow tx, or keep it if it is your choice. tx now ships tmux's own keys (prefix
 `C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
-`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there. The
+`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there (when
+it can't write the file, it prints the three lines for you to add). The
 splits (`|`/`-`) and `hjkl` resize keys tx shipped before are in this repository's
 `config/tx-ide/tmux.conf`: copy the ones you want into that file.
 
