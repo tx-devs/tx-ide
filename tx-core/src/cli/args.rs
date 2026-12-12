@@ -121,9 +121,10 @@ skills from --skill-dir, else <data>/harness/skills (written by `tx update`), th
 A flag left out is read from its variable: $TX_PROFILE_PATH, $TX_SKILL_PATH, $TX_PLUGIN_PATH
 (colon-separated), $TX_CONFIG_FILE, $TX_SESSION_ENV (a JSON object, for --env).
 The config file is <config>/config.yaml (--config FILE overrides). It is yours: tx never writes
-it, and it holds only the keys you change. Every other key keeps tx's default, which comes with
-the binary and the installed plugins (`config --defaults` prints them all), so a default tx
-changes later reaches you:
+it on its own, only when you run `switch` (prefix+P), a settings panel such as the timeline's C,
+or `config --minimize`. It holds only the keys you change. Every other key keeps tx's default,
+which comes with the binary and the installed plugins (`config --defaults` prints them all), so
+a default tx changes later reaches you:
   agent:                        defaults for create; a flag given replaces its key
     engine: claude              an engine kind (see `engines`)
     roles: []                   empty: the definition's `roles`; any --role replaces the list

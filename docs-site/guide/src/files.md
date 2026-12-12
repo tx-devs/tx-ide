@@ -49,6 +49,19 @@ line for every plugin program started.
 
 **config** holds what you write by hand, and tx never writes there on its own: everything in it is
 laid over the defaults that come with the binary and the plugins, so it survives every update.
+It writes there only when you run one of these:
+
+- `tx switch <id> on|off`, or prefix+P, sets `plugins.<id>.enabled` in `config.yaml`;
+- a settings panel, such as the timeline's `C`, sets `plugins.<id>.settings` in `config.yaml`;
+- `tx config --minimize` rewrites `config.yaml`, keeping the file before as
+  `config.yaml.bak.<seconds>`;
+- `tx layout save <name>` writes `layouts/<name>.yaml`;
+- `tx tune apply` writes a changed agent definition to `harness/agents/<name>.md`;
+- `tx update`, once, on an install older than the update step: step 1 moves `definitions/` to
+  `harness/`, and step 3 writes `tmux.conf` with the `C-a` prefix, when an older IDE ran on
+  the machine and you have no such file;
+- `install --link-dotfiles` links `tmux.conf` to the repository's own.
+
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
 delete in `worktree:`, the colours in `theme:`, and which plugins are on, with their settings, in
 `plugins:`) holds only the keys you change: `tx config` prints the result with your values

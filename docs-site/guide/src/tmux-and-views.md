@@ -234,7 +234,9 @@ old key at once, and what tmux itself binds on that key comes back with it: no r
 ### Your own tmux.conf
 
 Everything else is tmux's own language in `~/.config/tx-ide/tmux.conf` (`<config>/tmux.conf`). tx
-never writes it; the composed config sources it last, so anything it sets or binds wins over what
+never writes it on its own: only the update step above does, once, to keep an older install's
+`C-a` when you have no such file, and `install --link-dotfiles`, which links it to the
+repository's. The composed config sources it last, so anything it sets or binds wins over what
 tx ships, including a tx key:
 
 ```tmux

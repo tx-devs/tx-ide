@@ -307,8 +307,13 @@ Pick a definition with `tx create NAME --agent qa …`, and add extras with `--s
 ## Configuration
 
 tx's defaults come with the binary and the installed plugins; yours live in `~/.config/tx-ide`,
-which tx never writes. What you put there is laid over the defaults, so it survives every update,
-and a default tx changes later still reaches you for every key you left alone.
+where tx never writes on its own. What you put there is laid over the defaults, so it survives
+every update, and a default tx changes later still reaches you for every key you left alone. tx
+writes there only when you run one of these: `tx switch` (prefix+P) and a settings panel such as
+the timeline's `C`, which each set one key of `config.yaml`; `tx config --minimize`;
+`tx layout save`; `tx tune apply`; `install --link-dotfiles`; and, once, the `tx update` of an
+install older than the split, which keeps the `C-a` prefix in `tmux.conf`
+([Files and directories](docs-site/guide/src/files.md#what-lives-where) has the whole list).
 
 | file | what it changes |
 |---|---|
@@ -379,7 +384,7 @@ isolated parallel install). Each also accepts a flag (`--config-dir`, …) or en
 
 | directory | default | holds |
 |---|---|---|
-| config | `~/.config/tx-ide` | yours alone, never written by tx: `config.yaml`, `tmux.conf`, `nvim/tx.lua`, `roles/`, `harness/`, `layouts/`, `themes/`, `presets/`, `plugins/` |
+| config | `~/.config/tx-ide` | yours alone, never written by tx on its own (only by `tx switch`, a settings panel, `tx config --minimize`, `tx layout save`, `tx tune apply` and `install --link-dotfiles`, which you run, and once by the `tx update` of an older install): `config.yaml`, `tmux.conf`, `nvim/tx.lua`, `roles/`, `harness/`, `layouts/`, `themes/`, `presets/`, `plugins/` |
 | data | `~/.local/share/tx-ide` | agent records & archived transcripts, `log.jsonl`, `worktrees/`, `plugins/`, `shipped/`, published resources, `tmux.conf` |
 | state | `~/.local/state/tx-ide` | file locks, assembled agent prompts (`profiles/`) |
 | cache | `~/.cache/tx-ide` | `plugins-index.json`, cached engine tool lists |
