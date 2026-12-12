@@ -63,11 +63,10 @@ pub fn check(defaults: &Value, user: &Value) -> Result<(), String> {
     let Some(table) = user.get(KEYS) else {
         return Ok(());
     };
-    let refuse = |reason: String| reason;
     let Value::Object(table) = table else {
-        return Err(refuse(format!(
+        return Err(format!(
             "settings.{KEYS} must map an action to a tmux key, got {table}"
-        )));
+        ));
     };
     let known = defaults.get(KEYS).and_then(Value::as_object);
     for (action, value) in table {
@@ -76,14 +75,14 @@ pub fn check(defaults: &Value, user: &Value) -> Result<(), String> {
                 .into_iter()
                 .flat_map(|known| known.keys().map(String::as_str))
                 .collect();
-            return Err(refuse(format!(
+            return Err(format!(
                 "settings.{KEYS}.{action}: no such action (this plugin has: {})",
                 if actions.is_empty() {
                     "none".to_owned()
                 } else {
                     actions.join(", ")
                 }
-            )));
+            ));
         };
         let family = default.as_str().is_some_and(is_modifiers);
         let valid = match value {
@@ -98,9 +97,9 @@ pub fn check(defaults: &Value, user: &Value) -> Result<(), String> {
             } else {
                 "a tmux key such as t, C-t, M-Left or F5, or null"
             };
-            return Err(refuse(format!(
+            return Err(format!(
                 "settings.{KEYS}.{action}: {value} is not {expected}"
-            )));
+            ));
         }
     }
     Ok(())
