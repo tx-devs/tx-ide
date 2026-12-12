@@ -218,7 +218,9 @@ updater. It refuses the same way while `config.yaml` holds settings a plugin can
 unknown key action, say): that plugin is in error, and publishing without it would remove its
 files from under a running server. `tx update` names the plugin and the setting
 (`tx: update: <config>/config.yaml: plugins.<id>.settings…`) and exits 1; fix the file and run it
-again.
+again. A plugin whose `plugin.yaml` does not read stops nothing: `tx update` names the file and
+says the plugin was skipped (`tx: update: <path>:<line>: <reason>; the plugin was skipped`),
+updates the others, removes what the skipped plugin had published, and exits 1.
 
 **Updaters and retiring.** After that, each active plugin's updater runs: for an installed
 plugin, its `update` program, whose lines are shown as `<id>: <line>`; the line

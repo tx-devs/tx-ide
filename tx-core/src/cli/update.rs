@@ -91,7 +91,9 @@ fn source(arguments: &[String]) -> Result<Option<Source>, UsageError> {
 /// In order. With `--bundles`, the shipped plugins are laid out in `<data>/shipped` first: a
 /// source that lacks something stops the update before a byte is written. Then the core's
 /// update steps, before an updater opens the core: opening it creates `<data>/agents`, which
-/// would make a fresh install look used. A failed step stops there. A plugin whose settings in
+/// would make a fresh install look used. A failed step stops there. A plugin whose manifest does
+/// not read is named and skipped, which is a failure of the update, not its end: the others are
+/// still updated. A plugin whose settings in
 /// `config.yaml` are refused stops the update next, before anything is published
 /// ([`refused_settings`]). Then the resources are published; when that is refused no updater
 /// runs, since an updater works on what was published. Then the updaters: the plugins' `update` programs in plugin order, an active
@@ -133,7 +135,11 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
     // A plugin whose manifest does not read takes no part in the update: say so, and go on.
     for (installed, reason) in installation.index.unreadable() {
         let manifest = installed.directory.join(crate::plugin::MANIFEST_FILE);
-        eprintln!("tx: update: {}: {reason}", manifest.display());
+        eprintln!(
+            "tx: update: {}; the plugin was skipped",
+            manifest_problem(&manifest, reason)
+        );
+        summary.failed = true;
     }
     if refused_settings(global, &installation) {
         summary.failed = true;
@@ -165,6 +171,20 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         eprintln!("tx: update: {}: warning: {warning}", file.display());
     }
     Ok(summary.finish(&mut out))
+}
+
+/// A manifest that does not read, named as `tx harness check` names it:
+/// `<path>:<line>: <message>`. `reason` is what the index keeps: the message, after `line N: `
+/// when the parser gave a line.
+fn manifest_problem(manifest: &Path, reason: &str) -> String {
+    let located = reason
+        .strip_prefix("line ")
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(line, _)| line.bytes().all(|byte| byte.is_ascii_digit()));
+    match located {
+        Some((line, message)) => format!("{}:{line}: {message}", manifest.display()),
+        None => format!("{}: {reason}", manifest.display()),
+    }
 }
 
 /// A plugin whose settings in `config.yaml` are refused ([`Entry::refused`]) is in error, and an

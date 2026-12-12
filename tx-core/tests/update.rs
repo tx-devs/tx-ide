@@ -708,7 +708,8 @@ fn an_installed_plugins_updater_is_its_program_with_its_lines_under_its_id() {
         "after",
         r#"echo "in $TX_PLUGIN_DIR for $TX_PLUGIN_ID"; echo "args: $*"; cat"#,
     );
-    // One without an updater, and one that does not load: neither is run.
+    // One without an updater, and one whose manifest does not read: neither is run. The second
+    // is named as skipped and fails the update, which still updates the others.
     common_cli::write_plugin(
         &sandbox.own(),
         "plain",
@@ -728,7 +729,16 @@ fn an_installed_plugins_updater_is_its_program_with_its_lines_under_its_id() {
         .env("TX_PLUGIN_TRACE", &trace)
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(
+        errors.starts_with(&format!(
+            "tx: update: {}:6: unknown field `colour`",
+            sandbox.own().join("broken/plugin.yaml").display()
+        )) && errors.ends_with("; the plugin was skipped\n")
+            && errors.lines().count() == 1,
+        "{errors}"
+    );
     assert_eq!(
         stdout(&output),
         format!(

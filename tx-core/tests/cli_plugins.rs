@@ -761,7 +761,7 @@ fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
 /// A plugin whose `plugin.yaml` does not read is no longer left out: `tx config` and
 /// `tx config --defaults` list it as in error with the reason, name its file and line on stderr
 /// as `tx harness check` does and exit 1, whether or not `config.yaml` has an entry for it;
-/// `tx update` names it and goes on.
+/// `tx update` names it as skipped, goes on and exits 1.
 #[test]
 fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_update() {
     let cli = Cli::new();
@@ -801,13 +801,17 @@ fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_upda
         }
     }
     let output = cli.command(&["update"]).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let named = stderr
+        .lines()
+        .find(|line| line.starts_with(&format!("tx: update: {}:", file.display())))
+        .unwrap_or_else(|| panic!("the manifest is not named\n{stderr}"));
     assert!(
-        stderr.contains(&format!("tx: update: {}: line ", file.display()))
-            && stderr.contains("unknown field `verbz`"),
-        "{stderr}"
+        named.contains("unknown field `verbz`") && named.ends_with("; the plugin was skipped"),
+        "{named}"
     );
+    assert!(!named.contains(": line "), "one form for a line: {named}");
     // Mended, both views are whole again.
     std::fs::write(&file, manifest("hello")).unwrap();
     cli.ok(&["config"]);
