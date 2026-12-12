@@ -12,8 +12,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 use tx_core::TxCore;
-use tx_core::host::setup::CONFIG_FILE_ENV;
-use tx_core::host::user_config::FILE_NAME;
+use tx_core::host::args::Global;
 use yaml_edit::path::{PathError, YamlPath};
 use yaml_edit::{ScalarValue, YamlFile, YamlValue};
 
@@ -86,12 +85,10 @@ pub struct Store {
 }
 
 /// `$TX_CONFIG_FILE` (which tx hands a plugin program for `--config`), else
-/// `<config>/config.yaml`.
+/// `<config>/config.yaml`: the file core itself reads, resolved as core resolves it, so an
+/// empty variable counts as unset and a relative path is made absolute.
 pub fn config_file(core: &TxCore) -> PathBuf {
-    std::env::var_os(CONFIG_FILE_ENV).map_or_else(
-        || core.config().directories.config.join(FILE_NAME),
-        PathBuf::from,
-    )
+    tx_core::host::setup::config_file(&Global::default(), core.config())
 }
 
 impl Store {
