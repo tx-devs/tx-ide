@@ -271,6 +271,14 @@ fn minimize(
     defaults: &serde_json::Value,
     config: &crate::CoreConfig,
 ) -> Result<(), String> {
+    // No file reads as an empty one, which has nothing to drop either: say which it is.
+    if !path.exists() {
+        println!(
+            "{}: there is no such file; nothing to minimize",
+            path.display()
+        );
+        return Ok(());
+    }
     let before = config_view::count(&user);
     let minimized = config_view::minimized(user, defaults);
     let kept = config_view::count(&minimized);
@@ -366,9 +374,11 @@ fn write_minimized(
         std::fs::remove_file(&backup).ok();
         return Err(error);
     }
+    let values = if dropped == 1 { "value" } else { "values" };
+    let differ = if kept == 1 { "differs" } else { "differ" };
     println!(
-        "{}: dropped {dropped} values equal to tx's defaults, kept {kept} that differ; the file \
-         before is {}",
+        "{}: dropped {dropped} {values} equal to tx's defaults, kept {kept} that {differ}; the \
+         file before is {}",
         path.display(),
         backup.display()
     );

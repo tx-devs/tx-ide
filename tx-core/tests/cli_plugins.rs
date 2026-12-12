@@ -436,6 +436,39 @@ fn minimize_replaces_the_file_by_a_rename_and_leaves_no_backup_when_it_cannot() 
     assert_eq!(names(&locked), ["config.yaml"]);
 }
 
+/// What `--minimize` says of the file: that there is none, where an install has never had one,
+/// and how many values went and stayed, one of them in the singular.
+#[test]
+fn minimize_says_there_is_no_file_and_counts_in_the_singular() {
+    let cli = Cli::new();
+    let file = cli.state().join("config.yaml");
+    assert_eq!(
+        cli.ok(&["config", "--minimize"]),
+        format!(
+            "{}: there is no such file; nothing to minimize\n",
+            file.display()
+        )
+    );
+    assert!(!file.exists());
+    let said = |yaml: &str| {
+        cli.write_yaml(yaml);
+        let out = cli.ok(&["config", "--minimize"]);
+        let line = out.lines().next().unwrap();
+        let line = line.strip_prefix(&format!("{}: ", file.display())).unwrap();
+        line.split_once("; the file before is ").unwrap().0.to_owned()
+    };
+    assert_eq!(
+        said("agent:\n  engine: claude\n  model: mine\n"),
+        "dropped 1 value equal to tx's defaults, kept 1 that differs"
+    );
+    assert_eq!(
+        said(
+            "agent:\n  engine: claude\n  effort: 3\n  model: mine\nplugins:\n  nope: { enabled: false }\n"
+        ),
+        "dropped 2 values equal to tx's defaults, kept 2 that differ"
+    );
+}
+
 #[test]
 fn unknown_verb_still_exits_2() {
     let cli = Cli::new();
