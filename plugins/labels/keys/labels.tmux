@@ -19,9 +19,8 @@ ARGUMENTS=$(tmux show-option -gv @tx-arguments 2>/dev/null)
 TX="$TX_BIN $ARGUMENTS"
 
 # The key is the plugin's `keys.sessions` setting, which `tx update` writes into this option;
-# empty when the user unbound it.
+# empty when the user unbound it. The border format and the hook below do not depend on the key.
 KEY=$(tmux show-option -gqv @tx-key-labels-sessions)
-[ -n "$KEY" ] || exit 0
 
 CONF=$(mktemp -t tx-labels-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
@@ -45,11 +44,13 @@ set -g pane-border-format " #[#{?pane_active,#{@tx-accent-style},#{@tx-muted-sty
 set-hook -g after-new-window "if-shell -F '#{@tx-view}' 'setw pane-border-status top'"
 EOF2
 
-cat >>"$CONF" <<EOF2
+if [ -n "$KEY" ]; then
+  cat >>"$CONF" <<EOF2
 bind -N "Switch session" '$KEY' {
   run-shell "$TX _relabel"
   choose-tree -Zs -F '#{?session_format,#{?@tx-name,#{@tx-name}  ,}#{session_windows}w#{?session_attached, (attached),},#{?window_format,#{window_index}: #{window_name},#{pane_current_command}}}'
 }
 EOF2
+fi
 
 tmux source-file "$CONF"

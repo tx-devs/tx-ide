@@ -677,6 +677,31 @@ fn disabling_labels_unsets_border_format_on_reload() {
     );
 }
 
+/// Dropping the labels key takes only the key: a new server still gets the pane-border labels
+/// and the hook that turns borders on in views.
+#[test]
+fn unbinding_the_labels_key_keeps_the_border_labels() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.write_yaml("plugins:\n  labels: { settings: { keys: { sessions: null } } }\n");
+    cli.ok(&["update"]);
+    assert!(
+        cli.tmux_with_conf(&["new-session", "-d", "-s", "probe", "sleep", "60"])
+            .status
+            .success()
+    );
+    let format = || cli.tmux_out(&["show-option", "-gv", "pane-border-format"]);
+    assert!(
+        cli.wait_for(5, || format().contains("_pane-label")),
+        "{:?}",
+        format()
+    );
+    let hook = cli.tmux_out(&["show-hooks", "-g", "after-new-window"]);
+    assert!(hook.contains("@tx-view"), "{hook:?}");
+    let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "s"]);
+    assert!(!relabel.contains("_relabel"), "{relabel:?}");
+}
+
 /// What a retire prints first, and what it adds when a server runs.
 const RESET: &str = "tmux.conf reset to the core default";
 const RESTART_HINT: &str = "restart the server to drop the rest of the IDE's look";
