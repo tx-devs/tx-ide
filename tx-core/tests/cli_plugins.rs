@@ -252,12 +252,13 @@ fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() 
 }
 
 #[test]
-fn malformed_yaml_is_a_usage_error() {
+fn malformed_yaml_is_a_config_error_without_usage() {
     let cli = Cli::new();
     cli.write_yaml("plugins: [\n");
-    for verb in ["engines", "plugins", "whoami"] {
+    for verb in ["engines", "plugins", "whoami", "config"] {
         let stderr = cli.fails(&[verb], 2);
         assert!(stderr.contains("config.yaml"), "{verb}: {stderr}");
+        assert!(!stderr.contains("usage:"), "{verb}: {stderr}");
     }
 }
 

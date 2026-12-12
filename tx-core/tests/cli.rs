@@ -687,6 +687,7 @@ fn help_names_the_config_file_and_a_bad_key_is_a_usage_error() {
     let stderr = cli.fails(&["engines"], 2);
     assert!(stderr.contains("config.yaml"), "{stderr}");
     assert!(stderr.contains("modle"), "{stderr}");
+    assert!(!stderr.contains("usage:"), "{stderr}");
 }
 
 /// With no plugin installed `tx` is its built-ins and nothing else: no plugin verb, no engine.

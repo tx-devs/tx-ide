@@ -10,8 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::host::args::UsageError;
-use crate::host::user_config::RETIRED;
+use crate::host::user_config::{ConfigError, RETIRED};
 use crate::plugin::{Index, MANIFEST_FILE};
 
 /// The core's own defaults, with the comments that document each key.
@@ -145,16 +144,17 @@ fn settings_block(manifest: &str) -> Option<Block> {
 
 /// A config file's text as a value; `Null` for an empty one. `path` only names the file in
 /// errors.
-pub fn value(text: &str, path: &Path) -> Result<Value, UsageError> {
-    serde_norway::from_str(text).map_err(|error| UsageError(format!("{}: {error}", path.display())))
+pub fn value(text: &str, path: &Path) -> Result<Value, ConfigError> {
+    serde_norway::from_str(text)
+        .map_err(|error| ConfigError(format!("{}: {error}", path.display())))
 }
 
 /// The user's `config.yaml` as a value: `Null` when there is none, or it is empty.
-pub fn read_user(path: &Path) -> Result<Value, UsageError> {
+pub fn read_user(path: &Path) -> Result<Value, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => value(&text, path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(error) => Err(UsageError(format!("{}: {error}", path.display()))),
+        Err(error) => Err(ConfigError(format!("{}: {error}", path.display()))),
     }
 }
 

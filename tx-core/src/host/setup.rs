@@ -12,7 +12,7 @@ use crate::plugin::{Activation, Entry, ExecContext, Index, Launcher};
 use crate::{CoreConfig, CoreError, Directories, Plugin, PluginConfig, Registry, TxCore};
 
 use crate::host::args::{self, Global};
-use crate::host::user_config::Config;
+use crate::host::user_config::{Config, ConfigError};
 use crate::sdk::{self, TX_BIN_ENV};
 
 /// Renames all five directories at once, as `NVIM_APPNAME` does for nvim.
@@ -39,10 +39,13 @@ pub const SESSION_ENV_ENV: &str = "TX_SESSION_ENV";
 /// The file that gets one line for every plugin program started; unset: no trace.
 pub const PLUGIN_TRACE_ENV: &str = "TX_PLUGIN_TRACE";
 
-/// Why `run` stopped: usage is exit 2 with the usage text, everything else exit 1.
+/// Why `run` stopped: usage is exit 2 with the usage text, config is exit 2 without it,
+/// everything else exit 1.
 #[derive(Debug)]
 pub enum Failure {
     Usage(args::UsageError),
+    /// A config file that failed to read or parse.
+    Config(ConfigError),
     Core(CoreError),
     Plugin(crate::PluginError),
     Verb(crate::VerbError),
@@ -64,6 +67,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Usage(error) => error.fmt(f),
+            Failure::Config(error) => error.fmt(f),
             Failure::Core(error) => error.fmt(f),
             Failure::Plugin(error) => error.fmt(f),
             Failure::Verb(error) => error.fmt(f),
@@ -457,7 +461,7 @@ fn exec_context_in(
 
 /// The config file; reads it, creates nothing.
 pub fn load_config(global: &Global, config: &CoreConfig) -> Result<Config, Failure> {
-    crate::host::user_config::load(&config_file(global, config)).map_err(Failure::Usage)
+    crate::host::user_config::load(&config_file(global, config)).map_err(Failure::Config)
 }
 
 /// What this installation holds, resolved once per invocation: the core config, `config.yaml`,

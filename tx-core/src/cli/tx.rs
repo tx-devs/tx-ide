@@ -11,6 +11,7 @@ use crate::cli::args::{self, HarnessKind, Invocation, Verb};
 use crate::cli::config_view;
 use crate::cli::harness::Engines;
 use crate::host::args::{Global, UsageError};
+use crate::host::user_config::ConfigError;
 use crate::plugin::Index;
 use crate::plugin::external::TRACE_VERB;
 use crate::program::on_path;
@@ -46,6 +47,10 @@ pub fn tx() -> ExitCode {
         Ok(code) => code,
         Err(Failure::Usage(error)) => {
             eprintln!("tx: {error}\n{}", args::USAGE);
+            ExitCode::from(2)
+        }
+        Err(Failure::Config(error)) => {
+            eprintln!("tx: {error}");
             ExitCode::from(2)
         }
         Err(error) => {
@@ -200,7 +205,7 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
         print!("{}", config_view::defaults_text(&installation.index));
         return Ok(ExitCode::SUCCESS);
     }
-    let user = config_view::read_user(&path).map_err(Failure::Usage)?;
+    let user = config_view::read_user(&path).map_err(Failure::Config)?;
     let defaults = config_view::defaults_value(&installation.index);
     if view == args::ConfigView::Minimize {
         return minimize(&path, user, &defaults);
@@ -255,7 +260,7 @@ fn write_minimized(
     kept: usize,
 ) -> Result<(), Failure> {
     let failed =
-        |error: std::io::Error| Failure::Usage(UsageError(format!("{}: {error}", path.display())));
+        |error: std::io::Error| Failure::Config(ConfigError(format!("{}: {error}", path.display())));
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is after 1970")
