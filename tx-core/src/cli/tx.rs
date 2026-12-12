@@ -313,8 +313,9 @@ fn write_minimized(
     dropped: usize,
     kept: usize,
 ) -> Result<(), Failure> {
-    let failed =
-        |error: std::io::Error| Failure::Config(ConfigError(format!("{}: {error}", path.display())));
+    let failed = |error: std::io::Error| {
+        Failure::Config(ConfigError(format!("{}: {error}", path.display())))
+    };
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -608,8 +609,11 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             json,
         } => {
             // Records whose session vanished without a hook (a crash, a `kill -9`, a reboot)
-            // read `ended` before they are listed.
-            core.refresh_all()?;
+            // read `ended` before they are listed, in one store pass.
+            let (records, skipped) = core.refresh_all_records()?;
+            for (id, reason) in skipped {
+                eprintln!("tx: skipped record {id}: {reason}");
+            }
             let parent = match parent {
                 Some(parent) => Some(core.resolve(&parent)?),
                 None => None,
@@ -626,24 +630,27 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             } else {
                 filter.running()
             };
-            let ids = core.list_agents(&filter)?;
+            let sessions: Vec<_> = records
+                .into_iter()
+                .filter(|session| filter.matches(session))
+                .collect();
             if json {
-                let mut entries = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let session = core.get_agent(&id)?;
-                    entries.push(serde_json::json!({
-                        "id": session.id.as_str(),
-                        "name": session.name,
-                        "state": session.state.as_str(),
-                        "idle_reason": session.idle_reason.map(IdleReason::as_str),
-                        "working_directory": session.working_directory,
-                        "tags": session.tags,
-                    }));
-                }
+                let entries: Vec<_> = sessions
+                    .into_iter()
+                    .map(|session| {
+                        serde_json::json!({
+                            "id": session.id.as_str(),
+                            "name": session.name,
+                            "state": session.state.as_str(),
+                            "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                            "working_directory": session.working_directory,
+                            "tags": session.tags,
+                        })
+                    })
+                    .collect();
                 writeln!(out, "{}", serde_json::Value::Array(entries)).ok();
             } else {
-                for id in ids {
-                    let session = core.get_agent(&id)?;
+                for session in sessions {
                     writeln!(
                         out,
                         "{}\t{}\t{}\t{}",

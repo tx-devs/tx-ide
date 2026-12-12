@@ -606,11 +606,19 @@ impl TxCore {
 
     pub fn list_agents(&self, filter: &ListFilter) -> Result<Vec<AgentId>, CoreError> {
         Ok(self
+            .list_agents_full(filter)?
+            .into_iter()
+            .map(|session| session.id)
+            .collect())
+    }
+
+    /// Every matching record in one store pass, avoiding an N+1 `get_agent` loop.
+    pub fn list_agents_full(&self, filter: &ListFilter) -> Result<Vec<Agent>, CoreError> {
+        Ok(self
             .store
             .all()?
             .into_iter()
             .filter(|session| filter.matches(session))
-            .map(|session| session.id)
             .collect())
     }
 
@@ -1299,6 +1307,39 @@ impl TxCore {
         };
         self.emit(exited.into_iter().collect());
         Ok(result)
+    }
+
+    /// One `list-sessions` and one store scan: refreshes every vanished running record and returns
+    /// every readable record (post-refresh) alongside the records the scan skipped.
+    pub fn refresh_all_records(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), CoreError> {
+        let (mut records, skipped) = self.store.scan()?;
+        let live = self.tmux.list_live()?;
+        for session in &mut records {
+            if session.state == LlmEngineState::Ended || live.contains(&session.id) {
+                continue;
+            }
+            let exited = {
+                let _lock = self.locks.agent(&session.id).map_err(CoreError::Lock)?;
+                // Re-load under the lock: another process may have stopped it meanwhile.
+                match self.store.load(&session.id)? {
+                    Some(current) if current.state != LlmEngineState::Ended => {
+                        Some(self.mark_exited(current)?)
+                    }
+                    Some(current) => {
+                        *session = current;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            // Emitted per record, right after its lock is released: a later failure cannot
+            // swallow an exit that was already saved, and sinks see each exit as it happens.
+            if let Some((updated, exited)) = exited {
+                self.emit(vec![exited]);
+                *session = updated;
+            }
+        }
+        Ok((records, skipped))
     }
 
     /// One `list-sessions` for every record; returns the records that changed. Records are

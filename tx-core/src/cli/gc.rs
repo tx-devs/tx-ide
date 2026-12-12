@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{CoreError, ListFilter, TxCore};
+use crate::{CoreError, TxCore};
 
 use crate::host::user_config::BuildOutput;
 
@@ -87,19 +87,15 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> GcError + '_ {
 /// the save that marked it ended, or a later edit, so an agent never reads as ended earlier than
 /// it did.
 pub fn ended_worktrees(core: &TxCore, older_than: Duration) -> Result<Vec<Worktree>, CoreError> {
-    // A session that vanished without a hook reads `ended` (and is stamped now) before the lists.
-    core.refresh_all()?;
+    // A session that vanished without a hook reads `ended` (and is stamped now) in one scan.
+    let (records, _) = core.refresh_all_records()?;
     let worktrees_dir = canonical_or_self(&core.config().worktrees_dir());
     let cutoff = crate::events::now() - older_than.as_secs_f64();
     let mut busy = HashSet::new();
-    for id in core.list_agents(&ListFilter::new().running())? {
-        busy.insert(canonical_or_self(&core.get_agent(&id)?.working_directory));
-    }
     let mut ended = Vec::new();
-    for id in core.list_agents(&ListFilter::new().ended())? {
-        let agent = core.get_agent(&id)?;
+    for agent in records {
         let directory = canonical_or_self(&agent.working_directory);
-        if agent.last_modified_at > cutoff {
+        if agent.state != crate::LlmEngineState::Ended || agent.last_modified_at > cutoff {
             busy.insert(directory);
         } else {
             ended.push((directory, agent.name));
