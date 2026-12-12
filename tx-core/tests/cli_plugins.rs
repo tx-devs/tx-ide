@@ -552,10 +552,52 @@ fn a_disabled_installed_plugin_has_no_verb() {
     hello(&cli);
     cli.write_yaml("plugins:\n  hello: { enabled: false }\n");
     let stderr = cli.fails(&["hello"], 2);
-    assert!(stderr.contains("unknown verb \"hello\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"hello\" belongs to plugin \"hello\", which is disabled\n"
+    );
     assert!(!lists_verb(&cli.ok(&["help"]), "hello"));
     position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled");
     assert_eq!(cli.json_row("hello")["status"], "disabled");
+}
+
+#[test]
+fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!("{}settings:\n  keys:\n    ask: '/'\n", manifest("hello")),
+        &[("hello", HELLO)],
+    );
+    cli.write_yaml("plugins:\n  hello:\n    settings:\n      keys:\n        open: y\n");
+    let output = cli.command(&["config"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("hello:") && stdout.contains("# error: config.yaml: plugins.hello.settings.keys.open:"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("open: y"),
+        "refused setting must not appear as active\n{stdout}"
+    );
+    assert!(
+        stderr.contains("tx: config:") && stderr.contains("plugins.hello.settings.keys.open:"),
+        "{stderr}"
+    );
+    let verb_stderr = cli.fails(&["hello"], 2);
+    assert!(
+        verb_stderr.starts_with(
+            "tx: verb \"hello\" belongs to plugin \"hello\", which is in error: config.yaml: plugins.hello.settings.keys.open:"
+        ),
+        "{verb_stderr}"
+    );
+    assert!(
+        !verb_stderr.contains("usage:"),
+        "must not dump USAGE\n{verb_stderr}"
+    );
 }
 
 #[test]

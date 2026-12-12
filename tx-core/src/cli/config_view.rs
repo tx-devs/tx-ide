@@ -4,6 +4,7 @@
 //! and is laid over them ([`crate::merge_settings`]), so nothing ever has to write the defaults
 //! into that file.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -283,8 +284,14 @@ pub fn minimized_text(minimized: &Value, backup: &Path) -> String {
 }
 
 /// The user's config laid over the defaults, one line per value; a value the user's file sets is
-/// marked as theirs, and as redundant when it only repeats the default.
-pub fn effective_text(defaults: &Value, mut user: Value, path: &Path) -> String {
+/// marked as theirs, and as redundant when it only repeats the default. A plugin in `refused` is
+/// shown as in error with the reason instead of its merged settings.
+pub fn effective_text(
+    defaults: &Value,
+    mut user: Value,
+    path: &Path,
+    refused: &BTreeMap<&str, &str>,
+) -> String {
     if let Some(plugins) = user.get_mut(PLUGINS_KEY).and_then(Value::as_object_mut) {
         plugins.retain(|id, _| !RETIRED.contains(&id.as_str()));
         // `settings: null` is no settings of the user's: the plugin's own stay.
@@ -302,7 +309,15 @@ pub fn effective_text(defaults: &Value, mut user: Value, path: &Path) -> String 
         path.display()
     );
     for (key, value) in merged.as_object().into_iter().flatten() {
-        emit(&mut text, 0, key, value, defaults.get(key), user.get(key));
+        emit(
+            &mut text,
+            0,
+            key,
+            value,
+            defaults.get(key),
+            user.get(key),
+            if key == PLUGINS_KEY { Some(refused) } else { None },
+        );
     }
     text
 }
@@ -314,12 +329,23 @@ fn emit(
     merged: &Value,
     default: Option<&Value>,
     user: Option<&Value>,
+    refused: Option<&BTreeMap<&str, &str>>,
 ) {
     let indent = "  ".repeat(depth);
     let key = scalar(&Value::String(key.to_owned()));
     if let Some(entries) = merged.as_object().filter(|entries| !entries.is_empty()) {
         writeln!(text, "{indent}{key}:").unwrap();
         for (name, value) in entries {
+            if let Some(reason) = refused.and_then(|refused| refused.get(name.as_str())) {
+                let plugin_key = scalar(&Value::String(name.to_owned()));
+                let line = format!("  {indent}{plugin_key}:");
+                writeln!(
+                    text,
+                    "{line:<44} # error: config.yaml: plugins.{name}.{reason}"
+                )
+                .unwrap();
+                continue;
+            }
             emit(
                 text,
                 depth + 1,
@@ -327,6 +353,7 @@ fn emit(
                 value,
                 default.and_then(|default| default.get(name)),
                 user.and_then(|user| user.get(name)),
+                None,
             );
         }
         return;
@@ -458,7 +485,7 @@ mod tests {
             path(),
         )
         .unwrap();
-        let text = effective_text(&defaults, user, path());
+        let text = effective_text(&defaults, user, path(), &BTreeMap::new());
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -481,9 +508,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_plugin_is_marked_in_error_instead_of_enabled() {
+        let defaults = value(
+            "plugins:\n  assistant: { enabled: true, settings: { keys: { ask: '/' } } }\n  chat: { enabled: true }\n",
+            path(),
+        )
+        .unwrap();
+        let user = value(
+            "plugins:\n  assistant: { settings: { keys: { open: '?' } } }\n",
+            path(),
+        )
+        .unwrap();
+        let refused = BTreeMap::from([(
+            "assistant",
+            "settings.keys.open: no such action (this plugin has: ask)",
+        )]);
+        let text = effective_text(&defaults, user, path(), &refused);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "plugins:",
+                "  assistant:                                 # error: config.yaml: plugins.assistant.settings.keys.open: no such action (this plugin has: ask)",
+                "  chat:",
+                "    enabled: true",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
     fn an_empty_user_file_shows_the_defaults_unmarked() {
         let defaults = value(CORE_DEFAULTS, path()).unwrap();
-        let text = effective_text(&defaults, Value::Null, path());
+        let text = effective_text(&defaults, Value::Null, path(), &BTreeMap::new());
         assert!(!text.contains("# yours"), "{text}");
         assert!(text.contains("  definition: developer\n"), "{text}");
         assert!(text.contains("  build_outputs: [target]\n"), "{text}");

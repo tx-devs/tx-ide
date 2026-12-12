@@ -174,7 +174,10 @@ fn disabled_plugin_hides_verb() {
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  mockup: { enabled: false }\n");
     let stderr = cli.fails(&["mockup", "stop", "--for", "a"], 2);
-    assert!(stderr.contains("unknown verb \"mockup\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"mockup\" belongs to plugin \"mockup\", which is disabled\n"
+    );
     let help = cli.ok(&["help"]);
     assert!(!lists_verb(&help, "mockup"), "{help}");
     let listing = cli.ok(&["plugins"]);

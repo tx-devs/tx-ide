@@ -83,7 +83,10 @@ fn disabled_plugin_hides_the_verbs() {
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  artifacts: { enabled: false }\n");
     let stderr = cli.fails(&["artifact", "ls"], 2);
-    assert!(stderr.contains("unknown verb \"artifact\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"artifact\" belongs to plugin \"artifacts\", which is disabled\n"
+    );
 }
 
 /// The program of a plugin's bundle, as `tx` runs it.

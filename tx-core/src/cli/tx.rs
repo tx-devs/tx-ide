@@ -1,6 +1,7 @@
 //! `tx`: the thin CLI over the core. Exit 0 on success, 1 on a core error (`tx: <error>` on
 //! stderr), 2 on misuse (the usage line on stderr). `attach` replaces the process with tmux.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -14,8 +15,8 @@ use crate::plugin::Index;
 use crate::plugin::external::TRACE_VERB;
 use crate::program::on_path;
 use crate::{
-    AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, SendOptions, Sender,
-    TxCore,
+    AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
+    SendOptions, Sender, TxCore,
 };
 
 use crate::cli::plugins::warn_if_shipped_differ;
@@ -108,10 +109,15 @@ fn help(global: &Global) {
 
 /// A verb that is not built in: an active plugin's, or unknown. `tx` becomes that plugin's
 /// program: its standard streams, terminal, signals and exit code are the plugin's own, and
-/// neither a plugin nor the core is set up here.
+/// neither a plugin nor the core is set up here. When a verb belongs to a plugin that is in error
+/// or disabled, that is reported directly without the usage text.
 fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode, Failure> {
     let installation = Installation::read(global)?;
     let Some(verb) = installation.activation.verbs.get(name) else {
+        if let Some(message) = inactive_verb(&installation, name) {
+            eprintln!("tx: {message}");
+            return Ok(ExitCode::from(2));
+        }
         return Err(Failure::Usage(UsageError(format!("unknown verb {name:?}"))));
     };
     // The internal `_…` verbs run from tmux hooks, where a warning is noise.
@@ -127,6 +133,34 @@ fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode,
         .exec();
     eprintln!("tx: {name}: cannot run {}: {error}", verb.program.display());
     Ok(ExitCode::from(1))
+}
+
+/// If `name` is declared by an installed plugin whose manifest loaded, but that plugin is in error
+/// or disabled, the message naming the plugin and its state.
+fn inactive_verb(installation: &Installation, name: &str) -> Option<String> {
+    for state in &installation.activation.plugins {
+        let Some(position) = state.installed else {
+            continue;
+        };
+        let Ok(manifest) = &installation.index.plugins[position].manifest else {
+            continue;
+        };
+        if !manifest.verbs.iter().any(|verb| verb.name == name) {
+            continue;
+        }
+        return match &state.status {
+            PluginStatus::Error(reason) => Some(format!(
+                "verb {name:?} belongs to plugin {:?}, which is in error: {reason}",
+                state.id
+            )),
+            PluginStatus::Disabled => Some(format!(
+                "verb {name:?} belongs to plugin {:?}, which is disabled",
+                state.id
+            )),
+            PluginStatus::Active | PluginStatus::Missing => None,
+        };
+    }
+    None
 }
 
 /// `tx plugins [--json]`: every plugin and its status. The index and `config.yaml` say it all,
@@ -159,8 +193,8 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
         println!("{}", path.display());
         return Ok(ExitCode::SUCCESS);
     }
-    // What every other verb reads first: the file parses, and its key settings name keys. So a
-    // file `tx config` shows is one tx accepts.
+    // What every other verb reads first: the file parses, and each plugin's settings are checked
+    // against its manifest (refused ones are marked in error below).
     let installation = Installation::read_with(global, core)?;
     if view == args::ConfigView::Defaults {
         print!("{}", config_view::defaults_text(&installation.index));
@@ -171,7 +205,18 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     if view == args::ConfigView::Minimize {
         return minimize(&path, user, &defaults);
     }
-    print!("{}", config_view::effective_text(&defaults, user, &path));
+    let refused: BTreeMap<&str, &str> = installation
+        .entries
+        .iter()
+        .filter_map(|(id, entry)| Some((id.as_str(), entry.refused.as_deref()?)))
+        .collect();
+    for (id, reason) in &refused {
+        eprintln!("tx: config: {}: plugins.{id}.{reason}", path.display());
+    }
+    print!(
+        "{}",
+        config_view::effective_text(&defaults, user, &path, &refused)
+    );
     Ok(ExitCode::SUCCESS)
 }
 
