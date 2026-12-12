@@ -13,7 +13,7 @@ baseline, `Skill` and `ToolSearch`, which `tx harness ls` and `tx harness check`
 
 The agents, skills and MCP servers together are the **harness**: two trees of the same layout.
 
-| | Shipped (rewritten by `tx update`) | Yours (tx never writes here) |
+| | Shipped (rewritten by `tx update`) | Yours (tx never writes here on its own) |
 |---|---|---|
 | agents | `$TX_DATA_DIR/harness/agents/<name>.md` | `$TX_CONFIG_DIR/harness/agents/<name>.md` |
 | skills | `$TX_DATA_DIR/harness/skills/<name>/SKILL.md` | `$TX_CONFIG_DIR/harness/skills/<name>/SKILL.md` |
