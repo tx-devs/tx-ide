@@ -1735,17 +1735,21 @@ fn a_quote_or_a_backslash_is_a_key_that_binds_and_unbinds() {
     let out = cli.ok(&["update"]);
     assert!(out.contains("reloaded"), "{out:?}");
     assert!(cli.wait_for(5, || bound("prefix", "t").contains("pick")));
-    for (table, key) in [
-        ("prefix", "'"),
-        ("prefix", "\""),
-        ("prefix", "\\"),
-        ("prefix", "M-'"),
-        ("root", "C-'"),
-        ("prefix", "C-'"),
-        ("root", "C-\\"),
+    // A key tx leaves is unbound again, or holds tmux's own binding where tmux has one
+    // (prefix+' and prefix+" do).
+    for (table, key, tx_command) in [
+        ("prefix", "'", "pick"),
+        ("prefix", "\"", "kill"),
+        ("prefix", "\\", "edit"),
+        ("prefix", "M-'", "_timeline-open"),
+        ("root", "C-'", "tmux-nav"),
+        ("prefix", "C-'", "send-prefix"),
+        ("root", "C-\\", "PageUp"),
     ] {
-        assert_eq!(bound(table, key), "", "{table} {key}");
+        let binding = bound(table, key);
+        assert!(!binding.contains(tx_command), "{table} {key}: {binding}");
     }
+    assert!(bound("prefix", "\"").contains("split-window"));
     cli.tmux(&["kill-server"]);
 }
 
