@@ -2,7 +2,8 @@
 //! declared [`Setting`] under its section, the saved value beside it and the cursor row's
 //! description below. Changes made here are lasting:
 //! the panel hands each override back as [`Action::Set`] and each return to a default as
-//! [`Action::Reset`], so `config.yaml` keeps only overrides.
+//! [`Action::Reset`], so `config.yaml` keeps only overrides. A change the tool could not save
+//! is shown above the description ([`Panel::error`]) until the next key.
 //!
 //! Keys: j/k move; space flips a toggle or steps a choice, h/l step a choice back or forward;
 //! on a several-choices row space opens its checklist (space checks, Enter or Esc go back);
@@ -41,6 +42,9 @@ pub struct Panel {
     pub cursor: usize,
     /// The open checklist of a several-choices row: the cursor among its options.
     pub list: Option<usize>,
+    /// Why the last change did not land, a line each: the error, then what to write by hand
+    /// ([`crate::settings::Store::by_hand`]). The tool sets it, and the next key clears it.
+    pub error: Vec<String>,
 }
 
 fn options(setting: &Setting) -> &[String] {
@@ -75,6 +79,7 @@ fn checklist(setting: &Setting, value: &Value) -> Vec<String> {
 
 impl Panel {
     pub fn handle_key(&mut self, key: KeyEvent, settings: &[Setting], values: &Values) -> Action {
+        self.error.clear();
         let setting = &settings[self.cursor];
         let value = value_of(settings, values, setting.key);
         if let Some(position) = self.list {
@@ -200,19 +205,20 @@ impl Panel {
         lines
     }
 
-    /// Rows the panel needs to show everything: the title rule, its rows, a blank, the
-    /// description and the key hint.
+    /// Rows the panel needs to show everything: the title rule, its rows, a blank, the error
+    /// if there is one, the description and the key hint.
     pub fn height(
         &self,
         settings: &[Setting],
         values: &Values,
         notes: &BTreeMap<&str, String>,
     ) -> u16 {
-        self.lines(settings, values, notes).len() as u16 + 4
+        (self.lines(settings, values, notes).len() + self.error.len()) as u16 + 4
     }
 
     /// Draw the panel over all of `area` (a tool gives it the bottom of its screen): a rule
-    /// carrying the title, the rows, then the cursor row's description and the key hint.
+    /// carrying the title, the rows, then the error of a change that did not land, the cursor
+    /// row's description and the key hint.
     /// `notes` marks a setting whose value for this run differs from the saved one (a key or
     /// a flag changed it).
     pub fn render(
@@ -252,7 +258,7 @@ impl Panel {
 
         let lines = self.lines(settings, values, notes);
         let inner_width = usize::from(area.width.saturating_sub(2));
-        let room = usize::from(area.height - 4);
+        let room = usize::from(area.height - 4).saturating_sub(self.error.len());
         // keep the cursor row (or the open checklist's row) in view
         let focus = lines
             .iter()
@@ -278,6 +284,11 @@ impl Panel {
             }
         }
         let bottom = area.y + area.height - 1;
+        let failed = theme.style(Role::Failed);
+        // the error sits just above the description; a drawer too short for it keeps its rule
+        for (line, y) in self.error.iter().rev().zip((area.y + 1..bottom - 1).rev()) {
+            buffer.set_stringn(area.x + 1, y, line, inner_width, failed);
+        }
         let description = settings[self.cursor].description;
         let hint = if self.list.is_some() { LIST_HINT } else { HINT };
         buffer.set_stringn(area.x + 1, bottom - 1, description, inner_width, muted);
@@ -337,6 +348,12 @@ mod tests {
             Action::Reset("arrows")
         );
 
+        // An error the tool reports lasts until the next key.
+        panel.error = vec!["config.yaml: Permission denied".to_owned()];
+        panel.handle_key(KeyEvent::from(KeyCode::Char('j')), &settings, &saved);
+        assert!(panel.error.is_empty());
+        panel.cursor = 0;
+
         // Even a redundant saved value equal to default is removable with `d`.
         saved.insert("window".to_owned(), Value::from("30m"));
         panel.cursor = 1;
@@ -344,5 +361,57 @@ mod tests {
             panel.handle_key(KeyEvent::from(KeyCode::Char('d')), &settings, &saved),
             Action::Reset("window")
         );
+    }
+
+    fn text_rows(buffer: &Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_change_that_did_not_land_is_shown_above_the_description() {
+        let settings = sample_settings();
+        let saved = Values::new();
+        let notes = BTreeMap::new();
+        let mut panel = Panel::default();
+        let quiet = panel.height(&settings, &saved, &notes);
+        panel.error = vec![
+            "/config/config.yaml: Permission denied (os error 13)".to_owned(),
+            "to set it by hand, add: plugins: { timeline: { settings: { arrows: false } } }"
+                .to_owned(),
+        ];
+        let height = panel.height(&settings, &saved, &notes);
+        assert_eq!(height, quiet + 2);
+        let area = Rect::new(0, 0, 100, height);
+        let mut buffer = Buffer::empty(area);
+        panel.render(&mut buffer, area, "Settings", &settings, &saved, &notes);
+        let rows = text_rows(&buffer);
+        assert_eq!(
+            rows[3..],
+            [
+                "   Window                 30m",
+                "",
+                " /config/config.yaml: Permission denied (os error 13)",
+                " to set it by hand, add: plugins: { timeline: { settings: { arrows: false } } }",
+                " Show arrows.",
+                &format!(" {HINT}"),
+            ]
+        );
+
+        // a drawer cut short (half a small screen) keeps the error and gives up rows
+        let area = Rect::new(0, 0, 100, 6);
+        let mut buffer = Buffer::empty(area);
+        panel.render(&mut buffer, area, "Settings", &settings, &saved, &notes);
+        let rows = text_rows(&buffer);
+        assert!(rows[0].contains("Settings"), "{rows:?}");
+        assert!(rows[2].contains("Permission denied"), "{rows:?}");
+        assert!(rows[3].contains("by hand"), "{rows:?}");
     }
 }

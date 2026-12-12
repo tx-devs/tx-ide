@@ -530,6 +530,15 @@ impl App {
         declarations()
     }
 
+    /// A failure to tell the operator about, a line each. The open panel shows all of it, since
+    /// the panel covers the status line; with no panel, the first line is the notice.
+    pub fn report(&mut self, lines: Vec<String>) {
+        match &mut self.panel {
+            Some(panel) => panel.error = lines,
+            None => self.notice = lines.into_iter().next(),
+        }
+    }
+
     /// Change a setting for this run only (a key, not the panel): `config.yaml` keeps its value.
     pub fn set_for_run(&mut self, key: &str, value: Value) {
         let mut values = self.values.clone();
@@ -574,7 +583,7 @@ impl App {
                 self.settings = settings;
             }
             Err(error) => {
-                self.notice = Some(error);
+                self.report(vec![error]);
                 return;
             }
         }
@@ -1094,6 +1103,30 @@ mod tests {
         assert!(!app.saved.contains_key("window"));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.panel.is_none());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_in_the_open_panel() {
+        let mut app = app();
+        let lines = vec![
+            "config.yaml: Permission denied (os error 13)".to_owned(),
+            "to set it by hand, add: plugins: { timeline: { settings: { window: \"1h\" } } }"
+                .to_owned(),
+        ];
+        app.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(app.save.take().is_some());
+        app.report(lines.clone());
+        assert_eq!(app.panel.as_ref().unwrap().error, lines);
+        assert_eq!(app.notice, None);
+        assert!(app.saved.is_empty());
+        // the next key clears it
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(app.panel.as_ref().unwrap().error.is_empty());
+        // with no panel, the status line carries the error
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.report(lines.clone());
+        assert_eq!(app.status_line(), lines[0]);
     }
 
     #[test]

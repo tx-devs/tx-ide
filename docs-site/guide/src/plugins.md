@@ -256,7 +256,9 @@ the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to
 `plugins.timeline.settings` in `config.yaml` (only that key is rewritten; comments and the rest
-of the file stay as they are), and a hand edit of that block is picked up while it runs. `--last`
+of the file stay as they are), and a hand edit of that block is picked up while it runs. When
+the file can't be written (a read-only config), the panel shows the error and the YAML to add by
+hand, and the value stays as it was. `--last`
 changes only the running timeline; the panel marks it "this run: …".
 Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
 
@@ -292,7 +294,8 @@ it, and `r` retries. Its verbs run as the program `tx-board`
 **`switch`**: `switch <id> on|off` sets `plugins.<id>.enabled` in `config.yaml`, keeping the
 file's comments and layout, then runs `tx update`, which publishes or retires the plugin.
 `switch` alone lists the plugins: space flips one, Enter applies, q cancels. prefix+P opens it
-in a popup. Tier `ide` (it requires `ide`); its program is `tx-switch`.
+in a popup. When `config.yaml` can't be written (a read-only config), both print the error and
+the lines to add by hand, and the popup stays open until Enter. Tier `ide` (it requires `ide`); its program is `tx-switch`.
 
 **`keymap`**: prefix+? draws a keyboard of the prefix shortcuts in a popup, at the picker's size
 and place. A key is blue when a tx plugin binds it (the owners come from `<data>/keys/.installed`),

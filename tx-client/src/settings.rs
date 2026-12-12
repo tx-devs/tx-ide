@@ -202,6 +202,20 @@ impl Store {
         Ok(changed)
     }
 
+    /// What the operator can do in the file by hand when a change could not be saved (a
+    /// read-only config, a file that does not parse): the YAML that sets `key` to `value`, or
+    /// for `None` the key to delete so that its default comes back.
+    pub fn by_hand(&self, key: &str, value: Option<&Value>) -> String {
+        let plugin = &self.plugin;
+        match value {
+            // a JSON value is YAML's flow style, so it reads back as the same value
+            Some(value) => format!(
+                "to set it by hand, add: plugins: {{ {plugin}: {{ settings: {{ {key}: {value} }} }} }}"
+            ),
+            None => format!("to reset it by hand, delete plugins.{plugin}.settings.{key}"),
+        }
+    }
+
     /// Write `key: value` into the plugin's block, leaving the rest of the file untouched.
     pub fn save(&mut self, key: &str, value: &Value) -> Result<(), SettingsError> {
         let text = self.read_text()?;
@@ -375,6 +389,28 @@ theme: terminal
         std::fs::write(&path, "theme: { name: terminal }\n").unwrap();
         store.create_directory().unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn by_hand_gives_yaml_that_reads_back_as_the_value() {
+        let (_directory, store) = store(CONFIG);
+        for (key, value) in [
+            ("window", Value::from("1h")),
+            ("hide_ended", Value::Bool(true)),
+            ("states", serde_json::json!(["working", "idle"])),
+        ] {
+            let line = store.by_hand(key, Some(&value));
+            let yaml = line.strip_prefix("to set it by hand, add: ").unwrap();
+            assert_eq!(store.block(yaml).unwrap().get(key), Some(&value), "{line}");
+        }
+        assert_eq!(
+            store.by_hand("window", Some(&Value::from("1h"))),
+            "to set it by hand, add: plugins: { timeline: { settings: { window: \"1h\" } } }"
+        );
+        assert_eq!(
+            store.by_hand("window", None),
+            "to reset it by hand, delete plugins.timeline.settings.window"
+        );
     }
 
     #[test]

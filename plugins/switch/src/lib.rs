@@ -1,7 +1,8 @@
 //! tx-core plugin `switch`: plugins on and off without editing `config.yaml` by hand.
 //! `tx switch <id> on|off` writes `plugins.<id>.enabled` ([`edit`]) and runs `tx update`, which
 //! publishes or retires the plugin's keys and files; `tx switch` alone picks in a list
-//! ([`list`]), the popup of prefix+P. Publishes `keys/switch.tmux`.
+//! ([`list`]), the popup of prefix+P. A config file that can't be written (a read-only config)
+//! is an error that carries the lines to add by hand. Publishes `keys/switch.tmux`.
 
 pub mod edit;
 pub mod list;
@@ -77,12 +78,19 @@ impl Verb for Switch {
                 return Ok(2);
             }
         };
-        let code = apply(core, io, &changes)?;
-        if argv.is_empty() {
-            let _ = write!(io.stdout, "\nEnter closes ");
-            let _ = io.stdout.flush();
-            let _ = io.stdin.read(&mut [0]);
+        let outcome = apply(core, io, &changes);
+        if !argv.is_empty() {
+            return outcome;
         }
+        // The popup of prefix+P closes when this program exits, so what happened, a failure
+        // included, stays on screen until Enter.
+        let code = outcome.unwrap_or_else(|error| {
+            let _ = writeln!(io.stdout, "tx switch: {error}");
+            1
+        });
+        let _ = write!(io.stdout, "\nEnter closes ");
+        let _ = io.stdout.flush();
+        let _ = io.stdin.read(&mut [0]);
         Ok(code)
     }
 }
@@ -90,7 +98,8 @@ impl Verb for Switch {
 /// Writes `changes` into the config file, then runs `tx update` and passes its output on.
 fn apply(core: &TxCore, io: &mut VerbIo<'_>, changes: &[(String, bool)]) -> Result<i32, VerbError> {
     let path = tx_core::host::setup::config_file(&Global::default(), core.config());
-    write_changes(&path, changes)?;
+    write_changes(&path, changes)
+        .map_err(|error| failed(format!("{error}\n{}", by_hand(changes))))?;
     for (id, enabled) in changes {
         let _ = writeln!(io.stdout, "{id}: {}", if *enabled { "on" } else { "off" });
     }
@@ -103,6 +112,30 @@ fn apply(core: &TxCore, io: &mut VerbIo<'_>, changes: &[(String, bool)]) -> Resu
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stdout.write_all(&output.stderr);
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// What the user can do in the config file by hand when tx could not write `changes` there:
+/// the YAML that switches a plugin off, as [`edit::set_enabled`] writes it into an empty file,
+/// and the line to delete for one switched on.
+fn by_hand(changes: &[(String, bool)]) -> String {
+    let mut lines = Vec::new();
+    let off = changes
+        .iter()
+        .filter(|(_, enabled)| !enabled)
+        .fold(String::new(), |text, (id, _)| {
+            edit::set_enabled(&text, id, false)
+        });
+    if !off.is_empty() {
+        lines.push("to switch by hand, add to that file:".to_owned());
+        lines.push(off.trim_end().to_owned());
+    }
+    for (id, _) in changes.iter().filter(|(_, enabled)| *enabled) {
+        lines.push(format!(
+            "to switch {id} on by hand, delete `enabled: false` under plugins.{id} in that file"
+        ));
+    }
+    lines.push("then run `tx update`".to_owned());
+    lines.join("\n")
 }
 
 fn write_changes(path: &Path, changes: &[(String, bool)]) -> Result<(), VerbError> {
@@ -134,7 +167,27 @@ fn write_changes(path: &Path, changes: &[(String, bool)]) -> Result<(), VerbErro
 
 #[cfg(test)]
 mod tests {
-    use super::write_changes;
+    use super::{by_hand, write_changes};
+
+    #[test]
+    fn by_hand_names_the_lines_to_add_and_to_delete() {
+        assert_eq!(
+            by_hand(&[
+                ("board".to_owned(), false),
+                ("graph".to_owned(), true),
+                ("tune".to_owned(), false),
+            ]),
+            "to switch by hand, add to that file:\n\
+             plugins:\n  board: { enabled: false }\n  tune: { enabled: false }\n\
+             to switch graph on by hand, delete `enabled: false` under plugins.graph in that file\n\
+             then run `tx update`"
+        );
+        assert_eq!(
+            by_hand(&[("graph".to_owned(), true)]),
+            "to switch graph on by hand, delete `enabled: false` under plugins.graph in that file\n\
+             then run `tx update`"
+        );
+    }
 
     #[test]
     fn switching_creates_a_missing_config_directory() {
