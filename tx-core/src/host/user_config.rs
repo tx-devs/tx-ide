@@ -22,7 +22,9 @@
 //!
 //! In `plugins:`, no entry enables a plugin. An entry that names no plugin is ignored at run
 //! time, whatever its id, so a file written for another set of plugins keeps loading;
-//! `tx plugins` lists it as `missing`.
+//! `tx plugins` lists it as `missing`, and `tx config`, `tx harness check` and `tx update` warn
+//! about it, as they do about a setting the plugin's own settings do not name
+//! ([`crate::cli::check::config_warnings`]).
 
 use std::collections::BTreeMap;
 use std::fmt;

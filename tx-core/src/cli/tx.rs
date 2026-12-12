@@ -190,7 +190,8 @@ fn plugins(global: &Global, json: bool) -> Result<ExitCode, Failure> {
 
 /// `tx config [--defaults|--path|--minimize]`: the config as tx reads it. The config file, the
 /// index and the manifests say it all, so no core is opened; only `--minimize` writes, and only
-/// the user's file, after a backup.
+/// the user's file, after a backup. The merged view ends with a warning for each entry that looks
+/// like a slip ([`crate::cli::check::config_warnings`]).
 fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> {
     let core = core_config(global)?;
     let path = config_file(global, &core);
@@ -223,6 +224,10 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
         "{}",
         config_view::effective_text(&defaults, user, &path, &refused, &user_plugins)
     );
+    // After the text, where a terminal leaves them in sight.
+    for warning in crate::cli::check::config_warnings(&installation) {
+        eprintln!("tx: config: {}: warning: {warning}", path.display());
+    }
     Ok(ExitCode::SUCCESS)
 }
 

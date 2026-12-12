@@ -125,6 +125,23 @@ mod tests {
         );
     }
 
+    /// The manifest's `settings` are what `tx config --defaults` documents and what `tx config`
+    /// checks a setting's name against: they name every declared setting with its default, and
+    /// besides the key table nothing else.
+    #[test]
+    fn the_manifest_names_every_setting_with_its_default() {
+        let manifest = tx_core::plugin::Manifest::read(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin.yaml"),
+        )
+        .expect("the timeline's manifest reads");
+        let mut expected: Values = declarations()
+            .into_iter()
+            .map(|setting| (setting.key.to_owned(), setting.default))
+            .collect();
+        expected.insert(KEYS.to_owned(), manifest.settings[KEYS].clone());
+        assert_eq!(manifest.settings, Value::Object(expected));
+    }
+
     #[test]
     fn an_unknown_setting_is_still_refused_next_to_keys() {
         assert_eq!(

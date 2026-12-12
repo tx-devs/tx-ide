@@ -155,6 +155,10 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         }
     }
     seeded_notice(global, &installation, &mut out);
+    let file = config_file(global, &installation.config);
+    for warning in crate::cli::check::config_warnings(&installation) {
+        eprintln!("tx: update: {}: warning: {warning}", file.display());
+    }
     Ok(summary.finish(&mut out))
 }
 

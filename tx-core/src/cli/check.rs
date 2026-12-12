@@ -198,18 +198,8 @@ impl Checking<'_> {
                 ),
             );
         }
-        for state in &installation.activation.plugins {
-            if state.status != PluginStatus::Missing {
-                continue;
-            }
-            let retired = match RETIRED.contains(&state.id.as_str()) {
-                true => format!(" (retired: {})", retirement(&state.id)),
-                false => String::new(),
-            };
-            self.warning(
-                file,
-                format!("plugins.{}: no such plugin{retired}", state.id),
-            );
+        for warning in config_warnings(installation) {
+            self.warning(file, warning);
         }
     }
 
@@ -241,6 +231,78 @@ impl Checking<'_> {
     }
 }
 
+/// What the `plugins:` of `config.yaml` holds that looks like a slip, one line each, from
+/// `plugins.` on. An id that names no installed plugin, with the installed id it is close to. And
+/// a setting the plugin's own settings do not have, when its manifest gives it a mapping of them:
+/// such a setting is marked as the user's and may well do nothing. Never an error: a plugin may be
+/// installed on another machine, and a plugin may read settings its manifest does not list.
+/// `tx config`, `tx harness check` and `tx update` print these.
+pub fn config_warnings(installation: &Installation) -> Vec<String> {
+    let index = &installation.index;
+    let mut warnings = Vec::new();
+    for (id, entry) in crate::host::user_config::entries(&installation.file.plugins) {
+        let Some(installed) = index.plugins.iter().find(|installed| installed.id == id) else {
+            let hint = if RETIRED.contains(&id.as_str()) {
+                format!(" (retired: {})", retirement(&id))
+            } else {
+                did_you_mean(
+                    &id,
+                    index.plugins.iter().map(|installed| installed.id.as_str()),
+                )
+            };
+            warnings.push(format!("plugins.{id}: no such plugin{hint}"));
+            continue;
+        };
+        let defaults = installed
+            .manifest
+            .as_ref()
+            .ok()
+            .and_then(|manifest| manifest.settings.as_object());
+        let (Some(defaults), Some(settings)) = (defaults, entry.settings.as_object()) else {
+            continue;
+        };
+        for name in settings.keys().filter(|name| !defaults.contains_key(*name)) {
+            let mut hint = did_you_mean(name, defaults.keys().map(String::as_str));
+            if hint.is_empty() {
+                let names: Vec<&str> = defaults.keys().map(String::as_str).collect();
+                hint = format!(" (it has: {})", names.join(", "));
+            }
+            warnings.push(format!(
+                "plugins.{id}.settings.{name}: the plugin's defaults have no such setting{hint}"
+            ));
+        }
+    }
+    warnings
+}
+
+/// ` (did you mean "<candidate>"?)` for the one of `candidates` a mistyped `name` most likely
+/// meant; empty when none is close. Close is at most two edits, and fewer than half of the
+/// name's letters: `tune` is not a slip for `tour`.
+fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
+    candidates
+        .map(|candidate| (edit_distance(name, candidate), candidate))
+        .filter(|(distance, _)| *distance <= 2 && 2 * distance < name.len())
+        .min()
+        .map(|(_, candidate)| format!(" (did you mean {candidate:?}?)"))
+        .unwrap_or_default()
+}
+
+/// How many letters have to be added, dropped or replaced to turn `from` into `to`.
+fn edit_distance(from: &str, to: &str) -> usize {
+    let to: Vec<char> = to.chars().collect();
+    let mut row: Vec<usize> = (0..=to.len()).collect();
+    for (position, letter) in from.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = position + 1;
+        for (column, other) in to.iter().enumerate() {
+            let replaced = diagonal + usize::from(letter != *other);
+            diagonal = row[column + 1];
+            row[column + 1] = replaced.min(diagonal + 1).min(row[column] + 1);
+        }
+    }
+    row[to.len()]
+}
+
 /// Why an id that no plugin has any more was once one.
 fn retirement(id: &str) -> &'static str {
     match id {
@@ -254,6 +316,22 @@ fn retirement(id: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slip_is_matched_with_the_name_it_is_close_to() {
+        assert_eq!(edit_distance("timline", "timeline"), 1);
+        assert_eq!(edit_distance("modle", "model"), 2);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("same", "same"), 0);
+        let plugins = ["timeline", "tune", "tour", "chat"];
+        let hint = |name: &str| did_you_mean(name, plugins.into_iter());
+        assert_eq!(hint("timline"), " (did you mean \"timeline\"?)");
+        assert_eq!(hint("cht"), " (did you mean \"chat\"?)");
+        // Two edits of four letters is another word, not a slip.
+        assert_eq!(hint("tone"), " (did you mean \"tune\"?)");
+        assert_eq!(hint("tuor"), "");
+        assert_eq!(hint("focus-timer"), "");
+    }
 
     #[test]
     fn a_retired_id_has_a_reason() {
