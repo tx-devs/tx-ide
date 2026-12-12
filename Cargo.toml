@@ -32,3 +32,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Lean release binaries: strip symbol tables (~22% size) and enable thin LTO across workspace
+# crates while keeping parallel codegen-units so `install` stays fast.
+[profile.release]
+strip = true
+lto = "thin"
