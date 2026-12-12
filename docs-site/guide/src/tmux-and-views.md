@@ -163,9 +163,12 @@ disabling the plugin removes them. An install older than this had tx's own prefi
 first `tx update` (update step 3) keeps it in `<config>/tmux.conf`, unless that file is already
 there, until you delete it. The step knows such an install by what its IDE left under `<data>`
 (`keys/.installed`, or the server config it composed, `tmux.conf`), so a `<config>` synced to a
-machine where no IDE ran gets nothing. When the file can't be written (a read-only `<config>`),
-the step prints the three lines for you to add yourself and is done. Only the prefix is kept,
-since a key bound there would beat a plugin's binding of the same key; the splits and resize keys
+machine where no IDE ran gets nothing. Its line in what `tx update` prints names the file and
+says which of these happened: it wrote the file, no older IDE ran here, or the file is your own
+and was left as it is. When your own file sets no prefix, or the file can't be written (a
+read-only `<config>`), the step prints the three lines for you to add yourself and is done. Only
+the prefix is kept, since a key bound there would beat a plugin's binding of the same key; the
+splits and resize keys
 tx shipped before are in the repository's `config/tx-ide/tmux.conf`. These are the defaults
 (`plugin` · `keys.<action>`):
 

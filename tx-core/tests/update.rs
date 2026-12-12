@@ -515,7 +515,14 @@ fn a_config_that_cannot_be_written_gets_the_prefix_lines_and_the_update_goes_on(
         "{warning}"
     );
     let out = stdout(&output);
-    assert!(out.contains("update 3: "), "{out}");
+    assert!(
+        out.contains(&format!(
+            "update 3: tx ships tmux's own keys and prefix, C-b: could not write {}, so the \
+             prefix is now C-b\n",
+            config.join("tmux.conf").display()
+        )),
+        "{out}"
+    );
     assert!(out.contains("shipped: hello"), "{out}");
     assert_eq!(
         std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
@@ -544,7 +551,15 @@ fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
         }
         let output = sandbox.update(&["--link"]);
         assert!(output.status.success(), "{}", stderr(&output));
-        assert!(stdout(&output).contains("update 3: "), "the steps ran");
+        let out = stdout(&output);
+        assert!(
+            out.contains(
+                "update 3: tx ships tmux's own keys and prefix, C-b: no older IDE ran on this \
+                 machine, so nothing was written\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(stderr(&output), "", "no prefix to keep, no lines to add");
         assert!(!config.join("tmux.conf").exists());
     }
 }
@@ -559,11 +574,77 @@ fn an_older_install_keeps_its_prefix_in_a_tmux_conf_of_the_users() {
     std::fs::write(sandbox.data().join("update-version"), "2\n").unwrap();
     let output = sandbox.update(&["--link"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let written = std::fs::read_to_string(sandbox.path("config/tmux.conf")).unwrap();
+    let file = sandbox.path("config/tmux.conf");
+    let written = std::fs::read_to_string(&file).unwrap();
     assert!(
         written.ends_with("unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n"),
         "{written}"
     );
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!(
+            "update 3: tx ships tmux's own keys and prefix, C-b: wrote {}, which keeps your \
+             C-a prefix\n",
+            file.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+/// An older install whose user has a `tmux.conf` of their own: step 3 leaves the file alone and
+/// says so. One that sets no prefix gets the lines to add, once; one that sets a prefix does not.
+#[test]
+fn an_older_install_with_its_own_tmux_conf_keeps_the_file_and_is_told_of_the_prefix() {
+    for (text, sets_a_prefix) in [("set -g mouse on\n", false), ("set -g prefix C-s\n", true)] {
+        let sandbox = Sandbox::new();
+        sandbox.bundle("hello");
+        std::fs::create_dir_all(sandbox.data().join("keys")).unwrap();
+        std::fs::write(sandbox.data().join("keys/.installed"), "").unwrap();
+        std::fs::write(sandbox.data().join("update-version"), "2\n").unwrap();
+        let file = sandbox.path("config/tmux.conf");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+
+        let output = sandbox.update(&["--link"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        let left = format!(
+            "update 3: tx ships tmux's own keys and prefix, C-b: {} is your own file and was \
+             left as it is",
+            file.display()
+        );
+        let (out, warning) = (stdout(&output), stderr(&output));
+        if sets_a_prefix {
+            assert!(out.contains(&format!("{left}\n")), "{out}");
+            assert_eq!(warning, "");
+        } else {
+            assert!(
+                out.contains(&format!(
+                    "{left}; it sets no prefix, so the prefix is now C-b\n"
+                )),
+                "{out}"
+            );
+            assert!(
+                warning.contains(&format!(
+                    "tx: update: step 3 left {} as it is, and it sets no prefix\n",
+                    file.display()
+                )),
+                "{warning}"
+            );
+            assert!(
+                warning
+                    .contains("    unbind C-b\n    set -g prefix C-a\n    bind C-a send-prefix\n"),
+                "{warning}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
+            "3\n"
+        );
+        let again = sandbox.update(&["--link"]);
+        assert_eq!(stderr(&again), "", "said once");
+    }
 }
 
 #[test]

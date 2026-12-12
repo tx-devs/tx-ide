@@ -23,11 +23,20 @@ pub struct Outcome {
     pub respawn_agents: bool,
 }
 
+/// What an update step reports once it ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    pub outcome: Outcome,
+    /// What the step did on this machine, for a step that does one thing here and another
+    /// there: `tx update` says it after the description, on the step's line.
+    pub did: Option<String>,
+}
+
 /// One update step. `run` sees only the directories, never an open core.
 pub struct UpdateStep {
     pub version: u32,
     pub description: &'static str,
-    pub run: fn(&Directories) -> io::Result<Outcome>,
+    pub run: fn(&Directories) -> io::Result<Done>,
 }
 
 /// Every update step, in order. Append only.
@@ -44,10 +53,18 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
     },
     UpdateStep {
         version: 3,
-        description: "tx ships tmux's own keys: keep the C-a prefix in <config>/tmux.conf",
+        description: "tx ships tmux's own keys and prefix, C-b",
         run: keep_the_old_prefix,
     },
 ];
+
+/// What a step that has nothing else to say reports when running agents must be respawned.
+const RESPAWN: Done = Done {
+    outcome: Outcome {
+        respawn_agents: true,
+    },
+    did: None,
+};
 
 /// The harness directories' name before step 1.
 const DEFINITIONS_DIR: &str = "definitions";
@@ -55,7 +72,7 @@ const DEFINITIONS_DIR: &str = "definitions";
 /// Step 1: `definitions/` became `harness/`. The user's tree moves; the shipped one is written
 /// again under `<data>/harness/` by the IDE's updater, so the old one goes, and a symlink there
 /// goes without its target. Running agents link skills under the old path: respawn them.
-fn definitions_to_harness(directories: &Directories) -> io::Result<Outcome> {
+fn definitions_to_harness(directories: &Directories) -> io::Result<Done> {
     let old = directories.config.join(DEFINITIONS_DIR);
     let new = directories.config.join(USER_HARNESS_DIR);
     if old.symlink_metadata().is_ok() {
@@ -78,17 +95,13 @@ fn definitions_to_harness(directories: &Directories) -> io::Result<Outcome> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    Ok(Outcome {
-        respawn_agents: true,
-    })
+    Ok(RESPAWN)
 }
 
 /// Step 2. Changes no file. Agents started before the upgrade keep reporting through `txi hook`;
 /// one respawned wires its engine's own program as its hook command.
-fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Outcome> {
-    Ok(Outcome {
-        respawn_agents: true,
-    })
+fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Done> {
+    Ok(RESPAWN)
 }
 
 /// The prefix tx set before it shipped tmux's own (`C-b`).
@@ -96,24 +109,62 @@ const OLD_PREFIX: &str = "unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n"
 
 /// Step 3: tx stopped setting its own prefix, C-a. An install that had it keeps it, in the user's
 /// own `<config>/tmux.conf`, which the IDE sources last; only the prefix, since a key written
-/// there would beat a plugin's binding of the same key. A file that is there is the user's and
-/// stays as it is. With one directory as config and data, that path is tx's own server config,
-/// so nothing is written. Nor is anything written on a machine where no older IDE ran
-/// ([`an_older_ide_ran`]): its user never had C-a. A `<config>` that cannot be written (read-only, or a link into a store
-/// that is) gets a warning with the lines to add instead, and the step still counts as applied:
-/// failing would stop this `tx update` and every later one at the same place.
-fn keep_the_old_prefix(directories: &Directories) -> io::Result<Outcome> {
+/// there would beat a plugin's binding of the same key. The step's line names that file and says
+/// which of these happened:
+///
+/// - With one directory as config and data, that path is tx's own server config, so nothing is
+///   written.
+/// - Nor is anything written on a machine where no older IDE ran ([`an_older_ide_ran`]): its
+///   user never had C-a.
+/// - A file that is there is the user's and stays as it is. When it sets no prefix
+///   ([`sets_a_prefix`]) the prefix is C-b from now on, so the step warns with the lines to add.
+/// - A `<config>` that cannot be written (read-only, or a link into a store that is) gets the
+///   same warning.
+/// - Otherwise the file is written.
+///
+/// The step counts as applied in every case: failing would stop this `tx update` and every later
+/// one at the same place.
+fn keep_the_old_prefix(directories: &Directories) -> io::Result<Done> {
     let file = directories.config.join(CONF_FILE);
-    if directories.config == directories.data
-        || file.symlink_metadata().is_ok()
-        || !an_older_ide_ran(directories)?
-    {
-        return Ok(Outcome::default());
-    }
-    if let Err(error) = write_the_old_prefix(&file) {
-        eprint!("{}", prefix_not_kept(&file, &error));
-    }
-    Ok(Outcome::default())
+    let path = file.display();
+    let did = if directories.config == directories.data {
+        "the config and data directories are one, so nothing was written".to_owned()
+    } else if !an_older_ide_ran(directories)? {
+        "no older IDE ran on this machine, so nothing was written".to_owned()
+    } else if file.symlink_metadata().is_ok() {
+        let left = format!("{path} is your own file and was left as it is");
+        if std::fs::read_to_string(&file).is_ok_and(|text| sets_a_prefix(&text)) {
+            left
+        } else {
+            eprint!(
+                "{}",
+                prefix_not_kept(&format!("left {path} as it is, and it sets no prefix"))
+            );
+            format!("{left}; it sets no prefix, so the prefix is now C-b")
+        }
+    } else if let Err(error) = write_the_old_prefix(&file) {
+        eprint!(
+            "{}",
+            prefix_not_kept(&format!("could not write {path}: {error}"))
+        );
+        format!("could not write {path}, so the prefix is now C-b")
+    } else {
+        format!("wrote {path}, which keeps your C-a prefix")
+    };
+    Ok(Done {
+        outcome: Outcome::default(),
+        did: Some(did),
+    })
+}
+
+/// Whether a tmux config sets the prefix itself: a `set` or `set-option` line that names the
+/// `prefix` option. A file it sources is not followed: a prefix set there reads as none, and the
+/// lines the step then prints do no harm.
+fn sets_a_prefix(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        matches!(words.next(), Some("set" | "set-option")) && words.any(|word| word == "prefix")
+    })
 }
 
 /// Whether the IDE of an older tx ran on this machine, and so set C-a here: it left the record of
@@ -151,14 +202,14 @@ fn write_the_old_prefix(file: &Path) -> io::Result<()> {
     )
 }
 
-/// What step 3 says when it could not write `file`: why, and the lines of [`OLD_PREFIX`] for the
-/// user to add themselves. It is said once, since the step counts as applied.
-fn prefix_not_kept(file: &Path, error: &io::Error) -> String {
+/// What step 3 says when the prefix was not kept: `why` (the file could not be written, or it is
+/// the user's and sets none), and the lines of [`OLD_PREFIX`] for the user to add themselves. It
+/// is said once, since the step counts as applied.
+fn prefix_not_kept(why: &str) -> String {
     let mut warning = format!(
-        "tx: update: step 3 could not write {}: {error}\n\
+        "tx: update: step 3 {why}\n\
          tx: update: tx now ships tmux's own prefix, C-b. To keep C-a, add these lines to that \
-         file yourself:\n",
-        file.display()
+         file yourself:\n"
     );
     for line in OLD_PREFIX.lines() {
         warning.push_str(&format!("    {line}\n"));
@@ -167,11 +218,28 @@ fn prefix_not_kept(file: &Path, error: &io::Error) -> String {
 }
 
 /// A step that ran, as `apply_pending` reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Applied {
     pub version: u32,
     pub description: &'static str,
     pub outcome: Outcome,
+    /// See [`Done::did`].
+    pub did: Option<String>,
+}
+
+impl Applied {
+    /// The step's line in what `tx update` prints: its description, then what it did here.
+    pub fn line(&self) -> String {
+        let Self {
+            version,
+            description,
+            ..
+        } = self;
+        match &self.did {
+            Some(did) => format!("update {version}: {description}: {did}"),
+            None => format!("update {version}: {description}"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -291,7 +359,7 @@ fn apply_pending_with(
         None => 0,
     };
     for step in steps.iter().filter(|step| step.version > current) {
-        let outcome = (step.run)(directories).map_err(|source| UpdateError::Failed {
+        let done = (step.run)(directories).map_err(|source| UpdateError::Failed {
             version: step.version,
             description: step.description,
             source,
@@ -300,7 +368,8 @@ fn apply_pending_with(
         report(Applied {
             version: step.version,
             description: step.description,
-            outcome,
+            outcome: done.outcome,
+            did: done.did,
         });
     }
     // An absent stamp is written even when nothing ran (fresh, or no step pending).
@@ -361,23 +430,24 @@ mod tests {
         std::fs::write(path, "")
     }
 
-    fn first(directories: &Directories) -> io::Result<Outcome> {
+    fn first(directories: &Directories) -> io::Result<Done> {
         // Ran after the stamp of nothing: the stamp must still read 0 here.
         assert_eq!(current(directories).unwrap(), 0);
         touch(directories, "first")?;
-        Ok(Outcome::default())
+        Ok(Done::default())
     }
 
-    fn second(directories: &Directories) -> io::Result<Outcome> {
+    fn second(directories: &Directories) -> io::Result<Done> {
         assert_eq!(current(directories).unwrap(), 1, "stamped after the first");
         assert!(directories.data.join("first").exists(), "ran in order");
         touch(directories, "second")?;
-        Ok(Outcome {
-            respawn_agents: true,
+        Ok(Done {
+            did: Some("here".to_owned()),
+            ..RESPAWN
         })
     }
 
-    fn broken(_: &Directories) -> io::Result<Outcome> {
+    fn broken(_: &Directories) -> io::Result<Done> {
         Err(io::Error::other("boom"))
     }
 
@@ -449,17 +519,21 @@ mod tests {
                 Applied {
                     version: 1,
                     description: "first",
-                    outcome: Outcome::default()
+                    outcome: Outcome::default(),
+                    did: None,
                 },
                 Applied {
                     version: 2,
                     description: "second",
                     outcome: Outcome {
                         respawn_agents: true
-                    }
+                    },
+                    did: Some("here".to_owned()),
                 },
             ]
         );
+        assert_eq!(applied[0].line(), "update 1: first");
+        assert_eq!(applied[1].line(), "update 2: second: here");
         assert_eq!(stamp(&directories), "2\n");
         assert_eq!(behind_of(&directories, TWO).unwrap(), None);
     }
@@ -659,17 +733,89 @@ mod tests {
         (root, directories)
     }
 
+    /// What step 3 says it did.
+    fn step_three(directories: &Directories) -> String {
+        let done = keep_the_old_prefix(directories).unwrap();
+        assert_eq!(done.outcome, Outcome::default());
+        done.did.unwrap()
+    }
+
     #[test]
     fn step_three_keeps_the_old_prefix_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
         let (_root, directories) = older_ide_layout();
-        keep_the_old_prefix(&directories).unwrap();
         let file = directories.config.join(CONF_FILE);
+        let path = file.display();
+        assert_eq!(
+            step_three(&directories),
+            format!("wrote {path}, which keeps your C-a prefix")
+        );
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.ends_with(OLD_PREFIX), "{written}");
+        assert!(sets_a_prefix(&written));
+        assert_eq!(
+            step_three(&directories),
+            format!("{path} is your own file and was left as it is"),
+            "it sets a prefix: nothing to add"
+        );
 
         std::fs::write(&file, "mine").unwrap();
-        keep_the_old_prefix(&directories).unwrap();
+        assert_eq!(
+            step_three(&directories),
+            format!(
+                "{path} is your own file and was left as it is; it sets no prefix, so the \
+                 prefix is now C-b"
+            )
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_prefix_is_set_by_a_set_line_that_names_the_option() {
+        for sets in [
+            "set -g prefix C-a\n",
+            "set-option -g prefix C-s\n",
+            "set -g mouse on\n  set -gq prefix `\n",
+        ] {
+            assert!(sets_a_prefix(sets), "{sets:?}");
+        }
+        for sets_none in [
+            "",
+            "set -g mouse on\n",
+            "# set -g prefix C-a\n",
+            "set -g prefix2 C-s\n",
+            "bind C-a send-prefix\n",
+            "bind -T prefix x kill-pane\n",
+        ] {
+            assert!(!sets_a_prefix(sets_none), "{sets_none:?}");
+        }
+    }
+
+    #[test]
+    fn the_step_three_line_names_the_file_and_what_happened() {
+        let (_root, directories) = older_ide_layout();
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(
+            applied[2].line(),
+            format!(
+                "update 3: tx ships tmux's own keys and prefix, C-b: wrote {}, which keeps your \
+                 C-a prefix",
+                directories.config.join(CONF_FILE).display()
+            )
+        );
+    }
+
+    #[test]
+    fn step_three_with_one_directory_as_config_and_data_writes_nothing() {
+        let (_root, directories) = older_ide_layout();
+        let directories = Directories {
+            config: directories.data.clone(),
+            ..directories
+        };
+        assert_eq!(
+            step_three(&directories),
+            "the config and data directories are one, so nothing was written"
+        );
+        assert!(directories.data.join(CONF_FILE).symlink_metadata().is_err());
     }
 
     #[test]
@@ -685,8 +831,11 @@ mod tests {
 
         let error = write_the_old_prefix(&file).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        let warning = prefix_not_kept(&file, &error);
-        assert!(warning.contains(&file.display().to_string()), "{warning}");
+        let warning = prefix_not_kept("could not write the file");
+        assert!(
+            warning.starts_with("tx: update: step 3 could not write the file\n"),
+            "{warning}"
+        );
         for line in OLD_PREFIX.lines() {
             assert!(warning.contains(&format!("    {line}\n")), "{warning}");
         }
@@ -695,6 +844,13 @@ mod tests {
         assert_eq!(
             applied.iter().map(|one| one.version).collect::<Vec<_>>(),
             [3]
+        );
+        assert_eq!(
+            applied[0].did,
+            Some(format!(
+                "could not write {}, so the prefix is now C-b",
+                file.display()
+            ))
         );
         assert_eq!(stamp(&directories), "3\n");
         assert!(file.symlink_metadata().is_err(), "nothing was written");
@@ -712,10 +868,7 @@ mod tests {
             config: blocker.join("config"),
             ..directories
         };
-        assert_eq!(
-            keep_the_old_prefix(&directories).unwrap(),
-            Outcome::default()
-        );
+        assert!(step_three(&directories).starts_with("could not write "));
         assert!(!directories.config.exists());
     }
 
@@ -730,7 +883,12 @@ mod tests {
         let file = directories.config.join(CONF_FILE);
 
         assert!(!is_fresh(&directories).unwrap());
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 3);
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 3);
+        assert_eq!(
+            applied[2].did.as_deref(),
+            Some("no older IDE ran on this machine, so nothing was written")
+        );
         assert!(file.symlink_metadata().is_err());
         assert_eq!(stamp(&directories), "3\n");
 

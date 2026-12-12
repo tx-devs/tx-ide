@@ -113,7 +113,7 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
     let result = updates::apply_pending(&config.directories, |applied: Applied| {
         any = true;
         summary.respawn |= applied.outcome.respawn_agents;
-        writeln!(out, "update {}: {}", applied.version, applied.description).ok();
+        writeln!(out, "{}", applied.line()).ok();
     });
     if let Err(error) = result {
         if summary.respawn {
