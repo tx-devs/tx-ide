@@ -3,7 +3,7 @@
 //! looks the same. [`Activation`] is the index met with the front end's `plugins:` entries: who
 //! is active, and which verb and which engine kind is whose.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -274,6 +274,27 @@ impl Index {
     /// Whether a plugin directory named `id` is installed, loadable or not.
     pub fn contains(&self, id: &str) -> bool {
         self.plugins.iter().any(|installed| installed.id == id)
+    }
+
+    /// Whether `installed` came from a root after the first (the user's own, not shipped).
+    pub fn is_user(&self, installed: &Installed) -> bool {
+        self.roots.first() != Some(&installed.root)
+    }
+
+    /// Ids of plugins that live only in user roots (not shadowed by a shipped plugin of the same
+    /// id).
+    pub fn user_plugin_ids(&self) -> BTreeSet<&str> {
+        let shipped: BTreeSet<&str> = self
+            .plugins
+            .iter()
+            .filter(|installed| !self.is_user(installed))
+            .map(|installed| installed.id.as_str())
+            .collect();
+        self.plugins
+            .iter()
+            .filter(|installed| self.is_user(installed) && !shipped.contains(installed.id.as_str()))
+            .map(|installed| installed.id.as_str())
+            .collect()
     }
 }
 

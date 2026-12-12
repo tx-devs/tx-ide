@@ -218,9 +218,10 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     for (id, reason) in &refused {
         eprintln!("tx: config: {}: plugins.{id}.{reason}", path.display());
     }
+    let user_plugins = installation.index.user_plugin_ids();
     print!(
         "{}",
-        config_view::effective_text(&defaults, user, &path, &refused)
+        config_view::effective_text(&defaults, user, &path, &refused, &user_plugins)
     );
     Ok(ExitCode::SUCCESS)
 }

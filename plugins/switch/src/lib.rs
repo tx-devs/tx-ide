@@ -49,7 +49,17 @@ impl Verb for Switch {
         plugins.sort_by(|left, right| left.0.cmp(&right.0));
         let changes = match argv {
             [] => {
-                let changes = list::run(&plugins).map_err(failed)?;
+                let index = tx_core::plugin::Index::read(core.config(), tx_core::VERSION);
+                let user_plugins = index.user_plugin_ids();
+                let items: Vec<list::Item> = plugins
+                    .iter()
+                    .map(|(id, status)| list::Item {
+                        id: id.clone(),
+                        status: status.clone(),
+                        user: user_plugins.contains(id.as_str()),
+                    })
+                    .collect();
+                let changes = list::run(&items).map_err(failed)?;
                 if changes.is_empty() {
                     return Ok(0);
                 }

@@ -307,7 +307,10 @@ fn a_directory_of_the_users_with_the_same_id_is_in_error_and_the_shipped_one_run
         rows,
         [
             "mockup\tactive".to_owned(),
-            format!("mockup\terror\talso installed in {}", bundle().display())
+            format!(
+                "mockup\terror\talso installed in {}\t(user)",
+                bundle().display()
+            )
         ]
     );
     cli.create("a");

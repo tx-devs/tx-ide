@@ -278,6 +278,7 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
     assert!(cli.ok(&["plugins"]).contains("odd\tactive"));
     cli.write_yaml("plugins:\n  odd: { settings: { editor: nvim, depth: 3 } }\n");
     let printed = cli.ok(&["config", "--defaults"]);
+    assert!(printed.contains("\n  # your plugins\n  odd:\n"), "{printed}");
     let defaults: serde_json::Value = serde_norway::from_str(&printed).unwrap();
     assert_eq!(
         defaults["plugins"]["odd"],
@@ -285,6 +286,7 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
         "{printed}"
     );
     let config = cli.ok(&["config"]);
+    assert!(config.contains("\n  # your plugins\n  odd:\n"), "{config}");
     let marked = |start: &str, mark: &str| {
         config
             .lines()
@@ -399,7 +401,7 @@ fn a_directory_with_a_manifest_and_a_program_is_a_plugin() {
         "{help}"
     );
     let listing = cli.ok(&["plugins"]);
-    position(&rows(&listing), "hello\tactive");
+    position(&rows(&listing), "hello\tactive\t(user)");
     assert_eq!(
         cli.json_row("hello"),
         serde_json::json!({
@@ -528,8 +530,8 @@ fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     cli.write_yaml("plugins:\n  hello: { enabled: false }\n");
     let listing = cli.ok(&["again"]);
     let rows = rows(&listing);
-    position(&rows, "again\tactive");
-    position(&rows, "hello\tdisabled");
+    position(&rows, "again\tactive\t(user)");
+    position(&rows, "hello\tdisabled\t(user)");
     position(&rows, "kill\tactive");
     // The variable alone names the roots as the flags do.
     let output = Command::new(env!("CARGO_BIN_EXE_tx"))
@@ -558,7 +560,7 @@ fn a_disabled_installed_plugin_has_no_verb() {
         "tx: verb \"hello\" belongs to plugin \"hello\", which is disabled\n"
     );
     assert!(!lists_verb(&cli.ok(&["help"]), "hello"));
-    position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled");
+    position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled\t(user)");
     assert_eq!(cli.json_row("hello")["status"], "disabled");
 }
 
@@ -622,7 +624,7 @@ fn the_index_is_kept_and_follows_the_plugin_directory() {
     std::fs::write(&file, text.replace("api: 1", "api: 2")).unwrap();
     position(
         &rows(&cli.ok(&["plugins"])),
-        "hello\terror\tapi 2 is not supported (this tx: 1)",
+        "hello\terror\tapi 2 is not supported (this tx: 1)\t(user)",
     );
     let stderr = cli.fails(&["hello"], 2);
     assert!(stderr.contains("unknown verb \"hello\""), "{stderr}");
@@ -693,7 +695,7 @@ fn a_plugin_takes_neither_a_built_in_verb_nor_another_plugins() {
     assert_eq!(row["verbs"], serde_json::json!(["hello", "create"]));
     position(
         &rows(&cli.ok(&["plugins"])),
-        "hello2\tactive\tverb \"hello\" is already \"hello\"'s; verb \"create\" is a built-in",
+        "hello2\tactive\tverb \"hello\" is already \"hello\"'s; verb \"create\" is a built-in\t(user)",
     );
     assert_eq!(cli.json_row("hello")["detail"], serde_json::Value::Null);
 }
@@ -717,7 +719,7 @@ fn the_same_id_in_a_later_root_is_in_error_and_the_first_one_runs() {
     let listing = cli.ok(&["plugins"]);
     assert!(
         listing.starts_with(&format!(
-            "hello\tactive\nhello\terror\talso installed in {}\n",
+            "hello\tactive\nhello\terror\talso installed in {}\t(user)\n",
             first.display()
         )),
         "{listing}"
@@ -740,7 +742,7 @@ fn the_same_id_in_a_later_root_is_in_error_and_the_first_one_runs() {
     write_plugin(&cli.plugin_dirs[1], "alpha", &manifest("alpha"), &[]);
     assert!(
         cli.ok(&["plugins"])
-            .starts_with("hello\tactive\nalpha\tactive\nhello\terror\t")
+            .starts_with("hello\tactive\nalpha\tactive\t(user)\nhello\terror\t")
     );
 }
 
@@ -805,7 +807,7 @@ fn a_plugin_whose_own_key_table_cannot_be_bound_is_in_error_naming_the_key() {
         ),
         &[("hello", HELLO)],
     );
-    position(&rows(&cli.ok(&["plugins"])), "hello\tactive");
+    position(&rows(&cli.ok(&["plugins"])), "hello\tactive\t(user)");
 }
 
 #[test]

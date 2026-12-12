@@ -4,7 +4,7 @@
 //! and is laid over them ([`crate::merge_settings`]), so nothing ever has to write the defaults
 //! into that file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -41,10 +41,15 @@ pub fn defaults_text(index: &Index) -> String {
          {PLUGINS_KEY}:"
     );
     let mut any = false;
+    let mut in_user = false;
     for installed in &index.plugins {
         let Ok(manifest) = &installed.manifest else {
             continue;
         };
+        if index.is_user(installed) && !in_user {
+            in_user = true;
+            text.push_str("\n  # your plugins");
+        }
         any = true;
         if manifest.settings.is_null() {
             write!(text, "\n  {}: {{ enabled: true }}", installed.id).unwrap();
@@ -285,12 +290,14 @@ pub fn minimized_text(minimized: &Value, backup: &Path) -> String {
 
 /// The user's config laid over the defaults, one line per value; a value the user's file sets is
 /// marked as theirs, and as redundant when it only repeats the default. A plugin in `refused` is
-/// shown as in error with the reason instead of its merged settings.
+/// shown as in error with the reason instead of its merged settings; plugins in `user_plugins`
+/// are separated under `# your plugins`.
 pub fn effective_text(
     defaults: &Value,
     mut user: Value,
     path: &Path,
     refused: &BTreeMap<&str, &str>,
+    user_plugins: &BTreeSet<&str>,
 ) -> String {
     if let Some(plugins) = user.get_mut(PLUGINS_KEY).and_then(Value::as_object_mut) {
         plugins.retain(|id, _| !RETIRED.contains(&id.as_str()));
@@ -309,6 +316,7 @@ pub fn effective_text(
         path.display()
     );
     for (key, value) in merged.as_object().into_iter().flatten() {
+        let section = (key == PLUGINS_KEY).then_some((refused, user_plugins));
         emit(
             &mut text,
             0,
@@ -316,7 +324,7 @@ pub fn effective_text(
             value,
             defaults.get(key),
             user.get(key),
-            if key == PLUGINS_KEY { Some(refused) } else { None },
+            section,
         );
     }
     text
@@ -329,14 +337,26 @@ fn emit(
     merged: &Value,
     default: Option<&Value>,
     user: Option<&Value>,
-    refused: Option<&BTreeMap<&str, &str>>,
+    plugins: Option<(&BTreeMap<&str, &str>, &BTreeSet<&str>)>,
 ) {
     let indent = "  ".repeat(depth);
     let key = scalar(&Value::String(key.to_owned()));
     if let Some(entries) = merged.as_object().filter(|entries| !entries.is_empty()) {
         writeln!(text, "{indent}{key}:").unwrap();
+        let mut in_user = false;
+        let mut past_user = false;
         for (name, value) in entries {
-            if let Some(reason) = refused.and_then(|refused| refused.get(name.as_str())) {
+            if let Some((_, user_plugins)) = plugins {
+                let is_user = user_plugins.contains(name.as_str());
+                if is_user && !in_user {
+                    in_user = true;
+                    writeln!(text, "  {indent}# your plugins").unwrap();
+                } else if !is_user && in_user && !past_user {
+                    past_user = true;
+                    writeln!(text, "  {indent}# not installed").unwrap();
+                }
+            }
+            if let Some(reason) = plugins.and_then(|(refused, _)| refused.get(name.as_str())) {
                 let plugin_key = scalar(&Value::String(name.to_owned()));
                 let line = format!("  {indent}{plugin_key}:");
                 writeln!(
@@ -485,7 +505,7 @@ mod tests {
             path(),
         )
         .unwrap();
-        let text = effective_text(&defaults, user, path(), &BTreeMap::new());
+        let text = effective_text(&defaults, user, path(), &BTreeMap::new(), &BTreeSet::new());
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -523,7 +543,7 @@ mod tests {
             "assistant",
             "settings.keys.open: no such action (this plugin has: ask)",
         )]);
-        let text = effective_text(&defaults, user, path(), &refused);
+        let text = effective_text(&defaults, user, path(), &refused, &BTreeSet::new());
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -538,9 +558,46 @@ mod tests {
     }
 
     #[test]
+    fn user_plugins_are_separated_under_your_plugins() {
+        let defaults = value(
+            "plugins:\n  chat: { enabled: true }\n  mytool: { enabled: true, settings: { greeting: hello } }\n",
+            path(),
+        )
+        .unwrap();
+        let user = value(
+            "plugins:\n  mytool: { settings: { greeting: hey } }\n",
+            path(),
+        )
+        .unwrap();
+        let user_plugins = BTreeSet::from(["mytool"]);
+        let text = effective_text(&defaults, user, path(), &BTreeMap::new(), &user_plugins);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "plugins:",
+                "  chat:",
+                "    enabled: true",
+                "  # your plugins",
+                "  mytool:",
+                "    enabled: true",
+                "    settings:",
+                "      greeting: hey                          # yours",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
     fn an_empty_user_file_shows_the_defaults_unmarked() {
         let defaults = value(CORE_DEFAULTS, path()).unwrap();
-        let text = effective_text(&defaults, Value::Null, path(), &BTreeMap::new());
+        let text = effective_text(
+            &defaults,
+            Value::Null,
+            path(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
         assert!(!text.contains("# yours"), "{text}");
         assert!(text.contains("  definition: developer\n"), "{text}");
         assert!(text.contains("  build_outputs: [target]\n"), "{text}");
