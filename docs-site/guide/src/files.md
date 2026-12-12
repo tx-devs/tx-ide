@@ -236,8 +236,11 @@ needs something done once per machine (files moved, a setting rewritten, leftove
 it ships an update step; `tx update` runs each pending step in order and stamps its number after
 each, so a failure leaves the stamp at the last success and a re-run continues from there. Steps
 check before they act, so running one twice (a `config` shared across machines) does no harm. A
-fresh install (a `data` that is empty apart from `shipped/` and the stamp, no subdirectory in
-`config`) is stamped at the latest version without running any. An install of v0.1.0 runs steps 1
+fresh install (a `data` that is empty apart from `shipped/` and the stamp) is stamped at the
+latest version without running any, whatever `config` holds: a `config` synced to a new machine
+runs no step and asks for no respawn. Only a `definitions/` left in it counts, since step 1 has
+to move it; then the steps run, and with an empty `data` none asks for a respawn. An install of
+v0.1.0 runs steps 1
 and 2 after `git pull` and `install --upgrade`. Step 2, "plugins run as their own programs",
 changes no file and asks for a respawn, because agents started before the upgrade keep reporting
 through `txi hook`, and a respawned agent uses its engine's own program. While the stamp is behind, every other verb prints

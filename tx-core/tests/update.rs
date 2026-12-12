@@ -50,7 +50,7 @@ impl Sandbox {
     }
 
     /// The update steps of this tx counted as run, for a test that is about something else: an
-    /// install that has data (a plugin of the operator's own is data) would run step 1.
+    /// install that has data would run them.
     fn steps_done(&self) {
         std::fs::create_dir_all(self.data()).unwrap();
         std::fs::write(
@@ -535,8 +535,9 @@ fn a_config_that_cannot_be_written_gets_the_prefix_lines_and_the_update_goes_on(
     assert_eq!(stderr(&again), "", "said once");
 }
 
-/// A `<config>` synced to a machine where no tx ran: step 3 has no prefix to keep there, also
-/// after a verb has written core's own server config under `<data>`.
+/// A `<config>` synced to a machine where no tx ran: the install is fresh whatever `<config>`
+/// holds, so no step runs and no respawn is asked for. After a verb has written core's own
+/// server config under `<data>` the steps do run, and step 3 has no prefix to keep there.
 #[test]
 fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
     for verb_first in [false, true] {
@@ -545,6 +546,8 @@ fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
         let config = sandbox.path("config");
         std::fs::create_dir_all(config.join("harness")).unwrap();
         std::fs::create_dir_all(config.join("nvim")).unwrap();
+        std::fs::write(config.join("nvim/tx.lua"), "-- mine\n").unwrap();
+        sandbox.write_yaml("agent:\n  model: claude-sonnet-5-5\n");
         if verb_first {
             sandbox.run(&["ls"]);
             assert!(sandbox.data().join("tmux.conf").exists());
@@ -552,16 +555,49 @@ fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
         let output = sandbox.update(&["--link"]);
         assert!(output.status.success(), "{}", stderr(&output));
         let out = stdout(&output);
-        assert!(
-            out.contains(
-                "update 3: tx ships tmux's own keys and prefix, C-b: no older IDE ran on this \
-                 machine, so nothing was written\n"
-            ),
-            "{out}"
-        );
+        if verb_first {
+            assert!(
+                out.contains(
+                    "update 3: tx ships tmux's own keys and prefix, C-b: no older IDE ran on \
+                     this machine, so nothing was written\n"
+                ),
+                "{out}"
+            );
+        } else {
+            assert!(
+                out.contains(&format!(
+                    "update steps are at {}: nothing pending\n",
+                    tx_core::updates::latest()
+                )),
+                "{out}"
+            );
+            assert!(!out.contains("respawn running agents"), "{out}");
+        }
         assert_eq!(stderr(&output), "", "no prefix to keep, no lines to add");
         assert!(!config.join("tmux.conf").exists());
     }
+}
+
+/// A `<config>` synced from a machine whose tx is older still has `definitions/`, which this tx
+/// would not read: step 1 moves it on a new machine too, where no agent runs to be respawned.
+#[test]
+fn a_synced_definitions_tree_is_moved_on_a_new_machine_without_a_respawn() {
+    let sandbox = Sandbox::new();
+    sandbox.bundle("hello");
+    let config = sandbox.path("config");
+    std::fs::create_dir_all(config.join("definitions/agents")).unwrap();
+    std::fs::write(config.join("definitions/agents/x.md"), "mine").unwrap();
+    let output = sandbox.update(&["--link"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("update 1: the harness: move "), "{out}");
+    assert!(!out.contains("respawn running agents"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(config.join("harness/agents/x.md")).unwrap(),
+        "mine"
+    );
+    assert!(!config.join("definitions").exists());
+    assert!(!config.join("tmux.conf").exists());
 }
 
 /// An install an older IDE ran on: step 3 keeps its prefix.

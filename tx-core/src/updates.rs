@@ -287,18 +287,23 @@ fn read_stamp(directories: &Directories) -> Result<Option<u32>, UpdateError> {
     }
 }
 
-/// Nothing to update: `<data>` is absent or empty, and `<config>` holds no subdirectory (a lone
-/// `config.yaml` is the operator's settings, not tx's files). `<data>/shipped` does not count:
-/// `tx setup` and `tx update` lay the shipped plugins out there before any step runs. Nor does
-/// the stamp: it is tx's own note about the install, not data.
+/// Nothing to update: no tx ran on this machine ([`no_tx_ran_here`]), and `<config>` holds no
+/// `definitions/` for step 1 to move. Nothing else in `<config>` counts: it is the operator's,
+/// and may be synced from another machine or filled before tx was installed. Its `definitions/`
+/// does, wherever it came from: this tx reads `harness/`, so left where it is the tree would be
+/// read by nothing.
 pub fn is_fresh(directories: &Directories) -> Result<bool, UpdateError> {
-    let data_empty = entries(&directories.data)?
+    let definitions = directories.config.join(DEFINITIONS_DIR);
+    Ok(no_tx_ran_here(directories)? && definitions.symlink_metadata().is_err())
+}
+
+/// Whether `<data>` is absent or empty: no tx ran here, so no agent runs here either.
+/// `<data>/shipped` does not count: `tx setup` and `tx update` lay the shipped plugins out there
+/// before any step runs. Nor does the stamp: it is tx's own note about the install, not data.
+fn no_tx_ran_here(directories: &Directories) -> Result<bool, UpdateError> {
+    Ok(entries(&directories.data)?
         .iter()
-        .all(|path| path.ends_with(SHIPPED_PLUGINS_DIR) || path.ends_with(STAMP_FILE));
-    let config_has_directory = entries(&directories.config)?
-        .iter()
-        .any(|path| path.is_dir());
-    Ok(data_empty && !config_has_directory)
+        .all(|path| path.ends_with(SHIPPED_PLUGINS_DIR) || path.ends_with(STAMP_FILE)))
 }
 
 /// A directory's entries; an absent directory has none.
@@ -338,7 +343,8 @@ fn behind_of(
 
 /// Runs every pending step in order, writing the stamp after each, so a failure leaves it
 /// at the last success; `report` hears of each as it lands. A fresh install is stamped at the
-/// latest version without running any.
+/// latest version without running any. On a machine where no tx ran ([`no_tx_ran_here`]) a step
+/// that does run, for a synced `<config>/definitions`, has no agent to ask a respawn for.
 pub fn apply_pending(
     directories: &Directories,
     report: impl FnMut(Applied),
@@ -353,6 +359,7 @@ fn apply_pending_with(
 ) -> Result<(), UpdateError> {
     let stamp = read_stamp(directories)?;
     let latest = latest_of(steps);
+    let no_agents = no_tx_ran_here(directories)?;
     let current = match stamp {
         Some(version) => version,
         None if is_fresh(directories)? => latest,
@@ -368,7 +375,11 @@ fn apply_pending_with(
         report(Applied {
             version: step.version,
             description: step.description,
-            outcome: done.outcome,
+            outcome: if no_agents {
+                Outcome::default()
+            } else {
+                done.outcome
+            },
             did: done.did,
         });
     }
@@ -716,12 +727,52 @@ mod tests {
         assert!(is_fresh(&directories).unwrap());
     }
 
+    /// A `<config>` synced to a new machine, or one the user filled before installing: whatever
+    /// it holds, the install is fresh while `<data>` is empty.
     #[test]
-    fn a_config_subdirectory_is_not_fresh() {
+    fn a_config_with_subdirectories_and_an_empty_data_is_fresh() {
         let (_root, directories) = layout();
-        std::fs::create_dir_all(directories.config.join("roles")).unwrap();
+        for name in ["harness", "nvim", "roles", "plugins"] {
+            std::fs::create_dir_all(directories.config.join(name)).unwrap();
+        }
+        std::fs::write(directories.config.join("nvim/tx.lua"), "-- mine\n").unwrap();
+        assert!(is_fresh(&directories).unwrap());
+        assert_eq!(behind_of(&directories, UPDATE_STEPS).unwrap(), None);
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+        assert_eq!(stamp(&directories), "3\n");
+    }
+
+    /// The one thing in `<config>` a step acts on: a `definitions/` synced from a machine whose
+    /// tx is older. Step 1 moves it, and with an empty `<data>` no step asks for a respawn.
+    #[test]
+    fn a_synced_definitions_tree_is_moved_and_no_respawn_is_asked_for() {
+        let (_root, directories) = layout();
+        let user = directories.config.join("definitions/agents");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("x.md"), "mine").unwrap();
         assert!(!is_fresh(&directories).unwrap());
-        assert_eq!(behind_of(&directories, TWO).unwrap(), Some((0, 2)));
+        assert_eq!(behind_of(&directories, UPDATE_STEPS).unwrap(), Some((0, 3)));
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 3);
+        assert!(
+            applied.iter().all(|one| !one.outcome.respawn_agents),
+            "{applied:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directories.config.join("harness/agents/x.md")).unwrap(),
+            "mine"
+        );
+        assert!(!directories.config.join("definitions").exists());
+        assert!(
+            directories
+                .config
+                .join(CONF_FILE)
+                .symlink_metadata()
+                .is_err()
+        );
+        assert_eq!(stamp(&directories), "3\n");
+        assert!(is_fresh(&directories).unwrap(), "nothing is left to move");
     }
 
     /// Used by an older tx with its IDE: the record of the IDE's key fragments exists.
@@ -872,14 +923,17 @@ mod tests {
         assert!(!directories.config.exists());
     }
 
-    /// A `<config>` synced to a new machine, or one the user filled before installing: its
-    /// subdirectories make the install not fresh, so the steps run, and step 3 writes nothing.
+    /// A `<config>` synced to a new machine, where a verb ran before the first `tx update` and
+    /// left core's own files under `<data>`: the install is not fresh, so the steps run, and
+    /// step 3 writes nothing.
     #[test]
-    fn step_three_writes_nothing_for_a_synced_config_with_an_empty_data() {
+    fn step_three_writes_nothing_for_a_synced_config_on_a_machine_no_older_ide_ran_on() {
         let (_root, directories) = layout();
         for name in ["harness", "nvim", "roles"] {
             std::fs::create_dir_all(directories.config.join(name)).unwrap();
         }
+        std::fs::create_dir_all(directories.data.join("agents")).unwrap();
+        std::fs::write(directories.data.join(CONF_FILE), DEFAULT_TMUX_CONF).unwrap();
         let file = directories.config.join(CONF_FILE);
 
         assert!(!is_fresh(&directories).unwrap());
@@ -891,12 +945,6 @@ mod tests {
         );
         assert!(file.symlink_metadata().is_err());
         assert_eq!(stamp(&directories), "3\n");
-
-        // What any verb leaves under `<data>` before the first `tx update`: no sign either.
-        std::fs::create_dir_all(directories.data.join("agents")).unwrap();
-        std::fs::write(directories.data.join(CONF_FILE), DEFAULT_TMUX_CONF).unwrap();
-        keep_the_old_prefix(&directories).unwrap();
-        assert!(file.symlink_metadata().is_err());
     }
 
     /// An install from before the record of key fragments: the composed config alone is the sign.
