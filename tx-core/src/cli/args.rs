@@ -94,8 +94,8 @@ verbs:
                                                                     default with its documentation (the core's, and the
                                                                     settings of each installed plugin's manifest);
                                                                     --path: your file; --minimize: drop from your file the
-                                                                    values tx wrote there before (a default, or what an
-                                                                    older install seeded), keeping a backup
+                                                                    values equal to tx's defaults, keeping a backup, and
+                                                                    list those an older install wrote that differ
   update [--bundles DIR --binaries DIR [--link]]                    bring this machine up to this tx: run the update steps
                                                                     it has not had yet (<data>/update-version), then each
                                                                     plugin's updater (the IDE's tmux config, keys, shipped

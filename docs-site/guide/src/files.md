@@ -57,8 +57,12 @@ marked, and `tx config --defaults` every default. The only things that edit the 
 timeline's `C` under `plugins.timeline.settings`, each rewriting just the setting it changed,
 and `tx config --minimize`, which you run once after upgrading an install older than the split:
 that install wrote every default into the file, and `--minimize` drops each value equal to
-today's default or to one an older install wrote there (the list is frozen in
-`tx-core/seeded.yaml`), keeping the file before as `config.yaml.bak.<seconds>`.
+today's default, keeping the file before as `config.yaml.bak.<seconds>`. Dropping those changes
+nothing tx does. A value the older install wrote that is no longer the default (the list of what
+it wrote is frozen in `tx-core/seeded.yaml`) stays in your file, since tx cannot tell whether you
+kept it on purpose, and `--minimize` names each one:
+`agent.effort: high — an older install wrote this; today's default is 3; delete the line to follow tx`.
+`tx update` says how many values of the file only repeat a default, until none does.
 `tmux.conf` is sourced last by the IDE's tmux server, and `nvim/tx.lua` runs last in every nvim
 view, so what they set wins over what tx ships. `roles/` (your own
 roles, never pruned, overriding a shipped role of the same name), `harness/` (your own

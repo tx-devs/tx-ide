@@ -17,7 +17,8 @@ use crate::plugin::{Index, MANIFEST_FILE};
 pub const CORE_DEFAULTS: &str = include_str!("../../defaults.yaml");
 
 /// Every value tx wrote into a new `config.yaml` before the split, per key: the list of values the
-/// key was ever given. Frozen.
+/// key was ever given. Frozen. It tells the values an older install wrote from the ones the user
+/// did, for [`seeded_lines`]; nothing is dropped on its word.
 const SEEDED: &str = include_str!("../../seeded.yaml");
 
 const PLUGINS_KEY: &str = "plugins";
@@ -179,41 +180,88 @@ pub fn defaults_value(index: &Index) -> Value {
     defaults
 }
 
-/// `user` without the values that are tx's rather than the user's: one equal to today's default,
-/// or to a value tx wrote into that key of a new file before the split ([`SEEDED`]). A mapping
-/// left empty goes too; `Null` when nothing is left.
+/// `user` without the values equal to today's default: dropping one changes nothing tx does. Any
+/// other value stays, one an older install wrote included ([`seeded_lines`] names those). A
+/// mapping left empty goes too; `Null` when nothing is left.
 pub fn minimized(user: Value, defaults: &Value) -> Value {
-    let seeded = value(SEEDED, Path::new("seeded.yaml")).expect("the frozen seeded values parse");
-    strip(user, Some(defaults), Some(&seeded)).unwrap_or(Value::Null)
+    strip(user, Some(defaults)).unwrap_or(Value::Null)
 }
 
-fn strip(user: Value, default: Option<&Value>, seeded: Option<&Value>) -> Option<Value> {
+fn strip(user: Value, default: Option<&Value>) -> Option<Value> {
     match user {
         Value::Object(entries) => {
             let kept: serde_json::Map<String, Value> = entries
                 .into_iter()
                 .filter_map(|(key, value)| {
                     let default = default.and_then(|default| default.get(&key));
-                    let seeded = seeded.and_then(|seeded| seeded.get(&key));
-                    strip(value, default, seeded).map(|value| (key, value))
+                    strip(value, default).map(|value| (key, value))
                 })
                 .collect();
             (!kept.is_empty()).then_some(Value::Object(kept))
         }
-        value => {
-            let is_default = default == Some(&value);
-            let was_seeded = seeded
-                .and_then(Value::as_array)
-                .is_some_and(|values| values.contains(&value));
-            (!is_default && !was_seeded).then_some(value)
-        }
+        value => (default != Some(&value)).then_some(value),
     }
 }
 
-/// How many values a config holds: its leaves, a list counting as one.
+/// The values of `config` that an older install wrote there ([`SEEDED`]) and that are not today's
+/// default, one line each: `<dotted.key>: <value>`, then what it is and what to do. Such a value
+/// changes what tx does, and tx cannot tell whether the user left it on purpose, so
+/// `--minimize` keeps it and prints these lines.
+pub fn seeded_lines(config: &Value, defaults: &Value) -> Vec<String> {
+    let seeded = value(SEEDED, Path::new("seeded.yaml")).expect("the frozen seeded values parse");
+    let mut lines = Vec::new();
+    seeded_under(&mut lines, "", config, Some(defaults), Some(&seeded));
+    lines
+}
+
+fn seeded_under(
+    lines: &mut Vec<String>,
+    key: &str,
+    config: &Value,
+    default: Option<&Value>,
+    seeded: Option<&Value>,
+) {
+    if let Value::Object(entries) = config {
+        for (name, value) in entries {
+            let key = if key.is_empty() {
+                name.clone()
+            } else {
+                format!("{key}.{name}")
+            };
+            seeded_under(
+                lines,
+                &key,
+                value,
+                default.and_then(|default| default.get(name)),
+                seeded.and_then(|seeded| seeded.get(name)),
+            );
+        }
+        return;
+    }
+    let was_seeded = seeded
+        .and_then(Value::as_array)
+        .is_some_and(|values| values.contains(config));
+    if !was_seeded || default == Some(config) {
+        return;
+    }
+    let today = match default {
+        Some(default) => format!("today's default is {}", flow(default)),
+        None => "tx has no default for it today".to_owned(),
+    };
+    lines.push(format!(
+        "{key}: {} — an older install wrote this; {today}; delete the line to follow tx",
+        flow(config)
+    ));
+}
+
+/// How many values a config holds: its leaves, a list counting as one and a `null` under a key
+/// too, since it replaces a default. An empty file holds none.
 pub fn count(config: &Value) -> usize {
     match config {
-        Value::Object(entries) => entries.values().map(count).sum(),
+        Value::Object(entries) => entries
+            .values()
+            .map(|value| if value.is_null() { 1 } else { count(value) })
+            .sum(),
         Value::Null => 0,
         _ => 1,
     }
@@ -441,33 +489,63 @@ mod tests {
         assert!(text.contains("  build_outputs: [target]\n"), "{text}");
     }
 
+    /// Only a value equal to today's default goes: dropping it changes nothing. What an older
+    /// install wrote and today's default no longer is stays in the file, and is named as that.
     #[test]
-    fn minimizing_drops_what_tx_wrote_and_keeps_what_the_user_changed() {
+    fn minimizing_drops_todays_defaults_and_names_what_an_older_install_wrote() {
         let defaults = json!({
-            "agent": {"engine": "claude", "roles": [], "effort": 3},
-            "plugins": {"assistant": {"enabled": true, "settings": {"effort": 3}}},
+            "agent": {"engine": "claude", "roles": [], "effort": 3, "model": "claude-opus-5-5"},
+            "plugins": {
+                "assistant": {"enabled": true, "settings": {"effort": 3}},
+                "attention": {"enabled": true, "settings": {"command": null}},
+            },
         });
         let user = json!({
-            "agent": {"engine": "claude", "roles": ["COMMON", "DEVELOPER"], "effort": 4},
+            "agent": {
+                "engine": "claude",
+                "roles": ["COMMON", "DEVELOPER"],
+                "effort": "high",
+                "model": null,
+            },
             "plugins": {
-                "assistant": {"enabled": true, "settings": {"effort": 2, "model": "sonnet"}},
+                "assistant": {"enabled": true, "settings": {"effort": 3, "model": "sonnet"}},
+                "attention": {"settings": {"command": null}},
                 "engine-codex": {"enabled": false},
                 "kill": {"enabled": true},
             },
         });
+        assert_eq!(count(&user), 10);
+        let kept = minimized(user, &defaults);
         assert_eq!(
-            minimized(user, &defaults),
+            kept,
             json!({
-                "agent": {"effort": 4},
+                "agent": {"roles": ["COMMON", "DEVELOPER"], "effort": "high", "model": null},
                 "plugins": {
                     "assistant": {"settings": {"model": "sonnet"}},
                     "engine-codex": {"enabled": false},
+                    "kill": {"enabled": true},
                 },
             })
+        );
+        assert_eq!(count(&kept), 6);
+        // The user's own values (the assistant's model, the switched-off engine) are not named.
+        assert_eq!(
+            seeded_lines(&kept, &defaults),
+            [
+                "agent.roles: [COMMON, DEVELOPER] — an older install wrote this; today's default \
+                 is []; delete the line to follow tx",
+                "agent.effort: high — an older install wrote this; today's default is 3; delete \
+                 the line to follow tx",
+                "agent.model: null — an older install wrote this; today's default is \
+                 claude-opus-5-5; delete the line to follow tx",
+                "plugins.kill.enabled: true — an older install wrote this; tx has no default for \
+                 it today; delete the line to follow tx",
+            ]
         );
         assert_eq!(
             minimized(json!({"agent": {"engine": "claude"}}), &defaults),
             Value::Null
         );
+        assert_eq!(seeded_lines(&Value::Null, &defaults), [""; 0]);
     }
 }

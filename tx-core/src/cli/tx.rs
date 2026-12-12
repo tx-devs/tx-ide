@@ -175,22 +175,42 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     Ok(ExitCode::SUCCESS)
 }
 
-/// `tx config --minimize`: the user's file without the values that are tx's. The file before is
-/// kept beside it as `<file>.bak.<seconds>`, comments and all.
+/// `tx config --minimize`: the user's file without the values equal to today's defaults, so what
+/// tx does stays the same. The file before is kept beside it as `<file>.bak.<seconds>`, comments
+/// and all. A value an older install wrote that today's default no longer is stays too, and is
+/// named after the summary ([`config_view::seeded_lines`]): whether to follow tx there is the
+/// user's call.
 fn minimize(
     path: &Path,
     user: serde_json::Value,
     defaults: &serde_json::Value,
 ) -> Result<ExitCode, Failure> {
-    let failed =
-        |error: std::io::Error| Failure::Usage(UsageError(format!("{}: {error}", path.display())));
     let before = config_view::count(&user);
     let minimized = config_view::minimized(user, defaults);
     let kept = config_view::count(&minimized);
     if kept == before {
-        println!("{}: every value is yours; nothing to drop", path.display());
-        return Ok(ExitCode::SUCCESS);
+        println!(
+            "{}: none of its values repeats a default of tx's; nothing to drop",
+            path.display()
+        );
+    } else {
+        write_minimized(path, &minimized, before - kept, kept)?;
     }
+    for line in config_view::seeded_lines(&minimized, defaults) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Replaces the user's file with `minimized` after a backup beside it, and says what went.
+fn write_minimized(
+    path: &Path,
+    minimized: &serde_json::Value,
+    dropped: usize,
+    kept: usize,
+) -> Result<(), Failure> {
+    let failed =
+        |error: std::io::Error| Failure::Usage(UsageError(format!("{}: {error}", path.display())));
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -199,14 +219,14 @@ fn minimize(
     backup.push(format!(".bak.{seconds}"));
     let backup = std::path::PathBuf::from(backup);
     std::fs::copy(path, &backup).map_err(failed)?;
-    std::fs::write(path, config_view::minimized_text(&minimized, &backup)).map_err(failed)?;
+    std::fs::write(path, config_view::minimized_text(minimized, &backup)).map_err(failed)?;
     println!(
-        "{}: dropped {} values that only repeat tx's defaults, kept {kept} of yours; the file before is {}",
+        "{}: dropped {dropped} values equal to tx's defaults, kept {kept} that differ; the file \
+         before is {}",
         path.display(),
-        before - kept,
         backup.display()
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// `tx harness check`: the harness, the plugins, or one of the two. Neither opens a core, and

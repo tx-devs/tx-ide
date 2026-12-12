@@ -1,8 +1,9 @@
 # Frozen; never edit. Every value tx wrote into a new config.yaml before the config split
 # (`install` from 2026-11-03, then `tx setup`), as the list of values each key was ever given
-# on develop. `tx config --minimize` drops a value of the user's that is in its key's list, as
-# tx's and not theirs. Generated from the history of config/tx-ide/config.yaml and every
-# plugin's plugin.yaml up to ca528df.
+# on develop. `tx config --minimize` drops only a value equal to today's default; a value it
+# keeps that is in its key's list here is named as what an older install wrote, for the user to
+# delete or keep. Generated from the history of config/tx-ide/config.yaml and every plugin's
+# plugin.yaml up to ca528df.
 agent:
   definition: [developer]
   effort: [3, high, null]

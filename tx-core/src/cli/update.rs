@@ -185,8 +185,10 @@ fn refused_settings(global: &Global, installation: &Installation) -> bool {
     any
 }
 
-/// A `config.yaml` an older install seeded still pins the defaults of its day: name how many of
-/// its values are tx's and the verb that drops them; nothing when every value is the user's.
+/// A `config.yaml` an older install seeded still repeats tx's defaults, and would pin them when
+/// tx changes one: name how many of its values equal today's defaults and the verb that drops
+/// them; nothing when none does. A value that is not today's default is never counted, whoever
+/// wrote it: `tx config --minimize` keeps those and names the ones an older install wrote.
 /// The update is over by the time this runs, and a notice is not what it is judged by: a file
 /// that no longer reads (it did when the update began) costs only the notice, never the exit
 /// code.
@@ -201,8 +203,8 @@ fn seeded_notice(global: &Global, installation: &Installation, out: &mut impl Wr
     if tx_values > 0 {
         writeln!(
             out,
-            "{}: {tx_values} of its values only repeat tx's defaults, or what an older install \
-             wrote there, and pin them: `tx config --minimize` drops them and keeps a backup",
+            "{}: {tx_values} of its values only repeat tx's defaults and pin them: \
+             `tx config --minimize` drops them and keeps a backup",
             path.display()
         )
         .ok();
