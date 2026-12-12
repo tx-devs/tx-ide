@@ -209,7 +209,10 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     let unreadable = installation.index.unreadable();
     for (installed, reason) in &unreadable {
         let manifest = installed.directory.join(MANIFEST_FILE);
-        eprintln!("tx: config: {}: {reason}", manifest.display());
+        eprintln!(
+            "tx: config: {}",
+            config_view::manifest_problem(&manifest, reason)
+        );
     }
     if view == args::ConfigView::Defaults {
         print!("{}", config_view::defaults_text(&installation.index));

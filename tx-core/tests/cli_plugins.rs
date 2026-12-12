@@ -604,8 +604,9 @@ fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
 }
 
 /// A plugin whose `plugin.yaml` does not read is no longer left out: `tx config` and
-/// `tx config --defaults` list it as in error with the reason, name its file on stderr and exit
-/// 1, whether or not `config.yaml` has an entry for it; `tx update` names it and goes on.
+/// `tx config --defaults` list it as in error with the reason, name its file and line on stderr
+/// as `tx harness check` does and exit 1, whether or not `config.yaml` has an entry for it;
+/// `tx update` names it and goes on.
 #[test]
 fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_update() {
     let cli = Cli::new();
@@ -627,8 +628,7 @@ fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_upda
                 .find(|line| line.starts_with("  hello:"))
                 .unwrap_or_else(|| panic!("{view:?} {yaml:?}: no hello\n{stdout}"));
             assert!(
-                line.contains("# error: plugin.yaml: line ")
-                    && line.contains("unknown field `verbz`"),
+                line.contains("# error: plugin.yaml:8: unknown field `verbz`"),
                 "{line}"
             );
             assert!(
@@ -637,7 +637,10 @@ fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_upda
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.starts_with(&format!("tx: config: {}: line ", file.display())),
+                stderr.starts_with(&format!(
+                    "tx: config: {}:8: unknown field `verbz`",
+                    file.display()
+                )),
                 "{stderr}"
             );
         }

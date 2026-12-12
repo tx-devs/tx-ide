@@ -106,7 +106,22 @@ pub fn defaults_text(index: &Index) -> String {
 /// What a view says after `# error: ` for a plugin whose manifest does not read; the file is the
 /// `plugin.yaml` of the plugin the line names.
 pub fn manifest_error(reason: &str) -> String {
-    format!("{MANIFEST_FILE}: {reason}")
+    manifest_problem(Path::new(MANIFEST_FILE), reason)
+}
+
+/// A manifest that does not read, as every command names it: `<file>:<line>: <message>`, the
+/// form `tx harness check` prints, or `<file>: <message>` when no line is known. `reason` is what
+/// the index keeps of the error ([`crate::plugin::manifest::ManifestError::reason`]): the
+/// message, after `line <N>: ` when the parser gave a line.
+pub fn manifest_problem(manifest: &Path, reason: &str) -> String {
+    let located = reason
+        .strip_prefix("line ")
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(line, _)| line.parse::<usize>().is_ok());
+    match located {
+        Some((line, message)) => format!("{}:{line}: {message}", manifest.display()),
+        None => format!("{}: {reason}", manifest.display()),
+    }
 }
 
 /// The `settings:` of a manifest as its file has it.
@@ -633,13 +648,36 @@ mod tests {
                 "plugins:",
                 "  chat:",
                 "    enabled: true",
-                "  broken:                                    # error: plugin.yaml: line 2: unknown field `verbz`",
+                "  broken:                                    # error: plugin.yaml:2: unknown field `verbz`",
                 "  # your plugins",
-                "  mytool:                                    # error: plugin.yaml: line 1: missing field `api`",
+                "  mytool:                                    # error: plugin.yaml:1: missing field `api`",
                 "  other:",
                 "    enabled: true",
             ],
             "{text}"
+        );
+    }
+
+    /// The line of a manifest's error is written as `tx harness check` writes it, after the
+    /// file's name; a reason without a line, or one that only starts like one, is left as it is.
+    #[test]
+    fn a_manifests_error_names_the_file_and_the_line_in_one_form() {
+        let file = Path::new("/p/hello/plugin.yaml");
+        assert_eq!(
+            manifest_problem(file, "line 4: unknown field `verbz`"),
+            "/p/hello/plugin.yaml:4: unknown field `verbz`"
+        );
+        assert_eq!(
+            manifest_problem(file, "id must be the directory's name"),
+            "/p/hello/plugin.yaml: id must be the directory's name"
+        );
+        assert_eq!(
+            manifest_problem(file, "line breaks: not allowed"),
+            "/p/hello/plugin.yaml: line breaks: not allowed"
+        );
+        assert_eq!(
+            manifest_error("line 2: missing field `api`"),
+            "plugin.yaml:2: missing field `api`"
         );
     }
 
