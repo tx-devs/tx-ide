@@ -1,8 +1,11 @@
 //! A plugin's key table: the `keys` mapping of its settings, action name → tmux key. The
 //! plugin's default settings name every action it has; the user's block may move one
-//! (`keys.<action>: <key>`) or unbind it (`null`). A default ending in `-` (`M-`) is a modifier
-//! family: the action binds that modifier with each digit 1-9, and a user's value is modifiers
-//! too. The front end turns the table into tmux bindings; core only checks the user's block.
+//! (`keys.<action>: <key>`) or unbind it (`null`). A default that is modifiers and nothing else
+//! (`M-`) is a modifier family: the action binds those modifiers with each digit 1-9, and a
+//! user's value is modifiers too. The default decides it, never the spelling of a key: `-`, `C--`
+//! and `M--` are keys, and no key is modifiers alone, so a table that passed [`check`] holds
+//! modifiers for a family and for nothing else. The front end turns the table into tmux
+//! bindings; core only checks the user's block.
 
 use serde_json::Value;
 
@@ -40,7 +43,7 @@ pub fn check(defaults: &Value, user: &Value) -> Result<(), String> {
                 }
             )));
         };
-        let family = default.as_str().is_some_and(|key| key.ends_with('-'));
+        let family = default.as_str().is_some_and(is_modifiers);
         let valid = match value {
             Value::Null => true,
             Value::String(key) if family => is_modifiers(key),
@@ -145,9 +148,10 @@ pub fn label(core: &TxCore, plugin: &str, action: &str) -> String {
     }
 }
 
-/// The tmux keys one table entry binds: a modifier family is its nine digits, a key itself.
+/// The tmux keys one entry of a checked table binds: a modifier family ([`is_modifiers`], which
+/// the action's default made it) is its nine digits, a key itself, `-` and `C--` included.
 pub fn expand(key: &str) -> Vec<String> {
-    if key.ends_with('-') {
+    if is_modifiers(key) {
         (1..=9).map(|digit| format!("{key}{digit}")).collect()
     } else {
         vec![key.to_owned()]
@@ -210,6 +214,29 @@ mod tests {
         assert_eq!(expand("M-").len(), 9);
         assert_eq!(expand("M-")[0], "M-1");
         assert_eq!(expand("C-Tab"), ["C-Tab"]);
+    }
+
+    /// A key that ends in `-` is a key: the default of its action is one, so it is never a
+    /// family, in the table's keys or in what a user may set.
+    #[test]
+    fn a_key_ending_in_a_dash_is_one_key() {
+        for key in ["-", "C--", "M--", "C-M--"] {
+            assert!(is_tmux_key(key) && !is_modifiers(key), "{key:?}");
+            assert_eq!(expand(key), [key]);
+        }
+        let defaults = json!({"keys": {"split": "-", "shrink": "C--", "open": "t", "pane": "M-"}});
+        let ok = |user| check(&defaults, &user);
+        assert!(ok(json!({"keys": {"split": "s", "shrink": "M--", "open": "-"}})).is_ok());
+        let error = ok(json!({"keys": {"split": "M-"}})).unwrap_err();
+        assert!(
+            error.contains("keys.split") && error.contains("a tmux key"),
+            "{error}"
+        );
+        let error = ok(json!({"keys": {"pane": "-"}})).unwrap_err();
+        assert!(
+            error.contains("keys.pane") && error.contains("modifiers"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -171,8 +171,9 @@ fn parse_declarations(text: &str) -> Declared {
 }
 
 /// `declared` with its actions replaced by the tmux keys `table` (the plugin's `keys` setting)
-/// binds them to: an unbound action has none, a modifier family nine. A plugin without a key table
-/// declares the tmux keys themselves, which stay as they are.
+/// binds them to: an unbound action has none, a modifier family nine ([`keys::expand`]: a key
+/// that ends in `-` is one key). A plugin without a key table declares the tmux keys themselves,
+/// which stay as they are.
 fn bound(declared: Declared, table: Option<&serde_json::Value>) -> Declared {
     if table.is_none() {
         return declared;
@@ -974,6 +975,15 @@ mod tests {
         assert_eq!(bound.root[..2], words(&["C-k", "M-1"]));
         assert_eq!(bound.root.len(), 10);
         assert_eq!(bound.unset, words(&["a"]));
+        let table = serde_json::json!({"split": "-", "shrink": "C--", "grow": "M--"});
+        let declared = Declared {
+            keys: words(&["split"]),
+            root: words(&["shrink", "grow"]),
+            ..Declared::default()
+        };
+        let bound = super::bound(declared, Some(&table));
+        assert_eq!(bound.keys, words(&["-"]), "a key, not the family -1 … -9");
+        assert_eq!(bound.root, words(&["C--", "M--"]));
         assert_eq!(
             super::bound(parse_declarations("# keys: H\n"), None).keys,
             words(&["H"]),

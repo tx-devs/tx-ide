@@ -1813,6 +1813,34 @@ fn one_key_for_two_actions_is_refused_naming_both_settings() {
     assert!(!stderr.contains("prefix+C-d"), "{stderr}");
 }
 
+/// A key that ends in `-` is one key, not a family of nine: it is recorded as itself, so a
+/// reload can unbind it once it moves, and it collides as itself.
+#[test]
+fn a_key_ending_in_a_dash_is_recorded_and_collides_as_one_key() {
+    let cli = Cli::new();
+    cli.write_yaml(
+        "plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n  \
+         ide: { settings: { keys: { scroll_up: C-- } } }\n",
+    );
+    cli.ok(&["update"]);
+    let installed = installed(&cli);
+    assert!(installed.contains("picker\tkeys=-\t"), "{installed:?}");
+    let ide = installed
+        .lines()
+        .find(|line| line.starts_with("ide\t"))
+        .unwrap();
+    assert!(
+        ide.contains(" C-- ") && !ide.contains("C--1") && ide.contains("M-1 "),
+        "{ide:?}"
+    );
+    cli.write_yaml(
+        "plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n  \
+         home: { settings: { keys: { open: \"-\" } } }\n",
+    );
+    let stderr = cli.fails(&["update"], 1);
+    assert!(stderr.contains("prefix+- is set for both"), "{stderr}");
+}
+
 /// An error in the user's own tmux.conf is reported as tmux words it, file and line, and the
 /// record of what is bound is written all the same: tx's own part of the reload was applied.
 #[test]
