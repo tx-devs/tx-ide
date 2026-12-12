@@ -285,13 +285,17 @@ impl Store {
     }
 
     /// The new text lands by a rename next to the real file (a symlinked `config.yaml` keeps
-    /// its link), with the old file's permissions.
+    /// its link), with the old file's permissions. A file the user made read-only is refused as
+    /// a write into it would be: the rename alone would replace it.
     fn replace(&self, text: &str) -> Result<(), SettingsError> {
         let io = |source| SettingsError::Io {
             path: self.path.clone(),
             source,
         };
         let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        if std::fs::metadata(&target).is_ok_and(|metadata| metadata.permissions().readonly()) {
+            return Err(io(std::io::ErrorKind::PermissionDenied.into()));
+        }
         let directory = target.parent().expect("a config file has a directory");
         std::fs::create_dir_all(directory).map_err(io)?;
         let temporary = directory.join(format!(

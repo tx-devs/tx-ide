@@ -434,6 +434,20 @@ fn minimize_replaces_the_file_by_a_rename_and_leaves_no_backup_when_it_cannot() 
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
     assert_eq!(names(&locked), ["config.yaml"]);
+
+    // A file the user made read-only, in a directory that could take the rename: refused too.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let output = cli.run(&["--config", file.to_str().unwrap(), "config", "--minimize"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "tx: {}: permission denied\n",
+            file.canonicalize().unwrap().display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(names(&locked), ["config.yaml"]);
 }
 
 /// What `--minimize` says of the file: that there is none, where an install has never had one,

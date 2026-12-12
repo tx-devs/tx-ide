@@ -339,7 +339,7 @@ fn missing_roles(
 /// Replaces the user's file with `minimized` after a backup beside it, and says what went. The
 /// new text is written under a temporary name next to the real file and renamed over it, so the
 /// file is the old one or the new one and never a part of either; a symlinked `config.yaml`
-/// keeps its link and the file its permissions. The backup is made once the new text is on disk,
+/// keeps its link and the file its permissions, and a read-only file is refused. The backup is made once the new text is on disk,
 /// and removed again when the file could not be replaced: none is left beside a file that did
 /// not change. `Err`: the path that failed and why.
 fn write_minimized(
@@ -360,6 +360,15 @@ fn write_minimized(
     backup.push(format!(".bak.{seconds}"));
     let backup = std::path::PathBuf::from(backup);
     let target = std::fs::canonicalize(path).map_err(failed(path))?;
+    // A file the user made read-only is refused as a write into it would be: the rename alone
+    // would replace it.
+    if std::fs::metadata(&target)
+        .map_err(failed(&target))?
+        .permissions()
+        .readonly()
+    {
+        return Err(failed(&target)(std::io::ErrorKind::PermissionDenied.into()));
+    }
     let directory = target.parent().expect("a file is in a directory");
     let mut temporary = tempfile::Builder::new()
         .prefix(".config.yaml.")
