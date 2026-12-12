@@ -80,6 +80,9 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// Inner session name → every pane surfacing it, in first-seen order.
+pub type AttachmentMap = Vec<(String, Vec<Location>)>;
+
 impl Ui {
     /// Bound to the core's server. Like core's own tmux calls, its calls are made without the
     /// variables that were added to this process's environment on the way to it: the call that
@@ -283,6 +286,39 @@ impl Ui {
             .filter_map(|line| line.split_once('\t'))
             .map(|(name, id)| (name.to_owned(), id.to_owned()))
             .collect()
+    }
+
+    /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
+    pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
+        let (_, sections) = self.quiet_batch(&[
+            &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
+            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+            ],
+        ]);
+        let targets = sections[0]
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, id)| (name.to_owned(), id.to_owned()))
+            .collect();
+        let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
+        (targets, attachments)
+    }
+
+    /// Whether tmux currently has at least one client attached to `session`.
+    pub fn session_attached(&self, session: &str) -> bool {
+        let (ok, output) = self.quiet(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={session}"),
+            "#{session_attached}",
+        ]);
+        ok && output.trim().parse::<u64>().unwrap_or(0) > 0
     }
 
     fn attachment_join(&self) -> Vec<(String, Location)> {

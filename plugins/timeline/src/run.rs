@@ -203,6 +203,22 @@ fn event_loop(
         {
             detach_session(tmux, session)?;
             app.quit = false;
+            wait_while_detached(tmux, session)?;
+            next_tick = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+/// Parks a detached resident timeline with zero redraws or transcript scans until re-attached.
+fn wait_while_detached(tmux: &Ui, session: &str) -> io::Result<()> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+    while !tmux.session_attached(session) {
+        if event::poll(CHECK_INTERVAL)? {
+            match event::read()? {
+                Event::FocusGained | Event::Resize(..) | Event::Key(_) => break,
+                _ => {}
+            }
         }
     }
     Ok(())

@@ -186,10 +186,14 @@ fn event_loop(
         terminal.draw(|frame| ui::render(app, frame))?;
         let frame = if app.animating() { FAST_FRAME } else { FRAME };
         if event::poll(frame.min(next_refresh.saturating_duration_since(Instant::now())))? {
-            match event::read()? {
+            let mut handle = |ev: Event| match ev {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
                 _ => {}
+            };
+            handle(event::read()?);
+            while event::poll(Duration::ZERO)? {
+                handle(event::read()?);
             }
         }
         if let Some(request) = app.request.take() {
@@ -213,6 +217,22 @@ fn event_loop(
         {
             detach_session(place.tmux, session)?;
             app.quit = false;
+            wait_while_detached(place.tmux, session)?;
+            next_refresh = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+/// Parks a detached resident view with zero redraws or disk polling until a client re-attaches.
+fn wait_while_detached(tmux: &Ui, session: &str) -> io::Result<()> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+    while !tmux.session_attached(session) {
+        if event::poll(CHECK_INTERVAL)? {
+            match event::read()? {
+                Event::FocusGained | Event::Resize(..) | Event::Key(_) => break,
+                _ => {}
+            }
         }
     }
     Ok(())
