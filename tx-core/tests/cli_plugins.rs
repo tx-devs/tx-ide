@@ -340,6 +340,102 @@ fn config_flag_overrides_the_default_file() {
     );
 }
 
+/// `tx config --minimize` names a plugin whose `plugin.yaml` does not read as the other views do
+/// and exits 1 like them. The file is minimized all the same: a plugin without defaults has
+/// nothing the file could repeat, so its entry stays.
+#[test]
+fn minimize_exits_1_after_naming_a_manifest_that_does_not_read() {
+    let cli = Cli::new();
+    let directory = write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!("{}verbz: []\n", manifest("hello")),
+        &[("hello", HELLO)],
+    );
+    let file = directory.join("plugin.yaml");
+    cli.write_yaml(
+        "agent:\n  engine: claude\nplugins:\n  hello: { settings: { greeting: hi } }\n",
+    );
+    let output = cli.run(&["config", "--minimize"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with(&format!(
+            "tx: config: {}:8: unknown field `verbz`",
+            file.display()
+        )),
+        "{stderr}"
+    );
+    let minimized: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(cli.state().join("config.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        minimized,
+        serde_json::json!({"plugins": {"hello": {"settings": {"greeting": "hi"}}}})
+    );
+}
+
+/// `--minimize` replaces the file whole, by a rename next to the real file: a symlinked
+/// `config.yaml` keeps its link and the file its permissions, and the one backup is the file as
+/// it was. Where the new file cannot be written nothing is, the backup included: none is left
+/// beside a file that did not change. That is an error of the machine's and no misuse: exit 1.
+#[test]
+fn minimize_replaces_the_file_by_a_rename_and_leaves_no_backup_when_it_cannot() {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = Cli::new();
+    let before = "# mine\nagent:\n  engine: claude\n  model: mine\n";
+    let names = |directory: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let dotfiles = cli.dir.path().join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    let real = dotfiles.join("config.yaml");
+    std::fs::write(&real, before).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let link = cli.state().join("config.yaml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    cli.ok(&["config", "--minimize"]);
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    let minimized: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+    assert_eq!(minimized, serde_json::json!({"agent": {"model": "mine"}}));
+    assert_eq!(names(&dotfiles), ["config.yaml"], "no temporary file is left");
+    let backups: Vec<String> = names(&cli.state())
+        .into_iter()
+        .filter(|name| name.starts_with("config.yaml.bak."))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(
+        std::fs::read_to_string(cli.state().join(&backups[0])).unwrap(),
+        before
+    );
+
+    // A directory that takes no new file: neither the minimized text nor a backup.
+    let locked = cli.dir.path().join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let file = locked.join("config.yaml");
+    std::fs::write(&file, before).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let output = cli.run(&["--config", file.to_str().unwrap(), "config", "--minimize"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "tx: {}: permission denied\n",
+            locked.canonicalize().unwrap().display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(names(&locked), ["config.yaml"]);
+}
+
 #[test]
 fn unknown_verb_still_exits_2() {
     let cli = Cli::new();

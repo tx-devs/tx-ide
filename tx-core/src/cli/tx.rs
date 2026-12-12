@@ -11,7 +11,6 @@ use crate::cli::args::{self, HarnessKind, Invocation, Verb};
 use crate::cli::config_view;
 use crate::cli::harness::Engines;
 use crate::host::args::{Global, UsageError};
-use crate::host::user_config::ConfigError;
 use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
 use crate::profile::RoleError;
@@ -194,7 +193,8 @@ fn plugins(global: &Global, json: bool) -> Result<ExitCode, Failure> {
 /// the user's file, after a backup. The merged view ends with a warning for each entry that looks
 /// like a slip ([`crate::cli::check::config_warnings`]). A plugin in error, by its settings in
 /// the file or by a manifest that does not read, is named on stderr and in the view, and the
-/// exit code is 1.
+/// exit code is 1: `--minimize` too exits 1 after naming a manifest, and when it could not
+/// replace the file.
 fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> {
     let core = core_config(global)?;
     let path = config_file(global, &core);
@@ -221,7 +221,11 @@ fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> 
     let user = config_view::read_user(&path).map_err(Failure::Config)?;
     let defaults = config_view::defaults_value(&installation.index);
     if view == args::ConfigView::Minimize {
-        return minimize(&path, user, &defaults, &installation.config);
+        let minimized = minimize(&path, user, &defaults, &installation.config);
+        if let Err(error) = &minimized {
+            eprintln!("tx: {error}");
+        }
+        return Ok(failed_if(minimized.is_err() || !unreadable.is_empty()));
     }
     let mut errors: BTreeMap<&str, String> = unreadable
         .iter()
@@ -258,13 +262,15 @@ fn failed_if(failed: bool) -> ExitCode {
 /// tx does stays the same. The file before is kept beside it as `<file>.bak.<seconds>`, comments
 /// and all. A value an older install wrote that today's default no longer is stays too, and is
 /// named after the summary ([`config_view::seeded_lines`]): whether to follow tx there is the
-/// user's call, unless the value names a role that is gone ([`missing_roles`]).
+/// user's call, unless the value names a role that is gone ([`missing_roles`]). `Err`: the file
+/// could not be replaced, with the path that failed and why; that is no misuse, so the caller
+/// exits 1.
 fn minimize(
     path: &Path,
     user: serde_json::Value,
     defaults: &serde_json::Value,
     config: &crate::CoreConfig,
-) -> Result<ExitCode, Failure> {
+) -> Result<(), String> {
     let before = config_view::count(&user);
     let minimized = config_view::minimized(user, defaults);
     let kept = config_view::count(&minimized);
@@ -280,7 +286,7 @@ fn minimize(
     for line in config_view::seeded_lines(&minimized, defaults, &breaks) {
         println!("{line}");
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// What the `agent.roles` of a config file break, for [`config_view::seeded_lines`]: every
@@ -309,15 +315,22 @@ fn missing_roles(
     )])
 }
 
-/// Replaces the user's file with `minimized` after a backup beside it, and says what went.
+/// Replaces the user's file with `minimized` after a backup beside it, and says what went. The
+/// new text is written under a temporary name next to the real file and renamed over it, so the
+/// file is the old one or the new one and never a part of either; a symlinked `config.yaml`
+/// keeps its link and the file its permissions. The backup is made once the new text is on disk,
+/// and removed again when the file could not be replaced: none is left beside a file that did
+/// not change. `Err`: the path that failed and why.
 fn write_minimized(
     path: &Path,
     minimized: &serde_json::Value,
     dropped: usize,
     kept: usize,
-) -> Result<(), Failure> {
-    let failed =
-        |error: std::io::Error| Failure::Config(ConfigError(format!("{}: {error}", path.display())));
+) -> Result<(), String> {
+    let failed = |path: &Path| {
+        let path = path.to_path_buf();
+        move |error: std::io::Error| format!("{}: {error}", path.display())
+    };
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -325,8 +338,34 @@ fn write_minimized(
     let mut backup = path.as_os_str().to_owned();
     backup.push(format!(".bak.{seconds}"));
     let backup = std::path::PathBuf::from(backup);
-    std::fs::copy(path, &backup).map_err(failed)?;
-    std::fs::write(path, config_view::minimized_text(minimized, &backup)).map_err(failed)?;
+    let target = std::fs::canonicalize(path).map_err(failed(path))?;
+    let directory = target.parent().expect("a file is in a directory");
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".config.yaml.")
+        .suffix(".tmp")
+        .tempfile_in(directory)
+        // tempfile's own error names the temporary file after the reason: the directory that
+        // cannot be written is the one to name.
+        .map_err(|error| failed(directory)(error.kind().into()))?;
+    temporary
+        .write_all(config_view::minimized_text(minimized, &backup).as_bytes())
+        .map_err(failed(temporary.path()))?;
+    let permissions = std::fs::metadata(&target)
+        .map_err(failed(&target))?
+        .permissions();
+    std::fs::set_permissions(temporary.path(), permissions).map_err(failed(temporary.path()))?;
+    let replaced = std::fs::copy(path, &backup)
+        .map_err(failed(&backup))
+        .and_then(|_| {
+            temporary
+                .persist(&target)
+                .map_err(|error| failed(&target)(error.error))
+        });
+    if let Err(error) = replaced {
+        // Whatever the copy left is no backup of a file that is still the one it was.
+        std::fs::remove_file(&backup).ok();
+        return Err(error);
+    }
     println!(
         "{}: dropped {dropped} values equal to tx's defaults, kept {kept} that differ; the file \
          before is {}",
