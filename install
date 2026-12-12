@@ -654,8 +654,12 @@ case "$(grep -m 1 '^update 3: ' <<<"${UPDATE_OUTPUT:-}")" in
     \`tx update\` above, for you to add to that file." "$OLD_KEYS")
   ;;
 esac
-repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeat tx.s defaults.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
-if [[ -n "$repeated" ]]; then
+repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeats\{0,1\} tx.s default.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
+if [[ "$repeated" == 1 ]]; then
+  UPGRADE_NOTES+=("1 of the values in $TX_CONFIG_FILE only repeats tx's
+    default, as an older install wrote it, and pins it: run \`tx config --minimize\` to
+    drop it. It keeps a backup of the file and names the values that differ from today's.")
+elif [[ -n "$repeated" ]]; then
   UPGRADE_NOTES+=("$repeated of the values in $TX_CONFIG_FILE only repeat tx's
     defaults, as an older install wrote them, and pin them: run \`tx config --minimize\` to
     drop them. It keeps a backup of the file and names the values that differ from today's.")

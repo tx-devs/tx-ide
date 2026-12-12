@@ -276,6 +276,15 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
         &[],
     );
     assert!(cli.ok(&["plugins"]).contains("odd\tactive"));
+    cli.write_yaml("plugins:\n  odd: { settings: { editor: nvim, depth: 2 } }\n");
+    let out = cli.ok(&["update"]);
+    assert!(
+        out.contains(
+            "config.yaml: 2 of its values only repeat tx's defaults and pin them: \
+             `tx config --minimize` drops them and keeps a backup\n"
+        ),
+        "{out}"
+    );
     cli.write_yaml("plugins:\n  odd: { settings: { editor: nvim, depth: 3 } }\n");
     let printed = cli.ok(&["config", "--defaults"]);
     assert!(printed.contains("\n  # your plugins\n  odd:\n"), "{printed}");
@@ -299,7 +308,10 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
     assert!(marked("depth: 3", "# yours"), "{config}");
     let out = cli.ok(&["update"]);
     assert!(
-        out.contains("config.yaml: 1 of its values only repeat tx's defaults"),
+        out.contains(
+            "config.yaml: 1 of its values only repeats tx's default and pins it: \
+             `tx config --minimize` drops it and keeps a backup\n"
+        ),
         "{out}"
     );
     cli.ok(&["config", "--minimize"]);

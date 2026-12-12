@@ -229,15 +229,17 @@ fn seeded_notice(global: &Global, installation: &Installation, out: &mut impl Wr
     let defaults = config_view::defaults_value(&installation.index);
     let before = config_view::count(&user);
     let tx_values = before - config_view::count(&config_view::minimized(user, &defaults));
-    if tx_values > 0 {
-        writeln!(
-            out,
-            "{}: {tx_values} of its values only repeat tx's defaults and pin them: \
-             `tx config --minimize` drops them and keeps a backup",
-            path.display()
-        )
-        .ok();
-    }
+    let said = match tx_values {
+        0 => return,
+        1 => "only repeats tx's default and pins it: `tx config --minimize` drops it",
+        _ => "only repeat tx's defaults and pin them: `tx config --minimize` drops them",
+    };
+    writeln!(
+        out,
+        "{}: {tx_values} of its values {said} and keeps a backup",
+        path.display()
+    )
+    .ok();
 }
 
 /// Publishes the resources under `<data>`. The sources, in order: core's own roles and

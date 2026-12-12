@@ -750,9 +750,10 @@ fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
     );
     assert!(
         closing.contains(&format!(
-            "1 of the values in {} only repeat tx's\n",
+            "1 of the values in {} only repeats tx's\n    default, as an older install wrote it, \
+             and pins it: run `tx config --minimize` to\n    drop it.",
             config.join("config.yaml").display()
-        )) && closing.contains("run `tx config --minimize` to"),
+        )),
         "{closing}"
     );
     assert!(
