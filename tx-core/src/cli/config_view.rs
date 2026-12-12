@@ -338,7 +338,8 @@ pub fn minimized_text(minimized: &Value, backup: &Path) -> String {
 /// marked as theirs, and as redundant when it only repeats the default. A plugin in `errors` is
 /// shown as in error with what the map says of it (the setting `config.yaml` got wrong, or why
 /// its `plugin.yaml` does not read) instead of its merged settings; plugins in `user_plugins`
-/// are separated under `# your plugins`.
+/// are separated under `# your plugins`, and the entries of the user's file that name no
+/// installed plugin come last, under `# not installed`.
 pub fn effective_text(
     defaults: &Value,
     mut user: Value,
@@ -391,16 +392,20 @@ fn emit(
     if let Some(entries) = merged.as_object().filter(|entries| !entries.is_empty()) {
         writeln!(text, "{indent}{key}:").unwrap();
         let mut in_user = false;
-        let mut past_user = false;
+        let mut not_installed = false;
         for (name, value) in entries {
             if let Some((_, user_plugins)) = plugins {
-                let is_user = user_plugins.contains(name.as_str());
-                if is_user && !in_user {
-                    in_user = true;
-                    writeln!(text, "  {indent}# your plugins").unwrap();
-                } else if !is_user && in_user && !past_user {
-                    past_user = true;
-                    writeln!(text, "  {indent}# not installed").unwrap();
+                // Every installed plugin has a place in the defaults, one whose manifest does not
+                // read included: an entry without one is only in the user's file.
+                let heading = if default.and_then(|default| default.get(name)).is_none() {
+                    (!std::mem::replace(&mut not_installed, true)).then_some("not installed")
+                } else if user_plugins.contains(name.as_str()) {
+                    (!std::mem::replace(&mut in_user, true)).then_some("your plugins")
+                } else {
+                    None
+                };
+                if let Some(heading) = heading {
+                    writeln!(text, "  {indent}# {heading}").unwrap();
                 }
             }
             if let Some(error) = plugins.and_then(|(errors, _)| errors.get(name.as_str())) {
@@ -666,6 +671,66 @@ mod tests {
                 "      greeting: hey                          # yours",
             ],
             "{text}"
+        );
+    }
+
+    /// An entry that names no installed plugin is set apart from the installed ones, whether or
+    /// not the user has plugins of their own: without the heading a misspelt id reads as shipped.
+    #[test]
+    fn an_entry_that_names_no_installed_plugin_is_under_not_installed() {
+        let defaults = value(
+            "plugins:\n  chat: { enabled: true }\n  mytool: { enabled: true }\n",
+            path(),
+        )
+        .unwrap();
+        let user = value(
+            "plugins:\n  timline: { enabled: false }\n  elsewhere: { settings: { depth: 2 } }\n",
+            path(),
+        )
+        .unwrap();
+        let uninstalled = [
+            "  # not installed",
+            "  timline:",
+            "    enabled: false                           # yours",
+            "  elsewhere:",
+            "    settings:",
+            "      depth: 2                               # yours",
+        ];
+        let lines = |user_plugins: &BTreeSet<&str>| -> Vec<String> {
+            effective_text(
+                &defaults,
+                user.clone(),
+                path(),
+                &BTreeMap::new(),
+                user_plugins,
+            )
+            .lines()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+        };
+        let shipped_only = [
+            "plugins:",
+            "  chat:",
+            "    enabled: true",
+            "  mytool:",
+            "    enabled: true",
+        ];
+        assert_eq!(
+            lines(&BTreeSet::new()),
+            [&shipped_only[..], &uninstalled[..]].concat()
+        );
+        let with_a_user_plugin = [
+            "plugins:",
+            "  chat:",
+            "    enabled: true",
+            "  # your plugins",
+            "  mytool:",
+            "    enabled: true",
+        ];
+        assert_eq!(
+            lines(&BTreeSet::from(["mytool"])),
+            [&with_a_user_plugin[..], &uninstalled[..]].concat()
         );
     }
 
