@@ -10,6 +10,8 @@ use std::process::{Child, Command, Stdio};
 
 use tx_core::{Agent, TxCore};
 
+use crate::views::{View, parse_views};
+
 /// A view's session option naming the other machine's agent it shows, as `<host> <agent>`
 /// (contrib/remote's input box view): the tile header is that agent's.
 pub const AGENT_OPTION: &str = "@tx-remote-agent";
@@ -37,12 +39,25 @@ pub fn agents(core: &TxCore) -> Vec<(String, Agent)> {
     records(core, &["list"])
 }
 
-/// The view that shows `host`'s agent here.
+/// Every remote host's views (shell, editor, diff…), with their host (`remote_agents.sh views`);
+/// none without the script.
+pub fn views(core: &TxCore) -> Vec<(String, View)> {
+    lines(core, &["views"])
+        .into_iter()
+        .flat_map(|(host, session)| {
+            parse_views(&session)
+                .into_iter()
+                .map(move |view| (host.clone(), view))
+        })
+        .collect()
+}
+
+/// The view that shows `host`'s agent or view here.
 pub fn view(host: &str, agent: &str) -> String {
     format!("{host}-{agent}")
 }
 
-/// Opens the view of `host`'s agent ([`view`]); its first open takes one ssh round trip.
+/// Opens the view of `host`'s agent or view ([`view`]); its first open takes one ssh round trip.
 pub fn open(core: &TxCore, host: &str, agent: &str) -> std::io::Result<()> {
     Command::new(script(core))
         .args(["open", host, agent])
@@ -169,7 +184,7 @@ fn records(core: &TxCore, arguments: &[&str]) -> Vec<(String, Agent)> {
         .collect()
 }
 
-/// The script's `<host> TAB <json>` lines; none without the script.
+/// The script's `<host> TAB <rest of the line>` lines; none without the script.
 fn lines(core: &TxCore, arguments: &[&str]) -> Vec<(String, String)> {
     let script = script(core);
     if !script.exists() {

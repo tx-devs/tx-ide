@@ -268,6 +268,8 @@ struct Listing {
     /// The hosts whose agents are still on their way.
     loading: Vec<String>,
     views: Vec<View>,
+    /// Other machines' views, with their ssh host.
+    remote_views: Vec<(String, View)>,
     hidden: Vec<&'static str>,
 }
 
@@ -286,12 +288,14 @@ impl Listing {
             remote: remote::agents(core),
             loading: remote::loading(core),
             views,
+            remote_views: remote::views(core),
             hidden,
         })
     }
 
-    /// The agents with their host, then the views but the agents' own: an agent's row stands
-    /// for its view.
+    /// The agents with their host, then the views but the agents' own and the other machines'
+    /// views shown here, then those machines' views: an agent's or a remote view's row stands
+    /// for the view that shows it here.
     fn entries(&self) -> impl Iterator<Item = (&str, PickerEntry<'_>)> {
         let agent_views: Vec<String> = self
             .agents
@@ -301,6 +305,11 @@ impl Listing {
                 self.remote
                     .iter()
                     .map(|(host, agent)| remote::view(host, &agent.name)),
+            )
+            .chain(
+                self.remote_views
+                    .iter()
+                    .map(|(host, view)| remote::view(host, &view.name)),
             )
             .collect();
         self.agents
@@ -316,6 +325,11 @@ impl Listing {
                     .iter()
                     .filter(move |view| !agent_views.contains(&view.name))
                     .map(|view| (LOCAL_HOST, PickerEntry::View(view))),
+            )
+            .chain(
+                self.remote_views
+                    .iter()
+                    .map(|(host, view)| (host.as_str(), PickerEntry::View(view))),
             )
             .filter(|(_, entry)| listed(*entry) && !self.hidden.contains(&role_of(*entry)))
     }
@@ -598,7 +612,7 @@ impl Verb for Pick {
                     }
                 }
             }
-            // another machine's agent: its view opens on the first pick
+            // another machine's agent or view: its view here opens on the first pick
             if host != "L" && !ui.has_session(name) {
                 let agent = name.strip_prefix(&format!("{host}-")).unwrap_or(name);
                 eprintln!("opening {agent} on {host}…");

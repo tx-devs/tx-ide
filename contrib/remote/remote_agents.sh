@@ -8,6 +8,9 @@
 #   remote_agents.sh show <host> <agent>
 #                                       that agent's line, as `list` prints it (the tile header
 #                                       of its view; refreshed the same way)
+#   remote_agents.sh views              every host's views (shell, editor, diff…) from the cache,
+#                                       one line each: `<host> TAB <the view's tmux session, as
+#                                       tx's own view list reads it>`; refreshed as `list` is
 #   remote_agents.sh hosts              the configured hosts, one per line
 #   remote_agents.sh loading            the hosts whose cache is missing or older than two
 #                                       refreshes (a fetch is still on its way), one per line
@@ -30,9 +33,10 @@
 #                                       there comes here (one small round trip per check)
 #   remote_agents.sh send <host> <agent id> <via>
 #                                       stdin to that agent, as tx send --via <via> there
-#   remote_agents.sh open <host> <agent>
-#                                       open the view <host>-<agent> (input box view for an
-#                                       inline agent, else a mosh view of its screen); not shown
+#   remote_agents.sh open <host> <agent or view>
+#                                       open the view <host>-<name> (input box view for an
+#                                       inline agent, else a mosh view of its screen; a mosh view
+#                                       of that host's view for one of its views); not shown
 #
 # The hosts are the lines of ~/.config/tx-ide/remote-hosts (ssh host names; `#` comments).
 # No file, no remote agents, no ssh.
@@ -83,6 +87,12 @@ show)
   [ -f "$cache/$host" ] && grep -F "\"name\":\"$name\"," "$cache/$host" | sed "s/^/$host	/"
   refresh_in_background "$host" fetch "$host"
   ;;
+views)
+  hosts | while read -r host; do
+    [ -f "$cache/$host.views" ] && cut -f2- "$cache/$host.views" | sed "s/^/$host	/"
+    refresh_in_background "$host" fetch "$host"
+  done
+  ;;
 hosts)
   hosts
   ;;
@@ -111,14 +121,17 @@ fetch)
     # an answer without its first line is empty (a session the shared connection refused): the
     # cache keeps its last one
     grep -q '^now	' "$cache/$host.state" || { rm -f "$cache/$host.state"; exit 1; }
-  awk -F'\t' -v agents="$cache/$host.new" -v mirror="$mirror" '
+  awk -F'\t' -v agents="$cache/$host.new" -v views="$cache/$host.views.new" -v mirror="$mirror" '
     $1 == "agent"    { sub(/^agent\t/, ""); print > agents }
+    $1 == "view"     { sub(/^view\t/, ""); print > views }
     $1 == "artifact" { file = mirror "/" $2 ".json.new"; print $3 > file; close(file) }
     $1 == "name"     { print $2 "\t" $3 >> (mirror "/.names") }
     $1 == "now"      { print $2 > (mirror "/.since.new") }' "$cache/$host.state"
   awk -F'\t' '{ name[$1] = $2 } END { for (id in name) print id "\t" name[id] }' \
     "$mirror/.names" >"$mirror/.names.new" 2>/dev/null && mv "$mirror/.names.new" "$mirror/.names"
   : >>"$cache/$host.new"
+  : >>"$cache/$host.views.new"
+  mv "$cache/$host.views.new" "$cache/$host.views"
   for record in "$mirror"/*.json.new; do
     [ -f "$record" ] && mv "$record" "${record%.new}"
   done
@@ -182,6 +195,14 @@ send)
   ;;
 open)
   host=$2 name=$3 view=$2-$3
+  # one of the host's views: a mosh view of its session (`<socket> TAB <session> TAB …`)
+  socket=$(awk -F'\t' -v name="$name" '$2 == name { print $1 }' "$cache/$host.views" 2>/dev/null)
+  if [ -n "$socket" ]; then
+    tx ui view open "$view" --kind shell --tag "$host" --cwd "$HOME" -- \
+      mosh --predict=adaptive "$host" -- sh -c \
+      "exec tmux -S '$socket' attach -f active-pane -t '=$name'" >/dev/null
+    exit
+  fi
   record=$(grep -F "\"name\":\"$name\"," "$cache/$host") || { echo "no agent '$name' on $host" >&2; exit 1; }
   set -- $(printf '%s' "$record" | python3 -c '
 import json, sys
@@ -196,7 +217,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | loading | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | kill <host> <agent> | send <host> <agent id> <via> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | views | show <host> <agent> | hosts | loading | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | kill <host> <agent> | send <host> <agent id> <via> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

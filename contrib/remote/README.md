@@ -36,6 +36,8 @@ it off until the next reload: `tmux set-hook -gu client-session-changed` on tx's
 List the hosts, one ssh host name per line, in `~/.config/tx-ide/remote-hosts`. tx's picker
 (prefix+t) then lists their running agents next to this machine's, with a HOST column.
 Picking one opens its view `<host>-<agent>` on the first pick and shows it after that.
+Their views (a shell, an editor, a diff) are listed too: picking one opens `<host>-<view>`, a
+mosh view of that session, so a shell started there is usable here.
 
 The listing comes from a cache (`~/.cache/tx-ide/remote-agents/`), so the picker never waits
 on the network. While the picker is open, `remote_agents.sh` refreshes the cache in the
