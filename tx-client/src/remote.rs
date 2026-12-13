@@ -52,12 +52,23 @@ pub fn open(core: &TxCore, host: &str, agent: &str) -> std::io::Result<()> {
 
 /// The configured remote hosts; none without the script.
 pub fn hosts(core: &TxCore) -> Vec<String> {
+    host_names(core, "hosts")
+}
+
+/// The hosts whose agents are still loading: no answer from them in the last few seconds
+/// (`remote_agents.sh loading`); none without the script.
+pub fn loading(core: &TxCore) -> Vec<String> {
+    host_names(core, "loading")
+}
+
+/// The script's host names for `subcommand`, one per line; none without the script.
+fn host_names(core: &TxCore, subcommand: &str) -> Vec<String> {
     let script = script(core);
     if !script.exists() {
         return Vec::new();
     }
     Command::new(&script)
-        .arg("hosts")
+        .arg(subcommand)
         .stderr(Stdio::null())
         .output()
         .map(|output| {

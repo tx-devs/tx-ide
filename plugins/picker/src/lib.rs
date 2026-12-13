@@ -180,6 +180,7 @@ pub fn fzf_args(
         "--listen".to_owned(),
         "--track".to_owned(),
         "--with-shell=sh -c".to_owned(),
+        "--info-command=printf '%s' \"$FZF_INFO\"; cat \"$TX_LOADING_FILE\"".to_owned(),
         theme.fzf_color_arg(false),
         format!("--header={}\n{header_cols}", chips_line(hidden)),
         format!("--footer={footer}"),
@@ -264,6 +265,8 @@ struct Listing {
     agents: Vec<Agent>,
     /// Other machines' running agents, with their ssh host.
     remote: Vec<(String, Agent)>,
+    /// The hosts whose agents are still on their way.
+    loading: Vec<String>,
     views: Vec<View>,
     hidden: Vec<&'static str>,
 }
@@ -281,6 +284,7 @@ impl Listing {
         Ok(Listing {
             agents,
             remote: remote::agents(core),
+            loading: remote::loading(core),
             views,
             hidden,
         })
@@ -322,6 +326,32 @@ impl Listing {
             .map(|(_, entry)| entry.name().chars().count() as i64)
             .max()
             .unwrap_or(0)
+    }
+
+    /// What the info line adds while a host's agents are on their way: `loading <hosts>` and
+    /// one to three dots, one more each second (the picker reloads every second); else nothing.
+    fn loading_marker(&self) -> String {
+        if self.loading.is_empty() {
+            return String::new();
+        }
+        let dots = ".".repeat(1 + now() as usize % 3);
+        format!(
+            "  {}loading {}{dots}{RESET}",
+            active().ansi_fg(Role::Working),
+            self.loading.join(", ")
+        )
+    }
+
+    /// The listing's feed, with its info line marker written to `loading_file`.
+    fn feed_and_marker(
+        &self,
+        ui: &Ui,
+        namew: i64,
+        loading_file: &Path,
+    ) -> Result<String, VerbError> {
+        std::fs::write(loading_file, self.loading_marker())
+            .map_err(|e| VerbError::Failed(format!("loading file: {e}")))?;
+        Ok(self.feed(ui, namew))
     }
 
     /// The picker feed, newline-terminated. An agent is where it or its view is shown; another
@@ -374,7 +404,10 @@ impl Verb for List {
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, _argv: &[String]) -> Result<i32, VerbError> {
         let namew = namew_from(std::env::var("NAMEW").ok().as_deref());
         let ui = Ui::from_core(core);
-        let text = Listing::gather(core, &ui)?.feed(&ui, namew);
+        let loading_file = std::env::var("TX_LOADING_FILE")
+            .map_err(|_| VerbError::Failed("TX_LOADING_FILE is not set".to_owned()))?;
+        let text =
+            Listing::gather(core, &ui)?.feed_and_marker(&ui, namew, Path::new(&loading_file))?;
         io.stdout
             .write_all(text.as_bytes())
             .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
@@ -426,6 +459,13 @@ impl Verb for Pick {
             .tempfile()
             .map_err(|e| VerbError::Failed(format!("chips file: {e}")))?
             .into_temp_path();
+        // The info line's loading marker, rewritten by every reload; removed on drop.
+        let loading_file = tempfile::Builder::new()
+            .prefix("tx-picker-loading.")
+            .rand_bytes(8)
+            .tempfile()
+            .map_err(|e| VerbError::Failed(format!("loading file: {e}")))?
+            .into_temp_path();
         let own = own_command(core)?;
         let tx = tx_command(core);
         let binds = Binds::of(core);
@@ -449,7 +489,7 @@ impl Verb for Pick {
             };
             let hidden = &listing.hidden;
             let _ = std::fs::write(&chips_file, format!("{}\n", chips_line(hidden)));
-            let text = listing.feed(&ui, namew);
+            let text = listing.feed_and_marker(&ui, namew, &loading_file)?;
             let mut args = fzf_args(&own, &tx, core.socket_path(), namew, &query, hidden, binds);
             let mut load_actions = Vec::new();
             if start_in_search && query.is_empty() {
@@ -478,7 +518,14 @@ impl Verb for Pick {
             if !load_actions.is_empty() {
                 args.push(format!("--bind=load:{}", load_actions.join("+")));
             }
-            let Some(output) = select(&args, namew, &arm_file, &chips_file, &text)? else {
+            let Some(output) = select(
+                &args,
+                namew,
+                &arm_file,
+                &chips_file,
+                &loading_file,
+                &text,
+            )? else {
                 if !ui.inside() {
                     print!("\x1b[2J\x1b[H");
                     let _ = std::io::stdout().flush();
@@ -707,6 +754,7 @@ fn select(
     namew: i64,
     arm_file: &Path,
     chips_file: &Path,
+    loading_file: &Path,
     feed: &str,
 ) -> Result<Option<String>, VerbError> {
     let mut child = Command::new(&args[0])
@@ -714,6 +762,7 @@ fn select(
         .env("NAMEW", namew.to_string())
         .env("TX_ARM_FILE", arm_file)
         .env("TX_CHIPS_FILE", chips_file)
+        .env("TX_LOADING_FILE", loading_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -997,6 +1046,7 @@ mod tests {
             "--listen".into(),
             "--track".into(),
             "--with-shell=sh -c".into(),
+            "--info-command=printf '%s' \"$FZF_INFO\"; cat \"$TX_LOADING_FILE\"".into(),
             theme.fzf_color_arg(false),
             format!("--header={}\n{HEADER}", chips_line(&["shell"])),
             format!("--footer={}", normal_footer()),

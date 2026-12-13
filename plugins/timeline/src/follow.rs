@@ -21,6 +21,8 @@ const RETRY: Duration = Duration::from_secs(5);
 struct Stream {
     child: Child,
     newest: Arc<Mutex<Option<Payload>>>,
+    /// It delivered lanes: until then, the host is loading.
+    delivered: bool,
 }
 
 impl Stream {
@@ -38,7 +40,11 @@ impl Stream {
                 }
             }
         });
-        Ok(Self { child, newest })
+        Ok(Self {
+            child,
+            newest,
+            delivered: false,
+        })
     }
 }
 
@@ -84,6 +90,7 @@ impl Remote {
             if let Some(stream) = &mut host.stream {
                 if let Some(payload) = stream.newest.lock().expect("never poisoned").take() {
                     host.lanes = Some(payload);
+                    stream.delivered = true;
                 }
                 if stream.child.try_wait().ok().flatten().is_some() {
                     host.stream = None;
@@ -106,6 +113,16 @@ impl Remote {
             std::thread::sleep(Duration::from_millis(100));
         }
         self.stop();
+    }
+
+    /// The hosts whose stream has not delivered lanes yet: just started, restarted after a
+    /// dropped link, or waiting to be.
+    pub fn loading(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|host| !host.stream.as_ref().is_some_and(|stream| stream.delivered))
+            .map(|host| host.name.clone())
+            .collect()
     }
 
     /// `payload` with every host's last lanes merged in.

@@ -9,6 +9,8 @@
 #                                       that agent's line, as `list` prints it (the tile header
 #                                       of its view; refreshed the same way)
 #   remote_agents.sh hosts              the configured hosts, one per line
+#   remote_agents.sh loading            the hosts whose cache is missing or older than two
+#                                       refreshes (a fetch is still on its way), one per line
 #   remote_agents.sh follow-timeline <host> <days>
 #                                       that host's timeline lanes, live: one line each time
 #                                       they change (at most every two seconds) and an empty
@@ -84,6 +86,13 @@ show)
 hosts)
   hosts
   ;;
+loading)
+  now=$(date +%s)
+  hosts | while read -r host; do
+    fetched=$(cat "$cache/$host.fetched" 2>/dev/null || echo 0)
+    [ $((now - fetched)) -gt $((2 * refresh_every)) ] && echo "$host"
+  done
+  ;;
 follow-timeline)
   host=$2 days=$3
   remote_ssh -n "$host" "PATH=\$HOME/.cargo/bin:\$PATH exec tx _timeline-follow --days $days"
@@ -116,6 +125,7 @@ fetch)
   python3 -c 'import json, sys; print(",".join(json.loads(line)["id"] for line in sys.stdin))' \
     <"$cache/$host.new" >"$mirror/.known"
   mv "$cache/$host.new" "$cache/$host"
+  date +%s >"$cache/$host.fetched"
   mv "$mirror/.since.new" "$mirror/.since"
   rm -f "$cache/$host.state"
   [ -n "$lock" ] && sleep "$refresh_every"
@@ -186,7 +196,7 @@ print(remote["engine"], remote["mode"], remote["socket"])')
   fi
   ;;
 *)
-  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | kill <host> <agent> | send <host> <agent id> <via> | open <host> <agent>" >&2
+  echo "usage: remote_agents.sh list | show <host> <agent> | hosts | loading | follow-timeline <host> <days> | fetch <host> | mirror <host> | artifact <host> <id> | sync <host> <id> <view> | kill <host> <agent> | send <host> <agent id> <via> | open <host> <agent>" >&2
   exit 2
   ;;
 esac

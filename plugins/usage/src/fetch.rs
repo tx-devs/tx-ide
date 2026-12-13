@@ -82,15 +82,16 @@ fn claude(now: f64) -> Outcome {
     {
         return Outcome::Failed("token expired: claude renews it on its next run".to_owned());
     }
-    let headers =
-        format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n");
+    let headers = format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n");
     let (status, body) = match curl(CLAUDE_USAGE_URL, &headers, None) {
         Ok(answer) => answer,
         Err(reason) => return Outcome::Failed(reason),
     };
     match status {
         200 => {}
-        401 => return Outcome::Failed("token rejected: claude renews it on its next run".to_owned()),
+        401 => {
+            return Outcome::Failed("token rejected: claude renews it on its next run".to_owned());
+        }
         429 => return Outcome::Failed("rate limited, asked again in 5m".to_owned()),
         status => return Outcome::Failed(format!("HTTP {status}")),
     }
@@ -163,7 +164,16 @@ pub fn claude_meters(usage: &Value) -> Vec<Meter> {
 /// status and the response body.
 fn curl(url: &str, headers: &str, body: Option<&str>) -> Result<(u16, String), String> {
     let mut command = Command::new("curl");
-    command.args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", url]);
+    command.args([
+        "-sS",
+        "--max-time",
+        "10",
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "@-",
+        url,
+    ]);
     if let Some(body) = body {
         command.args(["-X", "POST", "-d", body]);
     }
@@ -257,8 +267,10 @@ fn codex_rate_limits(child: &mut std::process::Child) -> Result<Value, String> {
         "params": {"clientInfo": {"name": "tx", "version": env!("CARGO_PKG_VERSION")}}}))?;
     answer(0)?;
     send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-    send(json!({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read",
-        "params": {"excludeResetCreditDetails": true}}))?;
+    send(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read",
+        "params": {"excludeResetCreditDetails": true}}),
+    )?;
     answer(1)
 }
 
@@ -273,9 +285,10 @@ pub fn codex_meters(rate_limits: &Value) -> Vec<Meter> {
     windows
         .into_iter()
         .map(|window| Meter {
-            label: window["windowDurationMins"]
-                .as_f64()
-                .map_or_else(|| "window".to_owned(), |minutes| window_label(minutes * 60.0)),
+            label: window["windowDurationMins"].as_f64().map_or_else(
+                || "window".to_owned(),
+                |minutes| window_label(minutes * 60.0),
+            ),
             used: window["usedPercent"].as_f64().unwrap_or_default() / 100.0,
             resets_at: window["resetsAt"].as_f64(),
             window: window["windowDurationMins"]
@@ -351,7 +364,11 @@ pub fn antigravity_meters(usage: &Value) -> Vec<Meter> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|group| group["name"].as_str().is_some_and(|name| name.starts_with("Gemini")))
+        .filter(|group| {
+            group["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Gemini"))
+        })
     {
         let name = group["name"].as_str().unwrap_or("models");
         let name = name

@@ -87,12 +87,14 @@ pub struct Reading {
 impl Reading {
     pub fn to_json(&self) -> Value {
         let outcome = match &self.outcome {
-            Outcome::Meters { plan, meters } => json!({"plan": plan, "meters": meters.iter().map(|meter| json!({
+            Outcome::Meters { plan, meters } => {
+                json!({"plan": plan, "meters": meters.iter().map(|meter| json!({
                 "label": meter.label,
                 "used": meter.used,
                 "resets_at": meter.resets_at,
                 "window": meter.window,
-            })).collect::<Vec<_>>()}),
+            })).collect::<Vec<_>>()})
+            }
             Outcome::NotUsed(reason) => json!({"not_used": reason}),
             Outcome::Failed(reason) => json!({"failed": reason}),
         };

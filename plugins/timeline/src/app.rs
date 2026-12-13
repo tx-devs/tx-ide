@@ -44,6 +44,8 @@ pub struct Geometry {
 
 pub struct App {
     pub payload: Payload,
+    /// The remote hosts whose lanes are on their way (a spinner shows).
+    pub loading: Vec<String>,
     /// Minutes from the payload epoch.
     pub now: f64,
     /// The settings `config.yaml` holds for the timeline (only the keys written there).
@@ -132,6 +134,7 @@ impl App {
             save: None,
             edit_config: false,
             drag: None,
+            loading: Vec::new(),
         };
         app.cursor = app.visible_lanes().first().copied();
         app

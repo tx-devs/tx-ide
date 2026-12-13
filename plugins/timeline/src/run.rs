@@ -115,6 +115,7 @@ pub fn run(
     remote.tick(core, on_screen(&tmux, resident), window);
     let local = payload(core, &mut builder, first, now)?;
     let mut app = App::new(remote.merge(&builder, local), now, saved, run);
+    app.loading = remote.loading();
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture)?;
     let result = event_loop(
@@ -169,7 +170,10 @@ fn event_loop(
         let first_event = match pending_event.take() {
             Some(event) => Some(event),
             None => {
-                let wait = next_tick.saturating_duration_since(Instant::now());
+                let mut wait = next_tick.saturating_duration_since(Instant::now());
+                if !app.loading.is_empty() {
+                    wait = wait.min(ui::SPINNER_FRAME);
+                }
                 if event::poll(wait)? {
                     Some(event::read()?)
                 } else {
@@ -227,6 +231,7 @@ fn event_loop(
             reload(app, store);
             let now = tx_core::events::now();
             remote.tick(core, on_screen(tmux, resident), app.window());
+            app.loading = remote.loading();
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(remote.merge(builder, payload), now);

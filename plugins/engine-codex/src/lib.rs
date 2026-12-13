@@ -1611,7 +1611,11 @@ mod tests {
         );
         assert_eq!(
             &plan.args[plan.args.len() - 3..],
-            [BYPASS_APPROVALS_FLAG, BYPASS_HOOK_TRUST_FLAG, NO_ALT_SCREEN_FLAG]
+            [
+                BYPASS_APPROVALS_FLAG,
+                BYPASS_HOOK_TRUST_FLAG,
+                NO_ALT_SCREEN_FLAG
+            ]
         );
     }
 

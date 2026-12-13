@@ -21,6 +21,10 @@ const MAX_LABEL_WIDTH: u16 = 28;
 /// The cursor lane's fill where the theme has no quiet selection colour.
 const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
+/// The loading spinner's frames, and how long each shows.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub const SPINNER_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn put(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buffer.cell_mut((x, y)) {
         cell.set_symbol(symbol);
@@ -476,6 +480,22 @@ fn draw_footer(app: &App, buffer: &mut Buffer, rect: Rect) {
         usize::from(rect.width),
         status_style,
     );
+    if !app.loading.is_empty() {
+        let frame = (tx_core::events::now() * 1000.0) as u128 / SPINNER_FRAME.as_millis();
+        let marker = format!(
+            " {} loading {} ",
+            SPINNER[frame as usize % SPINNER.len()],
+            app.loading.join(", ")
+        );
+        let width = marker.chars().count() as u16;
+        buffer.set_stringn(
+            rect.x + rect.width.saturating_sub(width),
+            rect.y,
+            &marker,
+            usize::from(rect.width),
+            theme.style(Role::Working),
+        );
+    }
     if rect.height > 1 {
         let hint_style = if app.searching {
             theme.style(Role::Signal)
