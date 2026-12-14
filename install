@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# install — make tx the daily driver. Idempotent, safe to re-run; --dry-run prints what every
-# step would do and changes nothing (it runs no cargo, no tx and no tmux).
+# install — build tx from this checkout and make it the daily driver. Idempotent, safe to re-run;
+# --dry-run prints what every step would do and changes nothing (it runs no cargo and no tx, and
+# starts no tmux server of yours).
 #
 #   install [--dry-run] [--preset NAME | --plugins a,b,c] [--upgrade] [--link-dotfiles] [--yes]
+#   install --uninstall [--dry-run] [--yes]
 #
 #   --preset NAME     the shipped plugins to install: headless (what an agent needs without the
 #                     IDE), ide, full (the default), or a preset of your own in <config>/presets/
@@ -12,63 +14,85 @@
 #                     no --preset, --plugins or --link-dotfiles)
 #   --link-dotfiles   link ~/.config/nvim, ~/.tmux.conf and <config>/tmux.conf to this
 #                     checkout's config/: the maintainer's own editor, tmux and IDE keys
-#   --yes             ask nothing: without --preset or --plugins the selection is full
+#   --yes             ask nothing: without --preset or --plugins the selection is full; with
+#                     --uninstall, everything that would be asked about is kept
+#   --uninstall       remove tx: the binaries, the shipped plugins and what `tx update` published
+#                     (the IDE's tmux config among it). It asks before it removes the agents'
+#                     records, their worktrees or your config, and lists what it keeps
 #
-#   1. needs cargo, tmux and jq
-#   2. the plugins: builds tx-setup and runs it (`tx setup --bundles <repo>/plugins`). On a
-#      terminal, with no flag that chooses, it shows a checklist of the shipped plugins; it
-#      records the selection in <data>/shipped/.selection. Nothing is written under <config>:
-#      that directory is yours, and tx's defaults come with the binary and the plugins
-#   3. cargo build --release: tx, txi and the program of every selected plugin, into
-#      $CARGO_TARGET_DIR (default <repo>/target)
-#   4. cargo install --path tx-core --locked: tx and txi into $CARGO_INSTALL_ROOT/bin
-#      (default ~/.cargo/bin), from the versions Cargo.lock pins. Nothing else goes on PATH
-#   5. tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins under
-#      <data>/shipped, the pending update steps, the published resources, each plugin's updater
-#   6. the programs the selected plugins need and PATH does not have: a warning each
-#   7. only with --link-dotfiles (or the checklist's last row): ~/.config/nvim, ~/.tmux.conf and
-#      <config>/tmux.conf become links to config/{nvim,tmux.conf,tx-ide/tmux.conf}; a real
-#      directory or file there is moved to <path>.bak.<stamp>
-#   8. config.yaml: reported only (it is yours; a missing one means every default)
-#   9. the switch from the old install (once; a second run finds nothing to do):
-#      - the old install's `tx` (~/.local/bin/tx) becomes `tx-old`, and ~/.tx-ide/tmux.conf sets
-#        @tx-ide-bin tx-old so the old fragment's prefix+t / prefix+T popups keep working;
-#      - the old install's hook entries (commands under ~/.tx-ide/hooks/) leave
-#        ~/.claude/settings.json and ~/.codex/hooks.json; both files are backed up to
-#        <file>.bak.<stamp> first, everything else in them (the Claude statusLine included)
-#        stays as it is;
-#      - tx doctor --fix-hooks removes what older tx versions wired (when chat is selected).
-#   What is left for you to do is printed at the end. It follows the run: what step 5 kept or
-#   left of an install from before tx shipped tmux's own keys (the C-a prefix, the values
-#   `tx config --minimize` drops), and the old install only where there is one.
+# An install runs in four parts:
+#
+#   1. Preflight, before anything is built: Rust (the workspace's rust-version or newer), tmux,
+#      jq and git are required, and a missing one stops the install. The programs the selected
+#      plugins need (nvim, fzf, gh, python3, sqlite3, the engine CLIs) and nvim's diffview.nvim
+#      are not: each missing one is named with what will not work without it. Then the plan:
+#      what is built, about how long that takes and how much disk it uses, where everything
+#      goes. One question (none with --yes, --upgrade or without a terminal).
+#   2. Build, into $CARGO_TARGET_DIR (default <repo>/target), one progress line per step; the
+#      cargo output goes to a log whose path is printed, and a step that fails shows its part:
+#      - tx-setup, then the selection: `tx setup --bundles <repo>/plugins`. On a terminal, with
+#        no flag that chooses, it shows a checklist of the shipped plugins; it records the
+#        selection in <data>/shipped/.selection. Nothing is written under <config>;
+#      - tx, txi and the program of every selected plugin (cargo build --release);
+#      - each plugin of yours under <config>/plugins that has a `source` file: one line, the
+#        directory of its cargo package (absolute, ~/…, or relative to the plugin; `.` when the
+#        plugin directory is the package). A plugin that fails to build is reported and skipped;
+#      - tx and txi into $CARGO_INSTALL_ROOT/bin (default ~/.cargo/bin), `cargo install --locked`
+#        from the versions Cargo.lock pins. Nothing else goes on PATH.
+#   3. Install:
+#      - the programs your plugins' manifests name are copied into <config>/plugins/<id>/bin:
+#        the one thing written under <config>, and only for a plugin with a `source` file. A
+#        manifest that differs from the one in the source, or that this tx refuses, is reported;
+#      - tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins
+#        under <data>/shipped, the pending update steps, the published resources, the updaters;
+#      - only with --link-dotfiles (or the checklist's last row): ~/.config/nvim, ~/.tmux.conf
+#        and <config>/tmux.conf become links to config/{nvim,tmux.conf,tx-ide/tmux.conf}; a real
+#        directory or file there is moved to <path>.bak.<stamp>;
+#      - tx doctor --fix-hooks, when chat is selected: what older tx versions wired;
+#      - only where the old install (tx-old) is found, the switch from it, once:
+#        its `tx` (~/.local/bin/tx) becomes `tx-old`, and ~/.tx-ide/tmux.conf sets
+#        @tx-ide-bin tx-old so its prefix+t / prefix+T popups keep working; its hook entries
+#        (commands under ~/.tx-ide/hooks/) leave ~/.claude/settings.json and ~/.codex/hooks.json,
+#        both backed up to <file>.bak.<stamp> first, everything else in them left as it is.
+#   4. A summary: the version and commit, what was installed, what is missing and what that
+#      disables, the keys tx takes over, and that agents run without their engine's permission
+#      prompts. What an upgrade changed, and the old install, only when there is something to say.
 #
 # Honoured: $HOME, $CARGO_INSTALL_ROOT, $CARGO_TARGET_DIR, $TX_APPNAME, $TX_CONFIG_DIR,
-# $TX_DATA_DIR, $XDG_CONFIG_HOME, $XDG_DATA_HOME (tx's directories), $TX_IDE_HOME (the old home,
-# default ~/.tx-ide), $CLAUDE_CONFIG_DIR, $CODEX_HOME. Nothing here talks to a tmux server;
-# reload your old server yourself (the last section says how). A run with a sandboxed $HOME (QA)
-# also needs $RUSTUP_HOME and $CARGO_HOME, or rustup finds no toolchain.
-#
-# Not touched: ~/.tx-ide's data (sessions, history, artifacts), the repository's agents/, the hook
-# shims under ~/.tx-ide/hooks, the global tmux session-closed hook of the old server, the other
-# ~/.local/bin links of the old install (tx-assistant, tmux-pane-session-name,
-# tmux-system-resources: nothing in tx wants those names).
+# $TX_DATA_DIR, $TX_STATE_DIR, $TX_CACHE_DIR, $TX_RUN_DIR, $XDG_CONFIG_HOME, $XDG_DATA_HOME,
+# $XDG_STATE_HOME, $XDG_CACHE_HOME, $XDG_RUNTIME_DIR (tx's directories), $TX_IDE_HOME (the old
+# home, default ~/.tx-ide), $CLAUDE_CONFIG_DIR, $CODEX_HOME. Nothing here talks to a tmux server of
+# yours: the keys of the summary are compared with a throwaway server's. A run with a sandboxed
+# $HOME (QA) also needs $RUSTUP_HOME and $CARGO_HOME, or rustup finds no toolchain.
 set -u -o pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd -P)"
 HOME_DIR="${HOME%/}"
-# tx's data dir (the five-directory rule of `tx help`): agent worktrees live under its worktrees/.
-TX_DATA="${TX_DATA_DIR:-${XDG_DATA_HOME:-$HOME_DIR/.local/share}/${TX_APPNAME:-tx-ide}}"
+APP="${TX_APPNAME:-tx-ide}"
+# tx's directories (the five-directory rule of `tx help`): agent worktrees live under <data>.
+TX_DATA="${TX_DATA_DIR:-${XDG_DATA_HOME:-$HOME_DIR/.local/share}/$APP}"
 # Physical, like $REPO, so a symlinked /tmp or home compares equal.
 TX_DATA="$(cd "$TX_DATA" 2>/dev/null && pwd -P || printf '%s' "$TX_DATA")"
-# tx's config dir, by the same rule.
-TX_CONFIG="${TX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME_DIR/.config}/${TX_APPNAME:-tx-ide}}"
+TX_CONFIG="${TX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME_DIR/.config}/$APP}"
+TX_STATE="${TX_STATE_DIR:-${XDG_STATE_HOME:-$HOME_DIR/.local/state}/$APP}"
+TX_CACHE="${TX_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME_DIR/.cache}/$APP}"
+if [[ -n "${TX_RUN_DIR:-}" ]]; then
+  TX_RUN="$TX_RUN_DIR"
+elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  TX_RUN="$XDG_RUNTIME_DIR/$APP"
+else
+  TX_RUN="${TMPDIR:-/tmp}"
+  TX_RUN="${TX_RUN%/}/$APP.${USER:-$(id -un)}"
+fi
 TX_CONFIG_FILE="$TX_CONFIG/config.yaml"
+USER_PLUGINS="$TX_CONFIG/plugins"
 LOCAL_BIN="$HOME_DIR/.local/bin"
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME_DIR/.claude}"
 CODEX_DIR="${CODEX_HOME:-$HOME_DIR/.codex}"
 TX_IDE_DIR="${TX_IDE_HOME:-$HOME_DIR/.tx-ide}"
 TX_IDE_DIR="${TX_IDE_DIR/#\~/$HOME_DIR}"
-CARGO_BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME_DIR/.cargo}}/bin"
+CARGO_ROOT="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME_DIR/.cargo}}"
+CARGO_BIN="$CARGO_ROOT/bin"
 TX_BIN="$CARGO_BIN/tx"
 # Where cargo builds: the plugins' programs are taken from its release directory.
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
@@ -79,8 +103,10 @@ SETUP="$TARGET/release/tx-setup"
 # What `tx setup` records, and `tx update` installs.
 SELECTION_FILE="$TX_DATA/shipped/.selection"
 STAMP=$(date +%Y%m%d%H%M%S)
+LOG="$TX_CACHE/install/$STAMP.log"
 
-SYNOPSIS="usage: install [--dry-run] [--preset NAME | --plugins a,b,c] [--upgrade] [--link-dotfiles] [--yes]"
+SYNOPSIS="usage: install [--dry-run] [--preset NAME | --plugins a,b,c] [--upgrade] [--link-dotfiles] [--yes]
+       install --uninstall [--dry-run] [--yes]"
 misuse() {
   printf 'install: %s\n%s\n' "$1" "$SYNOPSIS" >&2
   exit 2
@@ -92,6 +118,7 @@ PLUGINS=""
 UPGRADE=0
 LINK_DOTFILES=0
 YES=0
+UNINSTALL=0
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -108,6 +135,7 @@ while (($#)); do
     --upgrade) UPGRADE=1 ;;
     --link-dotfiles) LINK_DOTFILES=1 ;;
     --yes) YES=1 ;;
+    --uninstall) UNINSTALL=1 ;;
     -h | --help)
       awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
       exit 0
@@ -119,6 +147,8 @@ done
 [[ -n "$PRESET" && -n "$PLUGINS" ]] && misuse "--preset and --plugins exclude each other"
 ((UPGRADE)) && [[ -n "$PRESET$PLUGINS" ]] && misuse "--upgrade takes the recorded selection: no --preset, no --plugins"
 ((UPGRADE)) && ((LINK_DOTFILES)) && misuse "--upgrade never writes a dotfile: run install --upgrade alone; install --link-dotfiles, with your --preset or --plugins, links them"
+((UNINSTALL)) && [[ -n "$PRESET$PLUGINS" ]] && misuse "--uninstall takes no --preset or --plugins"
+((UNINSTALL)) && ((UPGRADE + LINK_DOTFILES)) && misuse "--uninstall takes only --dry-run and --yes"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   B=$'\e[1m'
@@ -142,12 +172,42 @@ else
   D=''
   X=''
 fi
-ok() { printf '  %s→%s %-52s %s%s%s\n' "$G" "$X" "$1" "$G" "${2:-ok}" "$X"; }
-warn() { printf '  %s→%s %-52s %s%s%s\n' "$Y" "$X" "$1" "$Y" "$2" "$X"; }
-fail() { printf '  %s→%s %-52s %s%s%s\n' "$RED" "$X" "$1" "$RED" "$2" "$X"; }
+ok() { printf '  %s✓%s %-44s %s%s%s\n' "$G" "$X" "$1" "$G" "${2:-ok}" "$X"; }
+warn() { printf '  %s!%s %-44s %s%s%s\n' "$Y" "$X" "$1" "$Y" "$2" "$X"; }
+fail() { printf '  %s✗%s %-44s %s%s%s\n' "$RED" "$X" "$1" "$RED" "$2" "$X"; }
 info() { printf '  %s%s%s\n' "$D" "$*" "$X"; }
-would() { printf '  %s→%s %-52s %swould %s%s\n' "$Y" "$X" "$1" "$Y" "$2" "$X"; }
+would() { printf '  %s→%s %-44s %swould %s%s\n' "$Y" "$X" "$1" "$Y" "$2" "$X"; }
 header() { printf '\n%s%s%s\n' "$B" "$*" "$X"; }
+
+# ask <question> <default y|n>: yes or no from the terminal; without one, or with --yes, the
+# default.
+ask() {
+  local answer
+  if ((YES)) || [[ ! -t 0 ]]; then
+    [[ "$2" == y ]]
+    return
+  fi
+  if [[ "$2" == y ]]; then
+    printf '%s [Y/n] ' "$1"
+  else
+    printf '%s [y/N] ' "$1"
+  fi
+  read -r answer || answer=""
+  case "$answer" in
+    [yY]*) return 0 ;;
+    [nN]*) return 1 ;;
+    *) [[ "$2" == y ]] ;;
+  esac
+}
+
+# duration <seconds>: `1m05s`, or `42s`.
+duration() {
+  if (($1 >= 60)); then
+    printf '%dm%02ds' $(($1 / 60)) $(($1 % 60))
+  else
+    printf '%ds' "$1"
+  fi
+}
 
 # The file behind a symlink (settings.json is usually a link into a dotfiles repository): edits
 # and backups land there, so the link survives and the repository sees the change.
@@ -155,19 +215,22 @@ real_path() {
   readlink -f "$1" 2>/dev/null || printf '%s' "$1"
 }
 
-# An agent's worktree is deleted when the agent is archived, and a link into it would go with it:
-# the links must point at the main checkout.
-refuse_an_agent_worktree() {
-  case "$REPO/" in
-  "$TX_DATA/worktrees/"*)
-    fail "$REPO" "is an agent worktree under $TX_DATA/worktrees — run install from the main checkout to link the dotfiles"
-    exit 1
-    ;;
-  esac
+# wrapped <indent> <items, one per line>: the items joined by ", ", wrapped at 100 columns, an
+# item never split.
+wrapped() {
+  awk -v indent="$1" '
+    NF { item = $0
+      if (line != "" && length(line) + length(item) + 2 > 100) { print line ","; line = indent item }
+      else line = (line == "" ? "" : line ", ") item }
+    END { if (line != "") print line }
+  ' <<<"$2"
 }
 
-# The bundles as the manifests name them. A dry run reads these instead of running tx-setup,
-# and the `needs` of step 6 come from here.
+# words <list>: the lines of a list joined by spaces.
+words() { printf '%s' "$1" | tr '\n' ' ' | sed 's/ *$//'; }
+
+# === The bundles, as the manifests name them ===
+# The preflight and a dry run read these instead of running tx-setup.
 
 # The ids: every directory of $BUNDLES that holds a plugin.yaml.
 bundle_ids() {
@@ -185,16 +248,16 @@ tier_of() {
   printf '%s' "${tier:-extra}"
 }
 
-# needs_of <id>: the programs of the manifest's `needs`, one per line. Both ways of writing a
-# list: `needs: [git, nvim]`, and one `- git` per line under `needs:`.
-needs_of() {
-  awk -v quote="'" '
-    /^needs:/ {
-      sub(/^needs:[ \t]*/, ""); sub(/[ \t]*#.*$/, "")
+# list_of <key> <manifest>: the items of a top-level list of the manifest, one per line. Both
+# ways of writing a list: `needs: [git, nvim]`, and one `- git` per line under `needs:`.
+list_of() {
+  awk -v key="$1" -v quote="'" '
+    $0 ~ "^" key ":" {
+      sub("^" key ":[ \t]*", ""); sub(/[ \t]*#.*$/, "")
       if ($0 != "") {
         gsub("[][,\"" quote "]", " ")
-        count = split($0, programs, " ")
-        for (position = 1; position <= count; position++) print programs[position]
+        count = split($0, items, " ")
+        for (position = 1; position <= count; position++) print items[position]
         exit
       }
       block = 1; next
@@ -203,6 +266,24 @@ needs_of() {
       sub(/^[ \t]*-[ \t]*/, ""); sub(/[ \t]*#.*$/, ""); gsub("[\"" quote "]", ""); print; next
     }
     block { exit }
+  ' "$2"
+}
+needs_of() { list_of needs "$BUNDLES/$1/plugin.yaml"; }
+requires_of() { list_of requires "$BUNDLES/$1/plugin.yaml"; }
+
+# keys_of <id>: `<action> <key>` per line, the key table under the manifest's `settings:`.
+keys_of() {
+  awk '
+    /^settings:/ { settings = 1; next }
+    /^[^ \t#]/ { settings = 0 }
+    settings && /^  keys:/ { keys = 1; next }
+    keys && /^    [a-z_]+:/ {
+      sub(/[ \t]+#.*$/, ""); gsub(/["\047]/, "")
+      split($0, parts, ":[ \t]*"); sub(/^ +/, "", parts[1])
+      if (parts[2] != "" && parts[2] != "null") print parts[1], parts[2]
+      next
+    }
+    keys { keys = 0 }
   ' "$BUNDLES/$1/plugin.yaml"
 }
 
@@ -214,8 +295,10 @@ of_tiers() {
   done
 }
 
-# preset_plugins <name>: what a shipped preset selects; any other name is tx setup's to resolve.
+# preset_plugins <name>: what a shipped preset selects. A preset of your own (one of yours with a
+# shipped name replaces it) is tx setup's to resolve: that fails here.
 preset_plugins() {
+  [[ -f "$TX_CONFIG/presets/$1.yaml" ]] && return 1
   case "$1" in
     headless) of_tiers core ;;
     ide) of_tiers core ide ;;
@@ -224,218 +307,620 @@ preset_plugins() {
   esac
 }
 
+# with_required <ids>: the ids and every plugin they require, as `tx setup --plugins` adds them.
+with_required() {
+  local all="$1" next id required
+  while :; do
+    next="$all"
+    for id in $all; do
+      [[ -f "$BUNDLES/$id/plugin.yaml" ]] || continue
+      for required in $(requires_of "$id"); do
+        grep -qx -- "$required" <<<"$next" || next+=$'\n'"$required"
+      done
+    done
+    [[ "$next" == "$all" ]] && break
+    all="$next"
+  done
+  printf '%s\n' "$all" | sed '/^$/d' | sort -u
+}
+
 # selected <id>: whether the plugin is in the selection.
 selected() { grep -qx -- "$1" <<<"$SELECTED"; }
 
+# === Your plugins ===
+# A plugin under <config>/plugins is rebuilt when it has a `source` file naming its cargo package.
+
+user_plugin_ids() {
+  local manifest
+  for manifest in "$USER_PLUGINS"/*/plugin.yaml; do
+    [[ -f "$manifest" ]] && basename "$(dirname "$manifest")"
+  done
+  return 0
+}
+
+# source_of <id>: the package directory its `source` file names, physical; empty without one.
+source_of() {
+  local directory="$USER_PLUGINS/$1" line
+  [[ -f "$directory/source" ]] || return 0
+  line=$(sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$directory/source")
+  line="${line/#\~/$HOME_DIR}"
+  [[ "$line" == /* ]] || line="$directory/$line"
+  (cd "$line" 2>/dev/null && pwd -P) || printf '%s' "$line"
+}
+
+# programs_of <manifest>: every program a `bin:` of the manifest names, once.
+programs_of() {
+  grep -o 'bin:[[:space:]]*[A-Za-z0-9._-][A-Za-z0-9._-]*' "$1" | sed 's/^bin:[[:space:]]*//' | sort -u
+}
+
+# compiled <file>: whether the file is a compiled program rather than a script.
+compiled() { [[ -f "$1" ]] && [[ "$(head -c 2 "$1")" != "#!" ]]; }
+
+# === Cargo, with a progress line ===
+# Every step appends its cargo output to $LOG; on a terminal one line says how far it is.
+PROGRESS=0
+[[ -t 2 ]] && PROGRESS=1
+COLUMNS_NOW=$(tput cols 2>/dev/null || printf 80)
+
+# cargo_step <label> <stdout file> <cargo arguments…>: runs cargo, its standard output into the
+# file, everything it says into the log; ok with the time it took, or the step's log and 1.
+cargo_step() {
+  local label="$1" out="$2" started=$SECONDS first status
+  shift 2
+  first=$(($(wc -l <"$LOG") + 1))
+  printf '\n### %s: cargo %s\n' "$label" "$*" >>"$LOG"
+  {
+    CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=200 CARGO_TERM_COLOR=never \
+      cargo "$@" 2>&1 1>&3 3>&- |
+      awk -v label="$label" -v logfile="$LOG" -v tty="$PROGRESS" -v width="$COLUMNS_NOW" '
+        BEGIN { RS = "[\r\n]"; spin = "|/-\\"; done = "" ; total = "" ; current = "" ; count = 0 }
+        function show(   line) {
+          if (!tty) return
+          count++
+          line = sprintf("  %s %s", substr(spin, count % 4 + 1, 1), label)
+          if (total != "") line = line sprintf("  %s/%s", done, total)
+          if (current != "") line = line "  " current
+          if (length(line) > width - 1) line = substr(line, 1, width - 1)
+          printf "\r\033[K%s", line > "/dev/stderr"
+          fflush("/dev/stderr")
+        }
+        /^ *Building \[/ {
+          if (match($0, /[0-9]+\/[0-9]+/)) {
+            split(substr($0, RSTART, RLENGTH), fraction, "/")
+            done = fraction[1]; total = fraction[2]
+          }
+          rest = $0; sub(/^[^:]*: */, "", rest); sub(/,.*$/, "", rest); sub(/ +$/, "", rest)
+          current = rest
+          show(); next
+        }
+        /^ *[A-Z][a-z]+ \[/ { show(); next }
+        {
+          if ($0 == "") next
+          print > logfile; fflush(logfile)
+          if ($0 ~ /^ *(Compiling|Installing|Replacing|Updating|Locking|Downloaded) /) {
+            current = ($1 == "Compiling" ? $2 : $0); sub(/^ +/, "", current); sub(/ \(.*$/, "", current); show()
+          }
+        }
+        END { if (tty) { printf "\r\033[K" > "/dev/stderr"; fflush("/dev/stderr") } }
+      '
+    status=${PIPESTATUS[0]}
+  } 3>>"$out"
+  if ((status == 0)); then
+    ok "$label" "done in $(duration $((SECONDS - started)))"
+    return 0
+  fi
+  fail "$label" "failed after $(duration $((SECONDS - started))) — its cargo output:"
+  tail -n "+$first" "$LOG" | sed 's/^/    /'
+  info "(the whole log: $LOG)"
+  return 1
+}
+
+# ============================================================================================
+# Uninstall
+# ============================================================================================
+if ((UNINSTALL)); then
+  cat <<EOF
+${B}=== tx-ide uninstall ===${X}$( ((DRY_RUN)) && printf '  %s(dry run: nothing is changed)%s' "$Y" "$X")
+EOF
+  # remove <path> <what>: one line, and the removal unless this is a dry run.
+  remove() {
+    if [[ ! -e "$1" && ! -L "$1" ]]; then
+      return 0
+    fi
+    if ((DRY_RUN)); then
+      would "$1" "remove ($2)"
+    else
+      rm -rf "$1"
+      ok "$1" "removed ($2)"
+    fi
+  }
+  KEPT=()
+
+  header "tx's own files"
+  if [[ -x "$TX_BIN" || -x "$CARGO_BIN/txi" ]]; then
+    if ((DRY_RUN)); then
+      would "$CARGO_BIN/tx, $CARGO_BIN/txi" "run: cargo uninstall --root $CARGO_ROOT tx-core"
+    elif command -v cargo >/dev/null 2>&1 && cargo uninstall --root "$CARGO_ROOT" tx-core >/dev/null 2>&1; then
+      ok "$CARGO_BIN/tx, $CARGO_BIN/txi" "removed (cargo uninstall tx-core)"
+    else
+      rm -f "$TX_BIN" "$CARGO_BIN/txi"
+      ok "$CARGO_BIN/tx, $CARGO_BIN/txi" "removed"
+    fi
+  else
+    info "no tx in $CARGO_BIN"
+  fi
+  # What `tx update` lays out and publishes: all of it comes back with the next install.
+  remove "$TX_DATA/shipped" "the shipped plugins"
+  for published in roles harness bin keys conf nvim; do
+    remove "$TX_DATA/$published" "published by tx update"
+  done
+  remove "$TX_DATA/tmux.conf" "the IDE's tmux config"
+  remove "$TX_DATA/update-version" "the last update step"
+  remove "$TX_CACHE" "the cache"
+  SOCKET="$TX_RUN/tmux.sock"
+  if [[ -S "$SOCKET" ]] && tmux -S "$SOCKET" ls >/dev/null 2>&1; then
+    warn "the IDE's tmux server ($SOCKET)" "running — it keeps its sessions until you stop it"
+    info "tmux -S $SOCKET kill-server   stops it, and every agent in it"
+  else
+    remove "$TX_RUN" "the run directory"
+  fi
+
+  # What is not tx's to throw away: asked for, one question each, and kept by default.
+  header "Your records, worktrees and config"
+  # ask_remove <question> <what kept> <path>…: the paths that exist, removed on a yes.
+  ask_remove() {
+    local question="$1" kept="$2" present=() path
+    shift 2
+    for path in "$@"; do
+      [[ -e "$path" || -L "$path" ]] && present+=("$path")
+    done
+    ((${#present[@]})) || return 0
+    if ((DRY_RUN)); then
+      would "$kept" "ask: $question"
+      return 0
+    fi
+    if ask "  $question" n; then
+      for path in "${present[@]}"; do
+        rm -rf "$path"
+        ok "$path" "removed"
+      done
+    else
+      KEPT+=("$kept: ${present[*]}")
+    fi
+  }
+  RECORDS=$(find "$TX_DATA/agents" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+  ask_remove "Remove the agents' records ($RECORDS agents), their log and every plugin's data (artifacts, …)?" \
+    "records" "$TX_DATA/agents" "$TX_DATA/log.jsonl" "$TX_DATA/plugins" "$TX_STATE"
+  WORKTREES=$(find "$TX_DATA/worktrees" -mindepth 2 -maxdepth 2 2>/dev/null | wc -l | tr -d ' ')
+  ask_remove "Remove the agents' git worktrees ($WORKTREES, uncommitted work in them included)?" \
+    "worktrees" "$TX_DATA/worktrees"
+  ask_remove "Remove your config ($TX_CONFIG: config.yaml, tmux.conf, your plugins, …)?" \
+    "config" "$TX_CONFIG"
+  # The data directory itself, once nothing is left in it.
+  ((DRY_RUN)) || rmdir "$TX_DATA" 2>/dev/null
+
+  header "Kept"
+  for kept in ${KEPT[@]+"${KEPT[@]}"}; do
+    info "$kept"
+  done
+  [[ -d "$TX_DATA/worktrees" ]] &&
+    info "a worktree removed by hand stays listed by its repository until \`git worktree prune\` there"
+  for link in "$HOME_DIR/.config/nvim" "$HOME_DIR/.tmux.conf"; do
+    [[ -L "$link" && "$(readlink "$link")" == "$REPO/config/"* ]] &&
+      info "$link: a link into $REPO/config (install --link-dotfiles); remove it yourself"
+  done
+  [[ -e "$LOCAL_BIN/tx-old" || -L "$LOCAL_BIN/tx-old" ]] &&
+    info "$LOCAL_BIN/tx-old: the old install; \`mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx\` brings it back"
+  info "this checkout ($REPO) and its build ($TARGET): remove them yourself"
+  printf '\n%s=== Done ===%s%s\n' "$B" "$X" "$( ((DRY_RUN)) && printf ' %s(dry run)%s' "$Y" "$X")"
+  exit 0
+fi
+
+# ============================================================================================
+# 1. Preflight
+# ============================================================================================
 cat <<EOF
 ${B}=== tx-ide install ===${X}$( ((DRY_RUN)) && printf '  %s(dry run: nothing is changed)%s' "$Y" "$X")
-
-repo:       $REPO
-build:      $TARGET
-binaries:   $CARGO_BIN/{tx,txi}
-plugins:    $TX_DATA/shipped
-config:     $TX_CONFIG_FILE
-old home:   $TX_IDE_DIR
-hook files: $CLAUDE_DIR/settings.json, $CODEX_DIR/hooks.json
 EOF
 
-# === 1: Dependencies ===
-header "Dependencies"
-missing=0
-for tool in cargo tmux jq; do
+header "Preflight: what the build needs"
+HARD_MISSING=0
+RUST_REQUIRED=$(sed -n 's/^rust-version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$MANIFEST" 2>/dev/null | head -n 1)
+# version_at_least <found> <wanted>: dotted versions, compared number by number.
+version_at_least() {
+  local IFS=.
+  local found=($1) wanted=($2) position
+  for position in 0 1 2; do
+    ((${found[position]:-0} > ${wanted[position]:-0})) && return 0
+    ((${found[position]:-0} < ${wanted[position]:-0})) && return 1
+  done
+  return 0
+}
+# rustup picks the toolchain by directory: asked from the checkout.
+if ! command -v cargo >/dev/null 2>&1 || ! RUSTC=$(cd "$REPO" && rustc --version 2>/dev/null); then
+  fail "rust" "missing — https://rustup.rs, then rerun"
+  HARD_MISSING=1
+else
+  RUST_FOUND=$(awk '{ print $2 }' <<<"$RUSTC")
+  RUST_FOUND="${RUST_FOUND%%-*}"
+  if version_at_least "$RUST_FOUND" "$RUST_REQUIRED"; then
+    ok "rust $RUST_FOUND" "found${RUST_REQUIRED:+ (needs $RUST_REQUIRED+)}"
+  else
+    fail "rust $RUST_FOUND" "too old: needs $RUST_REQUIRED+ — rustup update"
+    HARD_MISSING=1
+  fi
+fi
+for tool in tmux jq git; do
   if command -v "$tool" >/dev/null 2>&1; then
     ok "$tool" "found"
   else
     fail "$tool" "missing"
-    missing=1
+    HARD_MISSING=1
   fi
 done
-((missing)) && exit 1
 # The old install's `tx` must be renamed (the switch, below) before a cargo install into the
 # same directory would overwrite it.
 if [[ "$CARGO_BIN" -ef "$LOCAL_BIN" && -L "$LOCAL_BIN/tx" && "$(readlink "$LOCAL_BIN/tx")" == */bin/tx ]]; then
   fail "$LOCAL_BIN/tx" "the old install's tx is where cargo installs the new one — mv it to tx-old first"
+  HARD_MISSING=1
+fi
+# An agent's worktree is deleted when the agent is archived, and a link into it would go with it:
+# the links must point at the main checkout.
+AGENT_WORKTREE=0
+case "$REPO/" in "$TX_DATA/worktrees/"*) AGENT_WORKTREE=1 ;; esac
+if ((LINK_DOTFILES && AGENT_WORKTREE)); then
+  fail "$REPO" "is an agent worktree — run install from the main checkout to link the dotfiles"
+  HARD_MISSING=1
+fi
+# A session tx started carries tx's directories in TX_*_DIR, and they win over HOME and XDG: an
+# install run from an agent's pane acts on the installation that agent runs in.
+if [[ -n "${TX_SESSION_ID:-}" ]]; then
+  warn "inside a tx session" "installs into its directories (TX_DATA_DIR=$TX_DATA)"
+fi
+if ((HARD_MISSING)); then
+  printf '\n  %sThe install stops here: nothing was built or changed.%s\n' "$RED" "$X"
   exit 1
 fi
-# The dotfiles are linked only when asked: the flag, or the last row of the checklist (step 2).
-((LINK_DOTFILES)) && refuse_an_agent_worktree
 
-# === 2: the plugins ===
-# tx-setup alone resolves a preset and records the selection; its `plugin` lines are what the
-# rest of the install builds and reports on.
-header "Plugins (tx setup --bundles $BUNDLES)"
-CONFIG_EXISTED=0
-[[ -e "$TX_CONFIG_FILE" || -L "$TX_CONFIG_FILE" ]] && CONFIG_EXISTED=1
-# The selected ids, one per line.
+# The selection, as far as it is known before tx setup runs: exact for a shipped preset, a list,
+# or what the last install recorded; for the checklist and a preset of your own, every bundle
+# (what could be selected).
 SELECTED=""
-# 0 only in a dry run of a preset that is not a shipped one: tx setup would resolve it.
 SELECTION_KNOWN=1
 WIZARD=0
 setup_arguments=(--bundles "$BUNDLES")
 if ((UPGRADE)); then
   setup_arguments+=(--upgrade)
+  SELECTION_NOTE="the selection the last install recorded"
+  if [[ ! -f "$SELECTION_FILE" ]]; then
+    SELECTION_NOTE="full: no selection was recorded"
+    SELECTED=$(preset_plugins full) || SELECTION_KNOWN=0
+  elif ! recorded=$(jq -r '.preset // ""' "$SELECTION_FILE" 2>/dev/null); then
+    fail "$SELECTION_FILE" "not valid JSON"
+    exit 1
+  elif [[ -n "$recorded" ]]; then
+    SELECTION_NOTE="preset $recorded, as recorded"
+    SELECTED=$(preset_plugins "$recorded") || SELECTION_KNOWN=0
+  else
+    SELECTION_NOTE="the list of plugins recorded"
+    for id in $(jq -r '.plugins[]' "$SELECTION_FILE"); do
+      if [[ -f "$BUNDLES/$id/plugin.yaml" ]]; then
+        SELECTED+="$id"$'\n'
+      else
+        warn "$id" "recorded, but no bundle in $BUNDLES: tx setup drops it"
+      fi
+    done
+  fi
 elif [[ -n "$PRESET" ]]; then
   setup_arguments+=(--preset "$PRESET")
+  SELECTION_NOTE="preset $PRESET"
+  SELECTED=$(preset_plugins "$PRESET") || SELECTION_KNOWN=0
 elif [[ -n "$PLUGINS" ]]; then
   setup_arguments+=(--plugins "$PLUGINS")
+  SELECTION_NOTE="the plugins given, and what they require"
+  SELECTED=$(with_required "$(printf '%s\n' "$PLUGINS" | tr ',' '\n')")
+  for id in $SELECTED; do
+    if [[ ! -f "$BUNDLES/$id/plugin.yaml" ]]; then
+      fail "$id" "no such plugin in $BUNDLES (tx setup --list names them)"
+      exit 1
+    fi
+  done
 elif [[ -t 0 ]] && ! ((YES)); then
   # No flag: tx-setup shows its checklist, on stderr.
   WIZARD=1
+  SELECTION_NOTE="chosen in a checklist after this question (full is ticked)"
+  SELECTED=$(bundle_ids)
 else
   setup_arguments+=(--preset full)
+  SELECTION_NOTE="preset full"
+  SELECTED=$(preset_plugins full) || SELECTION_KNOWN=0
+fi
+if ! ((SELECTION_KNOWN)); then
+  SELECTION_NOTE="$SELECTION_NOTE, resolved by tx setup (counted here as every shipped plugin)"
+  SELECTED=$(bundle_ids)
 fi
 
-# dry_preset <name>: a shipped preset is named from the manifests' tiers.
-dry_preset() {
-  if SELECTED=$(preset_plugins "$1"); then
-    ok "preset" "$1"
-  else
-    SELECTION_KNOWN=0
-    would "preset $1" "resolve preset $1 with tx setup"
-  fi
-}
-
-if ((DRY_RUN)); then
-  would "$SETUP" "run: cargo build --release --manifest-path $MANIFEST -p tx-setup"
-  would "the selection" "run: $SETUP ${setup_arguments[*]}"
-  if ((UPGRADE)); then
-    if [[ ! -f "$SELECTION_FILE" ]]; then
-      info "no $SELECTION_FILE: an upgrade takes full"
-      dry_preset full
-    elif ! recorded=$(jq -r '.preset // ""' "$SELECTION_FILE"); then
-      fail "$SELECTION_FILE" "not valid JSON"
-      exit 1
-    elif [[ -n "$recorded" ]]; then
-      dry_preset "$recorded"
-    else
-      ok "recorded" "a list of plugins"
-      SELECTED=$(jq -r '.plugins[]' "$SELECTION_FILE")
-    fi
-  elif [[ -n "$PRESET" ]]; then
-    dry_preset "$PRESET"
-  elif [[ -n "$PLUGINS" ]]; then
-    ok "plugins" "as given"
-    SELECTED=$(printf '%s\n' "$PLUGINS" | tr ',' '\n' | sed '/^$/d')
-  else
-    dry_preset full
-    ((WIZARD)) && info "on a terminal a real run asks with the wizard first, with full ticked"
-  fi
-  named=""
-  for id in $SELECTED; do
-    if [[ -f "$BUNDLES/$id/plugin.yaml" ]]; then
-      ok "$id" "$(tier_of "$id")"
-    elif ((UPGRADE)); then
-      warn "$id" "no bundle in $BUNDLES: tx setup will drop it"
-      continue
-    else
-      warn "$id" "no bundle in $BUNDLES: tx setup will refuse it"
-    fi
-    named+="$id"$'\n'
+# The programs the selection needs and PATH does not have: `<program>\t<plugin> <plugin>…` per
+# line, into MISSING; a hint for each that is installed but not ready, into NOT_READY.
+check_needs() {
+  local id program users
+  MISSING=""
+  NOT_READY=""
+  for program in $(for id in $SELECTED; do needs_of "$id"; done | sort -u); do
+    command -v "$program" >/dev/null 2>&1 && continue
+    users=$(for id in $SELECTED; do needs_of "$id" | grep -qx -- "$program" && printf '%s ' "$id"; done)
+    MISSING+="$program"$'\t'"${users% }"$'\n'
   done
-  SELECTED="$named"
-else
-  if cargo build --release --manifest-path "$MANIFEST" -p tx-setup 2>&1 | sed 's/^/    /'; then
-    ok "$SETUP" "built"
-  else
-    fail "cargo build -p tx-setup" "failed"
-    exit 1
+  # gh and nvim are asked only where they have a config: both write state when they run, and
+  # without a config the answer is known.
+  if selected board && command -v gh >/dev/null 2>&1 && [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] &&
+    { [[ ! -d "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME_DIR/.config}/gh}" ]] || ! gh auth status >/dev/null 2>&1; }; then
+    NOT_READY+="gh"$'\t'"not signed in (gh auth login): the board lists no issues"$'\n'
   fi
+  # Opening a diff artifact runs :DiffviewOpen in your nvim; the linked config/nvim brings it.
+  if selected artifacts && command -v nvim >/dev/null 2>&1 && ! ((LINK_DOTFILES)) &&
+    { [[ ! -d "${XDG_CONFIG_HOME:-$HOME_DIR/.config}/nvim" ]] ||
+      [[ "$(nvim --headless +'lua io.stdout:write(vim.fn.exists(":DiffviewOpen") == 2 and "yes" or "no")' +qa 2>/dev/null)" != yes ]]; }; then
+    NOT_READY+="diffview.nvim"$'\t'"not in your nvim config: diff artifacts (diff review) do not open"$'\n'
+  fi
+  return 0
+}
+check_needs
+
+header "Preflight: what the plugins need ($(printf '%s\n' "$SELECTED" | sed '/^$/d' | wc -l | tr -d ' ') plugins: $SELECTION_NOTE)"
+if [[ -z "$MISSING$NOT_READY" ]]; then
+  ok "every program they need" "found"
+fi
+while IFS=$'\t' read -r program users; do
+  [[ -n "$program" ]] && warn "$program" "missing — not working: $users"
+done <<<"$MISSING"
+while IFS=$'\t' read -r program why; do
+  [[ -n "$program" ]] && warn "$program" "$why"
+done <<<"$NOT_READY"
+ENGINES=$(printf '%s\n' "$SELECTED" | grep '^engine-' || true)
+if [[ -n "$ENGINES" ]]; then
+  usable=0
+  for id in $ENGINES; do
+    grep -q "^$(needs_of "$id" | head -n 1)"$'\t' <<<"$MISSING" || usable=1
+  done
+  ((usable)) || warn "an engine CLI" "none found: agents cannot start until one is installed"
+fi
+
+# ============================================================================================
+# The plan
+# ============================================================================================
+PLUGIN_COUNT=$(printf '%s\n' "$SELECTED" | sed '/^$/d' | wc -l | tr -d ' ')
+# Measured on a 16-core Apple M-series, release profile, cold, dependencies already downloaded:
+# tx-setup with tx-core and its dependencies, then tx and txi again for `cargo install`, are most
+# of it; each plugin adds a little. Scaled by the cores here, rounded up to a minute.
+ESTIMATE_CORES=16
+ESTIMATE_BASE_SECONDS=30
+ESTIMATE_PLUGIN_SECONDS=1
+ESTIMATE_BASE_MB=250
+ESTIMATE_PLUGIN_MB=10
+CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || printf 4)
+ESTIMATE_SECONDS=$(((ESTIMATE_BASE_SECONDS + ESTIMATE_PLUGIN_SECONDS * PLUGIN_COUNT) * ESTIMATE_CORES / CORES))
+ESTIMATE_MB=$((ESTIMATE_BASE_MB + ESTIMATE_PLUGIN_MB * PLUGIN_COUNT))
+if [[ -f "$TARGET/release/tx" ]]; then
+  BUILD_ESTIMATE="most of it is built already ($TARGET): usually a minute or two"
+else
+  BUILD_ESTIMATE="a first build: about $(((ESTIMATE_SECONDS + 59) / 60)) min on $CORES cores (plus downloading the crates once), about $(((ESTIMATE_MB + 99) / 100 * 100)) MB in $TARGET"
+fi
+
+YOUR_PLUGINS=""
+YOUR_UNBUILT=""
+for id in $(user_plugin_ids); do
+  if [[ -f "$USER_PLUGINS/$id/source" ]]; then
+    YOUR_PLUGINS+="$id"$'\n'
+  else
+    for program in $(programs_of "$USER_PLUGINS/$id/plugin.yaml"); do
+      if compiled "$USER_PLUGINS/$id/bin/$program"; then
+        YOUR_UNBUILT+="$id"$'\n'
+        break
+      fi
+    done
+  fi
+done
+
+header "The plan"
+printf '  %-10s %s\n' "build" "tx, txi and $PLUGIN_COUNT plugins: $(words "$SELECTED")" |
+  fold -s -w $((COLUMNS_NOW > 100 ? 100 : COLUMNS_NOW)) | sed '2,$s/^/             /'
+printf '  %-10s %s\n' "" "$BUILD_ESTIMATE"
+printf '  %-10s %s\n' "install" "tx, txi into $CARGO_BIN"
+printf '  %-10s %s\n' "" "the plugins and what they publish into $TX_DATA"
+if [[ -n "$YOUR_PLUGINS" ]]; then
+  printf '  %-10s %s\n' "yours" "rebuilt from their source: $(words "$YOUR_PLUGINS")"
+fi
+if [[ -n "$YOUR_UNBUILT" ]]; then
+  printf '  %-10s %s\n' "" "$(words "$YOUR_UNBUILT"): compiled, with no \`source\` file, so not rebuilt"
+  printf '  %-10s %s\n' "" "(one line in $USER_PLUGINS/<id>/source, its cargo package, makes install rebuild it)"
+fi
+if ((LINK_DOTFILES)); then
+  printf '  %-10s %s\n' "dotfiles" "~/.config/nvim, ~/.tmux.conf, $TX_CONFIG/tmux.conf linked to $REPO/config"
+else
+  printf '  %-10s %s\n' "dotfiles" "not linked (use --link-dotfiles to link them to $REPO/config)"
+fi
+# config.yaml is yours: nothing writes it, and a missing one means every default.
+if [[ -e "$TX_CONFIG_FILE" || -L "$TX_CONFIG_FILE" ]]; then
+  printf '  %-10s %s\n' "config" "$TX_CONFIG_FILE: yours, left as it is"
+else
+  printf '  %-10s %s\n' "config" "no $TX_CONFIG_FILE: every setting is tx's default"
+fi
+printf '  %-10s %s\n' "log" "$( ((DRY_RUN)) && printf 'would be ')$LOG"
+if ((DRY_RUN)); then
+  :
+elif ((UPGRADE)); then
+  :
+elif ! ask $'\n'"Build and install?" y; then
+  printf '  Nothing was built or changed.\n'
+  exit 1
+fi
+
+# ============================================================================================
+# 2. Build
+# ============================================================================================
+# Everything is built before `tx` is replaced, so the time in which the new `tx` has no plugins
+# yet is the copy and the update.
+header "Build (cargo output: $( ((DRY_RUN)) && printf 'would go to ')$LOG)"
+if ((DRY_RUN)); then
+  would "tx-setup" "run: cargo build --release --manifest-path $MANIFEST -p tx-setup"
+  would "the selection" "run: $SETUP ${setup_arguments[*]}"
+  ((WIZARD)) && info "on a terminal a real run asks with the checklist here, with full ticked"
+else
+  mkdir -p "$(dirname "$LOG")"
+  : >"$LOG"
+  cargo_step "tx-setup" "$LOG" build --release --manifest-path "$MANIFEST" -p tx-setup || exit 1
   # Only its stdout is taken: the checklist and its notes are on stderr.
   if ! chosen=$("$SETUP" "${setup_arguments[@]}"); then
     fail "tx setup" "no selection — nothing is installed"
     exit 1
   fi
+  SELECTED=""
+  SELECTION_KNOWN=1
   while IFS=$'\t' read -r kind name value; do
     case "$kind" in
       plugin) SELECTED+="$name"$'\n' ;;
       option) [[ "$name" == link-dotfiles && "$value" == true ]] && LINK_DOTFILES=1 ;;
     esac
   done <<<"$chosen"
-  ok "preset" "$(jq -r '.preset // "none: a list of plugins"' "$SELECTION_FILE")"
-  for id in $SELECTED; do
-    ok "$id" "$(tier_of "$id")"
-  done
+  ok "the selection" "$(jq -r '.preset // "a list"' "$SELECTION_FILE"): $(printf '%s\n' "$SELECTED" | sed '/^$/d' | wc -l | tr -d ' ') plugins"
   # The checklist's last row asks for the links: the same refusal as with the flag.
-  ((WIZARD)) && ((LINK_DOTFILES)) && refuse_an_agent_worktree
+  if ((WIZARD && LINK_DOTFILES && AGENT_WORKTREE)); then
+    fail "$REPO" "is an agent worktree — run install from the main checkout to link the dotfiles"
+    exit 1
+  fi
 fi
 
-# === 3: build ===
-# Everything is built before `tx` is replaced, so the time in which the new `tx` has no plugins
-# yet is the copy and the update.
-header "Build (cargo build --release, into $TARGET)"
 build_arguments=(build --release --manifest-path "$MANIFEST" -p tx-core)
 for id in $SELECTED; do
   build_arguments+=(-p "tx-$id")
 done
-if ! ((SELECTION_KNOWN)); then
-  would "tx, txi and the selected plugins" "run: cargo ${build_arguments[*]} and -p tx-<id> for each plugin tx setup selects"
-elif ((DRY_RUN)); then
-  would "tx, txi and the selected plugins" "run: cargo ${build_arguments[*]}"
-elif cargo "${build_arguments[@]}" 2>&1 | sed 's/^/    /'; then
-  ok "tx, txi and the selected plugins" "built"
+if ((DRY_RUN)); then
+  if ((SELECTION_KNOWN)); then
+    would "tx, txi and $PLUGIN_COUNT plugins" "run: cargo ${build_arguments[*]}"
+  else
+    would "tx, txi and the selected plugins" "run: cargo build --release -p tx-core and -p tx-<id> for each plugin tx setup selects"
+  fi
 else
-  fail "cargo build" "failed"
-  exit 1
+  cargo_step "tx, txi and $(printf '%s\n' "$SELECTED" | sed '/^$/d' | wc -l | tr -d ' ') plugins" "$LOG" "${build_arguments[@]}" || exit 1
 fi
 
-# === 4: tx and txi ===
-# --locked: without it `cargo install --path` ignores Cargo.lock and resolves the dependencies
-# afresh, and tx would be built from other versions than the plugins' programs of step 3. With
-# it the step also reuses what step 3 built.
-header "tx and txi (cargo install --path $REPO/tx-core)"
-if ((DRY_RUN)); then
-  would "$CARGO_BIN/tx, $CARGO_BIN/txi" "run: cargo install --path $REPO/tx-core --force --locked"
-else
-  if cargo install --path "$REPO/tx-core" --force --locked 2>&1 | sed 's/^/    /'; then
-    ok "$CARGO_BIN/tx, $CARGO_BIN/txi" "installed"
-  else
-    fail "cargo install" "failed"
-    exit 1
-  fi
+# Your plugins: each built from its source; a failure is reported and the install goes on. The
+# programs each build made are listed in BUILT_DIR/<id>, for the copy of step 3.
+BUILT_DIR=""
+YOUR_FAILED=""
+YOUR_NOTES=""
+if [[ -n "$YOUR_PLUGINS" ]]; then
+  ((DRY_RUN)) || BUILT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tx-install.XXXXXX")
+  for id in $YOUR_PLUGINS; do
+    source_directory=$(source_of "$id")
+    if [[ ! -f "$source_directory/Cargo.toml" ]]; then
+      warn "your plugin $id" "not rebuilt: $source_directory has no Cargo.toml"
+      YOUR_FAILED+="$id"$'\n'
+      continue
+    fi
+    if ((DRY_RUN)); then
+      would "your plugin $id" "run: cargo build --release --manifest-path $source_directory/Cargo.toml"
+      continue
+    fi
+    # The tx-core it links: another one than this checkout's builds a plugin this tx may refuse.
+    linked=$(cargo metadata --format-version 1 --manifest-path "$source_directory/Cargo.toml" 2>>"$LOG" |
+      jq -r '.packages[] | select(.name == "tx-core") | .manifest_path' | head -n 1)
+    if [[ -n "$linked" && "$linked" != "$REPO/tx-core/Cargo.toml" ]]; then
+      YOUR_NOTES+="$id"$'\t'"builds against ${linked%/Cargo.toml}, not this checkout's tx-core"$'\n'
+    fi
+    messages="$BUILT_DIR/$id.json"
+    if cargo_step "your plugin $id" "$messages" build --release --manifest-path "$source_directory/Cargo.toml" \
+      --message-format=json-render-diagnostics; then
+      jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable' \
+        "$messages" >"$BUILT_DIR/$id"
+    else
+      YOUR_FAILED+="$id"$'\n'
+    fi
+  done
 fi
+
+# --locked: without it `cargo install --path` ignores Cargo.lock and resolves the dependencies
+# afresh, and tx would be built from other versions than the plugins' programs. With it the
+# step reuses what was built above.
+if ((DRY_RUN)); then
+  would "tx, txi into $CARGO_BIN" "run: cargo install --path $REPO/tx-core --force --locked"
+else
+  cargo_step "tx, txi into $CARGO_BIN" "$LOG" install --path "$REPO/tx-core" --force --locked || exit 1
+fi
+
+# ============================================================================================
+# 3. Install
+# ============================================================================================
+header "Install"
 case ":${PATH:-}:" in
-*":$CARGO_BIN:"*) ok "$CARGO_BIN" "on PATH" ;;
+*":$CARGO_BIN:"*) ;;
 *) warn "$CARGO_BIN" "not on PATH — add it to your shell rc" ;;
 esac
 
-# === 5: tx update ===
-header "tx update${TX_APPNAME:+ (TX_APPNAME=$TX_APPNAME)}"
+# Your plugins' programs, from their builds: each `bin` of the manifest the build made, copied
+# over the old one (a new file renamed onto it, so a running program keeps its own).
+YOUR_UPDATED=""
+for id in $YOUR_PLUGINS; do
+  grep -qx -- "$id" <<<"$YOUR_FAILED" && continue
+  directory="$USER_PLUGINS/$id"
+  source_directory=$(source_of "$id")
+  if ((DRY_RUN)); then
+    would "your plugin $id" "copy the programs its manifest names into $directory/bin"
+    continue
+  fi
+  copied=""
+  for program in $(programs_of "$directory/plugin.yaml"); do
+    built=$(grep "/$program\$" "$BUILT_DIR/$id" | head -n 1)
+    if [[ -n "$built" ]]; then
+      mkdir -p "$directory/bin"
+      cp -p "$built" "$directory/bin/.$program.tmp" && mv -f "$directory/bin/.$program.tmp" "$directory/bin/$program"
+      copied+="${copied:+, }$program"
+    elif [[ ! -f "$directory/bin/$program" ]]; then
+      YOUR_NOTES+="$id"$'\t'"names a program $program that neither its build nor its bin/ has"$'\n'
+    fi
+  done
+  if [[ "$source_directory" != "$directory" && -f "$source_directory/plugin.yaml" ]] &&
+    ! cmp -s "$source_directory/plugin.yaml" "$directory/plugin.yaml"; then
+    YOUR_NOTES+="$id"$'\t'"its plugin.yaml differs from $source_directory/plugin.yaml: copy the one that is current"$'\n'
+  fi
+  ok "your plugin $id" "${copied:+updated: }${copied:-nothing to copy}"
+  YOUR_UPDATED+="$id"$'\n'
+done
+[[ -n "$BUILT_DIR" ]] && rm -rf "$BUILT_DIR"
+
 if ((DRY_RUN)); then
   would "the shipped plugins, the resources, the updaters" "run: $TX_BIN update --bundles $BUNDLES --binaries $TARGET/release"
 elif UPDATE_OUTPUT=$("$TX_BIN" update --bundles "$BUNDLES" --binaries "$TARGET/release" 2>&1); then
-  printf '%s\n' "$UPDATE_OUTPUT" | sed 's/^/    /'
-  ok "tx update" "done"
+  printf '\n### tx update\n%s\n' "$UPDATE_OUTPUT" >>"$LOG"
+  ok "tx update" "$(grep -c '^update [0-9]' <<<"$UPDATE_OUTPUT" | tr -d ' ') update steps run; plugins laid out"
+  grep -v '^update [0-9]\|^  ' <<<"$UPDATE_OUTPUT" | grep -i 'warn\|error\|fail\|tx:' | sed 's/^/    /'
 else
   printf '%s\n' "$UPDATE_OUTPUT" | sed 's/^/    /'
   fail "tx update" "failed"
   exit 1
 fi
 # The last line `tx update` prints when running agents carry what it changed.
-[[ "${UPDATE_OUTPUT:-}" == *"respawn running agents to pick this up"* ]] && NEEDS_RESPAWN=1 || NEEDS_RESPAWN=0
-
-# === 6: what the plugins need ===
-header "What the plugins need"
-if ! ((SELECTION_KNOWN)); then
-  info "known once tx setup has resolved the preset"
-else
-  missing=0
-  for id in $SELECTED; do
-    [[ -f "$BUNDLES/$id/plugin.yaml" ]] || continue
-    for program in $(needs_of "$id"); do
-      command -v "$program" >/dev/null 2>&1 && continue
-      warn "$program" "missing — $id needs it"
-      missing=1
-    done
-  done
-  ((missing)) || ok "the programs the selected plugins need" "found"
+NEEDS_RESPAWN=0
+if [[ "${UPDATE_OUTPUT:-}" == *"respawn running agents to pick this up"* ]] && [[ -n "$("$TX_BIN" ls 2>/dev/null)" ]]; then
+  NEEDS_RESPAWN=1
 fi
 
-# === 7: the operator's nvim and tmux config ===
-# config/ holds one person's editor, default-server tmux config and keys for the IDE's own tmux
-# server (tx ships tmux's stock keys and sources <config>/tmux.conf last); tx needs none of them.
-# The links make them live. A link already pointing there is left alone; a link elsewhere is
-# replaced; a real directory or file is moved aside first.
-header "Dotfiles (~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf)"
+# Your plugins as this tx reads them: one it refuses (a manifest for another api, …) is named.
+if ! ((DRY_RUN)) && [[ -n "$(user_plugin_ids)" ]]; then
+  while IFS=$'\t' read -r id detail; do
+    [[ -n "$id" ]] && YOUR_NOTES+="$id"$'\t'"tx refuses it: $detail"$'\n'
+  done < <("$TX_BIN" plugins --json 2>/dev/null |
+    jq -r '.[] | select(.origin == "user" and .status == "error") | "\(.id)\t\(.detail // "in error")"')
+fi
+while IFS=$'\t' read -r id note; do
+  [[ -n "$id" ]] && warn "your plugin $id" "$note"
+done <<<"$YOUR_NOTES"
+
+# The operator's nvim and tmux config. config/ holds one person's editor, default-server tmux
+# config and keys for the IDE's own tmux server (tx ships tmux's stock keys and sources
+# <config>/tmux.conf last); tx needs none of them. A link already pointing there is left alone; a
+# link elsewhere is replaced; a real directory or file is moved aside first.
 link_config() {
   local target="$1" link="$2" current
   if [[ -L "$link" ]]; then
@@ -472,88 +957,26 @@ if ((LINK_DOTFILES)); then
   link_config "$REPO/config/nvim" "$HOME_DIR/.config/nvim"
   link_config "$REPO/config/tmux.conf" "$HOME_DIR/.tmux.conf"
   link_config "$REPO/config/tx-ide/tmux.conf" "$TX_CONFIG/tmux.conf"
-else
-  info "not linked (use --link-dotfiles)"
 fi
 
-# === 8: tx's config file ===
-# Nothing writes it: the defaults are in the binary and in each plugin's manifest, so a later
-# install can change a default without touching, or being shadowed by, a file of the user's.
-header "tx's config file"
-if ((CONFIG_EXISTED)); then
-  ok "$TX_CONFIG_FILE" "yours: left as it is"
-else
-  info "no $TX_CONFIG_FILE: every setting is tx's default (\`tx config --defaults\` lists them)"
-fi
-
-# === 9a: the old install becomes tx-old ===
-header "Rename the old install to tx-old"
-# The old installer links ~/.local/bin/tx to <repo>/bin/tx; only that entry is renamed (a
-# sandbox's stand-in sits there too, as a link or a file).
-OLD_REPO=""
-OLD_TX="$LOCAL_BIN/tx"
-NEW_TX="$LOCAL_BIN/tx-old"
-if [[ "$OLD_TX" -ef "$TX_BIN" ]]; then
-  OLD_TX=""
-elif [[ -L "$OLD_TX" ]]; then
-  target=$(readlink "$OLD_TX")
-  [[ "$target" == */bin/tx ]] && OLD_REPO="${target%/bin/tx}"
-fi
-if [[ -z "$OLD_TX" ]]; then
-  info "$LOCAL_BIN/tx is the new tx — nothing to rename"
-elif [[ -e "$NEW_TX" || -L "$NEW_TX" ]]; then
-  if [[ -e "$OLD_TX" || -L "$OLD_TX" ]]; then
-    fail "$OLD_TX" "both tx and tx-old exist here — resolve by hand"
-    exit 1
-  fi
-  ok "$NEW_TX" "already renamed"
-elif [[ -e "$OLD_TX" || -L "$OLD_TX" ]]; then
+# What older tx versions wired. `tx doctor` is the chat plugin's verb.
+if ! ((SELECTION_KNOWN)); then
+  would "the hook entries older tx versions added" "run: $TX_BIN doctor --fix-hooks, when chat is selected"
+elif selected chat; then
   if ((DRY_RUN)); then
-    would "$OLD_TX" "move to $NEW_TX"
+    would "the hook entries older tx versions added" "run: $TX_BIN doctor --fix-hooks"
+  elif "$TX_BIN" doctor --fix-hooks >>"$LOG" 2>&1; then
+    ok "tx doctor --fix-hooks" "done"
   else
-    mv "$OLD_TX" "$NEW_TX"
-    ok "$NEW_TX" "moved from $OLD_TX"
+    warn "tx doctor --fix-hooks" "failed; run it by hand"
   fi
-else
-  info "no $OLD_TX — nothing to rename"
-fi
-# Whether the old install is, or was, on this machine: its home, or its `tx` under either name.
-# Without it the closing text says nothing of an old install.
-OLD_INSTALL=0
-[[ -d "$TX_IDE_DIR" || -e "$NEW_TX" || -L "$NEW_TX" ]] && OLD_INSTALL=1
-[[ -n "$OLD_TX" && (-e "$OLD_TX" || -L "$OLD_TX") ]] && OLD_INSTALL=1
-
-# The old tmux shim runs the repository's fragment; `@tx-ide-bin tx-old` makes its prefix+t / T
-# popups run tx-old. The fragment must be new enough to read the option.
-OLD_TMUX_CONF="$TX_IDE_DIR/tmux.conf"
-BIN_LINE="set -g @tx-ide-bin tx-old"
-if [[ -f "$OLD_TMUX_CONF" ]]; then
-  fragment=$(sed -n "s/^run-shell '\(.*\)'$/\1/p" "$OLD_TMUX_CONF" | head -n 1)
-  [[ -z "$OLD_REPO" && -n "$fragment" ]] && OLD_REPO="${fragment%/tmux/tx-ide.tmux}"
-  if grep -qF "$BIN_LINE" "$OLD_TMUX_CONF"; then
-    ok "$OLD_TMUX_CONF" "already names tx-old"
-  elif ((DRY_RUN)); then
-    would "$OLD_TMUX_CONF" "insert \`$BIN_LINE\` before its run-shell line (backup: .bak.$STAMP)"
-  else
-    cp -p "$OLD_TMUX_CONF" "$OLD_TMUX_CONF.bak.$STAMP"
-    awk -v line="$BIN_LINE" '!done && /^run-shell / { print line; done=1 } { print }' \
-      "$OLD_TMUX_CONF.bak.$STAMP" >"$OLD_TMUX_CONF"
-    ok "$OLD_TMUX_CONF" "names tx-old (backup: $OLD_TMUX_CONF.bak.$STAMP)"
-  fi
-  if [[ -n "$fragment" && -f "$fragment" ]] && ! grep -q '@tx-ide-bin' "$fragment"; then
-    warn "$fragment" "predates @tx-ide-bin — update the old checkout (git pull) or its prefix+t runs \`tx\`"
-  fi
-else
-  info "no $OLD_TMUX_CONF — no old tmux bindings to rewrite"
 fi
 
-# === 9b: the old hook entries ===
-header "Remove the old install's hooks from the agents' settings"
+# === The switch from the old install, only where there is one ===
 OLD_HOOKS_PREFIX="$TX_IDE_DIR/hooks/"
 # jq: drop every hook command under the old home's hooks/ (the resolved directory, or any
 # `.tx-ide/hooks/`), then the blocks and events left empty. Other hook directories under
-# ~/.claude/hooks/ are not ours and stay; so does the Claude statusLine (the operator keeps the
-# old statusline.sh, a plain file under the old home that nothing in the repository backs).
+# ~/.claude/hooks/ are not ours and stay; so does the Claude statusLine.
 JQ_STRIP='
   def ours: type == "string" and (startswith($prefix) or test("/\\.tx-ide/hooks/"));
   def strip_blocks:
@@ -562,7 +985,6 @@ JQ_STRIP='
     .hooks |= with_entries(.value |= strip_blocks | select(.value | length > 0))
   else . end
 '
-
 # jq: the entries JQ_STRIP removes, one per line (`<event>: <command>`). Empty means the file is
 # not touched at all, whatever its formatting.
 JQ_LIST='
@@ -571,87 +993,131 @@ JQ_LIST='
     | .key as $event | (.value // [])[] | (.hooks // [])[] | select(.command | ours)
     | "\($event): \(.command)"
 '
-
-# strip_old_hooks <file>: rewrites the file behind <file> without the old entries, backed up
-# first, naming each entry removed; a file with none is not written.
-strip_old_hooks() {
-  local file="$1" real removed wanted temporary mode
-  if [[ ! -f "$file" ]]; then
-    info "$file (absent)"
-    return 0
-  fi
-  real=$(real_path "$file")
-  if ! removed=$(jq -r --arg prefix "$OLD_HOOKS_PREFIX" "$JQ_LIST" "$real"); then
-    fail "$file" "not valid JSON — left alone"
-    return 1
-  fi
-  if [[ -z "$removed" ]]; then
-    ok "$file" "no old entries — not written"
-    return 0
-  fi
-  wanted=$(jq --arg prefix "$OLD_HOOKS_PREFIX" "$JQ_STRIP" "$real")
-  if ((DRY_RUN)); then
-    would "$file" "remove these entries (backup: $real.bak.$STAMP)"
-    printf '%s\n' "$removed" | sed 's/^/      - /'
-    diff -u "$real" <(printf '%s\n' "$wanted") | sed 's/^/      /'
-    return 0
-  fi
-  cp -p "$real" "$real.bak.$STAMP"
-  temporary=$(mktemp "$real.XXXXXX")
-  printf '%s\n' "$wanted" >"$temporary"
-  mode=$(stat -f %Lp "$real" 2>/dev/null || stat -c %a "$real" 2>/dev/null)
-  [[ -n "$mode" ]] && chmod "$mode" "$temporary"
-  mv -f "$temporary" "$real"
-  ok "$file" "old entries removed (backup: $real.bak.$STAMP)"
-  printf '%s\n' "$removed" | sed 's/^/      - /'
+# old_hooks_in <file>: the old entries of the file, empty when there are none or no file.
+old_hooks_in() {
+  [[ -f "$1" ]] || return 0
+  jq -r --arg prefix "$OLD_HOOKS_PREFIX" "$JQ_LIST" "$(real_path "$1")" 2>/dev/null
 }
 
-strip_old_hooks "$CLAUDE_DIR/settings.json"
-strip_old_hooks "$CODEX_DIR/hooks.json"
+OLD_TX="$LOCAL_BIN/tx"
+NEW_TX="$LOCAL_BIN/tx-old"
+OLD_TMUX_CONF="$TX_IDE_DIR/tmux.conf"
+OLD_INSTALL=0
+[[ -d "$TX_IDE_DIR" || -e "$NEW_TX" || -L "$NEW_TX" ]] && OLD_INSTALL=1
+[[ ! "$OLD_TX" -ef "$TX_BIN" && (-e "$OLD_TX" || -L "$OLD_TX") ]] && OLD_INSTALL=1
+[[ -n "$(old_hooks_in "$CLAUDE_DIR/settings.json")$(old_hooks_in "$CODEX_DIR/hooks.json")" ]] && OLD_INSTALL=1
 
-# === 9c: what older tx versions wired ===
-# `tx doctor` is the chat plugin's verb.
-header "tx doctor --fix-hooks"
-if ! ((SELECTION_KNOWN)); then
-  would "the entries older tx versions added" "run: $TX_BIN doctor --fix-hooks, when chat is selected"
-elif ! selected chat; then
-  info "chat is not selected: skipped"
-elif ((DRY_RUN)); then
-  would "the entries older tx versions added" "run: $TX_BIN doctor --fix-hooks"
-elif "$TX_BIN" doctor --fix-hooks 2>&1 | sed 's/^/    /'; then
-  ok "tx doctor --fix-hooks" "done"
-else
-  warn "tx doctor --fix-hooks" "failed; run it by hand"
+if ((OLD_INSTALL)); then
+  header "The old install becomes tx-old"
+  # The old installer links ~/.local/bin/tx to <repo>/bin/tx; only that entry is renamed (a
+  # sandbox's stand-in sits there too, as a link or a file).
+  OLD_REPO=""
+  if [[ "$OLD_TX" -ef "$TX_BIN" ]]; then
+    OLD_TX=""
+  elif [[ -L "$OLD_TX" ]]; then
+    target=$(readlink "$OLD_TX")
+    [[ "$target" == */bin/tx ]] && OLD_REPO="${target%/bin/tx}"
+  fi
+  if [[ -z "$OLD_TX" ]]; then
+    :
+  elif [[ -e "$NEW_TX" || -L "$NEW_TX" ]]; then
+    if [[ -e "$OLD_TX" || -L "$OLD_TX" ]]; then
+      fail "$OLD_TX" "both tx and tx-old exist here — resolve by hand"
+      exit 1
+    fi
+    ok "$NEW_TX" "already renamed"
+  elif [[ -e "$OLD_TX" || -L "$OLD_TX" ]]; then
+    if ((DRY_RUN)); then
+      would "$OLD_TX" "move to $NEW_TX"
+    else
+      mv "$OLD_TX" "$NEW_TX"
+      ok "$NEW_TX" "moved from $OLD_TX"
+    fi
+  fi
+
+  # The old tmux shim runs the repository's fragment; `@tx-ide-bin tx-old` makes its prefix+t / T
+  # popups run tx-old. The fragment must be new enough to read the option.
+  BIN_LINE="set -g @tx-ide-bin tx-old"
+  if [[ -f "$OLD_TMUX_CONF" ]]; then
+    fragment=$(sed -n "s/^run-shell '\(.*\)'$/\1/p" "$OLD_TMUX_CONF" | head -n 1)
+    [[ -z "$OLD_REPO" && -n "$fragment" ]] && OLD_REPO="${fragment%/tmux/tx-ide.tmux}"
+    if grep -qF "$BIN_LINE" "$OLD_TMUX_CONF"; then
+      ok "$OLD_TMUX_CONF" "already names tx-old"
+    elif ((DRY_RUN)); then
+      would "$OLD_TMUX_CONF" "insert \`$BIN_LINE\` before its run-shell line (backup: .bak.$STAMP)"
+    else
+      cp -p "$OLD_TMUX_CONF" "$OLD_TMUX_CONF.bak.$STAMP"
+      awk -v line="$BIN_LINE" '!done && /^run-shell / { print line; done=1 } { print }' \
+        "$OLD_TMUX_CONF.bak.$STAMP" >"$OLD_TMUX_CONF"
+      ok "$OLD_TMUX_CONF" "names tx-old (backup: $OLD_TMUX_CONF.bak.$STAMP)"
+    fi
+    if [[ -n "$fragment" && -f "$fragment" ]] && ! grep -q '@tx-ide-bin' "$fragment"; then
+      warn "$fragment" "predates @tx-ide-bin — update the old checkout (git pull) or its prefix+t runs \`tx\`"
+    fi
+  fi
+
+  # strip_old_hooks <file>: rewrites the file behind <file> without the old entries, backed up
+  # first, naming each entry removed; a file with none is not written.
+  strip_old_hooks() {
+    local file="$1" real removed wanted temporary mode
+    [[ -f "$file" ]] || return 0
+    real=$(real_path "$file")
+    if ! removed=$(jq -r --arg prefix "$OLD_HOOKS_PREFIX" "$JQ_LIST" "$real"); then
+      fail "$file" "not valid JSON — left alone"
+      return 1
+    fi
+    [[ -z "$removed" ]] && return 0
+    wanted=$(jq --arg prefix "$OLD_HOOKS_PREFIX" "$JQ_STRIP" "$real")
+    if ((DRY_RUN)); then
+      would "$file" "remove these hook entries (backup: $real.bak.$STAMP)"
+      printf '%s\n' "$removed" | sed 's/^/      - /'
+      diff -u "$real" <(printf '%s\n' "$wanted") | sed 's/^/      /'
+      return 0
+    fi
+    cp -p "$real" "$real.bak.$STAMP"
+    temporary=$(mktemp "$real.XXXXXX")
+    printf '%s\n' "$wanted" >"$temporary"
+    mode=$(stat -f %Lp "$real" 2>/dev/null || stat -c %a "$real" 2>/dev/null)
+    [[ -n "$mode" ]] && chmod "$mode" "$temporary"
+    mv -f "$temporary" "$real"
+    ok "$file" "old hook entries removed (backup: $real.bak.$STAMP)"
+    printf '%s\n' "$removed" | sed 's/^/      - /'
+  }
+  strip_old_hooks "$CLAUDE_DIR/settings.json"
+  strip_old_hooks "$CODEX_DIR/hooks.json"
 fi
 
-# === Final ===
-# What step 5 said of an install from before tx shipped tmux's own keys and kept its defaults out
-# of config.yaml: the line of update step 3, which ends in what it did with the old prefix, and
+# ============================================================================================
+# 4. Summary
+# ============================================================================================
+# What `tx update` said of an install from before tx shipped tmux's own keys and kept its defaults
+# out of config.yaml: the line of update step 3, which ends in what it did with the old prefix, and
 # the notice that counts the values `tx config --minimize` drops. A dry run ran no update, and a
 # fresh install has neither line.
 UPGRADE_NOTES=()
-# The one file under <config> an update writes unasked, named only when this run wrote it.
-KEPT_PREFIX=""
 OLD_KEYS="The | and - splits and the h j k l resize keys tx shipped before went with the prefix:
     copy the ones you want from $REPO/config/tx-ide/tmux.conf into that file. A
     server already running keeps its keys until it restarts."
+OLD_PREFIX_LINES="        unbind C-b
+        set -g prefix C-a
+        bind C-a send-prefix"
 case "$(grep -m 1 '^update 3: ' <<<"${UPDATE_OUTPUT:-}")" in
 *"which keeps your C-a prefix")
   UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. This run kept your C-a prefix in
     $TX_CONFIG/tmux.conf, which it wrote this once: the file is yours, to edit, or
     to delete for C-b." "$OLD_KEYS")
-  KEPT_PREFIX=", and
-    this upgrade, once: the tmux.conf that keeps your C-a prefix"
   ;;
 *"it sets no prefix, so the prefix is now C-b")
   UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. Your own $TX_CONFIG/tmux.conf
-    was left as it is and sets no prefix, so the IDE's prefix is now C-b: the three lines
-    that keep C-a are under \`tx update\` above, for you to add to that file." "$OLD_KEYS")
+    was left as it is and sets no prefix, so the IDE's prefix is now C-b. The three lines
+    that keep C-a, for you to add to that file:
+$OLD_PREFIX_LINES" "$OLD_KEYS")
   ;;
 *"so the prefix is now C-b")
   UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. $TX_CONFIG/tmux.conf could not
-    be written, so the IDE's prefix is now C-b: the three lines that keep C-a are under
-    \`tx update\` above, for you to add to that file." "$OLD_KEYS")
+    be written, so the IDE's prefix is now C-b. The three lines that keep C-a, for you to
+    add to that file:
+$OLD_PREFIX_LINES" "$OLD_KEYS")
   ;;
 esac
 repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeat tx.s defaults.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
@@ -661,33 +1127,83 @@ if [[ -n "$repeated" ]]; then
     drop them. It keeps a backup of the file and names the values that differ from today's.")
 fi
 
-if ((LINK_DOTFILES)); then
-  DOTFILES="~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf link to $REPO/config; edit them
-    there, they are versioned."
+if ((DRY_RUN)); then
+  printf '\n%s=== Dry run: nothing was changed ===%s\n' "$B" "$X"
+  VERSION_LINE="tx $(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$MANIFEST" 2>/dev/null | head -n 1) ($(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || printf unknown)) would be installed"
 else
-  DOTFILES="~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf are yours, and the install linked
-    none of them; $REPO/install --link-dotfiles makes them links to $REPO/config."
+  printf '\n%s=== tx-ide is installed ===%s\n' "$B" "$X"
+  VERSION_LINE="$("$TX_BIN" --version) in $CARGO_BIN (tx, txi)"
 fi
-cat <<EOF
+printf '  %s\n' "$VERSION_LINE"
+printf '  %s plugins in %s/shipped' "$(printf '%s\n' "$SELECTED" | sed '/^$/d' | wc -l | tr -d ' ')" "$TX_DATA"
+[[ -f "$SELECTION_FILE" ]] && ! ((DRY_RUN)) && printf ' (%s)' "$(jq -r 'if .preset then "preset " + .preset else "your list" end' "$SELECTION_FILE")"
+printf '\n'
+[[ -n "$YOUR_UPDATED" ]] && printf '  your plugins rebuilt: %s\n' "$(words "$YOUR_UPDATED")"
+[[ -n "$YOUR_FAILED" ]] && printf '  %syour plugins not rebuilt: %s (see above, and the log)%s\n' "$Y" "$(words "$YOUR_FAILED")" "$X"
+((DRY_RUN)) || printf '  %sthe build log: %s%s\n' "$D" "$LOG" "$X"
 
-${B}=== Done ===${X}$( ((DRY_RUN)) && printf ' %s(dry run)%s' "$Y" "$X")
-EOF
+# Missing, for the final selection (the checklist may have changed it).
+check_needs
+if [[ -n "$MISSING$NOT_READY" ]]; then
+  printf '\n%sMissing, and what it disables:%s\n' "$B" "$X"
+  while IFS=$'\t' read -r program users; do
+    [[ -n "$program" ]] && printf '  %-14s %s\n' "$program" "$users"
+  done <<<"$MISSING"
+  while IFS=$'\t' read -r program why; do
+    [[ -n "$program" ]] && printf '  %-14s %s\n' "$program" "$why"
+  done <<<"$NOT_READY"
+fi
+
+# The keys: the IDE's tmux server takes these. The prefix keys are compared with what tmux binds
+# by itself, asked from a throwaway server that reads no config.
+STOCK_KEYS=$(tmux -L "tx-install-$$" -f /dev/null start-server \; list-keys -T prefix 2>/dev/null |
+  awk '{ for (field = 1; field < NF; field++) if ($field == "-T" && $(field + 1) == "prefix") { key = $(field + 2); gsub(/\\/, "", key); print key; break } }')
+ROOT_KEYS=""
+REPLACED=""
+ADDED=""
+for id in $SELECTED; do
+  [[ -f "$BUNDLES/$id/plugin.yaml" ]] || continue
+  while read -r action key; do
+    [[ -z "$key" ]] && continue
+    if [[ "$id" == ide ]]; then
+      ROOT_KEYS+="$key "
+    elif grep -qxF -- "$key" <<<"$STOCK_KEYS"; then
+      REPLACED+="$key ($id)"$'\n'
+    else
+      ADDED+="$key ($id)"$'\n'
+    fi
+  done < <(keys_of "$id")
+done
+printf '\n%sKeys, in the IDE'"'"'s tmux server (tx ui attach); your own tmux server is not touched:%s\n' "$B" "$X"
+if [[ -n "$ROOT_KEYS" ]]; then
+  printf '  without the prefix: C-h C-j C-k C-l move between panes and nvim splits, C-u / C-d scroll an\n'
+  printf '    agent pane, C-Tab / C-S-Tab change window, M-1..9 pick a pane — no longer reach the program\n'
+  printf '    in the pane (prefix, then the key, sends it)\n'
+fi
+[[ -n "$REPLACED" ]] && wrapped "    " "  prefix keys that replace tmux's own: $REPLACED"
+[[ -n "$ADDED" ]] && wrapped "    " "  prefix keys added: $ADDED"
+[[ -f "$TX_CONFIG_FILE" ]] && grep -q '^[[:space:]]*keys:' "$TX_CONFIG_FILE" &&
+  printf '  %s%s moves some of these: `tx config` shows where they are%s\n' "$D" "$TX_CONFIG_FILE" "$X"
+printf '  %sthe prefix is C-b unless %s/tmux.conf sets another; prefix+? lists every key%s\n' "$D" "$TX_CONFIG" "$X"
+
+if [[ -n "$ENGINES" ]]; then
+  printf '\n%sAgents run without permission prompts:%s each engine is started with its checks bypassed\n' "$B" "$X"
+  printf '  (claude --dangerously-skip-permissions, codex --dangerously-bypass-approvals-and-sandbox, …):\n'
+  printf '  an agent runs commands and edits files on its own, in its own git worktree.\n'
+fi
+
 if ((${#UPGRADE_NOTES[@]})); then
   printf '\n%sThis upgrade:%s\n' "$B" "$X"
   printf '  - %s\n' "${UPGRADE_NOTES[@]}"
 fi
-cat <<EOF
 
-${B}Start the IDE:${X}
-  ${D}tx ui attach${X}             the home view, nested into the tx-assistant; prefix+/ asks it from any pane
-$( ((NEEDS_RESPAWN)) && selected nuke && printf '\n%sRunning agents need a respawn:%s\n  %stx nuke%s                  the IDE started again from scratch: every agent stopped, a new\n                           tx-assistant (prefix+Q)\n' "$B" "$X" "$D" "$X")
-
-${B}Later:${X}
-  ${D}git pull && $REPO/install --upgrade${X}
-                           the same selection, resolved again and rebuilt; it asks nothing and
-                           leaves the dotfiles alone
-  ${D}$REPO/install --preset NAME${X}   (or --plugins a,b,c) another selection: headless, ide, full
-EOF
+printf '\n%sNext:%s\n' "$B" "$X"
+printf '  %-18s %s\n' "the IDE" "tx ui attach   (prefix+/ asks the tx-assistant)"
+((NEEDS_RESPAWN)) && selected nuke &&
+  printf '  %-18s %s\n' "running agents" "tx nuke   (they need a respawn: the IDE started again from scratch)"
+printf '  %-18s %s\n' "upgrade, later" "git pull && $REPO/install --upgrade"
+printf '  %-18s %s\n' "remove tx" "$REPO/install --uninstall"
+printf '  %-18s %s\n' "your config" "$TX_CONFIG: config.yaml, tmux.conf, nvim/tx.lua, plugins/"
 if ((OLD_INSTALL)); then
   cat <<EOF
 
@@ -701,33 +1217,8 @@ ${B}The old install, as tx-old:${X}
     sourcing the old fragment; the IDE's server is unaffected.
   - terminal profile: unchanged. The IDE's M-1..9 / Cmd-Opt-digit keys come from the keymap
     the old setup/iterm.sh installed; nothing to redo.
-EOF
-fi
-cat <<EOF
-
-${B}Your own config:${X}
-  - $DOTFILES
-  - $TX_CONFIG is yours, and tx never writes there on its own: only what you run does
-    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`)$KEPT_PREFIX.
-    What you put there wins over tx's defaults:
-      config.yaml     settings, only the keys you change (\`tx config\` shows the result,
-                      \`tx config --defaults\` every key)
-      tmux.conf       loaded last by the IDE's tmux server: prefix, bindings, status bar.
-                      Without it the IDE's keys are tmux's own, and the prefix is C-b.
-      nvim/tx.lua     run last in every nvim view: mappings over tx's own
-      harness/, roles/, layouts/, themes/, presets/, plugins/
-                      your agents, skills, MCP servers, roles, layouts, themes, presets, plugins
-
-${B}Undo:${X}
-EOF
-if ((OLD_INSTALL)); then
-  cat <<EOF
-  ${D}cargo uninstall tx-core; mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx${X};
-  remove the @tx-ide-bin line from $OLD_TMUX_CONF;
-  restore $CLAUDE_DIR/settings.json and $CODEX_DIR/hooks.json from their .bak.<stamp> copies.
-EOF
-else
-  cat <<EOF
-  ${D}cargo uninstall tx-core${X}
+  - undo: \`$REPO/install --uninstall; mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx\`, remove the
+    @tx-ide-bin line from $OLD_TMUX_CONF, and restore $CLAUDE_DIR/settings.json and
+    $CODEX_DIR/hooks.json from their .bak.<stamp> copies.
 EOF
 fi
