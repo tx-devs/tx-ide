@@ -809,5 +809,18 @@ name, and the verbs, their usages, the engine kind and the presence of an update
 `register` produces. `check_manifest` is the first three alone, for a plugin whose program is not
 built on the SDK or that has none.
 
+### Rebuilt with tx
+
+A program on the SDK links tx-core, so it belongs to the tx it was built with. For a plugin of
+yours under `<config>/plugins/<id>/`, write the directory of its cargo package into
+`<id>/source`: one line, absolute, `~/…`, or relative to the plugin directory (`.` when the plugin
+directory is the package itself). Every `install` then builds the package
+(`cargo build --release`) after tx and before `tx update`, and copies each program a `bin` of the
+manifest names that the build made into `<id>/bin/`. It is the one thing `install` writes under
+`<config>`, and only for a plugin with a `source` file. It reports, without stopping the install,
+a plugin that fails to build, one whose `plugin.yaml` differs from the one in its source directory,
+one that links another tx-core than the checkout's, and one the new tx refuses (`tx plugins`
+says why). The manifest itself is never copied: which one is current is yours to say.
+
 Every plugin tx ships is built this way; [Developing](developing.md#adding-a-plugin) walks
 through adding one to this repository.

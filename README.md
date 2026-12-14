@@ -112,12 +112,20 @@ dark/light theme detection), **jq** and **git**.
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide
 ~/tx-ide/install --dry-run   # print what every step would do, change nothing
-~/tx-ide/install             # on a terminal: a checklist of the shipped plugins, all ticked
+~/tx-ide/install             # preflight, the plan, one question, then a checklist of the plugins
 tx ui attach                 # enter the IDE (lands on the home)
+tx --version                 # the version and the git commit it is built from
 ```
 
-Additional programs depend on the plugins you choose — `install` warns about any program a selected
-plugin needs that is missing from `PATH`:
+`install` checks everything before it builds anything: a missing or too old Rust, tmux, jq or git
+stops it, and each program a selected plugin needs that is missing from `PATH` is listed with what
+will not work without it (as is `diffview.nvim` missing from your nvim, and `gh` not signed in).
+Then it shows the plan — what it builds, about how long and how much disk that takes, where
+everything goes — and asks once (`--yes` skips the question). The build shows one progress line
+per step; cargo's output goes to a log under `~/.cache/tx-ide/install/`, and a step that fails
+prints its part of it. The run ends with a short summary: what was installed, what is missing, the
+keys tx takes over in its own tmux server, and that agents run with their engine's permission
+prompts bypassed. The programs the plugins need:
 
 | program | needed by |
 |---|---|
@@ -157,6 +165,7 @@ Three presets ship:
 ./install --yes                    # non-interactive: full
 ./install --link-dotfiles          # also link ~/.config/nvim, ~/.tmux.conf and the IDE keys to config/
 ./install --upgrade                # after git pull: rebuild the recorded selection
+./install --uninstall              # remove tx; asks before it removes records, worktrees or config
 ```
 
 Plugins outside your selection are neither built nor installed; their verbs are absent from `tx`.
@@ -167,7 +176,8 @@ Plugins outside your selection are neither built nor installed; their verbs are 
 - **`~/.local/share/tx-ide/shipped/<id>/`**: selected plugins (manifest, release binary and
   resources), laid out by `tx update --bundles plugins --binaries target/release`. The selection
   lives in `shipped/.selection`.
-- **Nothing under `~/.config/tx-ide`**: that directory is yours. tx's defaults come with the
+- **Nothing under `~/.config/tx-ide`** but the rebuilt programs of your own plugins with a
+  `source` file (below): that directory is yours. tx's defaults come with the
   binary and the plugins, and what you put there is laid over them (see
   [Configuration](#configuration)).
 
@@ -180,6 +190,19 @@ cd ~/tx-ide && git pull && ./install --upgrade
 `--upgrade` resolves your recorded preset again (so new plugins in `full` arrive), rebuilds, runs
 any pending update steps (`<data>/update-version`), republishes roles, harness and plugin
 resources, and reloads the IDE's tmux config — without linking a dotfile.
+
+**Your own Rust plugins are rebuilt too.** A plugin of yours under `~/.config/tx-ide/plugins/<id>/`
+whose program is built on the SDK links tx-core, so it has to be rebuilt with every tx. Write the
+directory of its cargo package into `<id>/source` (one line: absolute, `~/…`, or relative to the
+plugin directory; `.` when the plugin directory is the package) and every `install` builds it and
+copies the programs its `plugin.yaml` names into `<id>/bin/`. A plugin that fails to build, whose
+manifest differs from the one in its source, or that the new tx refuses is reported, and the
+install goes on. The plan names your compiled plugins that have no `source` file.
+
+**Uninstall.** `install --uninstall` removes `tx` and `txi`, the shipped plugins and what
+`tx update` published under `~/.local/share/tx-ide` (the IDE's tmux config among it) and the
+cache; it asks before it removes the agents' records and plugin data, their worktrees, or your
+`~/.config/tx-ide`, and lists what it kept. `--yes` keeps all three.
 **Upgrading from before the config split.** An older install wrote every default into
 `~/.config/tx-ide/config.yaml`, where they pin the values of their day; `tx update` says how many
 of its values only repeat today's defaults, and `tx config --minimize` drops those, keeping a
@@ -276,6 +299,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 | `tx config [--defaults \| --path \| --minimize]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file; `--minimize`: drop from your file the values equal to tx's defaults, keeping a backup, and list the ones an older install wrote that differ from them |
 | `tx engines`, `tx plugins [--json]` | list enabled engines; list plugins and their status |
 | `tx harness ls`, `tx harness check [--engine E \| --plugins]` | inspect and validate agent definitions, skills, MCP servers and installed plugins |
+| `tx version`, `tx --version` | the version and the git commit `tx` is built from |
 | `tx update [--bundles DIR --binaries DIR [--link]]` | install shipped plugins, run pending update steps, publish resources, reload server |
 
 Plugins add `ui`, `home`, `pick`, `kill`, `nuke`, `whoami`, `chat`, `doctor`, `assistant`,

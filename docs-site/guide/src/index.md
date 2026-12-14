@@ -41,8 +41,12 @@ one front end; every action an operator, a key binding or an agent takes goes th
 ## Install
 
 You need Rust 1.92 or newer, tmux, git and jq; for the IDE also fzf and `nvim`, and at least one
-engine CLI (`claude` or `codex`). The installer warns about each program a plugin you selected
-needs and `PATH` does not have. Then:
+engine CLI (`claude` or `codex`). The installer checks all of it before it builds anything: what
+is required stops it, and each program a plugin you selected needs and `PATH` does not have is
+named with what will not work without it. It then shows its plan (what it builds, about how long
+and how much disk that takes, where everything goes) and asks once; `--yes` skips the question.
+The build shows a progress line per step, cargo's output goes to a log under
+`<cache>/install/`, and the run ends with a summary. Then:
 
 ```sh
 git clone <this-repo> ~/tx-ide-rs
@@ -56,14 +60,18 @@ without the IDE), `ide` or `full`, or one of your own, resolved and recorded by 
 [Files](files.md)). On a terminal `install` shows a checklist with `full` ticked; `--preset NAME`
 or `--plugins a,b,c` chooses without asking, and `--yes`, or a run without a terminal, takes
 `full`. Only the selected plugins are built and laid out under `<data>/shipped`; `tx` and `txi`
-are the only programs that go on `PATH`. Nothing is written under `~/.config/tx-ide`: it is
-yours, and what you put there (`config.yaml`, `tmux.conf`, `nvim/tx.lua`) is laid over tx's
+are the only programs that go on `PATH`. Nothing is written under `~/.config/tx-ide` but the
+rebuilt programs of your own plugins that ask for it (below): it is yours, and what you put there (`config.yaml`, `tmux.conf`, `nvim/tx.lua`) is laid over tx's
 defaults. Your `~/.config/nvim` and `~/.tmux.conf` are left alone unless you pass
 `--link-dotfiles` (or tick the checklist's last row), which links them, and the maintainer's
 IDE keys, to the checkout's `config/`.
 
 The install script is safe to re-run. To upgrade, `git pull` and run `install --upgrade`: it
-asks nothing, resolves the recorded selection again, rebuilds, and never links a dotfile. Run `tx update` after you rebuild `tx` by hand: it runs the pending update steps
+asks nothing, resolves the recorded selection again, rebuilds, and never links a dotfile. Every install also rebuilds the plugins of yours that have a
+`source` file (see [Writing plugins](writing-plugins.md#rebuilt-with-tx)). `tx --version` prints
+the version and the git commit `tx` is built from. `install --uninstall` removes tx again: the
+binaries, the shipped plugins and what `tx update` published; it asks before it removes the
+agents' records, their worktrees or your config. Run `tx update` after you rebuild `tx` by hand: it runs the pending update steps
 (see [Files](files.md)), then each plugin's updater, which rewrites the tmux configuration: it
 names the binary's path.
 
