@@ -984,6 +984,7 @@ impl TxCore {
         };
         if exited_at_once {
             mark_ended(session);
+            cleanup_profile();
         }
         if let Err(error) = self.save(session) {
             return Err(undo(CoreError::Store(error)));
@@ -1378,6 +1379,7 @@ impl TxCore {
     fn mark_exited(&self, mut session: Agent) -> Result<(Agent, Event), CoreError> {
         mark_ended(&mut session);
         self.save(&mut session)?;
+        let _ = std::fs::remove_file(self.profile_path(&session.id));
         self.archive_conversation(&session);
         let exited = event(EventType::Exited, &session, None, "");
         Ok((session, exited))
@@ -1468,6 +1470,7 @@ impl TxCore {
             mark_ended(&mut session);
             self.save(&mut session)?;
             self.tmux.kill_session(&live.session_target)?;
+            let _ = std::fs::remove_file(self.profile_path(&session.id));
             session
         };
         self.archive_conversation(&session);

@@ -735,13 +735,21 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         Verb::Gc {
             older_than,
             dry_run,
+            prune_worktrees,
         } => {
             let build_outputs = load_config(&invocation.global, core.config())?
                 .worktree
                 .build_outputs;
+            let worktrees_dir = core.config().worktrees_dir();
             let mut total = 0;
             let mut failed = false;
+            let mut repositories_to_prune = std::collections::HashSet::new();
             for worktree in crate::cli::gc::ended_worktrees(core, older_than)? {
+                let label = if worktree.agents.is_empty() {
+                    "(orphan)".to_owned()
+                } else {
+                    worktree.agents.join(",")
+                };
                 let outcome = crate::cli::gc::clean(&worktree.directory, &build_outputs, dry_run);
                 for failure in &outcome.failures {
                     eprintln!("tx: gc: {failure}");
@@ -754,18 +762,62 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         refusal.reason
                     );
                 }
-                if outcome.found {
-                    total += outcome.bytes;
+                let mut reported = outcome.found;
+                let mut bytes = outcome.bytes;
+                if prune_worktrees && outcome.failures.is_empty() {
+                    match crate::cli::gc::prune_worktree(
+                        &worktree.directory,
+                        &worktrees_dir,
+                        dry_run,
+                    ) {
+                        Ok(crate::cli::gc::PruneOutcome::Missing) => {}
+                        Ok(crate::cli::gc::PruneOutcome::Refused(reason)) => {
+                            eprintln!(
+                                "tx: gc: kept worktree {}: {reason}",
+                                worktree.directory.display()
+                            );
+                        }
+                        Ok(crate::cli::gc::PruneOutcome::Pruned {
+                            bytes: pruned_bytes,
+                            common_directory,
+                        }) => {
+                            reported = true;
+                            bytes = if dry_run {
+                                // `pruned_bytes` already covers the whole worktree, including any
+                                // build outputs that were only measured on a dry run.
+                                pruned_bytes
+                            } else {
+                                bytes + pruned_bytes
+                            };
+                            repositories_to_prune.insert(common_directory);
+                        }
+                        Err(failure) => {
+                            eprintln!("tx: gc: {failure}");
+                            failed = true;
+                        }
+                    }
+                }
+                if reported {
+                    total += bytes;
                     writeln!(
                         out,
-                        "{}\t{}\t{}",
-                        crate::cli::gc::human_size(outcome.bytes),
-                        worktree.agents.join(","),
+                        "{}\t{label}\t{}",
+                        crate::cli::gc::human_size(bytes),
                         worktree.directory.display()
                     )
                     .ok();
                 }
             }
+            if prune_worktrees && !dry_run {
+                for common_directory in repositories_to_prune {
+                    if let Err(failure) = crate::cli::gc::prune_git_metadata(&common_directory) {
+                        eprintln!("tx: gc: {failure}");
+                        failed = true;
+                    }
+                }
+            }
+            crate::cli::gc::prune_stale_locks(core, older_than, dry_run)?;
+            crate::cli::gc::prune_stale_profiles(core, dry_run)?;
             let label = if dry_run { "total, dry run" } else { "total" };
             writeln!(out, "{}\t{label}", crate::cli::gc::human_size(total)).ok();
             if failed {

@@ -7,14 +7,17 @@
 //! lies under one, is left alone), and git must track nothing under it.
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{CoreError, TxCore};
+use crate::core::{LOCKS_DIR, PROFILES_DIR};
+use crate::{CoreError, ListFilter, TxCore};
 
 use crate::host::user_config::BuildOutput;
+use crate::locks::CREATE_LOCK;
 
 /// `--older-than` as minutes: `30m`, `2h`, `90s`, `1d`, `1.5h`, or bare minutes.
 pub fn parse_duration_minutes(raw: &str) -> Option<f64> {
@@ -70,8 +73,12 @@ pub enum GcError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("git ls-files in {directory}: {detail}")]
-    Git { directory: PathBuf, detail: String },
+    #[error("git {subcommand} in {directory}: {detail}")]
+    Git {
+        subcommand: &'static str,
+        directory: PathBuf,
+        detail: String,
+    },
 }
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> GcError + '_ {
@@ -81,7 +88,8 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> GcError + '_ {
     }
 }
 
-/// The worktrees of agents ended longer ago than `older_than`, each once. Only directories under
+/// The worktrees of agents ended longer ago than `older_than`, plus any orphaned worktrees under
+/// `<data>/worktrees/<repo-key>/*` with no agent record at all, each once. Only directories under
 /// `<data>/worktrees` count (core made those). A worktree that a running agent uses, or one that
 /// ended within the threshold, is left alone. The end time is the record's `last_modified_at`:
 /// the save that marked it ended, or a later edit, so an agent never reads as ended earlier than
@@ -102,6 +110,7 @@ pub fn ended_worktrees(core: &TxCore, older_than: Duration) -> Result<Vec<Worktr
         }
     }
     let mut worktrees: Vec<Worktree> = Vec::new();
+    let mut seen_directories: HashSet<PathBuf> = HashSet::new();
     for (directory, name) in ended {
         let made_by_core = directory
             .parent()
@@ -109,6 +118,7 @@ pub fn ended_worktrees(core: &TxCore, older_than: Duration) -> Result<Vec<Worktr
         if !made_by_core || busy.contains(&directory) {
             continue;
         }
+        seen_directories.insert(directory.clone());
         match worktrees
             .iter_mut()
             .find(|worktree| worktree.directory == directory)
@@ -120,7 +130,326 @@ pub fn ended_worktrees(core: &TxCore, older_than: Duration) -> Result<Vec<Worktr
             }),
         }
     }
+    // Scan `<data>/worktrees/<repo-key>/*` directly so orphaned worktrees with no agent record
+    // are discovered too, without ever following symlinks.
+    for directory in orphaned_worktree_directories(&worktrees_dir, &busy, &seen_directories) {
+        worktrees.push(Worktree {
+            directory,
+            agents: Vec::new(),
+        });
+    }
     Ok(worktrees)
+}
+
+/// Real directories at `<worktrees_dir>/<repo-key>/<worktree>` not referenced by `busy` or
+/// `already_seen`. Symlinks and hidden entries are skipped.
+fn orphaned_worktree_directories(
+    worktrees_dir: &Path,
+    busy: &HashSet<PathBuf>,
+    already_seen: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let Ok(root_metadata) = std::fs::symlink_metadata(worktrees_dir) else {
+        return Vec::new();
+    };
+    if !root_metadata.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(repo_entries) = std::fs::read_dir(worktrees_dir) else {
+        return Vec::new();
+    };
+    let mut orphans = Vec::new();
+    for repo_entry in repo_entries.flatten() {
+        if repo_entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if !repo_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(worktree_entries) = std::fs::read_dir(repo_entry.path()) else {
+            continue;
+        };
+        for worktree_entry in worktree_entries.flatten() {
+            if worktree_entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+            {
+                continue;
+            }
+            if !worktree_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let directory = canonical_or_self(&worktree_entry.path());
+            let inside_root = directory
+                .parent()
+                .is_some_and(|parent| parent.starts_with(worktrees_dir));
+            if inside_root && !busy.contains(&directory) && !already_seen.contains(&directory) {
+                orphans.push(directory);
+            }
+        }
+    }
+    orphans.sort();
+    orphans.dedup();
+    orphans
+}
+
+/// Result of attempting to prune a single ended/orphaned worktree (`--prune-worktrees`).
+#[derive(Debug)]
+pub enum PruneOutcome {
+    Missing,
+    Refused(&'static str),
+    Pruned {
+        bytes: u64,
+        common_directory: PathBuf,
+    },
+}
+
+/// Removes a clean, merged linked worktree under `worktrees_dir` via `git worktree remove`.
+/// Refuses dirty worktrees (uncommitted or untracked changes), worktrees with unmerged/unpushed
+/// commits, symlinks, and anything that is not a linked git worktree inside `worktrees_dir`.
+pub fn prune_worktree(
+    worktree: &Path,
+    worktrees_dir: &Path,
+    dry_run: bool,
+) -> Result<PruneOutcome, GcError> {
+    let worktrees_dir = canonical_or_self(worktrees_dir);
+    let metadata = match std::fs::symlink_metadata(worktree) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PruneOutcome::Missing);
+        }
+        Err(source) => {
+            return Err(GcError::Io {
+                path: worktree.to_owned(),
+                source,
+            });
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(PruneOutcome::Refused("worktree is a symlink"));
+    }
+    if !metadata.is_dir() {
+        return Ok(PruneOutcome::Refused("worktree is not a directory"));
+    }
+    let canonical = canonical_or_self(worktree);
+    let inside_root = canonical
+        .parent()
+        .is_some_and(|parent| parent.starts_with(&worktrees_dir));
+    if !inside_root {
+        return Ok(PruneOutcome::Refused(
+            "worktree is outside the tx worktrees directory",
+        ));
+    }
+
+    let Ok(git_directory_raw) = git_output(&canonical, &["rev-parse", "--git-dir"], "rev-parse")
+    else {
+        return Ok(PruneOutcome::Refused("not a linked git worktree"));
+    };
+    let Ok(common_directory_raw) =
+        git_output(&canonical, &["rev-parse", "--git-common-dir"], "rev-parse")
+    else {
+        return Ok(PruneOutcome::Refused("not a linked git worktree"));
+    };
+    let git_directory = canonical_or_self(&canonical.join(git_directory_raw.trim()));
+    let common_directory = canonical_or_self(&canonical.join(common_directory_raw.trim()));
+    if git_directory == common_directory {
+        return Ok(PruneOutcome::Refused("not a linked git worktree"));
+    }
+
+    let status = git_output(&canonical, &["status", "--porcelain"], "status")?;
+    if !status.trim().is_empty() {
+        return Ok(PruneOutcome::Refused(
+            "worktree has uncommitted or untracked changes",
+        ));
+    }
+
+    let current_branch = git_output(&canonical, &["symbolic-ref", "-q", "HEAD"], "symbolic-ref")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let containing = git_output(
+        &canonical,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            "HEAD",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        "for-each-ref",
+    )?;
+    let merged_or_pushed = containing.lines().any(|reference| {
+        let reference = reference.trim();
+        !reference.is_empty() && current_branch.as_deref() != Some(reference)
+    });
+    if !merged_or_pushed {
+        return Ok(PruneOutcome::Refused(
+            "HEAD has unmerged or unpushed commits",
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    let bytes = disk_usage(&canonical, &mut seen)?;
+    if !dry_run {
+        let output = Command::new("git")
+            .arg("--git-dir")
+            .arg(&common_directory)
+            .args(["worktree", "remove", "--force"])
+            .arg(&canonical)
+            .output()
+            .map_err(io_error(&canonical))?;
+        if !output.status.success() {
+            return Err(GcError::Git {
+                subcommand: "worktree remove",
+                directory: canonical,
+                detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        if let Some(parent) = canonical.parent()
+            && parent.starts_with(&worktrees_dir)
+            && parent != worktrees_dir
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    Ok(PruneOutcome::Pruned {
+        bytes,
+        common_directory,
+    })
+}
+
+/// Runs `git worktree prune` on a repository's shared git directory.
+pub fn prune_git_metadata(common_directory: &Path) -> Result<(), GcError> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(common_directory)
+        .args(["worktree", "prune"])
+        .output()
+        .map_err(io_error(common_directory))?;
+    if !output.status.success() {
+        return Err(GcError::Git {
+            subcommand: "worktree prune",
+            directory: common_directory.to_owned(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Removes stale `<state>/locks/<id>.lock` files belonging to ended (past `older_than`) or
+/// missing agents, skipping `create.lock` and any lock currently held by another process.
+pub fn prune_stale_locks(
+    core: &TxCore,
+    older_than: Duration,
+    dry_run: bool,
+) -> Result<usize, CoreError> {
+    let locks_directory = core.config().directories.state.join(LOCKS_DIR);
+    let Ok(entries) = std::fs::read_dir(&locks_directory) else {
+        return Ok(0);
+    };
+    let cutoff = crate::events::now() - older_than.as_secs_f64();
+    let mut keep: HashSet<String> = HashSet::new();
+    for id in core.list_agents(&ListFilter::new().running())? {
+        keep.insert(id.as_str().to_owned());
+    }
+    for id in core.list_agents(&ListFilter::new().ended())? {
+        if core.get_agent(&id)?.last_modified_at > cutoff {
+            keep.insert(id.as_str().to_owned());
+        }
+    }
+    let mut pruned = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == CREATE_LOCK {
+            continue;
+        }
+        let Some(stem) = name_str.strip_suffix(".lock") else {
+            continue;
+        };
+        if keep.contains(stem) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if dry_run {
+            pruned += 1;
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let same_inode = match (file.metadata(), std::fs::symlink_metadata(&path)) {
+            (Ok(held), Ok(at_path)) => held.dev() == at_path.dev() && held.ino() == at_path.ino(),
+            _ => false,
+        };
+        if same_inode && std::fs::remove_file(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
+}
+
+/// Removes stale `<state>/profiles/<id>.md` files belonging to ended or missing agents.
+pub fn prune_stale_profiles(core: &TxCore, dry_run: bool) -> Result<usize, CoreError> {
+    let profiles_directory = core.config().directories.state.join(PROFILES_DIR);
+    let Ok(entries) = std::fs::read_dir(&profiles_directory) else {
+        return Ok(0);
+    };
+    let running: HashSet<String> = core
+        .list_agents(&ListFilter::new().running())?
+        .into_iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    let mut pruned = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(".md") else {
+            continue;
+        };
+        if running.contains(stem) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if dry_run || std::fs::remove_file(entry.path()).is_ok() {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
+}
+
+fn git_output(
+    worktree: &Path,
+    arguments: &[&str],
+    subcommand: &'static str,
+) -> Result<String, GcError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(arguments)
+        .output()
+        .map_err(io_error(worktree))?;
+    if !output.status.success() {
+        return Err(GcError::Git {
+            subcommand,
+            directory: worktree.to_owned(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -203,6 +532,7 @@ fn tracked(worktree: &Path, relative: &Path) -> Result<bool, GcError> {
         .map_err(io_error(worktree))?;
     if !output.status.success() {
         return Err(GcError::Git {
+            subcommand: "ls-files",
             directory: worktree.to_owned(),
             detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
