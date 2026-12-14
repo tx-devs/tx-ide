@@ -43,7 +43,7 @@ pub const DEFAULT_TMUX_CONF: &str = concat!(
     ". Edit freely; the IDE may replace this file.
 # The server exits with its last session; records of its sessions become `exited`.
 set -s exit-empty on
-set -g history-limit 50000
+set -g history-limit 10000
 "
 );
 

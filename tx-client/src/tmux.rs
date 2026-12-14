@@ -128,6 +128,15 @@ impl Ui {
         self.socket.to_string_lossy().into_owned()
     }
 
+    /// The runtime directory holding the tmux socket (and per-view nvim RPC sockets).
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.socket
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .to_path_buf()
+    }
+
     pub fn nvim_runtime(&self) -> &Path {
         &self.nvim_runtime
     }
