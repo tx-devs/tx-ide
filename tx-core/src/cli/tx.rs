@@ -741,40 +741,44 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 .worktree
                 .build_outputs;
             let worktrees_dir = core.config().worktrees_dir();
+            let snapshot = crate::cli::gc::GcSnapshot::collect(core, older_than)?;
+            let worktrees = snapshot.ended_worktrees(core);
+            let results = crate::cli::gc::process_worktrees(
+                worktrees,
+                &build_outputs,
+                &worktrees_dir,
+                dry_run,
+                prune_worktrees,
+            );
             let mut total = 0;
             let mut failed = false;
             let mut repositories_to_prune = std::collections::HashSet::new();
-            for worktree in crate::cli::gc::ended_worktrees(core, older_than)? {
-                let label = if worktree.agents.is_empty() {
+            for item in results {
+                let label = if item.worktree.agents.is_empty() {
                     "(orphan)".to_owned()
                 } else {
-                    worktree.agents.join(",")
+                    item.worktree.agents.join(",")
                 };
-                let outcome = crate::cli::gc::clean(&worktree.directory, &build_outputs, dry_run);
-                for failure in &outcome.failures {
+                for failure in &item.clean.failures {
                     eprintln!("tx: gc: {failure}");
                 }
-                failed |= !outcome.failures.is_empty();
-                for refusal in &outcome.refusals {
+                failed |= !item.clean.failures.is_empty();
+                for refusal in &item.clean.refusals {
                     eprintln!(
                         "tx: gc: left {}: {}",
                         refusal.path.display(),
                         refusal.reason
                     );
                 }
-                let mut reported = outcome.found;
-                let mut bytes = outcome.bytes;
-                if prune_worktrees && outcome.failures.is_empty() {
-                    match crate::cli::gc::prune_worktree(
-                        &worktree.directory,
-                        &worktrees_dir,
-                        dry_run,
-                    ) {
+                let mut reported = item.clean.found;
+                let mut bytes = item.clean.bytes;
+                if let Some(prune_result) = item.prune {
+                    match prune_result {
                         Ok(crate::cli::gc::PruneOutcome::Missing) => {}
                         Ok(crate::cli::gc::PruneOutcome::Refused(reason)) => {
                             eprintln!(
                                 "tx: gc: kept worktree {}: {reason}",
-                                worktree.directory.display()
+                                item.worktree.directory.display()
                             );
                         }
                         Ok(crate::cli::gc::PruneOutcome::Pruned {
@@ -803,7 +807,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         out,
                         "{}\t{label}\t{}",
                         crate::cli::gc::human_size(bytes),
-                        worktree.directory.display()
+                        item.worktree.directory.display()
                     )
                     .ok();
                 }
@@ -816,8 +820,16 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                     }
                 }
             }
-            crate::cli::gc::prune_stale_locks(core, older_than, dry_run)?;
-            crate::cli::gc::prune_stale_profiles(core, dry_run)?;
+            crate::cli::gc::prune_stale_locks(core, &snapshot, dry_run)?;
+            crate::cli::gc::prune_stale_profiles(core, &snapshot, dry_run)?;
+            let compressed = crate::cli::gc::compress_ended_archives(core, &snapshot, dry_run);
+            if compressed.files > 0 && !dry_run {
+                eprintln!(
+                    "tx: gc: compressed {} archived transcript(s) ({} saved)",
+                    compressed.files,
+                    crate::cli::gc::human_size(compressed.bytes_saved)
+                );
+            }
             let label = if dry_run { "total, dry run" } else { "total" };
             writeln!(out, "{}\t{label}", crate::cli::gc::human_size(total)).ok();
             if failed {

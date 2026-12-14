@@ -361,3 +361,45 @@ fn gc_prunes_stale_locks_and_keeps_active_and_create_locks() {
     assert!(running_lock.is_file());
     assert!(create_lock.is_file());
 }
+
+#[test]
+fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (ended_id, _) = ended_agent(&cli, "archived-transcript", TWO_DAYS);
+    let archive_dir = cli.state().join(format!("agents/{ended_id}/archive"));
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    let transcript = archive_dir.join(format!("{ended_id}.jsonl"));
+    let payload =
+        "{\"role\":\"assistant\",\"content\":\"hello world repeated prose\"}\n".repeat(400);
+    std::fs::write(&transcript, &payload).unwrap();
+
+    // Dry run leaves the uncompressed transcript intact.
+    cli.ok(&["gc", "--dry-run"]);
+    assert!(transcript.is_file());
+    assert!(!archive_dir.join(format!("{ended_id}.jsonl.gz")).exists());
+
+    // Real gc compresses the ended agent's archived transcript.
+    let output = cli.run(&["gc"], &[], "");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gz = archive_dir.join(format!("{ended_id}.jsonl.gz"));
+    assert!(!transcript.exists());
+    assert!(gz.is_file());
+    assert!(std::fs::metadata(&gz).unwrap().len() < payload.len() as u64 / 4);
+
+    // Respawn transparently decompresses the archived transcript back to `.jsonl`.
+    let path = cli.fake_claude_path();
+    let respawned = cli.run(&["respawn", &ended_id], &[("PATH", path.as_str())], "");
+    assert!(
+        respawned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&respawned.stderr)
+    );
+    assert!(transcript.is_file());
+    assert!(!gz.exists());
+    assert_eq!(std::fs::read_to_string(&transcript).unwrap(), payload);
+}

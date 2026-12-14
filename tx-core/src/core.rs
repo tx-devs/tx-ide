@@ -443,6 +443,46 @@ fn archive_lock(directory: &Path) -> Result<Option<std::fs::File>, EngineError> 
     }
 }
 
+/// Transparently decompresses any `*.jsonl.gz` transcripts compressed by `tx gc` back to
+/// `*.jsonl` before an engine adapter runs `restore`.
+fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(archive_directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(target_name) = name_str.strip_suffix(".gz") else {
+            continue;
+        };
+        if !target_name.ends_with(".jsonl") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let target_path = archive_directory.join(target_name);
+        if !target_path.exists() {
+            let source = std::fs::File::open(entry.path())?;
+            let mut decoder = flate2::read::GzDecoder::new(source);
+            let mut temp = tempfile::Builder::new()
+                .prefix(".restore.")
+                .suffix(".tmp")
+                .tempfile_in(archive_directory)?;
+            std::io::copy(&mut decoder, &mut temp)?;
+            temp.as_file().sync_all()?;
+            temp.persist(&target_path).map_err(|error| error.error)?;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The process is gone, whatever the adapter last said: the state becomes `Ended`. No
 /// `StateChanged`: `Exited` / `Stopped` already say so, and the save stamps when.
 fn mark_ended(session: &mut Agent) {
@@ -1033,7 +1073,9 @@ impl TxCore {
         }
         session.state = LlmEngineState::Starting;
         session.idle_reason = None;
-        adapter.restore(&session, &self.config.archive_directory(id))?;
+        let archive_dir = self.config.archive_directory(id);
+        decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
+        adapter.restore(&session, &archive_dir)?;
         let engine = EngineLaunch {
             adapter,
             resolved,
