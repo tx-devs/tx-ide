@@ -5,7 +5,8 @@
 //! |---------|----------------------------|------------------------------------------------------|
 //! | create  | the source file's bytes    | the patch of the worktree against `base`             |
 //! | refresh | nothing (edited in place)  | the patch again (snapshotted by the service as a rev) |
-//! | open    | nvim on `current<ext>`     | diffview against `base` in the worktree              |
+//! | open    | nvim on `current<ext>`     | diffview against `base` in the worktree, focused on   |
+//! |         |                            | the working-tree side                                |
 //! | close   | nothing                    | remove the temp worktree, if one was made            |
 //!
 //! Unlike production, a diff's patch is the artifact's versioned content: `current.patch` is the
@@ -66,7 +67,7 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> KindError + '_ {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub working_directory: PathBuf,
-    /// The editor's arguments (a file to open, or `-c 'DiffviewOpen <base>'`).
+    /// The editor's arguments (a file to open, or [`diffview_arguments`]).
     pub arguments: Vec<String>,
     /// Whether the view shows a diffview (else a file).
     pub diffview: bool,
@@ -96,6 +97,19 @@ impl Cleanup {
             Self::RemoveWorktree(path) => format!("remove temp worktree {}", path.display()),
         }
     }
+}
+
+/// nvim's arguments for a diff: diffview against `base`, then, on `VimEnter` (once every `-c` has
+/// run, tx-client's runtime one included), tx-client's `tx-diffview-focus` moves focus from the
+/// file panel to the working-tree side, where `i` edits. `++nested` lets the window change fire
+/// its own autocommands.
+fn diffview_arguments(base: &str) -> Vec<String> {
+    vec![
+        "-c".to_owned(),
+        format!("DiffviewOpen {base}"),
+        "-c".to_owned(),
+        "autocmd VimEnter * ++once ++nested lua require('tx-diffview-focus')()".to_owned(),
+    ]
 }
 
 /// The suffix a kind's view name carries after the title.
@@ -220,7 +234,7 @@ pub fn open(
     };
     let diffview = |working_directory: PathBuf, cleanup: Option<Cleanup>| Opened {
         working_directory,
-        arguments: vec!["-c".to_owned(), format!("DiffviewOpen {base}")],
+        arguments: diffview_arguments(base),
         diffview: true,
         cleanup,
     };
@@ -532,7 +546,12 @@ mod tests {
             live,
             Opened {
                 working_directory: worktree.clone(),
-                arguments: vec!["-c".into(), format!("DiffviewOpen {base}")],
+                arguments: vec![
+                    "-c".into(),
+                    format!("DiffviewOpen {base}"),
+                    "-c".into(),
+                    "autocmd VimEnter * ++once ++nested lua require('tx-diffview-focus')()".into(),
+                ],
                 diffview: true,
                 cleanup: None,
             }

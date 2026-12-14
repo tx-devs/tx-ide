@@ -15,6 +15,7 @@ use crate::harness::Harness;
 use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, Profiles, ResolvedProfile};
+use crate::program;
 use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
 use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
@@ -27,13 +28,24 @@ pub const TMUX_BINARY: &str = "tmux";
 pub const SESSION_ID_ENV: &str = "TX_SESSION_ID";
 pub const TMUX_SOCKET_ENV: &str = "TX_TMUX_SOCKET";
 
+/// How every server config tx writes opens: [`DEFAULT_TMUX_CONF`] and the one the IDE composes.
+/// What tells a file of tx's from a user's own `tmux.conf` in the same place.
+macro_rules! tmux_conf_header {
+    () => {
+        "# tx-core server config"
+    };
+}
+pub const TMUX_CONF_HEADER: &str = tmux_conf_header!();
+
 /// Written on `open` when the data dir has no `tmux.conf`. The IDE may replace it.
-pub const DEFAULT_TMUX_CONF: &str = "\
-# tx-core server config. Edit freely; the IDE may replace this file.
+pub const DEFAULT_TMUX_CONF: &str = concat!(
+    tmux_conf_header!(),
+    ". Edit freely; the IDE may replace this file.
 # The server exits with its last session; records of its sessions become `exited`.
 set -s exit-empty on
-set -g history-limit 50000
-";
+set -g history-limit 10000
+"
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -431,6 +443,46 @@ fn archive_lock(directory: &Path) -> Result<Option<std::fs::File>, EngineError> 
     }
 }
 
+/// Transparently decompresses any `*.jsonl.gz` transcripts compressed by `tx gc` back to
+/// `*.jsonl` before an engine adapter runs `restore`.
+fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(archive_directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(target_name) = name_str.strip_suffix(".gz") else {
+            continue;
+        };
+        if !target_name.ends_with(".jsonl") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let target_path = archive_directory.join(target_name);
+        if !target_path.exists() {
+            let source = std::fs::File::open(entry.path())?;
+            let mut decoder = flate2::read::GzDecoder::new(source);
+            let mut temp = tempfile::Builder::new()
+                .prefix(".restore.")
+                .suffix(".tmp")
+                .tempfile_in(archive_directory)?;
+            std::io::copy(&mut decoder, &mut temp)?;
+            temp.as_file().sync_all()?;
+            temp.persist(&target_path).map_err(|error| error.error)?;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The process is gone, whatever the adapter last said: the state becomes `Ended`. No
 /// `StateChanged`: `Exited` / `Stopped` already say so, and the save stamps when.
 fn mark_ended(session: &mut Agent) {
@@ -594,11 +646,19 @@ impl TxCore {
 
     pub fn list_agents(&self, filter: &ListFilter) -> Result<Vec<AgentId>, CoreError> {
         Ok(self
+            .list_agents_full(filter)?
+            .into_iter()
+            .map(|session| session.id)
+            .collect())
+    }
+
+    /// Every matching record in one store pass, avoiding an N+1 `get_agent` loop.
+    pub fn list_agents_full(&self, filter: &ListFilter) -> Result<Vec<Agent>, CoreError> {
+        Ok(self
             .store
             .all()?
             .into_iter()
             .filter(|session| filter.matches(session))
-            .map(|session| session.id)
             .collect())
     }
 
@@ -702,7 +762,7 @@ impl TxCore {
             cwd: source.working_directory.clone(),
             parent: Some(source.id.clone()),
             tags: options.tags.unwrap_or_else(|| source.tags.clone()),
-            env: Vec::new(),
+            env: source.env.clone(),
             launch,
         };
         self.create_locked(opts, Some(&source))
@@ -810,6 +870,7 @@ impl TxCore {
             last_modified_at: created_at,
             last_activity_at: None,
             tags: opts.tags,
+            env: opts.env,
             parent_id: opts.parent,
             ext,
             other: serde_json::Map::new(),
@@ -833,7 +894,7 @@ impl TxCore {
                 },
             },
         };
-        let exited_at_once = self.start_locked(&mut session, engine, &opts.env)?;
+        let exited_at_once = self.start_locked(&mut session, engine)?;
         let mut events = vec![match fork_of {
             Some(source) => event(EventType::Forked, &session, None, source.id.as_str()),
             None => event(EventType::Created, &session, None, ""),
@@ -847,8 +908,9 @@ impl TxCore {
     /// The shared launch path, under the create lock: `session` is the record to run, already
     /// `Running` (and `Starting`), under a free name, in its `cwd`. The profile is written,
     /// the engine's plan taken and its workspace applied; then tmux starts the program with
-    /// `extra_env` on top of core's environment, `@tx-id` links the session, and the record is
-    /// saved. A program that exits at once takes its session (and, if it was the
+    /// the definition's `env` and then the agent's own on top of core's environment, `@tx-id`
+    /// links the session, and the record is
+    /// saved. A program that is not there is refused before tmux is asked. A program that exits at once takes its session (and, if it was the
     /// last one, the server) with it before `@tx-id` can be set: that is a session that ran and
     /// exited, not a failure to start one; the record says so and `true` comes back. A failure
     /// leaves no tmux session and no profile behind.
@@ -856,7 +918,6 @@ impl TxCore {
         &self,
         session: &mut Agent,
         engine: EngineLaunch<'_>,
-        extra_env: &[(String, String)],
     ) -> Result<bool, CoreError> {
         let profile_file = self.profile_path(&session.id);
         let cleanup_profile = || {
@@ -876,7 +937,9 @@ impl TxCore {
             env.push((key.to_owned(), directory.to_string_lossy().into_owned()));
         }
         merge_env(&mut env, &self.config.env);
-        merge_env(&mut env, extra_env);
+        validate_env(&engine.resolved.env)?;
+        merge_env(&mut env, &engine.resolved.env);
+        merge_env(&mut env, &session.env);
 
         // The secrets the MCP servers name come from the caller, explicitly: the session would
         // otherwise see only the tmux server's environment from whenever it started.
@@ -919,6 +982,13 @@ impl TxCore {
             cleanup_profile();
             return Err(CoreError::InvalidName(plan.program));
         }
+        if !program::resolves(&plan.program, &session.working_directory) {
+            cleanup_profile();
+            return Err(CoreError::ProgramNotFound {
+                engine: session.engine,
+                program: plan.program,
+            });
+        }
         if let Some(engine_data) = plan.engine_data {
             session
                 .ext
@@ -954,6 +1024,7 @@ impl TxCore {
         };
         if exited_at_once {
             mark_ended(session);
+            cleanup_profile();
         }
         if let Err(error) = self.save(session) {
             return Err(undo(CoreError::Store(error)));
@@ -1002,13 +1073,15 @@ impl TxCore {
         }
         session.state = LlmEngineState::Starting;
         session.idle_reason = None;
-        adapter.restore(&session, &self.config.archive_directory(id))?;
+        let archive_dir = self.config.archive_directory(id);
+        decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
+        adapter.restore(&session, &archive_dir)?;
         let engine = EngineLaunch {
             adapter,
             resolved,
             opening: Opening::Resume,
         };
-        let exited_at_once = self.start_locked(&mut session, engine, &[])?;
+        let exited_at_once = self.start_locked(&mut session, engine)?;
         let mut events = vec![event(EventType::Respawned, &session, None, "")];
         if exited_at_once {
             events.push(exited_before_registration(&session));
@@ -1245,6 +1318,24 @@ impl TxCore {
         Ok(session)
     }
 
+    /// Replaces what the agent's next launch is given on top of its definition: its environment,
+    /// and its definition choice with the extras and the tools it does not get. The running
+    /// process is not touched: a respawn picks the change up.
+    pub fn set_launch_overrides(
+        &self,
+        id: &AgentId,
+        env: Vec<(String, String)>,
+        definition: Option<DefinitionChoice>,
+    ) -> Result<Agent, CoreError> {
+        validate_env(&env)?;
+        let _session = self.locks.agent(id).map_err(CoreError::Lock)?;
+        let mut session = self.get_agent(id)?;
+        session.env = env;
+        session.definition = definition;
+        self.save(&mut session)?;
+        Ok(session)
+    }
+
     /// One `list-sessions`; a `Running` record without a live `@tx-id` becomes `Exited`.
     pub fn refresh_agent(&self, id: &AgentId) -> Result<RefreshResult, CoreError> {
         let (result, exited) = {
@@ -1259,6 +1350,39 @@ impl TxCore {
         };
         self.emit(exited.into_iter().collect());
         Ok(result)
+    }
+
+    /// One `list-sessions` and one store scan: refreshes every vanished running record and returns
+    /// every readable record (post-refresh) alongside the records the scan skipped.
+    pub fn refresh_all_records(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), CoreError> {
+        let (mut records, skipped) = self.store.scan()?;
+        let live = self.tmux.list_live()?;
+        for session in &mut records {
+            if session.state == LlmEngineState::Ended || live.contains(&session.id) {
+                continue;
+            }
+            let exited = {
+                let _lock = self.locks.agent(&session.id).map_err(CoreError::Lock)?;
+                // Re-load under the lock: another process may have stopped it meanwhile.
+                match self.store.load(&session.id)? {
+                    Some(current) if current.state != LlmEngineState::Ended => {
+                        Some(self.mark_exited(current)?)
+                    }
+                    Some(current) => {
+                        *session = current;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            // Emitted per record, right after its lock is released: a later failure cannot
+            // swallow an exit that was already saved, and sinks see each exit as it happens.
+            if let Some((updated, exited)) = exited {
+                self.emit(vec![exited]);
+                *session = updated;
+            }
+        }
+        Ok((records, skipped))
     }
 
     /// One `list-sessions` for every record; returns the records that changed. Records are
@@ -1297,6 +1421,7 @@ impl TxCore {
     fn mark_exited(&self, mut session: Agent) -> Result<(Agent, Event), CoreError> {
         mark_ended(&mut session);
         self.save(&mut session)?;
+        let _ = std::fs::remove_file(self.profile_path(&session.id));
         self.archive_conversation(&session);
         let exited = event(EventType::Exited, &session, None, "");
         Ok((session, exited))
@@ -1387,6 +1512,7 @@ impl TxCore {
             mark_ended(&mut session);
             self.save(&mut session)?;
             self.tmux.kill_session(&live.session_target)?;
+            let _ = std::fs::remove_file(self.profile_path(&session.id));
             session
         };
         self.archive_conversation(&session);
@@ -1699,6 +1825,7 @@ mod tests {
             last_modified_at: 1.0,
             last_activity_at: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            env: Vec::new(),
             parent_id: parent.map(|p| p.parse().unwrap()),
             ext: std::collections::BTreeMap::new(),
             other: serde_json::Map::new(),

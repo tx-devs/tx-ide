@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use common_cli::{repository_at, shim_path_in};
+use common_cli::{engine_clis_path, repository_at, shim_path_in};
 
 struct Sandbox {
     root: tempfile::TempDir,
@@ -354,6 +354,8 @@ fn an_invalid_application_name_is_refused_before_any_file() {
 #[test]
 fn the_config_file_lives_in_the_config_directory() {
     let sandbox = Sandbox::new();
+    // Every engine's CLI installed, so `tx engines` lists the kinds alone.
+    let path = engine_clis_path(sandbox.path());
     let write = |directory: &Path| {
         std::fs::create_dir_all(directory).unwrap();
         std::fs::write(
@@ -364,17 +366,29 @@ fn the_config_file_lives_in_the_config_directory() {
     };
     write(&sandbox.home().join(".config/tx-ide"));
     assert_eq!(
-        sandbox.ok(&["engines"], &[]),
+        sandbox.ok(&["engines"], &[("PATH", path.as_str())]),
         "antigravity\nclaude\ncursor\n"
     );
     let xdg = sandbox.path().join("xdg-config");
     assert_eq!(
-        sandbox.ok(&["engines"], &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())]),
+        sandbox.ok(
+            &["engines"],
+            &[
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("PATH", path.as_str())
+            ],
+        ),
         "antigravity\nclaude\ncodex\ncursor\n"
     );
     write(&xdg.join("tx-ide"));
     assert_eq!(
-        sandbox.ok(&["engines"], &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())]),
+        sandbox.ok(
+            &["engines"],
+            &[
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("PATH", path.as_str())
+            ],
+        ),
         "antigravity\nclaude\ncursor\n"
     );
 }

@@ -14,7 +14,7 @@ usage: tx [--config-dir DIR] [--data-dir DIR] [--state-dir DIR] [--cache-dir DIR
 verbs:
   create NAME --cwd DIR --prompt T [--engine ENGINE] [--role R]... [--option KEY=VALUE]... [--model M]
                 [--effort E] [--parent ID] [--tag T]... [--env KEY=VALUE]...
-                [--agent A [--skill S]... [--mcp M]... [--tool T]...] [--engine-args ARGS]
+                [--agent A [--skill S]... [--mcp M]... [--tool T]... [--no-tool T]...] [--engine-args ARGS]
                                                                     start an agent; prints its id. It runs in its own
                                                                     worktree of the checkout DIR (name NAME, else NAME-2 …).
                                                                     --model M and --effort E are --option model=M / effort=E;
@@ -23,8 +23,9 @@ verbs:
                                                                     comes from `agent:` in the config file.
                                                                     --agent A runs the agent definition A (see
                                                                     `harness ls`): its prompt, tools, MCP servers and
-                                                                    skills, plus the --skill/--mcp/--tool extras, all kept
-                                                                    on the record and resolved again at every respawn;
+                                                                    skills, plus the --skill/--mcp/--tool extras and
+                                                                    minus the --no-tool ones, all kept on the record
+                                                                    and resolved again at every respawn;
                                                                     with --agent, the roles are the --roles given, else
                                                                     the definition's `roles:`.
                                                                     --engine-args ARGS: arguments passed to the engine
@@ -60,13 +61,15 @@ verbs:
   interrupt TARGET                                                  abort the agent's running turn
   respawn TARGET                                                    start an ended agent again: same record, worktree
                                                                     and conversation; prints its id and name
-  gc [--older-than DURATION] [--dry-run]                            delete the build output (`worktree.build_outputs`)
+  gc [--older-than DURATION] [--dry-run] [--prune-worktrees]        delete the build output (`worktree.build_outputs`)
                                                                     in the worktrees of agents ended longer ago than
                                                                     DURATION (default 1d; 30m, 2h, 90s, 1.5d, bare
-                                                                    minutes); size freed per worktree, then the total.
-                                                                    Worktree, branch, record and conversation stay, so
-                                                                    respawn works. --dry-run: the same, nothing deleted
-  engines                                                           the kinds of the active engines, one per line
+                                                                    minutes) and orphaned worktrees; size freed per
+                                                                    worktree, then the total. --prune-worktrees also
+                                                                    removes clean, merged ended/orphaned worktrees.
+                                                                    --dry-run: the same, nothing deleted
+  engines                                                           the kinds of the active engines, one per line;
+                                                                    `(not installed)` after one whose CLI is not on PATH
   harness ls [agents|skills|mcp|tools]                              name and description of each agent, skill and MCP
                                                                     server of the harness, every kind or one; yours
                                                                     (<config>/harness) win by name over the shipped ones
@@ -87,6 +90,13 @@ verbs:
                                                                     of {id, status, detail, origin, directory, description,
                                                                     tier, requires, needs, verbs, engine}, origin being
                                                                     shipped or user
+  config [--defaults | --path | --minimize]                         the config in use: your config.yaml laid over tx's
+                                                                    defaults, your values marked; --defaults: every
+                                                                    default with its documentation (the core's, and the
+                                                                    settings of each installed plugin's manifest);
+                                                                    --path: your file; --minimize: drop from your file the
+                                                                    values equal to tx's defaults, keeping a backup, and
+                                                                    list those an older install wrote that differ
   update [--bundles DIR --binaries DIR [--link]]                    bring this machine up to this tx: run the update steps
                                                                     it has not had yet (<data>/update-version), then each
                                                                     plugin's updater (the IDE's tmux config, keys, shipped
@@ -111,7 +121,11 @@ skills from --skill-dir, else <data>/harness/skills (written by `tx update`), th
 (written by `tx update`), then <config>/plugins (your own).
 A flag left out is read from its variable: $TX_PROFILE_PATH, $TX_SKILL_PATH, $TX_PLUGIN_PATH
 (colon-separated), $TX_CONFIG_FILE, $TX_SESSION_ENV (a JSON object, for --env).
-The config file is <config>/config.yaml (--config FILE overrides); every key is optional:
+The config file is <config>/config.yaml (--config FILE overrides). It is yours: tx never writes
+it on its own, only when you run `switch` (prefix+P), a settings panel such as the timeline's C,
+or `config --minimize`. It holds only the keys you change. Every other key keeps tx's default,
+which comes with the binary and the installed plugins (`config --defaults` prints them all), so
+a default tx changes later reaches you:
   agent:                        defaults for create; a flag given replaces its key
     engine: claude              an engine kind (see `engines`)
     roles: []                   empty: the definition's `roles`; any --role replaces the list
@@ -119,10 +133,27 @@ The config file is <config>/config.yaml (--config FILE overrides); every key is 
     model: claude-opus-5-5      null: the engine's own default
     effort: 3                   1-5 (or the engine's own word); null: the engine's own default
   worktree:
-    build_outputs: [target]     paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
+    build_outputs: [target, node_modules, .venv, dist, .next]
+                                paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
+  theme:                        colours of everything tx draws (`update` applies a change); or a name alone
+    name: terminal              terminal | tokyo-night | <themes/name>
+    glyphs: unicode             unicode | ascii
   plugins:                      one entry per plugin id (see `plugins`)
-    <id>: { enabled: true, settings: {...} }
+    <id>: { enabled: true, settings: {...} }    settings are laid over the plugin's own, key by key
 ";
+
+/// What `config` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigView {
+    /// The user's file laid over the defaults, the user's values marked.
+    Effective,
+    /// Every default, with the comments that document each key.
+    Defaults,
+    /// Where the user's file is.
+    Path,
+    /// Not a view: the user's file rewritten without the values that are tx's.
+    Minimize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verb {
@@ -196,15 +227,20 @@ pub enum Verb {
         target: String,
     },
     /// Delete the configured build output in the worktrees of agents ended longer ago than
-    /// `older_than`.
+    /// `older_than` (and orphaned worktrees), optionally pruning clean merged worktrees.
     Gc {
         older_than: Duration,
         dry_run: bool,
+        prune_worktrees: bool,
     },
     Engines,
     /// `plugins [--json]`: every plugin and its status.
     Plugins {
         json: bool,
+    },
+    /// `config [--defaults|--path]`: the config as tx reads it.
+    Config {
+        view: ConfigView,
     },
     /// `update`: the pending update steps, then every plugin's updater. Its arguments are
     /// `update`'s own to read.
@@ -363,6 +399,19 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             }
             Verb::Plugins { json }
         }
+        Some("config") => Verb::Config {
+            view: match cursor.next() {
+                None => ConfigView::Effective,
+                Some("--defaults") => ConfigView::Defaults,
+                Some("--path") => ConfigView::Path,
+                Some("--minimize") => ConfigView::Minimize,
+                Some(other) => {
+                    return Err(usage(format!(
+                        "config takes --defaults, --path or --minimize, got {other:?}"
+                    )));
+                }
+            },
+        },
         Some("update") => Verb::Update {
             arguments: cursor.rest(),
         },
@@ -519,6 +568,7 @@ fn parse_create(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
             "--skill" => extras.skills.push(cursor.value(flag)?.to_owned()),
             "--mcp" => extras.mcp_servers.push(cursor.value(flag)?.to_owned()),
             "--tool" => extras.tools.push(cursor.value(flag)?.to_owned()),
+            "--no-tool" => extras.disallowed_tools.push(cursor.value(flag)?.to_owned()),
             "--parent" => parent = Some(cursor.value(flag)?.to_owned()),
             "--tag" => tags.push(cursor.value(flag)?.to_owned()),
             "--env" => env.push(env_pair(cursor.value(flag)?)?),
@@ -537,7 +587,11 @@ fn parse_create(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let definition = match agent {
         Some(agent) => Some(Box::new(crate::DefinitionChoice { agent, ..extras })),
         None if extras == crate::DefinitionChoice::default() => None,
-        None => return Err(usage("--skill, --mcp and --tool extend an --agent")),
+        None => {
+            return Err(usage(
+                "--skill, --mcp, --tool and --no-tool extend an --agent",
+            ));
+        }
     };
     Ok(Verb::Create {
         name,
@@ -617,6 +671,7 @@ pub const GC_OLDER_THAN: Duration = Duration::from_secs(24 * 60 * 60);
 fn parse_gc(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let mut older_than = GC_OLDER_THAN;
     let mut dry_run = false;
+    let mut prune_worktrees = false;
     while let Some(flag) = cursor.next() {
         match flag {
             "--older-than" => {
@@ -629,12 +684,14 @@ fn parse_gc(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
                 older_than = Duration::from_secs_f64(minutes * 60.0);
             }
             "--dry-run" => dry_run = true,
+            "--prune-worktrees" => prune_worktrees = true,
             other => return Err(usage(format!("gc: unexpected argument {other:?}"))),
         }
     }
     Ok(Verb::Gc {
         older_than,
         dry_run,
+        prune_worktrees,
     })
 }
 
@@ -801,7 +858,7 @@ mod tests {
     #[test]
     fn create_with_an_agent_definition_and_extras() {
         let Verb::Create { definition, .. } = parse_str(
-            "create w --cwd /w --prompt go --agent pm --skill s1 --mcp probe --tool WebFetch --skill s2",
+            "create w --cwd /w --prompt go --agent pm --skill s1 --mcp probe --tool WebFetch --skill s2 --no-tool Agent",
         )
         .unwrap()
         .verb
@@ -815,13 +872,14 @@ mod tests {
                 skills: vec!["s1".into(), "s2".into()],
                 mcp_servers: vec!["probe".into()],
                 tools: vec!["WebFetch".into()],
+                disallowed_tools: vec!["Agent".into()],
             }))
         );
         assert_eq!(
             parse_str("create w --cwd /w --prompt go --skill s")
                 .unwrap_err()
                 .0,
-            "--skill, --mcp and --tool extend an --agent"
+            "--skill, --mcp, --tool and --no-tool extend an --agent"
         );
     }
 
@@ -1079,14 +1137,18 @@ mod tests {
             parse_str("gc").unwrap().verb,
             Verb::Gc {
                 older_than: GC_OLDER_THAN,
-                dry_run: false
+                dry_run: false,
+                prune_worktrees: false,
             }
         );
         assert_eq!(
-            parse_str("gc --older-than 2h --dry-run").unwrap().verb,
+            parse_str("gc --older-than 2h --dry-run --prune-worktrees")
+                .unwrap()
+                .verb,
             Verb::Gc {
                 older_than: Duration::from_secs(2 * 60 * 60),
-                dry_run: true
+                dry_run: true,
+                prune_worktrees: true,
             }
         );
         for bad in [

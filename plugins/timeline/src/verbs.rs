@@ -9,12 +9,13 @@ use std::io::Write;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use serde_json::Value;
+use tx_client::settings::Values;
 use tx_client::show::Show;
 use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
-use crate::app::DEFAULT_WINDOW_MIN;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
 use crate::{PLUGIN_ID, run};
 
@@ -25,7 +26,6 @@ pub const POPUP_SESSION: &str = "tx-timeline";
 const POPUP_LOCK: &str = "popup.lock";
 const DEFAULT_SNAPSHOT_COLUMNS: u16 = 120;
 const DEFAULT_SNAPSHOT_ROWS: u16 = 40;
-const RESIDENT_WINDOW: &str = "30m";
 /// prefix+T's popup.
 const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
@@ -81,7 +81,8 @@ fn positive(raw: &str) -> Option<f64> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub days: f64,
-    pub window: f64,
+    /// `--last`, as given: for this run, it replaces the saved `window` setting.
+    pub last: Option<String>,
     pub snapshot: bool,
     pub columns: u16,
     pub rows: u16,
@@ -93,7 +94,7 @@ pub struct Options {
 pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, String> {
     let mut options = Options {
         days: DEFAULT_DAYS,
-        window: DEFAULT_WINDOW_MIN,
+        last: None,
         snapshot: false,
         columns: DEFAULT_SNAPSHOT_COLUMNS,
         rows: DEFAULT_SNAPSHOT_ROWS,
@@ -117,8 +118,9 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
                 options.days = positive(value).ok_or_else(|| bad("invalid positive number"))?
             }
             "--last" => {
-                options.window = parse_duration_minutes(value)
+                parse_duration_minutes(value)
                     .ok_or_else(|| bad("expected a duration like 30m, 2h or 90s"))?;
+                options.last = Some(value.clone());
             }
             "--cols" | "--rows" => {
                 let number: i64 = value.parse().map_err(|_| bad("expected an integer"))?;
@@ -189,16 +191,22 @@ impl Verb for Timeline {
             }
         };
         let mut builder = builder(core);
-        let days = options.days.max(options.window / 1440.0);
+        let mut flags = Values::new();
+        if let Some(last) = options.last {
+            flags.insert("window".to_owned(), Value::String(last));
+        }
         if options.snapshot {
             let now = options.now.unwrap_or_else(tx_core::events::now);
+            let saved = run::store(core).map_err(failed)?.saved().clone();
+            let window = run::initial_window(&saved, &flags);
+            let days = options.days.max(window / 1440.0);
             let payload = run::payload(core, &mut builder, days, now).map_err(failed)?;
-            let text = run::snapshot(payload, now, options.window, options.columns, options.rows);
+            let text = run::snapshot(payload, now, saved, flags, options.columns, options.rows);
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
         }
         let resident = self.resident.then_some(POPUP_SESSION);
-        run::run(core, builder, days, options.window, resident).map_err(failed)?;
+        run::run(core, builder, options.days, flags, resident).map_err(failed)?;
         Ok(0)
     }
 }
@@ -225,7 +233,7 @@ fn tx_command(core: &TxCore, arguments: &[&str]) -> String {
 /// hold the popup lock.
 fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
     if !ui.has_session(POPUP_SESSION) {
-        let argv = tx_argv(core, &[RESIDENT_VERB, "--last", RESIDENT_WINDOW]);
+        let argv = tx_argv(core, &[RESIDENT_VERB]);
         views::open(
             ui,
             &ViewRequest {
@@ -277,7 +285,8 @@ impl Verb for TimelineOpen {
             return Ok(2);
         };
         let command = tx_command(core, &[ATTACH_VERB, pane, client]);
-        let title = tx_client::theme::popup_title("timeline");
+        // the mark, then the name without the `·` the shared popup title puts between them
+        let title = "#[#{@tx-accent-style}] #{@tx-mark}#[default] Timeline ";
         Ui::from_core(core)
             .run(&[
                 "display-popup",
@@ -293,7 +302,7 @@ impl Verb for TimelineOpen {
                 "-y",
                 "1",
                 "-T",
-                &title,
+                title,
                 &command,
             ])
             .map_err(failed)?;
@@ -340,6 +349,32 @@ impl Verb for TimelineAttach {
         lock.lock().map_err(failed)?;
         ensure_resident(core, &ui)?;
         drop(lock);
+        let attached_client = client
+            .clone()
+            .or_else(|| ui.display_message("#{client_name}", None));
+        let target_session = format!("={POPUP_SESSION}:");
+        match attached_client.as_deref() {
+            Some(attached_client) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::CLIENT_OPTION, attached_client);
+            }
+            None => {
+                ui.quiet(&[
+                    "set-option",
+                    "-u",
+                    "-t",
+                    &target_session,
+                    run::CLIENT_OPTION,
+                ]);
+            }
+        }
+        match pane {
+            Some(pane) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::PANE_OPTION, pane);
+            }
+            None => {
+                ui.quiet(&["set-option", "-u", "-t", &target_session, run::PANE_OPTION]);
+            }
+        }
         let status = ui
             .command(&["attach-session", "-t", &format!("={POPUP_SESSION}")])
             .stdin(Stdio::inherit())
@@ -348,19 +383,11 @@ impl Verb for TimelineAttach {
             .map_err(failed)?;
         // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
-            ui.quiet(&[
-                "set-option",
-                "-u",
-                "-t",
-                &format!("={POPUP_SESSION}:"),
-                run::GOTO_OPTION,
-            ]);
+            ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);
             let (show, name) = pick
                 .split_once(' ')
                 .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
-            let client = client
-                .or_else(|| ui.display_message("#{client_name}", None))
-                .ok_or_else(|| failed("not inside tmux"))?;
+            let client = attached_client.ok_or_else(|| failed("not inside tmux"))?;
             let show = Show::parse(show)
                 .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
             if let Err(reason) = ui.show_session(&client, show, name, pane) {
@@ -470,7 +497,7 @@ mod tests {
     fn options_default_and_parse() {
         let options = parse_options(&[], &ALL).unwrap();
         assert_eq!(options.days, 14.0);
-        assert_eq!(options.window, DEFAULT_WINDOW_MIN);
+        assert_eq!(options.last, None);
         assert!(!options.snapshot);
         let options = parse_options(
             &argv(&[
@@ -490,12 +517,12 @@ mod tests {
         assert_eq!(
             (
                 options.days,
-                options.window,
+                options.last.as_deref(),
                 options.snapshot,
                 options.columns,
                 options.now
             ),
-            (2.5, 120.0, true, 20, Some(9.0))
+            (2.5, Some("2h"), true, 20, Some(9.0))
         );
     }
 

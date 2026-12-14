@@ -9,7 +9,7 @@ use tx_client::tmux::Ui;
 use tx_client::views::{self, ViewKind, ViewRequest};
 
 const USAGE: &str = "usage: tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [--tag <tag>]… [--bound <value>] [-- <program> [<argument>…]]\n\
-                     \x20      tx ui view ls\n\
+                     \x20      tx ui view ls [--attachable]\n\
                      \x20      tx ui view close <name>";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +78,8 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
             Some(arguments) => open(core, &ui, io, arguments),
             None => usage(io),
         },
-        Some((sub, [])) if sub == "ls" => ls(core, &ui, io),
+        Some((sub, [])) if sub == "ls" => ls(core, &ui, io, false),
+        Some((sub, [flag])) if sub == "ls" && flag == "--attachable" => ls(core, &ui, io, true),
         Some((sub, [name])) if sub == "close" => close(&ui, io, name),
         _ => usage(io),
     }
@@ -123,11 +124,16 @@ fn open(
 
 /// One view per line: `name kind parent cwd tags bound`, tab-separated; the parent is the
 /// agent's name (every remaining parent is known to core once the orphans are closed).
-fn ls(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
+/// `attachable`: only the home views, the ones `tx ui attach` takes.
+fn ls(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, attachable: bool) -> Result<i32, VerbError> {
     for closed in views::close_orphans(ui, core).map_err(failed)? {
         let _ = writeln!(io.stderr, "closed orphaned view '{closed}'");
     }
-    for view in views::list(ui).map_err(failed)? {
+    for view in views::list(ui)
+        .map_err(failed)?
+        .into_iter()
+        .filter(|view| !attachable || view.kind == ViewKind::Home)
+    {
         let parent = match &view.parent_id {
             Some(id) => core.get_agent(id)?.name,
             None => String::new(),

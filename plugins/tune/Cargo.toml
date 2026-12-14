@@ -1,0 +1,26 @@
+[package]
+name = "tx-tune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "tx-core plugin: what an agent's engine sends to the model (`tune probe`) and how a real session went (`tune diagnose`)."
+
+# The plugin as its own program: what `plugin.yaml` names for its verb.
+[[bin]]
+name = "tx-tune"
+path = "src/main.rs"
+
+[dependencies]
+tx-core.workspace = true
+tx-client.workspace = true
+tx-chat = { path = "../chat" }
+ratatui = "0.30"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

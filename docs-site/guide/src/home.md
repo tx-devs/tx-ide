@@ -11,10 +11,13 @@ floor's hook, its popups, the pane's next program, the other plugins' verbs it r
 
 ## The attach path
 
-`tx ui attach` belongs to the `ide` plugin, `plugins/ide`. It does three things:
+`tx ui attach [VIEW]` belongs to the `ide` plugin, `plugins/ide`. VIEW is a home view's name,
+by default `plugins.ide.settings.default_view` (`home`); the steps below use `home`. It does
+three things:
 
 1. **Ensure the `home` view.** If there is no session named `home`, it creates one: a view of
-   kind `home` running your shell, window named `home`, status bar and pane-border labels on.
+   kind `home` running your shell, window named `home`, status bar and pane-border labels on. A
+   session of that name that is an agent or another kind of view is refused.
 2. **Hand the pane to the home plugin.** If the `home` plugin is active (the core has a verb named
    `_home-install`), attach runs it with the argument `home`, on every attach. A
    failure here is reported and never stops the attach.

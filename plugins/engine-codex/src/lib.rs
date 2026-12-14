@@ -930,6 +930,7 @@ mod tests {
             last_modified_at: 1.0,
             last_activity_at: None,
             tags: Vec::new(),
+            env: Vec::new(),
             parent_id: None,
             ext,
             other: serde_json::Map::new(),
@@ -1872,6 +1873,7 @@ mod tests {
             tools: vec!["Read".to_owned(), "Nope".to_owned()],
             disallowed_tools: Vec::new(),
             skills: vec!["pdf".to_owned(), "tx-artifacts".to_owned()],
+            mcp_servers: Vec::new(),
             lines: [("skills".to_owned(), 6)].into_iter().collect(),
         }];
         let skills = [("pdf".to_owned(), tx_core::SkillProvider::ClaudeBundled)]

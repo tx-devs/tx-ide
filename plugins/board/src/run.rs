@@ -32,11 +32,9 @@ pub const GOTO_OPTION: &str = "@tx_board_goto";
 /// The agent definition `s` starts.
 pub const AGENT_DEFINITION: &str = "developer";
 
-/// `detach-client -s`: every client viewing `session` (the popup's nested attach) lets go.
+/// The popup's nested attach on `session` that pressed the key lets go; another screen's stays.
 pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
-    tmux.run(&["detach-client", "-s", &format!("={session}")])
-        .map(drop)
-        .map_err(io::Error::other)
+    tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
 /// What the loop runs on.
@@ -105,17 +103,28 @@ fn event_loop(
     let mut viewer_asked = false;
     let mut next_records = Instant::now() + RECORDS_TICK;
     let mut next_github = Instant::now() + GITHUB_TICK;
+    let mut pending_event: Option<Event> = None;
     while !app.quit {
         terminal.draw(|frame| ui::render(app, frame))?;
-        let wait = next_records
-            .saturating_duration_since(Instant::now())
-            .min(if app.refreshing {
-                Duration::from_millis(200)
-            } else {
-                RECORDS_TICK
-            });
-        if event::poll(wait)?
-            && let Event::Key(key) = event::read()?
+        let first_event = match pending_event.take() {
+            Some(event) => Some(event),
+            None => {
+                let wait =
+                    next_records
+                        .saturating_duration_since(Instant::now())
+                        .min(if app.refreshing {
+                            Duration::from_millis(200)
+                        } else {
+                            RECORDS_TICK
+                        });
+                if event::poll(wait)? {
+                    Some(event::read()?)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(Event::Key(key)) = first_event
             && key.kind != KeyEventKind::Release
         {
             app.handle_key(key);
@@ -174,9 +183,28 @@ fn event_loop(
         {
             detach_session(tmux, session)?;
             app.quit = false;
+            pending_event = wait_while_detached(tmux, session)?;
+            next_records = Instant::now();
+            next_github = Instant::now();
         }
     }
     Ok(())
+}
+
+/// Parks a detached resident board so it stops redrawing and polling GitHub until re-attached.
+/// Returns the waking key event so the first keypress on re-attach is never dropped.
+fn wait_while_detached(tmux: &Ui, session: &str) -> io::Result<Option<Event>> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+    while !tmux.session_attached(session) {
+        if event::poll(CHECK_INTERVAL)? {
+            match event::read()? {
+                Event::FocusGained | Event::Resize(..) => return Ok(None),
+                event @ Event::Key(_) => return Ok(Some(event)),
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Carries a request out; `Ok(true)` when the issues should be fetched again.

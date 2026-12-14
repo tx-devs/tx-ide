@@ -83,7 +83,10 @@ fn disabled_plugin_hides_the_verbs() {
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  artifacts: { enabled: false }\n");
     let stderr = cli.fails(&["artifact", "ls"], 2);
-    assert!(stderr.contains("unknown verb \"artifact\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"artifact\" belongs to plugin \"artifacts\", which is disabled\n"
+    );
 }
 
 /// The program of a plugin's bundle, as `tx` runs it.
@@ -302,8 +305,15 @@ fn two_concurrent_modifies_produce_two_contiguous_revs() {
         );
     }
     let dir = data_dir(&cli).join(&id).join("revs");
-    for rev in revs(&cli, &id) {
-        assert!(dir.join(format!("{rev}.md")).is_file(), "rev {rev}");
+    let recorded = revs(&cli, &id);
+    let latest = *recorded.last().unwrap();
+    for rev in recorded {
+        let name = if rev == latest {
+            format!("{rev}.md")
+        } else {
+            format!("{rev}.md.gz")
+        };
+        assert!(dir.join(&name).is_file(), "rev {rev} ({name})");
     }
     assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
 }
@@ -344,7 +354,7 @@ fn doctor_repair_removes_only_the_orphan_rev() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, [".3.abc.tmp", "0.md", "1.md", "notes.txt"]);
+    assert_eq!(left, [".3.abc.tmp", "0.md.gz", "1.md", "notes.txt"]);
     assert_eq!(std::fs::read(revs_dir.join("1.md")).unwrap(), b"v1\n");
     cli.ok(&["artifact", "modify", &id, &blocked]);
     assert_eq!(revs(&cli, &id), [0, 1, 2]);
@@ -760,7 +770,7 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
         "TX_PLUGIN_TRACE",
         trace.to_str().unwrap(),
     ]);
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-b", "a"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"
@@ -787,7 +797,7 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
     assert_ne!(common_cli::state_of(&cli, "a"), "ended");
 
     // prefix+a in the view goes back to the controlling session, in the same pane.
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-b", "a"]);
     assert!(
         cli.wait_for(10, || client_sessions(&cli) == ["a", "home"]),
         "{:?}",
@@ -795,7 +805,7 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
     );
 
     // prefix+a on the same artifact again shows the view already open; no second one.
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-b", "a"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"
@@ -834,7 +844,7 @@ fn prefix_a_in_a_short_pane_opens_a_clamped_scrolling_picker() {
     }
     // a's pane keeps 9 of home's 40 rows; the list needs 13 lines plus the popup's 6.
     cli.tmux(&["split-window", "-d", "-v", "-l", "30", "-t", "=home:", "sh"]);
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-b", "a"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"
@@ -883,7 +893,13 @@ fn artifact_go_attach_to_starts_on_the_firing_pane() {
     ]);
     assert_eq!(terminal_table(&cli), "tx-attach-to");
     assert_eq!(
-        cli.tmux_out(&["show-options", "-gv", "@tx-attach-to-session"]),
+        cli.tmux_out(&[
+            "show-options",
+            "-v",
+            "-t",
+            "=home:",
+            "@tx-attach-to-session"
+        ]),
         "plan-md"
     );
     assert_eq!(
@@ -898,7 +914,13 @@ fn artifact_go_attach_to_starts_on_the_firing_pane() {
 
     cli.ok(&["_artifact-go", "a", &client, "attach-to", "session", &a]);
     assert_eq!(
-        cli.tmux_out(&["show-options", "-gv", "@tx-attach-to-session"]),
+        cli.tmux_out(&[
+            "show-options",
+            "-v",
+            "-t",
+            "=home:",
+            "@tx-attach-to-session"
+        ]),
         "a"
     );
     outer_keys(&cli, &["Escape"]);
@@ -961,4 +983,85 @@ fn the_menu_reports_a_session_it_does_not_know() {
         "{output:?}"
     );
     cli.fails(&["_artifact-go", "a", "c", "jump", "artifact", "x"], 2);
+}
+
+#[test]
+fn purge_archived_deletes_archived_artifacts_and_keeps_active_ones() {
+    let cli = Cli::new();
+    let keep = create(&cli, "user", "keep.md", "keep\n");
+    let drop_one = create(&cli, "user", "drop.md", "drop\n");
+    cli.ok(&["artifact", "archive", &drop_one]);
+
+    // Refuses to purge without `--archived`.
+    let stderr = cli.fails(&["artifact", "purge"], 2);
+    assert!(stderr.contains("--archived"), "{stderr}");
+
+    // Dry run reports without deleting.
+    let dry = cli.ok(&["artifact", "purge", "--archived", "--dry-run"]);
+    assert!(dry.contains("Would purge 1 archived artifact(s)"), "{dry}");
+    assert!(data_dir(&cli).join(format!("{drop_one}.json")).is_file());
+
+    // Real purge removes the archived artifact's record and content dir.
+    let purged = cli.ok(&["artifact", "purge", "--archived"]);
+    assert!(purged.contains("Purged 1 archived artifact(s)"), "{purged}");
+    assert!(!data_dir(&cli).join(format!("{drop_one}.json")).exists());
+    assert!(!data_dir(&cli).join(&drop_one).exists());
+    assert!(data_dir(&cli).join(format!("{keep}.json")).is_file());
+    assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
+    assert_eq!(
+        cli.ok(&["artifact", "purge", "--archived"]),
+        "No archived artifacts to purge.\n"
+    );
+}
+
+#[test]
+fn multi_revision_artifact_compresses_history_and_keeps_diff_and_cow_clean() {
+    let cli = Cli::new();
+    let base = "benchmark prose line for compression\n".repeat(80);
+    let id = create(&cli, "user", "spec.md", &base);
+    let next = write_file(&cli, "spec-v2.md", &format!("{base}added line\n"));
+    cli.ok(&["artifact", "modify", &id, &next]);
+
+    let revs_dir = data_dir(&cli).join(&id).join("revs");
+    assert!(!revs_dir.join("0.md").exists());
+    assert!(revs_dir.join("0.md.gz").is_file());
+    assert!(revs_dir.join("1.md").is_file());
+
+    let diff = cli.ok(&["artifact", "diff", &id]);
+    assert!(diff.contains("+added line"), "{diff}");
+    assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
+}
+
+#[test]
+fn compact_retroactively_compresses_legacy_uncompressed_revisions() {
+    let cli = Cli::new();
+    let base = "legacy uncompressed artifact line\n".repeat(100);
+    let id = create(&cli, "user", "legacy.md", &base);
+    let next = write_file(&cli, "legacy-v2.md", &format!("{base}v2\n"));
+    cli.ok(&["artifact", "modify", &id, &next]);
+
+    // Plant an uncompressed rev 0 like a pre-Wave-3 store.
+    let revs_dir = data_dir(&cli).join(&id).join("revs");
+    std::fs::remove_file(revs_dir.join("0.md.gz")).unwrap();
+    std::fs::write(revs_dir.join("0.md"), &base).unwrap();
+
+    let dry = cli.ok(&["artifact", "compact", "--dry-run"]);
+    assert!(
+        dry.contains("Would compact 1 historical revision(s)"),
+        "{dry}"
+    );
+    assert!(revs_dir.join("0.md").is_file());
+
+    let compacted = cli.ok(&["artifact", "compact"]);
+    assert!(
+        compacted.contains("Compacted 1 historical revision(s)"),
+        "{compacted}"
+    );
+    assert!(!revs_dir.join("0.md").exists());
+    assert!(revs_dir.join("0.md.gz").is_file());
+    assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
+    assert_eq!(
+        cli.ok(&["artifact", "compact"]),
+        "Artifacts are already compact.\n"
+    );
 }

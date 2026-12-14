@@ -7,9 +7,8 @@
 //! background `run-shell` that first closes the caller's popup: a client shows one popup at a
 //! time, and tmux silently drops a popup asked for while another is up.
 //!
-//! Attach-to is the key table [`TABLE`] (`plugins/ide/keys/ide.tmux`): h/j/k/l, the arrows, a pane number
-//! or a click select a pane under a gold active border, Enter runs `tx _attach-into`, Esc / q
-//! leave; any other key stays in it.
+//! Attach-to is the key table [`TABLE`] (`plugins/ide/keys/ide.tmux`): h/j/k/l, the arrows, and a click
+//! pick a pane, Enter or a pane number attaches there; Esc / q leave.
 
 use crate::tmux::{Ui, popup_args, shell_quote};
 
@@ -20,7 +19,7 @@ pub const TABLE: &str = "tx-attach-to";
 /// Global option: the session attach-to attaches; the table's Enter reads it.
 pub const SESSION_OPTION: &str = "@tx-attach-to-session";
 /// Attach-to's message, a format; `plugins/ide/keys/ide.tmux` shows the same text after every key.
-pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number or a click picks a pane, Enter attaches here, Esc cancels";
+pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels";
 /// Seconds [`Ui::show_popup`] gives a caller running in a popup to exit before closing it.
 const CALLER_EXIT: &str = "0.05";
 /// A session popup covers the whole terminal.
@@ -145,7 +144,16 @@ impl Ui {
             "pane-active-border-style",
             &border,
         ])
-        .and_then(|_| self.run(&["set-option", "-g", SESSION_OPTION, session]))
+        // On the terminal's own session, so two screens picking at once keep their own target.
+        .and_then(|_| {
+            self.run(&[
+                "set-option",
+                "-t",
+                &format!("={outer_session}:"),
+                SESSION_OPTION,
+                session,
+            ])
+        })
         .and_then(|_| self.run(&["switch-client", "-c", &outer, "-T", TABLE]))
         .and_then(|_| self.run(&["display-message", "-c", &outer, "-d", "0", MESSAGE]))
         .map(drop)
@@ -190,6 +198,23 @@ impl Ui {
             script.push(self.shell_command(&["set-option", "-u", "-t", &target, option]));
         }
         self.run_shell_background(&script.join("; "))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Runs `command` in a background `run-shell` after giving a caller inside a popup
+    /// [`CALLER_EXIT`] to finish and closing any popup still open on the terminal client.
+    pub fn run_after_popup(&self, client: &str, command: &str) -> Result<(), String> {
+        let target = self
+            .outer_client(client)
+            .map(|(outer, _)| outer)
+            .unwrap_or_else(|| client.to_owned());
+        let script = [
+            format!("sleep {CALLER_EXIT}"),
+            self.shell_command(&["display-popup", "-C", "-c", &target]),
+            command.to_owned(),
+        ]
+        .join("; ");
+        self.run_shell_background(&script)
             .map_err(|error| error.to_string())
     }
 

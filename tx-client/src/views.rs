@@ -4,7 +4,9 @@
 //! Core marks its own sessions with `@tx-id`, and nothing here kills or renames one of those.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use tx_core::{AgentId, CoreError, TxCore};
 
@@ -14,12 +16,19 @@ pub use tx_core::tmux::VIEW_OPTION;
 pub const KIND_OPTION: &str = "@tx-view-kind";
 /// `1` on the home view's floor pane: the pane the home plugin keeps its TUI in.
 pub const HOME_FLOOR_OPTION: &str = "@tx-home-floor";
+/// RPC socket passed to `nvim --listen` by [`open`], used by [`close`] to send `:qa!`.
+pub const NVIM_SOCKET_OPTION: &str = "@tx-nvim-socket";
 const PARENT_OPTION: &str = "@tx-view-parent";
 const BOUND_OPTION: &str = "@tx-view-bound";
 const TAGS_OPTION: &str = "@tx-view-tags";
 const CREATED_OPTION: &str = "@tx-view-created";
 /// What core sets on an agent's session.
-const CORE_ID_OPTION: &str = "@tx-id";
+pub const CORE_ID_OPTION: &str = "@tx-id";
+const NVIM_REMOTE_TIMEOUT: Duration = Duration::from_millis(300);
+const NVIM_EXIT_WAIT: Duration = Duration::from_millis(200);
+const NVIM_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Keep Unix domain socket paths below macOS's 104-byte `sun_path` limit.
+const MAX_SOCKET_PATH_BYTES: usize = 96;
 
 const LIST_FORMAT: &str = "#{session_name}\t#{@tx-view}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
 
@@ -170,25 +179,84 @@ fn guard(ui: &Ui, name: &str) -> Result<(), ViewError> {
     Ok(())
 }
 
-/// What a view's program runs with: `arguments`, and for nvim a startup command that puts
-/// `nvim_runtime` first on the runtimepath and sources its `plugin/tx.lua`. It is `-c`, run
-/// after the user's init, not `--cmd`: lazy.nvim resets the runtimepath during init and would
-/// drop an entry added before it.
-fn program_arguments(program: &str, arguments: &[String], nvim_runtime: &Path) -> Vec<String> {
-    let mut words = arguments.to_vec();
-    if Path::new(program)
+fn is_nvim(program: &str) -> bool {
+    Path::new(program)
         .file_name()
         .is_some_and(|name| name == "nvim")
-    {
+}
+
+fn has_listen_argument(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|argument| argument == "--listen" || argument.starts_with("--listen="))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// RPC socket path for an nvim view under `runtime_dir`, falling back to a hashed filename when
+/// `runtime_dir/nvim-<view_name>.sock` would approach the OS `sun_path` limit.
+fn nvim_socket_path(runtime_dir: &Path, view_name: &str) -> PathBuf {
+    let direct = runtime_dir.join(format!("nvim-{view_name}.sock"));
+    if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+        return direct;
+    }
+    let digest = fnv1a_64(view_name.as_bytes());
+    let hashed = runtime_dir.join(format!("nvim-{digest:016x}.sock"));
+    if hashed.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+        return hashed;
+    }
+    PathBuf::from(format!("/tmp/tx-nvim-{digest:016x}.sock"))
+}
+
+/// What a view's program runs with: `arguments`, and for nvim an optional `--listen <socket>` plus
+/// a startup command that puts `nvim_runtime` first on the runtimepath and sources its
+/// `plugin/tx.lua`, which ends by running `nvim_user_file` when the user has one. It is `-c`, run
+/// after the user's init, not `--cmd`: lazy.nvim resets the runtimepath during init and would drop
+/// an entry added before it.
+fn program_arguments_with_socket(
+    program: &str,
+    arguments: &[String],
+    nvim_runtime: &Path,
+    nvim_user_file: &Path,
+    nvim_socket: Option<&Path>,
+) -> Vec<String> {
+    let mut words = arguments.to_vec();
+    if is_nvim(program) {
+        if let Some(socket) = nvim_socket
+            && !has_listen_argument(arguments)
+        {
+            words.push("--listen".to_owned());
+            words.push(socket.to_string_lossy().into_owned());
+        }
         // `:set` ends a value at an unescaped space.
         let runtime = nvim_runtime
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace(' ', "\\ ");
+        // A Vim literal string: only the quote itself is escaped, by doubling it.
+        let user_file = nvim_user_file.to_string_lossy().replace('\'', "''");
         words.push("-c".to_owned());
-        words.push(format!("set rtp^={runtime} | runtime plugin/tx.lua"));
+        words.push(format!(
+            "let g:tx_user_file = '{user_file}' | set rtp^={runtime} | runtime plugin/tx.lua"
+        ));
     }
     words
+}
+
+fn program_arguments(
+    program: &str,
+    arguments: &[String],
+    nvim_runtime: &Path,
+    nvim_user_file: &Path,
+) -> Vec<String> {
+    program_arguments_with_socket(program, arguments, nvim_runtime, nvim_user_file, None)
 }
 
 /// A directory for tmux's `-c`, which is format-expanded: a literal `#` must be doubled.
@@ -225,6 +293,16 @@ pub fn open(ui: &Ui, request: &ViewRequest<'_>) -> Result<View, ViewError> {
         return Err(ViewError::NameTaken(request.name.to_owned()));
     }
     let working_directory = tmux_directory(request.working_directory);
+    let nvim_socket = if is_nvim(request.program) && !has_listen_argument(request.arguments) {
+        let socket = nvim_socket_path(&ui.runtime_dir(), request.name);
+        if let Some(parent) = socket.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&socket);
+        Some(socket)
+    } else {
+        None
+    };
     let mut create = vec![
         "new-session",
         "-d",
@@ -234,7 +312,13 @@ pub fn open(ui: &Ui, request: &ViewRequest<'_>) -> Result<View, ViewError> {
         &working_directory,
         request.program,
     ];
-    let arguments = program_arguments(request.program, request.arguments, ui.nvim_runtime());
+    let arguments = program_arguments_with_socket(
+        request.program,
+        request.arguments,
+        ui.nvim_runtime(),
+        ui.nvim_user_file(),
+        nvim_socket.as_deref(),
+    );
     create.extend(arguments.iter().map(String::as_str));
     ui.run(&create)?;
     let created_at = tx_core::events::now();
@@ -244,6 +328,9 @@ pub fn open(ui: &Ui, request: &ViewRequest<'_>) -> Result<View, ViewError> {
         (KIND_OPTION, request.kind.as_str().to_owned()),
         (CREATED_OPTION, created_at.to_string()),
     ];
+    if let Some(socket) = &nvim_socket {
+        options.push((NVIM_SOCKET_OPTION, socket.to_string_lossy().into_owned()));
+    }
     if let Some(parent) = request.parent_id {
         options.push((PARENT_OPTION, parent.to_string()));
     }
@@ -287,7 +374,11 @@ pub struct SplitRequest<'a> {
 }
 
 /// The `split-window` argv for `request`, printing the new pane's id.
-fn split_arguments(request: &SplitRequest<'_>, nvim_runtime: &Path) -> Vec<String> {
+fn split_arguments(
+    request: &SplitRequest<'_>,
+    nvim_runtime: &Path,
+    nvim_user_file: &Path,
+) -> Vec<String> {
     let direction = match request.direction {
         SplitDirection::Horizontal => "-h",
         SplitDirection::Vertical => "-v",
@@ -310,6 +401,7 @@ fn split_arguments(request: &SplitRequest<'_>, nvim_runtime: &Path) -> Vec<Strin
         request.program,
         request.arguments,
         nvim_runtime,
+        nvim_user_file,
     ));
     words
 }
@@ -318,7 +410,7 @@ fn split_arguments(request: &SplitRequest<'_>, nvim_runtime: &Path) -> Vec<Strin
 /// a view's first pane: separate words, no shell, and an nvim pane gets tx-client's runtime.
 /// Returns the new pane's id. A single word with spaces still goes through tmux's shell.
 pub fn split(ui: &Ui, request: &SplitRequest<'_>) -> Result<String, ViewError> {
-    let words = split_arguments(request, ui.nvim_runtime());
+    let words = split_arguments(request, ui.nvim_runtime(), ui.nvim_user_file());
     let arguments: Vec<&str> = words.iter().map(String::as_str).collect();
     Ok(ui.run(&arguments)?.trim().to_owned())
 }
@@ -338,10 +430,67 @@ pub fn get(ui: &Ui, name: &str) -> Result<Option<View>, ViewError> {
 }
 
 /// `kill-session`; refuses an agent's session (`@tx-id`) and anything that is not a view.
+/// For nvim views opened with [`NVIM_SOCKET_OPTION`], asks Neovim to `:qa!` cleanly over its
+/// RPC socket before killing the tmux session so its `--embed` backend is never orphaned at
+/// `PPID=1`.
 pub fn close(ui: &Ui, name: &str) -> Result<(), ViewError> {
     guard(ui, name)?;
+    let nvim_socket = ui.session_option(name, NVIM_SOCKET_OPTION);
+    if let Some(socket) = &nvim_socket {
+        shutdown_nvim(socket, || !ui.has_session(name));
+        if ui.has_session(name) {
+            match ui.run(&["kill-session", "-t", &exact_session(name)]) {
+                Ok(_) => {}
+                Err(error) if error.is_no_server() || session_vanished(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let _ = std::fs::remove_file(socket);
+        return Ok(());
+    }
     ui.run(&["kill-session", "-t", &exact_session(name)])?;
     Ok(())
+}
+
+fn session_vanished(error: &UiError) -> bool {
+    let UiError::Failed { stderr, .. } = error else {
+        return false;
+    };
+    stderr.starts_with("can't find session:") || stderr.starts_with("no such session:")
+}
+
+/// Best-effort clean shutdown of an nvim view via its `--listen` socket so its `--embed` server
+/// exits cleanly instead of surviving as a `PPID=1` orphan after `tmux kill-session`.
+fn shutdown_nvim(socket: &str, session_gone: impl Fn() -> bool) {
+    let socket_path = Path::new(socket);
+    if socket_path.exists()
+        && let Ok(mut child) = Command::new("nvim")
+            .args(["--server", socket, "--remote-send", "<C-\\><C-n>:qa!<CR>"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    {
+        let deadline = Instant::now() + NVIM_REMOTE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(NVIM_POLL_INTERVAL);
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let exit_deadline = Instant::now() + NVIM_EXIT_WAIT;
+        while Instant::now() < exit_deadline && socket_path.exists() && !session_gone() {
+            std::thread::sleep(NVIM_POLL_INTERVAL);
+        }
+    }
+    let _ = std::fs::remove_file(socket_path);
 }
 
 /// `rename-session`, under the same guard as `close`.
@@ -566,23 +715,59 @@ mod tests {
     fn nvim_views_get_the_runtime_after_their_own_arguments() {
         let arguments = ["/a/plan.md".to_owned()];
         let runtime = Path::new("/d/tx ide/nvim");
+        let user_file = Path::new("/c/it's mine/nvim/tx.lua");
         let expected = [
             "/a/plan.md",
             "-c",
-            "set rtp^=/d/tx\\ ide/nvim | runtime plugin/tx.lua",
+            "let g:tx_user_file = '/c/it''s mine/nvim/tx.lua' | set rtp^=/d/tx\\ ide/nvim | runtime plugin/tx.lua",
         ];
-        assert_eq!(program_arguments("nvim", &arguments, runtime), expected);
         assert_eq!(
-            program_arguments("/opt/homebrew/bin/nvim", &arguments, runtime),
+            program_arguments("nvim", &arguments, runtime, user_file),
+            expected
+        );
+        assert_eq!(
+            program_arguments("/opt/homebrew/bin/nvim", &arguments, runtime, user_file),
             expected
         );
         for program in ["sh", "fake-nvim", "nvim-qt", "vim"] {
             assert_eq!(
-                program_arguments(program, &arguments, runtime),
+                program_arguments(program, &arguments, runtime, user_file),
                 arguments,
                 "{program}"
             );
         }
+        let socket = Path::new("/run/nvim-doc.sock");
+        let with_socket =
+            program_arguments_with_socket("nvim", &arguments, runtime, user_file, Some(socket));
+        assert_eq!(
+            with_socket,
+            [
+                "/a/plan.md",
+                "--listen",
+                "/run/nvim-doc.sock",
+                "-c",
+                "let g:tx_user_file = '/c/it''s mine/nvim/tx.lua' | set rtp^=/d/tx\\ ide/nvim | runtime plugin/tx.lua",
+            ]
+        );
+        // Caller-provided --listen is respected without adding a second one.
+        let explicit = ["--listen".to_owned(), "/custom.sock".to_owned()];
+        let kept =
+            program_arguments_with_socket("nvim", &explicit, runtime, user_file, Some(socket));
+        assert_eq!(kept.iter().filter(|arg| *arg == "--listen").count(), 1);
+    }
+
+    #[test]
+    fn nvim_socket_path_stays_within_unix_limit() {
+        let short = nvim_socket_path(Path::new("/tmp/tx-run"), "plan-md");
+        assert_eq!(short, PathBuf::from("/tmp/tx-run/nvim-plan-md.sock"));
+        let long_name = "v".repeat(64);
+        let long_dir = PathBuf::from("/Users/someone/.local/state/tx-ide/run");
+        let bounded = nvim_socket_path(&long_dir, &long_name);
+        assert!(
+            bounded.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "{bounded:?} ({})",
+            bounded.as_os_str().len()
+        );
     }
 
     #[test]
@@ -607,7 +792,7 @@ mod tests {
             working_directory: Path::new("/w/proj #1"),
         };
         assert_eq!(
-            split_arguments(&request, Path::new("/d/nvim")),
+            split_arguments(&request, Path::new("/d/nvim"), Path::new("/c/nvim/tx.lua")),
             [
                 "split-window",
                 "-v",
@@ -623,7 +808,7 @@ mod tests {
                 "nvim",
                 "plan.md",
                 "-c",
-                "set rtp^=/d/nvim | runtime plugin/tx.lua",
+                "let g:tx_user_file = '/c/nvim/tx.lua' | set rtp^=/d/nvim | runtime plugin/tx.lua",
             ]
         );
         let shell = SplitRequest {
@@ -634,7 +819,7 @@ mod tests {
             ..request
         };
         assert_eq!(
-            split_arguments(&shell, Path::new("/d/nvim")),
+            split_arguments(&shell, Path::new("/d/nvim"), Path::new("/c/nvim/tx.lua")),
             [
                 "split-window",
                 "-h",
@@ -694,7 +879,12 @@ mod tests {
             .unwrap();
         let conf = dir.path().join("tmux.conf");
         std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(dir.path().join("tmux.sock"), conf, dir.path().join("nvim"));
+        let ui = Ui::new(
+            dir.path().join("tmux.sock"),
+            conf,
+            dir.path().join("nvim"),
+            dir.path().join("config/nvim/tx.lua"),
+        );
         let parent: AgentId = "11111111-2222-3333-4444-555555555555".parse().unwrap();
         // No server yet: no views, no session, and `open` below starts the server.
         match list(&ui) {
@@ -817,5 +1007,85 @@ mod tests {
             list(&ui).unwrap().is_empty(),
             "a stopped server lists no views"
         );
+    }
+
+    #[test]
+    fn closing_an_nvim_view_shuts_down_nvim_cleanly_without_orphans() {
+        if Command::new("nvim")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("nvim not available; skipping");
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("txnv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = dir.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            dir.path().join("tmux.sock"),
+            conf,
+            dir.path().join("nvim"),
+            dir.path().join("config/nvim/tx.lua"),
+        );
+        let marker = format!("tx-nvim-test-{}", std::process::id());
+        let file = dir.path().join(&marker);
+        std::fs::write(&file, "hello\n").unwrap();
+        let arguments = ["--clean".to_owned(), file.to_string_lossy().into_owned()];
+        let request = ViewRequest {
+            name: "nvim-view",
+            kind: ViewKind::Editor,
+            program: "nvim",
+            arguments: &arguments,
+            working_directory: dir.path(),
+            tags: &[],
+            parent_id: None,
+            bound: None,
+        };
+        match open(&ui, &request) {
+            Ok(_) => {}
+            Err(ViewError::Tmux(UiError::Spawn(_))) => {
+                eprintln!("tmux not available; skipping");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        }
+        let socket = ui
+            .session_option("nvim-view", NVIM_SOCKET_OPTION)
+            .expect("@tx-nvim-socket should be recorded on nvim views");
+        let socket_path = Path::new(&socket);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline && !socket_path.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            socket_path.exists(),
+            "nvim should create its --listen socket at {socket}"
+        );
+
+        close(&ui, "nvim-view").unwrap();
+        assert!(!ui.has_session("nvim-view"));
+        assert!(!socket_path.exists(), "socket file should be removed");
+        std::thread::sleep(Duration::from_millis(150));
+
+        let ps = Command::new("ps")
+            .args(["-eo", "pid=,command="])
+            .output()
+            .unwrap();
+        let surviving: Vec<&str> = std::str::from_utf8(&ps.stdout)
+            .unwrap_or("")
+            .lines()
+            .filter(|line| line.contains(&marker))
+            .collect();
+        assert!(
+            surviving.is_empty(),
+            "leaked nvim processes after views::close: {surviving:?}"
+        );
+        ui.quiet(&["kill-server"]);
     }
 }

@@ -105,6 +105,8 @@ pub struct ResolvedProfile {
     /// The engine-provided skills it lists, by name; the engine delivers them, and every other
     /// skill of that provider stays off.
     pub provided_skills: Vec<(String, SkillProvider)>,
+    /// The agent definition's `env`: given to every launch, below the agent's own.
+    pub env: Vec<(String, String)>,
 }
 
 /// What an engine adapter receives: the resolved profile, and a file holding its text. On the

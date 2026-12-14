@@ -85,6 +85,7 @@ fn record(cwd: &Path) -> Agent {
         last_modified_at: 0.0,
         last_activity_at: None,
         tags: Vec::new(),
+        env: Vec::new(),
         parent_id: None,
         ext: Default::default(),
         other: Default::default(),

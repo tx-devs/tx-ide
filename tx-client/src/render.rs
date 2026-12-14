@@ -270,6 +270,7 @@ mod tests {
             last_modified_at: created_at,
             last_activity_at: None,
             tags: vec![],
+            env: Vec::new(),
             parent_id: None,
             ext: Default::default(),
             other: Default::default(),

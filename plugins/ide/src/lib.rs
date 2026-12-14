@@ -4,8 +4,13 @@
 //! theme, base keys, helper scripts, and the nvim runtime (`nvim/`) that every nvim view gets on
 //! its runtimepath. The tmux and views code it runs on is the library `tx-client`.
 
+pub mod artifacts_verb;
 pub mod install;
+pub mod message_verb;
+pub mod screen;
+pub mod screen_verb;
 pub mod show_verb;
+pub mod sysres;
 pub mod view_verb;
 
 use std::sync::Arc;
@@ -23,10 +28,12 @@ impl Plugin for IdePlugin {
     }
 
     fn register(&self, r: &mut Registry) -> Result<(), PluginError> {
-        r.verb(Arc::new(install::UiVerb));
+        let settings = install::Settings::from_value(r.settings())?;
+        r.verb(Arc::new(install::UiVerb { settings }));
         r.updater(Arc::new(install::IdeUpdater));
         r.verb(Arc::new(install::ResourceVerb));
         r.verb(Arc::new(install::ThemeApplyVerb));
+        r.verb(Arc::new(screen_verb::ScreenVerb));
         r.verb(Arc::new(show_verb::ShowVerb));
         r.verb(Arc::new(show_verb::AttachIntoVerb));
         Ok(())

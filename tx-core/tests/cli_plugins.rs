@@ -7,7 +7,7 @@ mod common_cli;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common_cli::{lists_verb, write_plugin};
+use common_cli::{engine_clis_path, lists_verb, write_plugin};
 
 struct Cli {
     dir: tempfile::TempDir,
@@ -100,6 +100,20 @@ impl Cli {
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
+    /// [`Self::ok`] with every shipped engine's CLI on `PATH`.
+    fn ok_with_engine_clis(&self, args: &[&str]) -> String {
+        let output = self
+            .command(args)
+            .env("PATH", engine_clis_path(self.dir.path()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "tx {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
     fn fails(&self, args: &[&str], code: i32) -> String {
         let output = self.run(args);
         assert_eq!(
@@ -181,7 +195,10 @@ fn without_a_yaml_every_plugin_is_active() {
         !rows.iter().any(|row| row.starts_with("views\t")),
         "{rows:?}"
     );
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
 }
 
 #[test]
@@ -193,7 +210,10 @@ fn a_disabled_engine_disappears() {
     position(&rows, "engine-codex\tdisabled");
     position(&rows, "engine-claude\tactive");
     position(&rows, "kill\tactive");
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncursor\n"
+    );
 }
 
 /// An entry for a plugin that is not there (a typo, a plugin of another install, a retired one)
@@ -222,20 +242,74 @@ fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() 
             "verbs": [], "engine": null,
         })
     );
-    assert_eq!(cli.ok(&["engines"]), "antigravity\nclaude\ncodex\ncursor\n");
+    assert_eq!(
+        cli.ok_with_engine_clis(&["engines"]),
+        "antigravity\nclaude\ncodex\ncursor\n"
+    );
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);
     cli.ok(&["layout", "ls"]);
 }
 
 #[test]
-fn malformed_yaml_is_a_usage_error() {
+fn malformed_yaml_is_a_config_error_without_usage() {
     let cli = Cli::new();
     cli.write_yaml("plugins: [\n");
-    for verb in ["engines", "plugins", "whoami"] {
+    for verb in ["engines", "plugins", "whoami", "config"] {
         let stderr = cli.fails(&[verb], 2);
         assert!(stderr.contains("config.yaml"), "{verb}: {stderr}");
+        assert!(!stderr.contains("usage:"), "{verb}: {stderr}");
     }
+}
+
+/// A manifest may write its settings any way YAML allows: here as a flow mapping that goes on
+/// over several lines, which cannot be cut out of the file by its lines. The defaults are the
+/// settings the manifest parsed to, so `tx config`, `--minimize` and the notice of `tx update`
+/// work as for any plugin, and `--defaults` prints the parsed value in place of the text.
+#[test]
+fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_other() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "odd",
+        "api: 1\nid: odd\ndescription: Odd.\nsettings: {\n  editor: nvim,   # what it runs\n  depth: 2 }\n",
+        &[],
+    );
+    assert!(cli.ok(&["plugins"]).contains("odd\tactive"));
+    cli.write_yaml("plugins:\n  odd: { settings: { editor: nvim, depth: 3 } }\n");
+    let printed = cli.ok(&["config", "--defaults"]);
+    assert!(printed.contains("\n  # your plugins\n  odd:\n"), "{printed}");
+    let defaults: serde_json::Value = serde_norway::from_str(&printed).unwrap();
+    assert_eq!(
+        defaults["plugins"]["odd"],
+        serde_json::json!({"enabled": true, "settings": {"editor": "nvim", "depth": 2}}),
+        "{printed}"
+    );
+    let config = cli.ok(&["config"]);
+    assert!(config.contains("\n  # your plugins\n  odd:\n"), "{config}");
+    let marked = |start: &str, mark: &str| {
+        config
+            .lines()
+            .any(|line| line.trim_start().starts_with(start) && line.ends_with(mark))
+    };
+    assert!(
+        marked("editor: nvim", "# yours, same as the default"),
+        "{config}"
+    );
+    assert!(marked("depth: 3", "# yours"), "{config}");
+    let out = cli.ok(&["update"]);
+    assert!(
+        out.contains("config.yaml: 1 of its values only repeat tx's defaults"),
+        "{out}"
+    );
+    cli.ok(&["config", "--minimize"]);
+    let minimized: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(cli.state().join("config.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        minimized,
+        serde_json::json!({"plugins": {"odd": {"settings": {"depth": 3}}}})
+    );
 }
 
 #[test]
@@ -245,7 +319,7 @@ fn config_flag_overrides_the_default_file() {
     let other = cli.dir.path().join("other.yaml");
     std::fs::write(&other, "plugins:\n  engine-claude: { enabled: false }\n").unwrap();
     assert_eq!(
-        cli.ok(&["--config", other.to_str().unwrap(), "engines"]),
+        cli.ok_with_engine_clis(&["--config", other.to_str().unwrap(), "engines"]),
         "antigravity\ncodex\ncursor\n"
     );
     // The variable stands for the flag, and the flag beats it.
@@ -253,6 +327,7 @@ fn config_flag_overrides_the_default_file() {
         let output = cli
             .command(args)
             .env("TX_CONFIG_FILE", &other)
+            .env("PATH", engine_clis_path(cli.dir.path()))
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -326,7 +401,7 @@ fn a_directory_with_a_manifest_and_a_program_is_a_plugin() {
         "{help}"
     );
     let listing = cli.ok(&["plugins"]);
-    position(&rows(&listing), "hello\tactive");
+    position(&rows(&listing), "hello\tactive\t(user)");
     assert_eq!(
         cli.json_row("hello"),
         serde_json::json!({
@@ -455,8 +530,8 @@ fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     cli.write_yaml("plugins:\n  hello: { enabled: false }\n");
     let listing = cli.ok(&["again"]);
     let rows = rows(&listing);
-    position(&rows, "again\tactive");
-    position(&rows, "hello\tdisabled");
+    position(&rows, "again\tactive\t(user)");
+    position(&rows, "hello\tdisabled\t(user)");
     position(&rows, "kill\tactive");
     // The variable alone names the roots as the flags do.
     let output = Command::new(env!("CARGO_BIN_EXE_tx"))
@@ -480,10 +555,105 @@ fn a_disabled_installed_plugin_has_no_verb() {
     hello(&cli);
     cli.write_yaml("plugins:\n  hello: { enabled: false }\n");
     let stderr = cli.fails(&["hello"], 2);
-    assert!(stderr.contains("unknown verb \"hello\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"hello\" belongs to plugin \"hello\", which is disabled\n"
+    );
     assert!(!lists_verb(&cli.ok(&["help"]), "hello"));
-    position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled");
+    position(&rows(&cli.ok(&["plugins"])), "hello\tdisabled\t(user)");
     assert_eq!(cli.json_row("hello")["status"], "disabled");
+}
+
+#[test]
+fn a_refused_plugin_is_visible_in_config_and_on_verb_lookup() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!("{}settings:\n  keys:\n    ask: '/'\n", manifest("hello")),
+        &[("hello", HELLO)],
+    );
+    cli.write_yaml("plugins:\n  hello:\n    settings:\n      keys:\n        open: y\n");
+    let output = cli.command(&["config"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "an error printed is exit 1");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("hello:") && stdout.contains("# error: config.yaml: plugins.hello.settings.keys.open:"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("open: y"),
+        "refused setting must not appear as active\n{stdout}"
+    );
+    assert!(
+        stderr.contains("tx: config:") && stderr.contains("plugins.hello.settings.keys.open:"),
+        "{stderr}"
+    );
+    let verb_stderr = cli.fails(&["hello"], 2);
+    assert!(
+        verb_stderr.starts_with(
+            "tx: verb \"hello\" belongs to plugin \"hello\", which is in error: config.yaml: plugins.hello.settings.keys.open:"
+        ),
+        "{verb_stderr}"
+    );
+    assert!(
+        !verb_stderr.contains("usage:"),
+        "must not dump USAGE\n{verb_stderr}"
+    );
+}
+
+/// A plugin whose `plugin.yaml` does not read is no longer left out: `tx config` and
+/// `tx config --defaults` list it as in error with the reason, name its file on stderr and exit
+/// 1, whether or not `config.yaml` has an entry for it; `tx update` names it and goes on.
+#[test]
+fn a_plugin_whose_manifest_does_not_read_is_in_error_in_config_and_named_by_update() {
+    let cli = Cli::new();
+    let directory = write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!("{}verbz: []\n", manifest("hello")),
+        &[("hello", HELLO)],
+    );
+    let file = directory.join("plugin.yaml");
+    for yaml in ["", "plugins:\n  hello: { settings: { greeting: hi } }\n"] {
+        cli.write_yaml(yaml);
+        for view in [&["config"][..], &["config", "--defaults"]] {
+            let output = cli.command(view).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{view:?} {yaml:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.starts_with("  hello:"))
+                .unwrap_or_else(|| panic!("{view:?} {yaml:?}: no hello\n{stdout}"));
+            assert!(
+                line.contains("# error: plugin.yaml: line ")
+                    && line.contains("unknown field `verbz`"),
+                "{line}"
+            );
+            assert!(
+                !stdout.contains("greeting"),
+                "no settings of a plugin in error\n{stdout}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.starts_with(&format!("tx: config: {}: line ", file.display())),
+                "{stderr}"
+            );
+        }
+    }
+    let output = cli.command(&["update"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("tx: update: {}: line ", file.display()))
+            && stderr.contains("unknown field `verbz`"),
+        "{stderr}"
+    );
+    // Mended, both views are whole again.
+    std::fs::write(&file, manifest("hello")).unwrap();
+    cli.ok(&["config"]);
+    cli.ok(&["config", "--defaults"]);
 }
 
 #[test]
@@ -507,7 +677,7 @@ fn the_index_is_kept_and_follows_the_plugin_directory() {
     std::fs::write(&file, text.replace("api: 1", "api: 2")).unwrap();
     position(
         &rows(&cli.ok(&["plugins"])),
-        "hello\terror\tapi 2 is not supported (this tx: 1)",
+        "hello\terror\tapi 2 is not supported (this tx: 1)\t(user)",
     );
     let stderr = cli.fails(&["hello"], 2);
     assert!(stderr.contains("unknown verb \"hello\""), "{stderr}");
@@ -578,7 +748,7 @@ fn a_plugin_takes_neither_a_built_in_verb_nor_another_plugins() {
     assert_eq!(row["verbs"], serde_json::json!(["hello", "create"]));
     position(
         &rows(&cli.ok(&["plugins"])),
-        "hello2\tactive\tverb \"hello\" is already \"hello\"'s; verb \"create\" is a built-in",
+        "hello2\tactive\tverb \"hello\" is already \"hello\"'s; verb \"create\" is a built-in\t(user)",
     );
     assert_eq!(cli.json_row("hello")["detail"], serde_json::Value::Null);
 }
@@ -602,7 +772,7 @@ fn the_same_id_in_a_later_root_is_in_error_and_the_first_one_runs() {
     let listing = cli.ok(&["plugins"]);
     assert!(
         listing.starts_with(&format!(
-            "hello\tactive\nhello\terror\talso installed in {}\n",
+            "hello\tactive\nhello\terror\talso installed in {}\t(user)\n",
             first.display()
         )),
         "{listing}"
@@ -625,8 +795,72 @@ fn the_same_id_in_a_later_root_is_in_error_and_the_first_one_runs() {
     write_plugin(&cli.plugin_dirs[1], "alpha", &manifest("alpha"), &[]);
     assert!(
         cli.ok(&["plugins"])
-            .starts_with("hello\tactive\nalpha\tactive\nhello\terror\t")
+            .starts_with("hello\tactive\nalpha\tactive\t(user)\nhello\terror\t")
     );
+}
+
+/// A plugin's own key table is spliced into the server's tmux.conf, so one tx could not write
+/// there (a quote, a space, something that is no key table at all) puts that plugin in error,
+/// naming the manifest's key; every other plugin and command runs.
+#[test]
+fn a_plugin_whose_own_key_table_cannot_be_bound_is_in_error_naming_the_key() {
+    for (keys, reason) in [
+        (
+            "{ open: \"it's\" }",
+            "the manifest's settings.keys.open: \"it's\" is not a tmux key",
+        ),
+        (
+            "{ open: two words }",
+            "the manifest's settings.keys.open: \"two words\" is not a tmux key",
+        ),
+        (
+            "{ open picker: t }",
+            "the manifest's settings.keys: the action name \"open picker\" must match [a-z_]+",
+        ),
+        (
+            "{ api: { token: sk-secret } }",
+            "the manifest's settings.keys.api: {\"token\":\"sk-secret\"} is not a tmux key",
+        ),
+    ] {
+        let cli = Cli::new();
+        write_plugin(
+            cli.plugins_dir(),
+            "hello",
+            &format!("{}settings:\n  keys: {keys}\n", manifest("hello")),
+            &[("hello", HELLO)],
+        );
+        let listing = cli.ok(&["plugins"]);
+        let row = listing
+            .lines()
+            .find(|line| line.starts_with("hello\t"))
+            .unwrap();
+        assert!(
+            row.starts_with(&format!("hello\terror\t{reason}")),
+            "{keys}: {row}"
+        );
+        assert_eq!(
+            listing
+                .lines()
+                .filter(|line| line.contains("\terror"))
+                .count(),
+            1,
+            "{listing}"
+        );
+        cli.fails(&["hello"], 2);
+        cli.ok(&["ls"]);
+    }
+    // A table tx can bind loads, a modifier family included.
+    let cli = Cli::new();
+    write_plugin(
+        cli.plugins_dir(),
+        "hello",
+        &format!(
+            "{}settings:\n  keys: {{ open: N, pane: C-M-, off: null }}\n",
+            manifest("hello")
+        ),
+        &[("hello", HELLO)],
+    );
+    position(&rows(&cli.ok(&["plugins"])), "hello\tactive\t(user)");
 }
 
 #[test]
@@ -679,7 +913,7 @@ fn a_command_the_core_refuses_keeps_no_index() {
     let stderr = cli.fails(&["--run-dir", run.to_str().unwrap(), "engines"], 1);
     assert!(stderr.contains("tmux socket path is"), "{stderr}");
     assert!(!cli.state().exists(), "the refused command left files");
-    cli.ok(&["engines"]);
+    cli.ok_with_engine_clis(&["engines"]);
     assert!(cli.state().join("plugins-index.json").is_file());
 }
 

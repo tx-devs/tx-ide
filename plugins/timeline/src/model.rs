@@ -316,17 +316,9 @@ pub fn load_group_order(data_dir: &Path) -> Vec<String> {
     }
 }
 
-/// Every record that loads; one vanishing between the listing and the read is skipped.
+/// Every record that loads in one store pass.
 pub fn load_sessions(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
-    let mut sessions = Vec::new();
-    for id in core.list_agents(&ListFilter::new())? {
-        match core.get_agent(&id) {
-            Ok(session) => sessions.push(session),
-            Err(CoreError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(sessions)
+    core.list_agents_full(&ListFilter::new())
 }
 
 /// Each record's live transcript: the path of its current conversation, as its engine names it.
@@ -751,30 +743,51 @@ impl Builder {
                 rows,
             });
         }
-        // Peer-message edges: resolve the envelope's sender token (display name, base name before
-        // a @MonDD suffix, or record uuid) to a lane.
-        let mut resolve: HashMap<String, usize> = HashMap::new();
+        // Peer-message edges: resolve the envelope's sender token (record uuid, display name, or
+        // base name before a @MonDD suffix) to a lane. A name reused by a later session names
+        // several lanes: the sender is the one alive when the message was sent.
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, seed) in seeds.iter().enumerate() {
             for record in &seed.records {
-                resolve.insert(record.id.to_string(), index);
+                by_id.insert(record.id.to_string(), index);
             }
+            let base = SUFFIX_RX.replace(&seed.name, "").into_owned();
+            if base != seed.name {
+                by_name.entry(seed.name.clone()).or_default().push(index);
+            }
+            by_name.entry(base).or_default().push(index);
         }
-        for (index, seed) in seeds.iter().enumerate() {
-            resolve.entry(seed.name.clone()).or_insert(index);
-        }
-        for (index, seed) in seeds.iter().enumerate() {
-            resolve
-                .entry(SUFFIX_RX.replace(&seed.name, "").into_owned())
-                .or_insert(index);
-        }
-        let resolve = &resolve;
+        let lanes_ref = &lanes;
+        let sender = |token: &str, at: f64| -> Option<usize> {
+            if let Some(index) = by_id.get(token) {
+                return Some(*index);
+            }
+            let candidates = by_name.get(token)?;
+            let started = |index: &&usize| lanes_ref[**index].a <= at;
+            let alive = |index: &&usize| lanes_ref[**index].kill.is_none_or(|kill| at <= kill);
+            candidates
+                .iter()
+                .filter(started)
+                .filter(alive)
+                .max_by(|left, right| lanes_ref[**left].a.total_cmp(&lanes_ref[**right].a))
+                // none alive then: the latest one started before it, else the first
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .filter(started)
+                        .max_by(|left, right| lanes_ref[**left].a.total_cmp(&lanes_ref[**right].a))
+                })
+                .or_else(|| candidates.first())
+                .copied()
+        };
         let mut edges: Vec<Edge> = lane_peers
             .iter()
             .enumerate()
             .flat_map(|(to, peers)| {
                 peers.iter().map(move |(at, token, snippet)| Edge {
                     at: *at,
-                    from: resolve.get(token).copied(),
+                    from: sender(token, *at),
                     to,
                     token: token.clone(),
                     snippet: snippet.clone(),
@@ -789,7 +802,7 @@ impl Builder {
             );
             edges.push(Edge {
                 at,
-                from: resolve.get(&parent_id).copied(),
+                from: by_id.get(&parent_id).copied(),
                 to,
                 token,
                 snippet,

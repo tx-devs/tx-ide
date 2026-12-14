@@ -9,7 +9,9 @@ Every agent has one file, `<data>/agents/<id>/agent.json`, and it is the truth. 
 [`Agent`](../internal/tx_core/agent/struct.Agent.html) holds the `id` (a uuid), the `name` (the
 tmux session name), the `engine` (`claude` or `codex`), the `roles`, the `working_directory` (its
 worktree), the `state`, timestamps (`last_modified_at` on every write, `last_activity_at` only
-when the state moves), `tags`, `parent_id` (ancestry only), and
+when the state moves), `tags`, `env` (what `tx create --env` gave it, kept for every later launch:
+a respawn has it and a fork copies it; the values are stored as written, so a secret passed this
+way is in the record), `parent_id` (ancestry only), and
 `ext`: plugin- and engine-owned data that core never reads.
 
 tmux holds only the link: the session option `@tx-id` is the record id. Session and pane ids are
@@ -123,10 +125,14 @@ against a dead API address, so no model call; cached under `<cache>/tools/`), th
 Codex switches off, and each MCP server's tools (asked through `codex app-server`); `tx harness check` validates them, and
 `tx harness check --engine claude|codex` adds what that engine adds to each agent or cannot remove.
 
-`tx create NAME --agent A [--skill S]... [--mcp M]... [--tool T]...` runs definition `A`: its
+`tx create NAME --agent A [--skill S]... [--mcp M]... [--tool T]... [--no-tool T]...` runs
+definition `A`: its
 prompt after any `--role` text, its skills plus the `--skill` extras, its tools plus the `--tool`
 extras, and exactly its MCP servers plus the `--mcp` extras — nothing from the engine's own
-config. The record keeps `definition: {agent, skills, mcp_servers, tools}`, and every launch
+config. `--no-tool T` takes one tool away from this agent only: it joins the definition's
+`disallowedTools`. A definition may also carry an environment, `env: {KEY: value}`, that every
+agent of it is launched with; the agent's own `--env` wins over it.
+The record keeps `definition: {agent, skills, mcp_servers, tools, disallowed_tools}`, and every launch
 resolves it again, so a respawn keeps the extras and picks up an edited definition. With `--agent`
 the default roles of `config.yaml` do not apply: a launch without `--role` runs the definition's
 `roles` (resolved again at every launch, like the rest of it), and `--role` replaces them. Without it, the launch runs `config.yaml`'s

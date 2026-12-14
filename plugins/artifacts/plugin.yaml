@@ -3,11 +3,14 @@ id: artifacts
 description: Durable versioned artifacts, effort groups, and the prefix+a menu.
 tier: core
 needs: [git, nvim]
-settings: { editor: nvim }
+settings:
+  editor: nvim                   # the program an artifact's view runs
+  keys:
+    menu: a                      # prefix+a: the artifacts of the agent in the active pane
 
 verbs:
   - name: artifact
-    usage: "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|close|doctor   durable versioned artifacts (tx artifact help)"
+    usage: "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|purge|compact|close|doctor   durable versioned artifacts (tx artifact help)"
     bin: tx-artifacts
     args: [artifact]
   - name: group

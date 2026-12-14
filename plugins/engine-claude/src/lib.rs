@@ -98,17 +98,24 @@ pub const FORCED: [&str; 6] = [
      (anthropic-skills:*) under --setting-sources \"\"",
 ];
 
-/// What one agent definition gets on Claude that its file does not say: the baseline it does not
-/// list, and writes through `Bash` when `Edit`/`Write` are left out.
+/// What one agent definition gets on Claude that its file does not say: `Skill` when it lists
+/// skills, `ToolSearch` when it lists MCP servers, and writes through `Bash` when `Edit`/`Write`
+/// are left out.
 pub fn definition_notes(agent: &AgentSummary) -> Vec<String> {
     let lists = |tool: &str| agent.tools.iter().any(|listed| listed == tool);
     let mut notes = Vec::new();
-    let added: Vec<&str> = BASELINE_TOOLS
-        .into_iter()
-        .filter(|tool| !lists(tool))
-        .collect();
+    let mut added = Vec::new();
+    // shortcut: a skill granted only by one of the agent's roles is not seen here, though the
+    // launch adds `Skill` for it; carry the roles' skills in the summary if a check must say so.
+    if !agent.skills.is_empty() && !lists(SKILL_TOOL) {
+        added.push(SKILL_TOOL);
+    }
+    if !agent.mcp_servers.is_empty() && !lists(TOOL_SEARCH_TOOL) {
+        added.push(TOOL_SEARCH_TOOL);
+    }
     if !added.is_empty() {
-        notes.push(format!("gets the baseline tools {}", added.join(", ")));
+        let noun = if added.len() == 1 { "tool" } else { "tools" };
+        notes.push(format!("gets the baseline {noun} {}", added.join(", ")));
     }
     if lists("Bash") && !(lists("Edit") && lists("Write")) {
         notes.push("`Bash` is listed: files stay writable through it without Edit/Write".into());
@@ -122,10 +129,12 @@ pub const INTERACTIVE_TOOLS: [&str; 3] = ["AskUserQuestion", "EnterPlanMode", "E
 
 /// The built-in tools of an agent without an agent definition (roles only).
 pub const BASE_TOOLS: [&str; 4] = ["Bash", "Read", "Edit", "Write"];
-/// The one implicit part of every launch's `--tools`: `Skill`, without which the granted skills
-/// are not listed to the model, and `ToolSearch`, which keeps MCP tool schemas deferred instead of
-/// loaded up front. `tx harness ls` and `tx harness check` show it; nothing else is ever added.
-pub const BASELINE_TOOLS: [&str; 2] = ["Skill", "ToolSearch"];
+pub const SKILL_TOOL: &str = "Skill";
+pub const TOOL_SEARCH_TOOL: &str = "ToolSearch";
+/// The tools Claude adds only when a launch needs them: `Skill` when the launch has granted
+/// skills, and `ToolSearch` when it has MCP servers. `tx harness ls` and `tx harness check` say
+/// so; nothing else is ever added.
+pub const BASELINE_TOOLS: [&str; 2] = [SKILL_TOOL, TOOL_SEARCH_TOOL];
 pub const DISALLOWED_TOOLS_FLAG: &str = "--disallowedTools";
 /// Takes the agent's MCP servers as inline JSON, in Claude's `.mcp.json` format.
 pub const MCP_CONFIG_FLAG: &str = "--mcp-config";
@@ -240,8 +249,8 @@ pub struct ClaudeOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeAdapter {
     pub claude_home: PathBuf,
-    /// The operator's Claude settings, from this plugin's own `claude_settings`: merged into every
-    /// launch's `--settings`, under tx's own keys.
+    /// This plugin's `claude_settings` (its defaults with the operator's merged over them): the
+    /// base of every launch's `--settings` ([`launch_settings`]).
     pub claude_settings: serde_json::Map<String, Value>,
     /// Claude's JSON config file, where `prepare` marks each worktree trusted; `None` trusts
     /// nothing (tests).
@@ -259,9 +268,18 @@ pub const PLUGIN_AUTHORING_SKILL: &str = "plugin-authoring";
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Claude settings (`settings.json` keys) every launch passes on.
-    #[serde(default)]
+    /// Claude settings (`settings.json` keys) every launch passes on; the defaults are the
+    /// `settings` of the plugin's manifest. `null` is none at all: the operator's way to drop
+    /// every default at once.
+    #[serde(default, deserialize_with = "map_or_null")]
     pub claude_settings: serde_json::Map<String, Value>,
+}
+
+/// A mapping, or `null` for an empty one.
+fn map_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, Value>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl ClaudeAdapter {
@@ -668,12 +686,10 @@ impl LlmEngine for ClaudeAdapter {
     }
 }
 
-/// What Claude adds to every agent's tools, said wherever agents are listed.
+/// What Claude adds to a launch's tools when needed, said wherever agents are listed.
 fn baseline_note() -> String {
-    format!(
-        "claude adds to every agent's tools: {}",
-        BASELINE_TOOLS.join(", ")
-    )
+    "claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers"
+        .to_owned()
 }
 
 /// The line of `key` in an agent's file; line 1 when the key is not there.
@@ -823,69 +839,125 @@ pub fn conversation_started(current: &Value, payload: &Value) -> Option<Value> {
     Some(Value::Object(data))
 }
 
-/// The `--tools` list: the agent definition's tools ([`BASE_TOOLS`] without one), then the
-/// [`BASELINE_TOOLS`] it does not list already.
+/// The `--tools` list: the agent definition's tools ([`BASE_TOOLS`] without one), plus `Skill`
+/// when the launch has skills (`skill_dirs` or `provided_skills`) and `ToolSearch` when it has
+/// MCP servers, without duplicating tools already listed.
 pub fn tools(profile: &Profile) -> String {
     let mut tools: Vec<String> = match profile.tools() {
         Some(tools) => tools.to_vec(),
         None => BASE_TOOLS.iter().map(|tool| (*tool).to_owned()).collect(),
     };
-    for tool in BASELINE_TOOLS {
-        if !tools.iter().any(|listed| listed == tool) {
+    let has_skills = !profile.skill_dirs().is_empty() || !profile.provided_skills().is_empty();
+    let has_mcp_servers = !profile.mcp_servers().is_empty();
+    for (needed, tool) in [
+        (has_skills, SKILL_TOOL),
+        (has_mcp_servers, TOOL_SEARCH_TOOL),
+    ] {
+        if needed && !tools.iter().any(|listed| listed == tool) {
             tools.push(tool.to_owned());
         }
     }
     tools.join(",")
 }
 
-/// `--settings` JSON for every launch, restating what the left-out user settings would carry:
-/// `disableBundledSkills` drops Claude's bundled skills, `autoMemoryEnabled: false` keeps
-/// auto-memory off, and `skipDangerousModePermissionPrompt` keeps
-/// `--dangerously-skip-permissions` from asking for confirmation (default answer: exit). Every
-/// [`HOOK_EVENTS`] entry is wired to `hook_command` (no hooks when it is empty).
-/// The operator's `claude_settings` come first, so tx's own keys win. Claude's bundled skills
-/// are all off (`disableBundledSkills`) unless the agent lists one, which turns the whole bundle
-/// on: Claude cannot turn them on one by one, and `tx harness check` / `tx create` say so. The built-in
+/// `--settings` JSON for every launch: `claude_settings` (the plugin's defaults with the
+/// operator's merged over them), then what tx sets itself. A `claude_settings` key that is null
+/// is left out, so Claude's own default applies. tx's own keys: `disableBundledSkills` drops
+/// Claude's bundled skills and `skipDangerousModePermissionPrompt` keeps
+/// `--dangerously-skip-permissions` from asking for confirmation (default answer: exit); these
+/// two replace the operator's. Every [`HOOK_EVENTS`] entry is wired to `hook_command` (none
+/// when it is empty) after the operator's own hooks for that event, which stay, and the
+/// operator's `enabledPlugins` stay too. Claude's bundled skills are all off
+/// (`disableBundledSkills`) unless the agent lists one, which turns the whole bundle on: Claude
+/// cannot turn them on one by one, and `tx harness check` /
+/// `tx create` say so. The built-in
 /// `plugin-authoring` plugin is off unless listed.
 pub fn launch_settings(
     claude_settings: &serde_json::Map<String, Value>,
     hook_command: &[String],
     bundled: &[&str],
 ) -> String {
-    let mut settings = Value::Object(claude_settings.clone());
+    let mut settings = claude_settings.clone();
+    settings.retain(|_, value| !value.is_null());
     for (key, value) in [
-        ("autoMemoryEnabled", false),
         ("disableBundledSkills", bundled.is_empty()),
         ("skipDangerousModePermissionPrompt", true),
     ] {
-        settings[key] = Value::Bool(value);
+        settings.insert(key.to_owned(), Value::Bool(value));
     }
     if !bundled.contains(&PLUGIN_AUTHORING_SKILL) {
-        settings["enabledPlugins"] = serde_json::json!({ PLUGIN_AUTHORING_PLUGIN: false });
+        object_at(&mut settings, "enabledPlugins")
+            .insert(PLUGIN_AUTHORING_PLUGIN.to_owned(), Value::Bool(false));
     }
     if !hook_command.is_empty() {
-        settings["hooks"] = hook_settings(hook_command);
+        let hooks = object_at(&mut settings, "hooks");
+        for (event, blocks) in hook_settings(hook_command) {
+            hooks
+                .entry(event)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("checked when the settings were read")
+                .extend(blocks);
+        }
     }
-    settings.to_string()
+    Value::Object(settings).to_string()
 }
 
-/// The `hooks` settings object wiring every [`HOOK_EVENTS`] entry to `hook_command`.
-fn hook_settings(hook_command: &[String]) -> Value {
-    let hooks: serde_json::Map<String, Value> = HOOK_EVENTS
+/// The mapping under `key`, made when absent. [`check_merged_keys`] has refused any other value.
+fn object_at<'a>(
+    settings: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    settings
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .expect("checked when the settings were read")
+}
+
+/// The two `claude_settings` keys tx adds its own entries to must have the shape it merges into:
+/// `hooks` a mapping of event to a list of hook blocks, `enabledPlugins` a mapping. `null` leaves
+/// the key out. Anything else would lose the operator's entries without a word.
+pub fn check_merged_keys(claude_settings: &serde_json::Map<String, Value>) -> Result<(), String> {
+    const AT: &str = "settings.claude_settings";
+    match claude_settings.get("enabledPlugins") {
+        None | Some(Value::Null | Value::Object(_)) => {}
+        Some(other) => {
+            return Err(format!(
+                "{AT}.enabledPlugins must map a plugin to true or false, got {other}"
+            ));
+        }
+    }
+    match claude_settings.get("hooks") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(events)) => match events.iter().find(|(_, blocks)| !blocks.is_array()) {
+            None => Ok(()),
+            Some((event, blocks)) => Err(format!(
+                "{AT}.hooks.{event} must be a list of hook blocks, got {blocks}"
+            )),
+        },
+        Some(other) => Err(format!(
+            "{AT}.hooks must map an event to a list of hook blocks, got {other}"
+        )),
+    }
+}
+
+/// tx's own hook block for every [`HOOK_EVENTS`] entry, wired to `hook_command`.
+fn hook_settings(hook_command: &[String]) -> Vec<(String, Vec<Value>)> {
+    HOOK_EVENTS
         .iter()
         .map(|event| {
-            let entry = serde_json::json!([{
+            let block = serde_json::json!({
                 "matcher": "",
                 "hooks": [{
                     "type": "command",
                     "command": hook_shell_command(hook_command, event),
                     "timeout": HOOK_TIMEOUT_SECONDS,
                 }],
-            }]);
-            ((*event).to_owned(), entry)
+            });
+            ((*event).to_owned(), vec![block])
         })
-        .collect();
-    Value::Object(hooks)
+        .collect()
 }
 
 /// Claude's project-dir name for an absolute path: every `/` and `.` becomes `-`.
@@ -977,6 +1049,12 @@ impl tx_core::Plugin for ClaudePlugin {
                 }
             })?,
         };
+        check_merged_keys(&settings.claude_settings).map_err(|reason| {
+            tx_core::PluginError::Register {
+                plugin: "engine-claude".to_owned(),
+                reason,
+            }
+        })?;
         r.engine(Box::new(
             ClaudeAdapter::new(claude_home_from_env())
                 .claude_settings(settings.claude_settings)
@@ -1038,6 +1116,7 @@ mod tests {
             last_modified_at: 1.0,
             last_activity_at: None,
             tags: Vec::new(),
+            env: Vec::new(),
             parent_id: None,
             ext,
             other: serde_json::Map::new(),
@@ -1330,16 +1409,16 @@ mod tests {
     }
 
     /// The settings of a launch without hooks.
-    const SETTINGS: &str = r#"{"autoMemoryEnabled":false,"disableBundledSkills":true,"skipDangerousModePermissionPrompt":true,"enabledPlugins":{"cc-plugin-plugin-authoring@builtin":false}}"#;
+    const SETTINGS: &str = r#"{"disableBundledSkills":true,"skipDangerousModePermissionPrompt":true,"enabledPlugins":{"cc-plugin-plugin-authoring@builtin":false}}"#;
 
-    /// The minimal-launch flags after the effort, for a profile without skills.
+    /// The minimal-launch flags after the effort, for a profile without skills or MCP servers.
     const MINIMAL: [&str; 6] = [
         "--no-chrome",
         "--strict-mcp-config",
         "--setting-sources",
         "",
         "--tools",
-        "Bash,Read,Edit,Write,Skill,ToolSearch",
+        "Bash,Read,Edit,Write",
     ];
 
     /// What every launch ends with when no option is set and the profile is empty.
@@ -1505,7 +1584,7 @@ mod tests {
         assert_eq!(
             value_of(&args, "--tools").as_deref(),
             Some("Bash,Read,Skill,ToolSearch"),
-            "the listed tools, then the baseline"
+            "skills and MCP servers bring in both baseline tools"
         );
         assert_eq!(
             value_of(&args, "--disallowedTools").as_deref(),
@@ -1518,7 +1597,7 @@ mod tests {
             serde_json::json!({"mcpServers": {"probe": {"type": "stdio", "command": "python3", "args": ["probe.py"]}}})
         );
         assert!(args.contains(&"--strict-mcp-config".to_owned()));
-        // A baseline tool listed already is not repeated; no MCP server: no --mcp-config.
+        // Explicit ToolSearch is kept without MCP; skill_dirs still adds Skill.
         let args = launch(resolved(
             vec!["ToolSearch".into(), "Bash".into()],
             std::collections::BTreeMap::new(),
@@ -1528,25 +1607,142 @@ mod tests {
             Some("ToolSearch,Bash,Skill")
         );
         assert_eq!(value_of(&args, "--mcp-config"), None);
+
+        // No skills, one MCP server: only ToolSearch is added.
+        let mut mcp_only = resolved(vec!["Read".into()], servers);
+        mcp_only.skill_dirs.clear();
+        assert_eq!(
+            value_of(&launch(mcp_only), "--tools").as_deref(),
+            Some("Read,ToolSearch")
+        );
+
+        // A provided skill (with no local skill_dirs) and no MCP: only Skill is added.
+        let mut provided_only = resolved(vec!["Read".into()], std::collections::BTreeMap::new());
+        provided_only.skill_dirs.clear();
+        provided_only
+            .provided_skills
+            .push(("pdf".into(), SkillProvider::ClaudeBundled));
+        assert_eq!(
+            value_of(&launch(provided_only), "--tools").as_deref(),
+            Some("Read,Skill")
+        );
     }
 
     #[test]
-    fn the_operators_settings_merge_under_txs_own_keys() {
-        let operator = serde_json::json!({"theme": "dark", "autoMemoryEnabled": true})
-            .as_object()
-            .unwrap()
-            .clone();
+    fn the_operators_settings_stay_except_the_keys_tx_sets_itself() {
+        let operator = serde_json::json!({
+            "theme": "dark",
+            "autoMemoryEnabled": true,
+            "disableArtifact": null,
+            "disableBundledSkills": false,
+            "skipDangerousModePermissionPrompt": false,
+            "enabledPlugins": {"mine@market": true, "cc-plugin-plugin-authoring@builtin": true},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let settings: Value = serde_json::from_str(&launch_settings(&operator, &[], &[])).unwrap();
         assert_eq!(
             settings,
             serde_json::json!({
                 "theme": "dark",
-                "autoMemoryEnabled": false,
+                "autoMemoryEnabled": true,
                 "disableBundledSkills": true,
                 "skipDangerousModePermissionPrompt": true,
-                "enabledPlugins": {"cc-plugin-plugin-authoring@builtin": false},
-            })
+                "enabledPlugins": {
+                    "mine@market": true,
+                    "cc-plugin-plugin-authoring@builtin": false,
+                },
+            }),
+            "a null key is left out"
         );
+    }
+
+    #[test]
+    fn the_operators_hooks_run_before_txs_for_the_same_event() {
+        let mine = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]});
+        let operator = serde_json::json!({"hooks": {"Stop": [mine], "PreCompact": [mine]}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let command = ["/tx".to_owned(), "hook".to_owned()];
+        let settings: Value =
+            serde_json::from_str(&launch_settings(&operator, &command, &[])).unwrap();
+        let stop = settings["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0], mine);
+        assert_eq!(stop[1]["matcher"], "");
+        assert_eq!(settings["hooks"]["PreCompact"], serde_json::json!([mine]));
+        assert_eq!(
+            settings["hooks"]["SessionStart"].as_array().unwrap().len(),
+            1,
+            "tx's own, alone"
+        );
+        let unwired: Value = serde_json::from_str(&launch_settings(&operator, &[], &[])).unwrap();
+        assert_eq!(unwired["hooks"], operator["hooks"]);
+    }
+
+    /// `claude_settings: null` laid over the defaults replaces them: no settings but tx's own.
+    #[test]
+    fn null_claude_settings_are_none_at_all() {
+        let settings: Settings =
+            serde_json::from_value(serde_json::json!({"claude_settings": null})).unwrap();
+        assert!(settings.claude_settings.is_empty());
+        assert!(
+            serde_json::from_value::<Settings>(serde_json::json!({"claude_settings": [1]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hooks_and_plugins_of_the_wrong_shape_are_refused_by_name() {
+        let check = |value: Value| check_merged_keys(value.as_object().unwrap());
+        for good in [
+            serde_json::json!({}),
+            serde_json::json!({"hooks": null, "enabledPlugins": null}),
+            serde_json::json!({"hooks": {"Stop": []}, "enabledPlugins": {"a@b": true}}),
+        ] {
+            assert_eq!(check(good.clone()), Ok(()), "{good}");
+        }
+        for (bad, names) in [
+            (
+                serde_json::json!({"hooks": [1, 2]}),
+                "claude_settings.hooks must",
+            ),
+            (
+                serde_json::json!({"hooks": {"Stop": "echo x"}}),
+                "claude_settings.hooks.Stop must",
+            ),
+            (
+                serde_json::json!({"enabledPlugins": ["a"]}),
+                "claude_settings.enabledPlugins must",
+            ),
+        ] {
+            let error = check(bad.clone()).unwrap_err();
+            assert!(error.contains(names), "{bad}: {error}");
+        }
+    }
+
+    /// What ships as the defaults is a mapping of settings, and none of them is a key tx sets
+    /// itself: a default there would never take effect.
+    #[test]
+    fn the_default_settings_are_claude_settings_tx_does_not_set_itself() {
+        use tx_core::Plugin;
+        let manifest = tx_core::plugin::Manifest::read(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join(tx_core::plugin::MANIFEST_FILE),
+        )
+        .unwrap();
+        let settings: Settings = serde_json::from_value(manifest.settings).unwrap();
+        check_merged_keys(&settings.claude_settings).unwrap();
+        assert_eq!(settings.claude_settings["autoMemoryEnabled"], false);
+        for own in [
+            "disableBundledSkills",
+            "skipDangerousModePermissionPrompt",
+            "hooks",
+        ] {
+            assert!(!settings.claude_settings.contains_key(own), "{own}");
+        }
+        assert_eq!(ClaudePlugin.id(), "engine-claude");
     }
 
     #[test]
@@ -1643,7 +1839,7 @@ mod tests {
                 "--setting-sources",
                 "",
                 "--tools",
-                "Bash,Read,Edit,Write,Skill,ToolSearch",
+                "Bash,Read,Edit,Write,Skill",
                 "--plugin-dir",
                 &plugin_dir.to_string_lossy(),
                 "--append-system-prompt",
@@ -2166,6 +2362,7 @@ mod tests {
             tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
             disallowed_tools: disallowed.iter().map(|tool| (*tool).to_owned()).collect(),
             skills: skills.iter().map(|skill| (*skill).to_owned()).collect(),
+            mcp_servers: Vec::new(),
             lines: [("tools".to_owned(), 4), ("skills".to_owned(), 6)]
                 .into_iter()
                 .collect(),
@@ -2184,10 +2381,12 @@ mod tests {
     }
 
     #[test]
-    fn the_note_is_the_baseline_every_agent_gets() {
+    fn the_note_states_when_baseline_tools_are_added() {
         assert_eq!(
             ClaudeAdapter::new("/nowhere").notes(),
-            ["claude adds to every agent's tools: Skill, ToolSearch"]
+            [
+                "claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers"
+            ]
         );
     }
 
@@ -2221,6 +2420,8 @@ mod tests {
             version: "2.1.326".to_owned(),
             tools: vec!["Bash".to_owned(), "Read".to_owned()],
         };
+        let mut with_mcp = summary("with-mcp", &["Read"], &[], &["notes"]);
+        with_mcp.mcp_servers.push("docs".to_owned());
         let agents = [
             summary(
                 "mine",
@@ -2229,6 +2430,7 @@ mod tests {
                 &["notes"],
             ),
             summary("fine", &["Bash", "Read"], &[], &[]),
+            with_mcp,
         ];
         let skills = provided();
         let request = DefinitionsRequest {
@@ -2253,6 +2455,11 @@ mod tests {
                     line: Some(6),
                     message: "no claude.ai-synced skill \"notes\" on this machine".to_owned(),
                 },
+                Finding {
+                    path: "/d/agents/with-mcp.md".into(),
+                    line: Some(6),
+                    message: "no claude.ai-synced skill \"notes\" on this machine".to_owned(),
+                },
             ]
         );
         assert_eq!(
@@ -2261,18 +2468,18 @@ mod tests {
                 Finding {
                     path: "/d/agents/mine.md".into(),
                     line: None,
-                    message: "gets the baseline tools Skill, ToolSearch".to_owned(),
-                },
-                Finding {
-                    path: "/d/agents/fine.md".into(),
-                    line: None,
-                    message: "gets the baseline tools Skill, ToolSearch".to_owned(),
+                    message: "gets the baseline tool Skill".to_owned(),
                 },
                 Finding {
                     path: "/d/agents/fine.md".into(),
                     line: None,
                     message: "`Bash` is listed: files stay writable through it without Edit/Write"
                         .to_owned(),
+                },
+                Finding {
+                    path: "/d/agents/with-mcp.md".into(),
+                    line: None,
+                    message: "gets the baseline tools Skill, ToolSearch".to_owned(),
                 },
             ]
         );
@@ -2298,7 +2505,9 @@ mod tests {
         );
         assert_eq!(
             report.footer,
-            ["# claude adds to every agent's tools: Skill, ToolSearch"]
+            [
+                "# claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers"
+            ]
         );
         assert_eq!(report.mcp, None);
     }

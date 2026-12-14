@@ -329,7 +329,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
-             # claude adds to every agent's tools: Skill, ToolSearch\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
              \nskills:"
         ),
@@ -349,7 +349,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
     );
     assert!(
         out.contains(
-            "Write\tbuilt-in\n# claude adds to every agent's tools: Skill, ToolSearch\n\n\
+            "Write\tbuilt-in\n# claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\n\
              codex (the Claude names it switches off when left out):\nBash\t--disable shell_tool\n"
         ),
         "{out}"
@@ -377,7 +377,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
-             # claude adds to every agent's tools: Skill, ToolSearch\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
              {mine}:5: warning: bundled skill pdf brings in all bundled skills: pdf, and any \
              others this Claude version ships\nok: 1 agents, 0 skills, 0 MCP servers\n"
@@ -398,7 +398,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
     assert!(
         out.ends_with(&format!(
             "{mine}:4: not a Claude Code 2.1.999 tool, which it would drop silently: Nope\n\
-             {mine}: claude: gets the baseline tools Skill, ToolSearch\n"
+             {mine}: claude: gets the baseline tool Skill\n"
         )),
         "{out}"
     );
@@ -469,7 +469,7 @@ fn without_codex_no_engine_lists_mcp_tools_and_codex_cannot_be_checked() {
     assert_eq!(code, 0);
     assert!(
         out.ends_with(
-            "Skill, ToolSearch\n\n# no MCP tools listed: no active engine can list them\n"
+            "and ToolSearch when it has MCP servers\n\n# no MCP tools listed: no active engine can list them\n"
         ),
         "{out}"
     );
@@ -542,4 +542,153 @@ fn creating_an_agent_warns_as_its_engine_says_and_starts_that_engine_once() {
         .count();
     assert_eq!(engines, 1);
     cli.ok(&["stop", "x"]);
+}
+
+// An engine whose CLI is not installed: every launch is refused before anything exists.
+
+/// This process's `PATH` without the directories that hold `program`: the machine with it
+/// uninstalled.
+fn path_without(program: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap();
+    let kept: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|directory| !directory.join(program).exists())
+        .collect();
+    std::env::join_paths(kept).unwrap().into_string().unwrap()
+}
+
+/// With the CLI of `engine` missing, `create` and `fork` leave no record, worktree or session
+/// behind and `respawn` leaves the record ended, each naming the program; a `command` option
+/// is the program checked; `tx engines` says the engine is not installed.
+fn missing(engine: &Engine) {
+    let cli = &Cli::new();
+    let repository = cli.repository("repository");
+    let missing = path_without(engine.kind);
+    let without_cli = |args: &[&str]| -> String {
+        let output = cli.run(
+            args,
+            &[
+                ("PATH", missing.as_str()),
+                ("CODEX_HOME", cli.codex_home().to_str().unwrap()),
+            ],
+            "",
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "tx {args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let not_found = format!(
+        "tx: engine {0}: program \"{0}\" not found on PATH\n",
+        engine.kind
+    );
+    // The ids of every record, ended ones included.
+    let records = || -> Vec<String> {
+        cli.ok(&["ls", "--ended"])
+            .lines()
+            .map(|row| row.split('\t').next().unwrap().to_owned())
+            .collect()
+    };
+    // The checkouts git knows of the repository, its own included.
+    let worktrees = || -> usize {
+        let output = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&repository)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count()
+    };
+    let create = [
+        "create",
+        "x",
+        "--cwd",
+        repository.to_str().unwrap(),
+        "--engine",
+        engine.kind,
+        "--prompt",
+        "start",
+    ];
+
+    assert_eq!(without_cli(&create), not_found);
+    assert!(records().is_empty());
+    assert_eq!(worktrees(), 1, "a worktree was left behind");
+    assert_eq!(cli.tmux_out(&["list-sessions", "-F", "#S"]), "");
+    let engines = String::from_utf8_lossy(
+        &cli.run(&["engines"], &[("PATH", missing.as_str())], "")
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        engines
+            .lines()
+            .any(|line| line == format!("{} (not installed)", engine.kind)),
+        "{engines}"
+    );
+
+    // The CLI installed, a `command` that is not there is what is refused.
+    let path = cli.shim_path(&[(engine.kind, "exec sleep 600")]);
+    let mut with_command = create.to_vec();
+    with_command.extend(["--option", "command=/no/such/wrapper"]);
+    let output = cli.run(&with_command, &[("PATH", path.as_str())], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "tx: engine {}: program \"/no/such/wrapper\" not found on PATH\n",
+            engine.kind
+        )
+    );
+    assert!(records().is_empty());
+
+    // An agent that ran and recorded its conversation, stopped; then the CLI goes away.
+    let id = cli.tx(
+        engine,
+        &[
+            "create",
+            "a",
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--engine",
+            engine.kind,
+            "--prompt",
+            "start",
+        ],
+    );
+    let wired = (engine.wired)(&cli.launched(&id));
+    let transcript = cli.dir.path().join(format!("{CONVERSATION}.jsonl"));
+    std::fs::write(&transcript, "{\"type\":\"session_meta\"}\n").unwrap();
+    fire(
+        cli,
+        &wired,
+        &id,
+        &json!({"session_id": CONVERSATION, "transcript_path": transcript, "source": "startup"}),
+    );
+    cli.tx(engine, &["stop", "a"]);
+
+    assert_eq!(
+        without_cli(&["fork", "a", "--name", "b", "--prompt", "branch"]),
+        not_found
+    );
+    assert_eq!(records(), vec![id.clone()]);
+    assert_eq!(worktrees(), 2, "the fork left a worktree behind");
+    assert_eq!(without_cli(&["respawn", "a"]), not_found);
+    assert_eq!(common_cli::state_of(cli, "a"), "ended");
+    assert_eq!(cli.tmux_out(&["list-sessions", "-F", "#S"]), "");
+}
+
+#[test]
+fn claude_without_its_cli_starts_nothing() {
+    require_tmux!();
+    missing(&CLAUDE);
+}
+
+#[test]
+fn codex_without_its_cli_starts_nothing() {
+    require_tmux!();
+    missing(&CODEX);
 }

@@ -9,7 +9,6 @@ fn the_core_ships_its_roles_and_harness() {
         names,
         [
             "agents/COMMON.md",
-            "agents/COMMON.local.md",
             "agents/TX-ASSISTANT.md",
             "harness/agents/claude.md",
             "harness/agents/developer.md",
@@ -54,6 +53,7 @@ fn the_core_ships_its_roles_and_harness() {
             "harness/skills/tx-diff-review/SKILL.md",
             "harness/skills/tx-mockup/SKILL.md",
             "harness/skills/tx-sessions/SKILL.md",
+            "harness/skills/tx-tune/SKILL.md",
             "harness/skills/update-config/SKILL.md",
             "harness/skills/verify/SKILL.md",
             "harness/skills/workflow-authoring/SKILL.md",

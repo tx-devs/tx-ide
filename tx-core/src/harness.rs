@@ -60,6 +60,8 @@ pub struct AgentDefinition {
     /// The roles it runs on when the launch names none (`--role` replaces them): the shared
     /// prompt layers, such as COMMON, put before its own prompt.
     pub roles: Vec<String>,
+    /// The environment every agent of this definition is launched with.
+    pub env: BTreeMap<String, String>,
     pub prompt: String,
     pub path: PathBuf,
     /// The frontmatter text, for `line_of`; its line 1 is the file's line 2.
@@ -80,6 +82,8 @@ struct AgentFrontmatter {
     skills: NameList,
     #[serde(default)]
     roles: NameList,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 /// A list of names, written as a YAML list or as one comma-separated string (`Bash, Read`), as
@@ -151,6 +155,7 @@ impl AgentDefinition {
             tools: self.tools.clone(),
             disallowed_tools: self.disallowed_tools.clone(),
             skills: self.skills.clone(),
+            mcp_servers: self.mcp_servers.clone(),
             lines,
         }
     }
@@ -367,6 +372,7 @@ pub fn read_agent(path: &Path) -> Result<AgentDefinition, HarnessError> {
         disallowed_tools: parsed.disallowed_tools.0,
         skills: parsed.skills.0,
         roles: parsed.roles.0,
+        env: parsed.env,
         prompt: body.trim().to_owned(),
         path: path.to_owned(),
         frontmatter: frontmatter.to_owned(),
@@ -574,7 +580,8 @@ impl Harness {
     /// - the skills are the roles' grants, then the agent's and the `--skill` extras, each name
     ///   once;
     /// - the tools are its `tools` with the `--tool` extras added;
-    /// - `disallowedTools` is the agent's;
+    /// - `disallowedTools` is the agent's with the `--no-tool` extras added;
+    /// - the environment is its `env`;
     /// - the MCP servers are the agent's and the `--mcp` extras, from the winning `mcp.json` keys.
     pub fn apply(
         &self,
@@ -620,6 +627,12 @@ impl Harness {
         }
         resolved.tools = Some(tools);
         resolved.disallowed_tools = agent.disallowed_tools;
+        for tool in &choice.disallowed_tools {
+            if !resolved.disallowed_tools.contains(tool) {
+                resolved.disallowed_tools.push(tool.clone());
+            }
+        }
+        resolved.env = agent.env.into_iter().collect();
         let servers = self.mcp_servers()?;
         for name in agent.mcp_servers.iter().chain(&choice.mcp_servers) {
             let (server, _) = servers
@@ -906,6 +919,7 @@ mod tests {
                 tools: vec!["Bash".into(), "Read".into()],
                 disallowed_tools: vec!["WebFetch".into()],
                 skills: vec!["pdf".into()],
+                mcp_servers: Vec::new(),
                 lines: [
                     ("name", 2),
                     ("description", 3),
@@ -1008,7 +1022,7 @@ mod tests {
         write(
             &root.join("agents/pm.md"),
             "---\nname: pm\ndescription: d\ntools: Bash\nmcpServers: [probe]\n\
-             disallowedTools: mcp__probe__x\nskills: [a]\n---\nTriage.\n",
+             disallowedTools: mcp__probe__x\nskills: [a]\nenv: {LEAN: \"1\"}\n---\nTriage.\n",
         );
         write(
             &root.join("agents/plain.md"),
@@ -1035,6 +1049,7 @@ mod tests {
             skills: vec!["b".into()],
             mcp_servers: vec!["web".into()],
             tools: vec!["Read".into(), "Bash".into()],
+            disallowed_tools: vec!["Agent".into(), "mcp__probe__x".into()],
         };
         let resolved = harness.apply(roles, &choice).unwrap();
         assert_eq!(resolved.text, "Roles.\n\nTriage.");
@@ -1046,7 +1061,8 @@ mod tests {
             resolved.tools,
             Some(vec!["Bash".to_owned(), "Read".to_owned()])
         );
-        assert_eq!(resolved.disallowed_tools, ["mcp__probe__x"]);
+        assert_eq!(resolved.disallowed_tools, ["mcp__probe__x", "Agent"]);
+        assert_eq!(resolved.env, [("LEAN".to_owned(), "1".to_owned())]);
         assert_eq!(
             resolved.mcp_servers.keys().collect::<Vec<_>>(),
             ["probe", "web"]

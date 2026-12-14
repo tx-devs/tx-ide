@@ -1,0 +1,22 @@
+[package]
+name = "tx-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "tx-core plugin: the usage limits of the operator's engines in a popup (ratatui), prefix+U."
+
+# The plugin as its own program: what `plugin.yaml` names for its verbs.
+[[bin]]
+name = "tx-usage"
+path = "src/main.rs"
+
+[dependencies]
+tx-core.workspace = true
+tx-client.workspace = true
+tx-chat = { path = "../chat" }
+serde_json.workspace = true
+ratatui = "0.30"
+
+[lints]
+workspace = true

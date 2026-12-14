@@ -9,6 +9,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
+use tx_client::settings::Values;
 use tx_core::Agent;
 use tx_timeline::app::App;
 use tx_timeline::model::{Builder, Payload, Transcripts};
@@ -82,24 +83,45 @@ fn timeline_json_matches_mains_fixture() {
     assert_eq!(ours, main);
 }
 
+/// `--last <duration>`, as the flag gives it.
+fn window(duration: &str) -> Values {
+    let mut values = Values::new();
+    values.insert("window".to_owned(), duration.into());
+    values
+}
+
 #[test]
 fn snapshot_4h_matches_main() {
     let built = build();
-    let text = run::snapshot(built.payload, built.now, 240.0, 120, 40);
+    let text = run::snapshot(
+        built.payload,
+        built.now,
+        Values::new(),
+        window("4h"),
+        120,
+        40,
+    );
     assert_eq!(text, expected("snapshot-120x40-4h.txt"));
 }
 
 #[test]
 fn snapshot_1d_matches_main() {
     let built = build();
-    let text = run::snapshot(built.payload, built.now, 1440.0, 100, 30);
+    let text = run::snapshot(
+        built.payload,
+        built.now,
+        Values::new(),
+        window("1d"),
+        100,
+        30,
+    );
     assert_eq!(text, expected("snapshot-100x30-1d.txt"));
 }
 
 #[test]
 fn snapshot_after_keys_matches_main() {
     let built = build();
-    let mut app = App::new(built.payload, built.now, 240.0);
+    let mut app = App::new(built.payload, built.now, Values::new(), window("4h"));
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| ui::render(&mut app, frame)).unwrap();
     app.fit_initial();

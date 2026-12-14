@@ -12,6 +12,9 @@ use tx_core::plugin::external::PLUGIN_GIVEN_ENV;
 
 use crate::views::{HOME_FLOOR_OPTION, KIND_OPTION, VIEW_OPTION, ViewKind};
 
+/// Under `<config>/nvim/`: the user's own lua file for nvim views.
+pub const NVIM_USER_FILE: &str = "tx.lua";
+
 const BINARY: &str = "tmux";
 /// The nvim runtime directory (`<data>/nvim`, `lua/` and `plugin/`), prepended to every nvim
 /// view's runtimepath by `views::open`.
@@ -65,6 +68,7 @@ pub struct Ui {
     /// The variables of this process's environment that no tmux call inherits, next to
     /// [`PLUGIN_GIVEN_ENV`], which names them: the core's `given`.
     withheld: Vec<String>,
+    nvim_user_file: PathBuf,
 }
 
 /// An exact session target for pane-typed `-t` (`show-options`, `set-option`).
@@ -75,6 +79,9 @@ fn exact_session_pane(name: &str) -> String {
 fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
+
+/// Inner session name → every pane surfacing it, in first-seen order.
+pub type AttachmentMap = Vec<(String, Vec<Location>)>;
 
 impl Ui {
     /// Bound to the core's server. Like core's own tmux calls, its calls are made without the
@@ -89,17 +96,28 @@ impl Ui {
                 core.socket_path().to_path_buf(),
                 config.tmux_conf_path(),
                 config.directories.data.join(NVIM_RESOURCE),
+                config
+                    .directories
+                    .config
+                    .join(NVIM_RESOURCE)
+                    .join(NVIM_USER_FILE),
             )
         }
     }
 
-    /// Bound to a socket, config and nvim runtime of the caller's choosing (scratch servers in
-    /// tests).
-    pub fn new(socket: PathBuf, conf: PathBuf, nvim_runtime: PathBuf) -> Self {
+    /// Bound to a socket, config, nvim runtime and user nvim file of the caller's choosing
+    /// (scratch servers in tests).
+    pub fn new(
+        socket: PathBuf,
+        conf: PathBuf,
+        nvim_runtime: PathBuf,
+        nvim_user_file: PathBuf,
+    ) -> Self {
         Self {
             socket,
             conf,
             nvim_runtime,
+            nvim_user_file,
             withheld: Vec::new(),
         }
     }
@@ -110,8 +128,23 @@ impl Ui {
         self.socket.to_string_lossy().into_owned()
     }
 
+    /// The runtime directory holding the tmux socket (and per-view nvim RPC sockets).
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.socket
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .to_path_buf()
+    }
+
     pub fn nvim_runtime(&self) -> &Path {
         &self.nvim_runtime
+    }
+
+    /// The user's own lua file (`<config>/nvim/tx.lua`), which every nvim view runs after tx's
+    /// runtime when it exists.
+    pub fn nvim_user_file(&self) -> &Path {
+        &self.nvim_user_file
     }
 
     pub fn argv(&self, args: &[&str]) -> Vec<OsString> {
@@ -144,9 +177,15 @@ impl Ui {
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
+        // tmux reports an error in a sourced file on stdout (`<file>:<line>: <reason>`).
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         Err(UiError::Failed {
             args: args.join(" "),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr: if stderr.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            } else {
+                stderr
+            },
         })
     }
 
@@ -219,6 +258,28 @@ impl Ui {
             .map(drop)
     }
 
+    /// Runs several tmux commands in a single subprocess (`cmd1 ; sep ; cmd2 ; …`), returning one
+    /// output section per command.
+    pub fn quiet_batch(&self, commands: &[&[&str]]) -> (bool, Vec<String>) {
+        const SEPARATOR: &str = "__TX_BATCH_SEP__";
+        if commands.is_empty() {
+            return (true, Vec::new());
+        }
+        let mut args: Vec<&str> = Vec::new();
+        for (index, command) in commands.iter().enumerate() {
+            if index > 0 {
+                args.push(";");
+                args.push("display-message");
+                args.push("-p");
+                args.push(SEPARATOR);
+                args.push(";");
+            }
+            args.extend_from_slice(command);
+        }
+        let (ok, stdout) = self.quiet(&args);
+        (ok, split_batch_output(&stdout, SEPARATOR, commands.len()))
+    }
+
     pub fn pane_option(&self, pane: &str, option: &str) -> Option<String> {
         non_empty(
             self.quiet(&["show-options", "-p", "-vqt", pane, option])
@@ -236,15 +297,82 @@ impl Ui {
             .collect()
     }
 
-    fn attachment_join(&self) -> Vec<(String, Location)> {
-        let (_, clients) = self.quiet(&["list-clients", "-F", "#{client_tty}\t#{client_session}"]);
-        let (_, panes) = self.quiet(&[
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+    /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
+    pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
+        let (_, sections) = self.quiet_batch(&[
+            &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
+            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+            ],
         ]);
-        parse_attachment_join(&clients, &panes)
+        let targets = sections[0]
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, id)| (name.to_owned(), id.to_owned()))
+            .collect();
+        let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
+        (targets, attachments)
+    }
+
+    /// Whether tmux currently has at least one client attached to `session`.
+    pub fn session_attached(&self, session: &str) -> bool {
+        let (ok, output) = self.quiet(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={session}"),
+            "#{session_attached}",
+        ]);
+        ok && output.trim().parse::<u64>().unwrap_or(0) > 0
+    }
+
+    fn attachment_join(&self) -> Vec<(String, Location)> {
+        let (_, sections) = self.quiet_batch(&[
+            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+            ],
+        ]);
+        parse_attachment_join(&sections[0], &sections[1])
+    }
+
+    /// Fetches everything `_pane-label` needs in a single batched tmux call: the pane's
+    /// `remote_option`, the nested inner session name (if any), and that inner session's `@tx-id`.
+    pub fn pane_label_snapshot(
+        &self,
+        pane_id: &str,
+        remote_option: &str,
+    ) -> (Option<String>, Option<(String, Option<String>)>) {
+        let (_, sections) = self.quiet_batch(&[
+            &["show-options", "-p", "-vqt", pane_id, remote_option],
+            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+            ],
+            &["list-sessions", "-F", "#{session_name}\t#{@tx-id}"],
+        ]);
+        let remote = non_empty(sections[0].trim());
+        let inner = parse_attachment_join(&sections[1], &sections[2])
+            .into_iter()
+            .find(|(_, location)| location.pane_id == pane_id)
+            .map(|(session_name, _)| {
+                let tx_id = sections[3].lines().find_map(|line| {
+                    let (name, id) = line.split_once('\t')?;
+                    (name == session_name).then(|| non_empty(id)).flatten()
+                });
+                (session_name, tx_id)
+            });
+        (remote, inner)
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep
@@ -318,13 +446,37 @@ impl Ui {
 
     /// The real-terminal client that ultimately shows `client`, with its session.
     pub fn outer_client(&self, client: &str) -> Option<(String, String)> {
-        let (_, clients) = self.quiet(&[
-            "list-clients",
-            "-F",
-            "#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity}",
+        let (_, sections) = self.quiet_batch(&[
+            &[
+                "list-clients",
+                "-F",
+                "#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity}",
+            ],
+            &["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"],
         ]);
-        let (_, panes) = self.quiet(&["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"]);
-        walk_to_outer_client(&clients, &panes, client)
+        walk_to_outer_client(&sections[0], &sections[1], client)
+    }
+
+    /// `detach-client` of the client viewing `session` that was active last: the one whose key
+    /// asked for it. Another terminal viewing the same session stays.
+    /// shortcut: `client_activity` counts whole seconds, so two screens pressing in the same
+    /// second may detach the other's; a resident session per client would remove the guess.
+    pub fn detach_latest_client(&self, session: &str) -> Result<(), UiError> {
+        let listing = self.run(&[
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{client_activity} #{client_name}",
+        ])?;
+        match listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .max_by_key(|(activity, _)| activity.parse::<u64>().ok())
+        {
+            Some((_, client)) => self.run(&["detach-client", "-t", client]).map(drop),
+            None => Ok(()),
+        }
     }
 
     pub fn select_window(&self, target: &str) -> bool {
@@ -397,10 +549,10 @@ impl Ui {
     }
 
     /// A pane command that nest-attaches `target` and ends with the attach: the home's floor
-    /// brings its TUI back once the pane dies.
+    /// brings its TUI back once the pane dies. Uses `exec` so no idle bash wrapper stays resident.
     pub fn nest_attach_only_command(&self, target: &str) -> String {
         let script = format!(
-            "set -m; TMUX= tmux -S {} attach -t {}",
+            "set -m; TMUX= exec tmux -S {} attach -t {}",
             shell_quote(&self.socket.to_string_lossy()),
             shell_quote(target),
         );
@@ -612,6 +764,21 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+fn split_batch_output(stdout: &str, separator: &str, expected: usize) -> Vec<String> {
+    let mut sections = Vec::with_capacity(expected);
+    sections.push(String::new());
+    for line in stdout.lines() {
+        if line == separator {
+            sections.push(String::new());
+        } else if let Some(current) = sections.last_mut() {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    sections.resize(expected, String::new());
+    sections
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +829,7 @@ mod tests {
             PathBuf::from("/s/tmux.sock"),
             PathBuf::from("/s/tmux.conf"),
             PathBuf::from("/s/data/nvim"),
+            PathBuf::from("/s/config/nvim/tx.lua"),
         )
     }
 
@@ -808,7 +976,12 @@ mod tests {
             .unwrap();
         let conf = dir.path().join("tmux.conf");
         std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(dir.path().join("tmux.sock"), conf, dir.path().join("nvim"));
+        let ui = Ui::new(
+            dir.path().join("tmux.sock"),
+            conf,
+            dir.path().join("nvim"),
+            dir.path().join("config/nvim/tx.lua"),
+        );
         if ui.run(&["new-session", "-d", "-s", "t"]).is_err() {
             eprintln!("tmux not available; skipping");
             return;
@@ -845,7 +1018,19 @@ mod tests {
     fn nest_attach_only_command_has_no_trailing_shell() {
         assert_eq!(
             ui().nest_attach_only_command("$3"),
-            r#"bash -c 'set -m; TMUX= tmux -S '\''/s/tmux.sock'\'' attach -t '\''$3'\'''"#
+            r#"bash -c 'set -m; TMUX= exec tmux -S '\''/s/tmux.sock'\'' attach -t '\''$3'\'''"#
+        );
+    }
+
+    #[test]
+    fn split_batch_output_preserves_empty_sections() {
+        assert_eq!(
+            split_batch_output("__SEP__\na\nb\n__SEP__\n", "__SEP__", 3),
+            vec!["", "a\nb\n", ""]
+        );
+        assert_eq!(
+            split_batch_output("x\n__SEP__\n", "__SEP__", 2),
+            vec!["x\n", ""]
         );
     }
 }

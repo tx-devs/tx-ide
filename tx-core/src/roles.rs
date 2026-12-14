@@ -13,10 +13,6 @@ pub const PLUGIN_ID: &str = "tx-core";
 pub const SHIPPED: &[(&str, &[u8])] = &[
     ("agents/COMMON.md", include_bytes!("../agents/COMMON.md")),
     (
-        "agents/COMMON.local.md",
-        include_bytes!("../agents/COMMON.local.md"),
-    ),
-    (
         "agents/TX-ASSISTANT.md",
         include_bytes!("../agents/TX-ASSISTANT.md"),
     ),
@@ -191,6 +187,10 @@ pub const SHIPPED: &[(&str, &[u8])] = &[
     (
         "harness/skills/tx-sessions/SKILL.md",
         include_bytes!("../../config/tx/skills/tx-sessions/SKILL.md"),
+    ),
+    (
+        "harness/skills/tx-tune/SKILL.md",
+        include_bytes!("../../config/tx/skills/tx-tune/SKILL.md"),
     ),
     (
         "harness/skills/update-config/SKILL.md",

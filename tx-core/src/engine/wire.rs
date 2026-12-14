@@ -486,6 +486,7 @@ mod tests {
                 tools: vec!["Read".to_owned()],
                 disallowed_tools: Vec::new(),
                 skills: vec!["pdf".to_owned()],
+                mcp_servers: Vec::new(),
                 lines: [("skills".to_owned(), 5)].into_iter().collect(),
             }],
             skills: [("pdf".to_owned(), SkillProvider::ClaudeBundled)]
@@ -806,7 +807,7 @@ mod tests {
 
     #[test]
     fn warnings_and_check_carry_the_agents_the_provided_skills_and_the_cache() {
-        let params = r#"{"agents":[{"name":"mine","path":"/c/definitions/agents/mine.md","tools":["Read"],"disallowed_tools":[],"skills":["pdf"],"lines":{"skills":5}}],"skills":{"pdf":"claude-bundled"},"cache":"/c"}"#;
+        let params = r#"{"agents":[{"name":"mine","path":"/c/definitions/agents/mine.md","tools":["Read"],"disallowed_tools":[],"skills":["pdf"],"mcp_servers":[],"lines":{"skills":5}}],"skills":{"pdf":"claude-bundled"},"cache":"/c"}"#;
         assert_eq!(
             written(&Call::Warnings(definitions())),
             format!(r#"{{"method":"warnings","params":{params}}}"#)
