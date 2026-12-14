@@ -232,7 +232,7 @@ impl ArtifactService {
             session_id.to_owned(),
         );
         self.claim(&artifact, 0, content)?;
-        self.write_current(&artifact, content)?;
+        self.clone_rev_to_current(&artifact, 0, content)?;
         self.save(&artifact)?;
         self.append(
             "artifact-create",
@@ -303,15 +303,19 @@ impl ArtifactService {
         if content == self.last_snapshot(&artifact)?.as_slice() {
             return Ok(artifact);
         }
+        let previous_rev = artifact.latest_rev();
         let next_rev = artifact.next_rev();
         self.claim(&artifact, next_rev, content)?;
-        self.write_current(&artifact, content)?;
+        self.clone_rev_to_current(&artifact, next_rev, content)?;
         artifact.record_touch(
             session_id.to_owned(),
             float(tx_core::events::now()),
             changes,
         );
         self.save(&artifact)?;
+        // Compress the now-historical revision in place; latest rev stays uncompressed so
+        // `current<ext>` can share its blocks via copy-on-write clone.
+        let _ = self.files.compress_rev(&artifact, previous_rev);
         self.append(
             "artifact-modify",
             &format!("{} rev{next_rev}", artifact.id),
@@ -361,6 +365,50 @@ impl ArtifactService {
         Ok(artifact)
     }
 
+    /// Permanently delete every archived artifact (running any pending close steps, removing
+    /// its content directory, record file and lock file). With `dry_run`, only reports what
+    /// would be deleted and how many bytes would be reclaimed.
+    pub fn purge_archived(&self, dry_run: bool) -> Result<PurgeReport> {
+        let mut report = PurgeReport::default();
+        for candidate in self.all() {
+            if !candidate.archived {
+                continue;
+            }
+            let lock = self.lock(&candidate.id)?;
+            let Some(artifact) = self.store.load(&candidate.id)? else {
+                continue;
+            };
+            if !artifact.archived {
+                continue;
+            }
+            let bytes = artifact_disk_bytes(
+                &self.store.record_path(&artifact.id),
+                &self.files.content_dir(&artifact),
+            );
+            if !dry_run {
+                for cleanup in self.pending_cleanups(&artifact)?.into_values() {
+                    kinds::close(&cleanup)?;
+                }
+                self.files
+                    .remove_content(&artifact)
+                    .map_err(io_at(&self.files.content_dir(&artifact)))?;
+                self.store
+                    .remove_record(&artifact.id)
+                    .map_err(io_at(&self.store.record_path(&artifact.id)))?;
+                drop(lock);
+                let _ = fs::remove_file(
+                    self.dir
+                        .join(LOCK_DIR)
+                        .join(format!("{}.lock", artifact.id)),
+                );
+                self.append("artifact-purge", &artifact.id, &self.actor)?;
+            }
+            report.purged_ids.push(artifact.id);
+            report.bytes += bytes;
+        }
+        Ok(report)
+    }
+
     /// Claim `revs/<rev>` exclusively; a taken slot is always a conflict, never overwritten.
     fn claim(&self, artifact: &Artifact, rev: u64, content: &[u8]) -> Result<()> {
         match self.files.claim_rev(artifact, rev, content) {
@@ -376,9 +424,9 @@ impl ArtifactService {
         }
     }
 
-    fn write_current(&self, artifact: &Artifact, content: &[u8]) -> Result<()> {
+    fn clone_rev_to_current(&self, artifact: &Artifact, rev: u64, content: &[u8]) -> Result<()> {
         self.files
-            .write_current(artifact, content)
+            .clone_rev_to_current(artifact, rev, content)
             .map_err(io_at(&self.files.current_path(artifact)))
     }
 
@@ -809,6 +857,38 @@ impl ArtifactService {
     }
 }
 
+/// Result of [`ArtifactService::purge_archived`].
+#[derive(Debug, Default)]
+pub struct PurgeReport {
+    pub purged_ids: Vec<String>,
+    pub bytes: u64,
+}
+
+fn artifact_disk_bytes(record_path: &Path, content_dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    fn walk(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return 0;
+        };
+        let mut total = 0;
+        if seen.insert((metadata.dev(), metadata.ino())) {
+            total += metadata.blocks() * 512;
+        }
+        if metadata.is_dir()
+            && let Ok(entries) = fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                total += walk(&entry.path(), seen);
+            }
+        }
+        total
+    }
+
+    let mut seen = HashSet::new();
+    walk(record_path, &mut seen) + walk(content_dir, &mut seen)
+}
+
 /// The log signature a touch should carry: a create (rev 0) or a modify (rev n).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Signature {
@@ -1037,6 +1117,102 @@ mod tests {
         service.modify(&artifact.id, "s1", b"y", None).unwrap();
         assert!(service.log_path().is_file());
         assert!(dir.path().join("plugins/artifacts/.locks").is_dir());
+        assert_eq!(service.doctor(&|_| true).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn historical_revs_compress_and_current_stays_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let rev0 = "revision zero prose line\n".repeat(120);
+        let rev1 = format!("{rev0}revision one addition\n");
+        let rev2 = format!("{rev1}revision two addition\n");
+        let artifact = service
+            .create("s1", rev0.as_bytes(), None, Some("plan.md".into()), None)
+            .unwrap();
+        assert!(service.files().rev_path(&artifact, 0).is_file());
+
+        service
+            .modify(&artifact.id, "s1", rev1.as_bytes(), None)
+            .unwrap();
+        assert!(!service.files().rev_path(&artifact, 0).exists());
+        assert!(service.files().compressed_rev_path(&artifact, 0).is_file());
+        assert!(service.files().rev_path(&artifact, 1).is_file());
+
+        service
+            .modify(&artifact.id, "s1", rev2.as_bytes(), None)
+            .unwrap();
+        assert!(service.files().compressed_rev_path(&artifact, 0).is_file());
+        assert!(service.files().compressed_rev_path(&artifact, 1).is_file());
+        assert!(service.files().rev_path(&artifact, 2).is_file());
+
+        assert_eq!(
+            service.content(&artifact.id, Some(0)).unwrap(),
+            rev0.as_bytes()
+        );
+        assert_eq!(
+            service.content(&artifact.id, Some(1)).unwrap(),
+            rev1.as_bytes()
+        );
+        assert_eq!(
+            service.content(&artifact.id, Some(2)).unwrap(),
+            rev2.as_bytes()
+        );
+        assert!(
+            service
+                .diff(&artifact.id, Some((0, 2)))
+                .unwrap()
+                .contains("+revision two addition")
+        );
+        assert_eq!(service.doctor(&|_| true).unwrap(), Vec::<String>::new());
+
+        // In-place edit of current.md must not mutate revs/2.md.
+        let mut current = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(service.files().current_path(&artifact))
+            .unwrap();
+        current.write_all(b"edited in place\n").unwrap();
+        drop(current);
+        assert_eq!(
+            service.content(&artifact.id, Some(2)).unwrap(),
+            rev2.as_bytes()
+        );
+    }
+
+    #[test]
+    fn purge_archived_deletes_only_archived_artifacts_and_runs_cleanups() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let active = service
+            .create("s1", b"keep me\n", None, Some("active.md".into()), None)
+            .unwrap();
+        let archived = service
+            .create("s1", b"drop me\n", None, Some("old.md".into()), None)
+            .unwrap();
+        let temp_worktree = dir.path().join("temp-diff-wt");
+        fs::create_dir(&temp_worktree).unwrap();
+        service
+            .record_cleanup(
+                &archived.id,
+                "old-view",
+                Cleanup::RemoveWorktree(temp_worktree.clone()),
+            )
+            .unwrap();
+        service.set_archived(&archived.id, "s1", true).unwrap();
+
+        let dry = service.purge_archived(true).unwrap();
+        assert_eq!(dry.purged_ids, std::slice::from_ref(&archived.id));
+        assert!(service.store().record_path(&archived.id).is_file());
+        assert!(temp_worktree.is_dir());
+
+        let real = service.purge_archived(false).unwrap();
+        assert_eq!(real.purged_ids, std::slice::from_ref(&archived.id));
+        assert!(!service.store().record_path(&archived.id).exists());
+        assert!(!service.files().content_dir(&archived).exists());
+        assert!(!temp_worktree.exists());
+        assert!(service.store().record_path(&active.id).is_file());
+        assert_eq!(service.all().len(), 1);
         assert_eq!(service.doctor(&|_| true).unwrap(), Vec::<String>::new());
     }
 }
