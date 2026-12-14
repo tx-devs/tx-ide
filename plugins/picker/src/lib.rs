@@ -418,10 +418,12 @@ impl Verb for List {
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, _argv: &[String]) -> Result<i32, VerbError> {
         let namew = namew_from(std::env::var("NAMEW").ok().as_deref());
         let ui = Ui::from_core(core);
-        let loading_file = std::env::var("TX_LOADING_FILE")
-            .map_err(|_| VerbError::Failed("TX_LOADING_FILE is not set".to_owned()))?;
-        let text =
-            Listing::gather(core, &ui)?.feed_and_marker(&ui, namew, Path::new(&loading_file))?;
+        let listing = Listing::gather(core, &ui)?;
+        // The picker's fzf names its info line's loading marker; a bare `tx _list` has none.
+        let text = match std::env::var_os("TX_LOADING_FILE") {
+            Some(loading_file) => listing.feed_and_marker(&ui, namew, Path::new(&loading_file))?,
+            None => listing.feed(&ui, namew),
+        };
         io.stdout
             .write_all(text.as_bytes())
             .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
