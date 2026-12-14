@@ -432,6 +432,10 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
             help(&invocation.global);
             return Ok(ExitCode::SUCCESS);
         }
+        Verb::Version => {
+            println!("tx {} ({})", crate::VERSION, crate::COMMIT);
+            return Ok(ExitCode::SUCCESS);
+        }
         // `update` runs its steps before anything opens the core.
         Verb::Update { arguments } => {
             return crate::cli::update::run(&invocation.global, arguments);
@@ -486,6 +490,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
     let mut out = std::io::stdout().lock();
     match invocation.verb {
         Verb::Help
+        | Verb::Version
         | Verb::Update { .. }
         | Verb::Plugin { .. }
         | Verb::Plugins { .. }
