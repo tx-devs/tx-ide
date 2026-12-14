@@ -137,7 +137,7 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         let manifest = installed.directory.join(crate::plugin::MANIFEST_FILE);
         eprintln!(
             "tx: update: {}; the plugin was skipped",
-            manifest_problem(&manifest, reason)
+            config_view::manifest_problem(&manifest, reason)
         );
         summary.failed = true;
     }
@@ -171,20 +171,6 @@ pub fn run(global: &Global, arguments: &[String]) -> Result<ExitCode, Failure> {
         eprintln!("tx: update: {}: warning: {warning}", file.display());
     }
     Ok(summary.finish(&mut out))
-}
-
-/// A manifest that does not read, named as `tx harness check` names it:
-/// `<path>:<line>: <message>`. `reason` is what the index keeps: the message, after `line N: `
-/// when the parser gave a line.
-fn manifest_problem(manifest: &Path, reason: &str) -> String {
-    let located = reason
-        .strip_prefix("line ")
-        .and_then(|rest| rest.split_once(": "))
-        .filter(|(line, _)| line.bytes().all(|byte| byte.is_ascii_digit()));
-    match located {
-        Some((line, message)) => format!("{}:{line}: {message}", manifest.display()),
-        None => format!("{}: {reason}", manifest.display()),
-    }
 }
 
 /// A plugin whose settings in `config.yaml` are refused ([`Entry::refused`]) is in error, and an
