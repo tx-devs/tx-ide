@@ -60,7 +60,9 @@ It writes there only when you run one of these:
 - `tx update`, once, on an install older than the update step: step 1 moves `definitions/` to
   `harness/`, and step 3 writes `tmux.conf` with the `C-a` prefix, when an older IDE ran on
   the machine and you have no such file;
-- `install --link-dotfiles` links `tmux.conf` to the repository's own.
+- `install --link-dotfiles` links `tmux.conf` to the repository's own;
+- `install`, for a plugin of yours with a `source` file, copies the programs it built into
+  `plugins/<id>/bin/` (see [Writing plugins](writing-plugins.md#rebuilt-with-tx)).
 
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
 delete in `worktree:`, the colours in `theme:`, and which plugins are on, with their settings, in

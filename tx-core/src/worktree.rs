@@ -87,6 +87,11 @@ impl WorktreeManager {
                 OsStr::new("HEAD"),
             ],
         )?;
+        let source_checkout = git(
+            starting_directory,
+            [OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+        )?;
+        seed(Path::new(source_checkout.trim()), &worktree_directory);
         Ok(worktree_directory)
     }
 
@@ -189,6 +194,57 @@ impl WorktreeManager {
             ))
             .join(label)
     }
+}
+
+/// The build output a new worktree starts with, cloned from the checkout it is made from, so that
+/// its first build is not a cold one: cargo's `target`. The worktree's sources are checked out
+/// after the clone's artifacts were written, so cargo rebuilds the workspace crates and reuses
+/// the dependencies.
+const SEEDED_OUTPUTS: &[&str] = &["target"];
+
+/// Clones each of [`SEEDED_OUTPUTS`] the source checkout has, and the worktree (where git does
+/// not track it) has not, as a copy-on-write clone: the blocks are shared until a build rewrites
+/// them. On a filesystem that cannot clone nothing is copied, and the worktree builds cold, as it
+/// would without this: seeding only ever saves time, so a clone that fails is removed and the
+/// create goes on.
+fn seed(source_checkout: &Path, worktree: &Path) {
+    for output in SEEDED_OUTPUTS {
+        let source = source_checkout.join(output);
+        let destination = worktree.join(output);
+        if !source.is_dir() || destination.symlink_metadata().is_ok() {
+            continue;
+        }
+        if !clone_tree(&source, &destination) {
+            std::fs::remove_dir_all(&destination).ok();
+        }
+    }
+}
+
+/// APFS: one `clonefile(2)` clones the whole tree (0.8 s for a 4.6 GB target of 53,000 files,
+/// where cloning file by file takes ten times that).
+#[cfg(target_os = "macos")]
+fn clone_tree(source: &Path, destination: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path git made has no NUL")
+    };
+    let (source, destination) = (path(source), path(destination));
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) == 0 }
+}
+
+/// Elsewhere: reflinks (btrfs, XFS), which `cp` refuses on a filesystem without them.
+#[cfg(not(target_os = "macos"))]
+fn clone_tree(source: &Path, destination: &Path) -> bool {
+    Command::new("cp")
+        .args(["-R", "--reflink=always"])
+        .arg(source)
+        .arg(destination)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// `<slug>-<sha256(common dir)[:8]>`: the readable prefix keeps the root browsable, the digest of
@@ -467,6 +523,35 @@ pub(crate) mod tests {
         manager.remove(&path).unwrap();
         assert!(!path.exists());
         assert_eq!(manager.repository_worktrees(&repo).unwrap(), vec![repo]);
+    }
+
+    /// On a filesystem that clones (APFS, btrfs, XFS) the worktree starts with the checkout's
+    /// `target`, a clone; elsewhere with none. Either way the create succeeds, and a `target` of
+    /// the worktree's own is not touched.
+    #[test]
+    fn a_new_worktree_starts_with_a_clone_of_the_checkouts_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = git_repo(&base, "r");
+        fs::create_dir_all(repo.join("target/debug")).unwrap();
+        fs::write(repo.join("target/debug/built"), "artifact").unwrap();
+        let manager = WorktreeManager::new(base.join("wt"));
+        let worktree = manager.create(&repo, "seeded").unwrap();
+        let cloned = worktree.join("target/debug/built");
+        if cloned.exists() {
+            assert_eq!(fs::read_to_string(&cloned).unwrap(), "artifact");
+            fs::write(&cloned, "rebuilt").unwrap();
+            assert_eq!(
+                fs::read_to_string(repo.join("target/debug/built")).unwrap(),
+                "artifact",
+                "a clone, not a link"
+            );
+        } else {
+            assert!(!worktree.join("target").exists(), "no partial clone is left");
+        }
+        if cfg!(target_os = "macos") {
+            assert!(cloned.exists(), "the temporary directory is on APFS");
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! `install --dry-run` against a throwaway `$HOME`, from an empty environment: which plugins a
-//! run would select, build and install, what it would do to the dotfiles and to `config.yaml`,
-//! and which old hook entries it would remove (what matches, not how the file is formatted).
-//! A dry run executes nothing (no cargo, no `tx`, no tmux server) and the script stops without
-//! `cargo`, `tmux` or `jq` on `PATH`, so every test skips itself when one is missing.
+//! run would select, build and install, what its preflight finds missing, what it would do to the
+//! dotfiles and to `config.yaml`, and which old hook entries it would remove (what matches, not
+//! how the file is formatted). A dry run executes nothing (no cargo build, no `tx`, no tmux server
+//! of the user's) and the script stops without Rust, `tmux`, `jq` or `git`, so every test skips
+//! itself when one is missing.
 //!
 //! The closing text follows what `tx update` printed, which a dry run never has: those tests run
 //! the script for real against stand-ins ([`stand_ins`]), with the built `tx` doing the update.
@@ -20,14 +21,14 @@ fn script() -> PathBuf {
 
 /// Whether the tools the script requires are there; says so when they are not.
 fn tools() -> bool {
-    let found = ["jq", "cargo", "tmux"].iter().all(|tool| {
+    let found = ["jq", "cargo", "tmux", "git"].iter().all(|tool| {
         Command::new("which")
             .arg(tool)
             .output()
             .is_ok_and(|output| output.status.success())
     });
     if !found {
-        eprintln!("jq, cargo or tmux not available; skipping");
+        eprintln!("jq, cargo, tmux or git not available; skipping");
     }
     found
 }
@@ -62,15 +63,29 @@ fn plain(text: &[u8]) -> String {
     plain
 }
 
-/// Runs `script` with `flags`. The environment is empty but for `PATH` and the throwaway home:
-/// the script obeys tx's own variables before `$HOME`, and the session that runs the tests may
-/// export the real ones.
+/// Where rustup and cargo keep the toolchain: with `$HOME` a throwaway directory, the preflight
+/// finds no Rust unless they are named.
+fn toolchain() -> [(&'static str, PathBuf); 2] {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let named = |variable: &str, default: &str| {
+        std::env::var_os(variable).map_or_else(|| home.join(default), PathBuf::from)
+    };
+    [
+        ("RUSTUP_HOME", named("RUSTUP_HOME", ".rustup")),
+        ("CARGO_HOME", named("CARGO_HOME", ".cargo")),
+    ]
+}
+
+/// Runs `script` with `flags`. The environment is empty but for `PATH`, the toolchain and the
+/// throwaway home: the script obeys tx's own variables before `$HOME`, and the session that runs
+/// the tests may export the real ones.
 fn install_at(script: &Path, home: &Path, flags: &[&str]) -> Run {
     let output = Command::new("bash")
         .arg(script)
         .args(flags)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs(toolchain())
         .env("HOME", home)
         .env("CARGO_INSTALL_ROOT", home.join("cargo"))
         .output()
@@ -122,6 +137,7 @@ fn real_run(home: &Path) -> String {
         .arg("--yes")
         .env_clear()
         .env("PATH", path)
+        .envs(toolchain())
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env("CARGO_INSTALL_ROOT", home.join("cargo"))
@@ -133,9 +149,14 @@ fn real_run(home: &Path) -> String {
     printed
 }
 
-/// What the script prints last, from its `=== Done ===` line on.
+/// What the script prints last, the summary: from its `=== tx-ide is installed ===` (or, in a
+/// dry run, `=== Dry run`) line on.
 fn closing_text(output: &str) -> &str {
-    &output[output.find("=== Done ===").unwrap()..]
+    let start = output
+        .find("=== tx-ide is installed ===")
+        .or_else(|| output.find("=== Dry run"))
+        .unwrap_or_else(|| panic!("the summary in:\n{output}"));
+    &output[start..]
 }
 
 /// What the IDE of a tx from before the config split left in `home`: its record of the key
@@ -203,13 +224,25 @@ fn built(output: &str) -> Vec<String> {
     ids
 }
 
-/// Whether a step line (`→ <subject> … <verdict>`) about `subject` says `verdict`.
+/// Whether a step line (`✓`, `!`, `✗` or `→`, then `<subject> … <verdict>`) about `subject`
+/// says `verdict`.
 fn reported(output: &str, subject: &str, verdict: &str) -> bool {
     output.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("→ ")
+        ["✓ ", "! ", "✗ ", "→ "]
+            .iter()
+            .find_map(|marker| line.trim_start().strip_prefix(marker))
             .is_some_and(|rest| rest.starts_with(&format!("{subject} ")) && rest.contains(verdict))
     })
+}
+
+/// The selection the preflight's header names: `(<n> plugins: <what>)`.
+fn selection(output: &str) -> &str {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("Preflight: what the plugins need ("))
+        .unwrap_or_else(|| panic!("the preflight header in:\n{output}"));
+    let what = &line[line.find(" plugins: ").unwrap() + " plugins: ".len()..];
+    what.strip_suffix(')').unwrap()
 }
 
 fn entries(directory: &Path) -> usize {
@@ -236,13 +269,29 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
     let home = home();
     let output = dry_run(home.path(), &[]);
 
-    assert!(reported(&output, "preset", "full"), "{output}");
+    assert_eq!(selection(&output), "preset full", "{output}");
     let every: Vec<String> = bundles().into_iter().map(|(id, _)| id).collect();
     assert!(!every.is_empty());
-    for (id, tier) in bundles() {
-        assert!(reported(&output, &id, &tier), "{id} ({tier}) in:\n{output}");
-    }
     assert_eq!(built(&output), every);
+    // The preflight runs before anything: Rust, tmux, jq and git are found.
+    for tool in ["tmux", "jq", "git"] {
+        assert!(reported(&output, tool, "found"), "{tool} in:\n{output}");
+    }
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("✓ rust ") && line.contains("found (needs 1.")),
+        "{output}"
+    );
+    // The plan: what is built, about how long, where it goes, and the log.
+    for planned in ["The plan", "tx, txi into ", "would be "] {
+        assert!(output.contains(planned), "{planned} in:\n{output}");
+    }
+    // The estimate: a cold build's time and disk, or that the checkout's target holds one.
+    assert!(
+        output.contains("a first build: about ") || output.contains("most of it is built already"),
+        "{output}"
+    );
     assert!(
         output.contains("would run: cargo build --release")
             && output.contains("-p tx-setup")
@@ -267,10 +316,19 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
         "{output}"
     );
     assert!(
-        output.contains("not linked (use --link-dotfiles)"),
+        output.contains("not linked (use --link-dotfiles"),
         "{output}"
     );
     assert!(!output.contains("would link"), "{output}");
+    // The summary: the version and commit, and what tx takes over.
+    let closing = closing_text(&output);
+    for said in [" would be installed", "Keys, in the IDE's tmux server", "C-h C-j C-k C-l"] {
+        assert!(closing.contains(said), "{said} in:\n{closing}");
+    }
+    assert!(
+        closing.contains("Agents run without permission prompts"),
+        "{closing}"
+    );
     assert_eq!(entries(home.path()), 0, "a dry run writes nothing");
 }
 
@@ -286,7 +344,7 @@ fn a_shipped_preset_is_named_from_the_tiers() {
         ("full", &["core", "ide", "extra"]),
     ] {
         let output = dry_run(home.path(), &["--preset", preset]);
-        assert!(reported(&output, "preset", preset), "{output}");
+        assert_eq!(selection(&output), format!("preset {preset}"), "{output}");
         assert_eq!(built(&output), of_tiers(tiers), "{preset}:\n{output}");
         assert!(
             output.contains("tx-setup --bundles ")
@@ -298,22 +356,35 @@ fn a_shipped_preset_is_named_from_the_tiers() {
     assert!(of_tiers(&["core"]).contains(&"setup".to_owned()));
 }
 
+/// A list is the plugins given and what they require, as `tx setup --plugins` resolves it; one
+/// that names no bundle stops the preflight.
 #[test]
-fn a_list_of_plugins_is_named_as_given() {
+fn a_list_of_plugins_is_named_with_what_it_requires() {
     if !tools() {
         return;
     }
     let home = home();
-    let output = dry_run(home.path(), &["--plugins", "setup,not-a-bundle"]);
-    assert!(reported(&output, "plugins", "as given"), "{output}");
-    assert_eq!(built(&output), ["not-a-bundle", "setup"]);
-    assert!(reported(&output, "setup", "core"), "{output}");
-    assert!(
-        reported(&output, "not-a-bundle", "no bundle in")
-            && reported(&output, "not-a-bundle", "/plugins: tx setup will refuse it"),
+    let output = dry_run(home.path(), &["--plugins", "picker"]);
+    assert_eq!(
+        selection(&output),
+        "the plugins given, and what they require",
         "{output}"
     );
-    assert!(output.contains(" --plugins setup,not-a-bundle"), "{output}");
+    assert_eq!(built(&output), ["ide", "picker"]);
+    assert!(output.contains(" --plugins picker"), "{output}");
+
+    let run = install_at(
+        &script(),
+        home.path(),
+        &["--dry-run", "--plugins", "setup,not-a-bundle"],
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert!(
+        reported(&run.stdout, "not-a-bundle", "no such plugin in"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("The plan"), "{}", run.stdout);
 }
 
 /// Step 6 reads the `needs` of the selected plugins' manifests, in both ways of writing a list,
@@ -353,19 +424,24 @@ fn the_programs_the_selected_plugins_need_are_looked_up() {
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
     let output = run.stdout;
     assert!(
-        reported(&output, "tx-no-such-program-a", "flow needs it"),
+        reported(&output, "tx-no-such-program-a", "not working: flow"),
         "{output}"
     );
     assert!(
-        reported(&output, "tx-no-such-program-b", "block needs it"),
+        reported(&output, "tx-no-such-program-b", "not working: block"),
         "{output}"
     );
     // What is on PATH is not named, and neither is what an unselected plugin needs.
-    assert_eq!(output.matches("needs it").count(), 2, "{output}");
+    assert_eq!(output.matches("missing — not working").count(), 2, "{output}");
+    // The summary repeats what is missing, with what it disables.
+    assert!(
+        closing_text(&output).contains("tx-no-such-program-a flow"),
+        "{output}"
+    );
 
     let run = install_at(&copy, home.path(), &["--dry-run", "--plugins", "other"]);
     assert!(
-        reported(&run.stdout, "tx-no-such-program-c", "other needs it"),
+        reported(&run.stdout, "tx-no-such-program-c", "not working: other"),
         "{}",
         run.stdout
     );
@@ -379,8 +455,7 @@ fn the_doctor_runs_only_when_chat_is_selected() {
     }
     let home = home();
     let output = dry_run(home.path(), &["--plugins", "setup"]);
-    assert!(output.contains("chat is not selected: skipped"), "{output}");
-    assert!(!output.contains("doctor --fix-hooks\n  →"), "{output}");
+    assert!(!output.contains("doctor --fix-hooks"), "{output}");
 
     let output = dry_run(home.path(), &["--plugins", "setup,chat"]);
     assert!(
@@ -389,7 +464,6 @@ fn the_doctor_runs_only_when_chat_is_selected() {
             .any(|line| line.contains("would run: ") && line.ends_with("/tx doctor --fix-hooks")),
         "{output}"
     );
-    assert!(!output.contains("chat is not selected"), "{output}");
 }
 
 #[test]
@@ -400,7 +474,7 @@ fn a_preset_of_your_own_is_left_to_tx_setup() {
     let home = home();
     let output = dry_run(home.path(), &["--preset", "mine"]);
     assert!(
-        output.contains("would resolve preset mine with tx setup"),
+        selection(&output).starts_with("preset mine, resolved by tx setup"),
         "{output}"
     );
     assert_eq!(built(&output), ["<id>"], "no plugin is named: {output}");
@@ -420,7 +494,7 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     // Nothing recorded: `full`.
     let home = home();
     let output = dry_run(home.path(), &["--upgrade"]);
-    assert!(reported(&output, "preset", "full"), "{output}");
+    assert_eq!(selection(&output), "full: no selection was recorded", "{output}");
     assert_eq!(built(&output), every);
     assert!(
         output.contains("tx-setup --bundles ") && output.contains(" --upgrade"),
@@ -430,7 +504,7 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     // A shipped preset is resolved again, whatever list was recorded with it.
     record(home.path(), r#"{"preset": "headless", "plugins": []}"#);
     let output = dry_run(home.path(), &["--upgrade"]);
-    assert!(reported(&output, "preset", "headless"), "{output}");
+    assert_eq!(selection(&output), "preset headless, as recorded", "{output}");
     assert_eq!(built(&output), of_tiers(&["core"]));
 
     // A list is kept, without what has no bundle any more.
@@ -441,7 +515,7 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     let output = dry_run(home.path(), &["--upgrade"]);
     assert_eq!(built(&output), ["setup"]);
     assert!(
-        reported(&output, "not-a-bundle", "tx setup will drop it"),
+        reported(&output, "not-a-bundle", "tx setup drops it"),
         "{output}"
     );
 
@@ -449,13 +523,13 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     record(home.path(), r#"{"preset": "mine", "plugins": ["setup"]}"#);
     let output = dry_run(home.path(), &["--upgrade"]);
     assert!(
-        output.contains("would resolve preset mine with tx setup"),
+        selection(&output).starts_with("preset mine, as recorded, resolved by tx setup"),
         "{output}"
     );
 
     // An upgrade never links, and says how to.
     assert!(
-        output.contains("not linked (use --link-dotfiles)"),
+        output.contains("not linked (use --link-dotfiles"),
         "{output}"
     );
 }
@@ -472,6 +546,9 @@ fn flags_that_contradict_each_other_are_a_usage_error() {
         &["--dry-run", "--upgrade", "--link-dotfiles"],
         &["--preset"],
         &["--dry-run", "--plugins"],
+        &["--uninstall", "--preset", "a"],
+        &["--uninstall", "--upgrade"],
+        &["--uninstall", "--link-dotfiles"],
     ] {
         let run = install_at(&script(), home.path(), flags);
         assert_eq!(run.code, Some(2), "{flags:?}: {}", run.stdout);
@@ -532,17 +609,8 @@ fn a_compact_file_without_old_entries_is_not_written() {
 
     let output = dry_run(home.path(), &[]);
 
-    for file in [".claude/settings.json", ".codex/hooks.json"] {
-        // The step's own line, not the header that names both files.
-        let line = output
-            .lines()
-            .find(|line| line.trim_start().starts_with('→') && line.contains(file))
-            .unwrap_or_else(|| panic!("a step line about {file} in:\n{output}"));
-        assert!(
-            line.contains("no old entries — not written"),
-            "{file} untouched: {line}"
-        );
-    }
+    // No old install: its part is not even shown.
+    assert!(!output.contains("old install"), "{output}");
     assert!(!output.contains("would remove"), "{output}");
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), compact);
     let backups = std::fs::read_dir(home.path().join(".claude"))
@@ -578,7 +646,7 @@ fn a_compact_file_with_old_entries_lists_what_goes_and_keeps_the_rest() {
 
     let output = dry_run(home.path(), &[]);
 
-    assert!(output.contains("would remove these entries"), "{output}");
+    assert!(output.contains("would remove these hook entries"), "{output}");
     assert!(
         output.contains(&format!("- PreToolUse: {OURS_WORK}")),
         "{output}"
@@ -624,7 +692,7 @@ fn an_agent_worktree_is_refused_only_when_linking() {
         "{}",
         run.stdout
     );
-    for later in ["tx setup --bundles", "Rename the old install"] {
+    for later in ["tx setup --bundles", "The plan", "old install"] {
         assert!(
             !run.stdout.contains(later),
             "stops before anything else: {}",
@@ -635,7 +703,7 @@ fn an_agent_worktree_is_refused_only_when_linking() {
     let run = install_at(&copy, home.path(), &["--dry-run"]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
     assert!(
-        run.stdout.contains("not linked (use --link-dotfiles)"),
+        run.stdout.contains("not linked (use --link-dotfiles"),
         "{}",
         run.stdout
     );
@@ -667,7 +735,7 @@ fn the_config_file_is_reported_and_never_written() {
     for flags in [&[][..], &["--upgrade"]] {
         let output = dry_run(home.path(), flags);
         assert!(
-            reported(&output, &subject, "yours: left as it is"),
+            output.contains(&format!("{subject}: yours, left as it is")),
             "{output}"
         );
     }
@@ -678,7 +746,7 @@ fn the_config_file_is_reported_and_never_written() {
 }
 
 /// A fresh install is told nothing of an old install or of an older tx; the old install's part
-/// is there once its home is. `<config>` is written "never on its own", as the guide has it.
+/// is there once its home is. Nothing is written under `<config>`.
 #[test]
 fn the_closing_text_names_the_old_install_only_where_there_is_one() {
     if !tools() {
@@ -697,14 +765,7 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
         ] {
             assert!(!closing.contains(absent), "{absent}:\n{closing}");
         }
-        assert!(
-            closing.contains("is yours, and tx never writes there on its own: only what you run"),
-            "{closing}"
-        );
-        assert!(
-            closing.contains("Undo:\n  cargo uninstall tx-core\n"),
-            "{closing}"
-        );
+        assert!(closing.contains("/install --uninstall\n"), "{closing}");
     }
     assert!(
         !home.path().join(".config").exists(),
@@ -753,10 +814,6 @@ fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
             "1 of the values in {} only repeat tx's\n",
             config.join("config.yaml").display()
         )) && closing.contains("run `tx config --minimize` to"),
-        "{closing}"
-    );
-    assert!(
-        closing.contains("this upgrade, once: the tmux.conf that keeps your C-a prefix."),
         "{closing}"
     );
     assert!(

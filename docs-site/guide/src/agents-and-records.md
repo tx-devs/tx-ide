@@ -91,6 +91,16 @@ directory, so same-named repositories stay apart. The agent's name is the first 
 with git's message. The worktree is detached; the agent makes its own branch. Its build output
 (`target/` for Rust) stays after the agent ends until `tx gc` deletes it.
 
+A new worktree starts with a copy-on-write clone of the `target/` of the checkout it is made
+from (for `tx fork`, the source agent's worktree), so its first build is not a cold one: cargo
+reuses the dependencies and rebuilds the workspace's own crates, whose sources are newer. The
+clone shares its blocks until a build rewrites them (`df` shows the real cost; `du` and `tx gc`
+count the clone in full). It needs a filesystem that clones: APFS, or btrfs and XFS through
+`cp --reflink`; elsewhere the worktree starts without one. Worktrees never share one target
+directory: cargo gives a crate the same hash in every worktree and tells them apart only by
+timestamps, so a shared `CARGO_TARGET_DIR` hands one worktree the binaries built from another's
+sources.
+
 ## Roles, profiles and skills
 
 A **role** is a Markdown file, `<NAME>.md`, whose text becomes part of the agent's system prompt.

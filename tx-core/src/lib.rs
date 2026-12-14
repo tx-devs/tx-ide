@@ -46,6 +46,8 @@ pub mod worktree;
 
 /// The version of this tx. The plugin index is trusted only by the version that wrote it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The git commit this tx is built from (12 hex digits), or `unknown` outside a checkout.
+pub const COMMIT: &str = env!("BUILT_FROM_COMMIT");
 
 pub use agent::{Agent, AgentId, DefinitionChoice, RecordError, validate_name};
 pub use config::{AgentDefaults, CoreConfig, Directories, MAX_SOCKET_PATH_BYTES};
