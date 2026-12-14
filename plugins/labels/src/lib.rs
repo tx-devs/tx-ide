@@ -257,12 +257,7 @@ fn nested_label(
 
 /// The header of a view of another machine's agent (`shown` is `<host> <agent>`): the agent's,
 /// as that machine's tx last reported it; the view's name until it was seen.
-fn remote_label(
-    core: &TxCore,
-    theme: &tx_client::theme::Theme,
-    view: &str,
-    shown: &str,
-) -> String {
+fn remote_label(core: &TxCore, theme: &tx_client::theme::Theme, view: &str, shown: &str) -> String {
     let (host, name) = shown
         .split_once(' ')
         .expect("the remote agent option is `<host> <agent>`");

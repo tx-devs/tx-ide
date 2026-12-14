@@ -867,8 +867,8 @@ pub fn tools(profile: &Profile) -> String {
 /// `--dangerously-skip-permissions` from asking for confirmation (default answer: exit); these
 /// two replace the operator's. `tui: default` keeps Claude inline (no alternate screen), so a
 /// remote view can record and scroll its output locally (contrib/remote). Every [`HOOK_EVENTS`]
-/// entry is wired to `hook_command` (none when it is empty) after the operator's own hooks for that event, which stay, and the
-/// operator's `enabledPlugins` stay too. Claude's bundled skills are all off
+/// entry is wired to `hook_command` (none when it is empty) after the operator's own hooks for
+/// that event, which stay, and the operator's `enabledPlugins` stay too. Claude's bundled skills are all off
 /// (`disableBundledSkills`) unless the agent lists one, which turns the whole bundle on: Claude
 /// cannot turn them on one by one, and `tx harness check` /
 /// `tx create` say so. The built-in

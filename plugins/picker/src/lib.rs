@@ -532,14 +532,8 @@ impl Verb for Pick {
             if !load_actions.is_empty() {
                 args.push(format!("--bind=load:{}", load_actions.join("+")));
             }
-            let Some(output) = select(
-                &args,
-                namew,
-                &arm_file,
-                &chips_file,
-                &loading_file,
-                &text,
-            )? else {
+            let Some(output) = select(&args, namew, &arm_file, &chips_file, &loading_file, &text)?
+            else {
                 if !ui.inside() {
                     print!("\x1b[2J\x1b[H");
                     let _ = std::io::stdout().flush();
