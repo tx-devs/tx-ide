@@ -365,6 +365,65 @@ impl ArtifactService {
         Ok(artifact)
     }
 
+    /// Retroactively compress historical revisions (`rev < latest_rev`) that are still stored
+    /// uncompressed on disk and re-clone clean `current<ext>` copies from `revs/<latest><ext>`
+    /// via copy-on-write. With `dry_run`, reports candidate counts without modifying disk.
+    pub fn compact(&self, dry_run: bool) -> Result<CompactReport> {
+        let mut report = CompactReport::default();
+        for candidate in self.all() {
+            let _lock = self.lock(&candidate.id)?;
+            let Some(artifact) = self.store.load(&candidate.id)? else {
+                continue;
+            };
+            let latest = artifact.latest_rev();
+            let mut artifact_touched = false;
+            let mut before_bytes = 0u64;
+            let mut after_bytes = 0u64;
+            for touch in artifact.history() {
+                if touch.rev == latest {
+                    continue;
+                }
+                let raw_path = self.files.rev_path(&artifact, touch.rev);
+                let Ok(meta) = fs::symlink_metadata(&raw_path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                use std::os::unix::fs::MetadataExt;
+                let before = meta.blocks() * 512;
+                artifact_touched = true;
+                report.revisions_compacted += 1;
+                before_bytes += before;
+                if !dry_run
+                    && self
+                        .files
+                        .compress_rev(&artifact, touch.rev)
+                        .map_err(io_at(&raw_path))?
+                {
+                    let gz_path = self.files.compressed_rev_path(&artifact, touch.rev);
+                    if let Ok(gz_meta) = fs::symlink_metadata(&gz_path) {
+                        after_bytes += gz_meta.blocks() * 512;
+                    }
+                }
+            }
+            if !dry_run
+                && self.files.rev_path(&artifact, latest).is_file()
+                && !self.current_is_dirty(&artifact).unwrap_or(true)
+            {
+                let latest_bytes = self.last_snapshot(&artifact)?;
+                self.clone_rev_to_current(&artifact, latest, &latest_bytes)?;
+            }
+            if artifact_touched {
+                report.artifacts_compacted += 1;
+                if !dry_run {
+                    report.bytes_saved += before_bytes.saturating_sub(after_bytes);
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Permanently delete every archived artifact (running any pending close steps, removing
     /// its content directory, record file and lock file). With `dry_run`, only reports what
     /// would be deleted and how many bytes would be reclaimed.
@@ -857,6 +916,14 @@ impl ArtifactService {
     }
 }
 
+/// Result of [`ArtifactService::compact`].
+#[derive(Debug, Default)]
+pub struct CompactReport {
+    pub artifacts_compacted: usize,
+    pub revisions_compacted: usize,
+    pub bytes_saved: u64,
+}
+
 /// Result of [`ArtifactService::purge_archived`].
 #[derive(Debug, Default)]
 pub struct PurgeReport {
@@ -1213,6 +1280,38 @@ mod tests {
         assert!(!temp_worktree.exists());
         assert!(service.store().record_path(&active.id).is_file());
         assert_eq!(service.all().len(), 1);
+        assert_eq!(service.doctor(&|_| true).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn compact_compresses_preexisting_uncompressed_historical_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let body = "preexisting uncompressed historical markdown prose\n".repeat(120);
+        let artifact = service
+            .create("s1", body.as_bytes(), None, Some("legacy.md".into()), None)
+            .unwrap();
+        service
+            .modify(&artifact.id, "s1", format!("{body}v1\n").as_bytes(), None)
+            .unwrap();
+        // Simulate a legacy uncompressed rev 0 alongside rev 1.
+        fs::remove_file(service.files().compressed_rev_path(&artifact, 0)).unwrap();
+        fs::write(service.files().rev_path(&artifact, 0), &body).unwrap();
+
+        let dry = service.compact(true).unwrap();
+        assert_eq!(dry.artifacts_compacted, 1);
+        assert_eq!(dry.revisions_compacted, 1);
+        assert!(service.files().rev_path(&artifact, 0).is_file());
+
+        let real = service.compact(false).unwrap();
+        assert_eq!(real.artifacts_compacted, 1);
+        assert_eq!(real.revisions_compacted, 1);
+        assert!(!service.files().rev_path(&artifact, 0).exists());
+        assert!(service.files().compressed_rev_path(&artifact, 0).is_file());
+        assert_eq!(
+            service.content(&artifact.id, Some(0)).unwrap(),
+            body.as_bytes()
+        );
         assert_eq!(service.doctor(&|_| true).unwrap(), Vec::<String>::new());
     }
 }

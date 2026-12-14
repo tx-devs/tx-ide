@@ -19,7 +19,7 @@ use crate::service::{ArtifactError, ArtifactService};
 use crate::views::{self, Opener};
 use crate::{PLUGIN_ID, service};
 
-const HELP_ROWS: [(&str, &str); 14] = [
+const HELP_ROWS: [(&str, &str); 15] = [
     (
         "create <file> [--title T] [--group G] [--kind document]",
         "register a new document from a file",
@@ -61,6 +61,10 @@ const HELP_ROWS: [(&str, &str); 14] = [
     (
         "purge --archived [--dry-run]",
         "permanently delete archived artifacts and reclaim disk space",
+    ),
+    (
+        "compact [--dry-run]",
+        "compress existing uncompressed historical revisions and deduplicate clean working copies",
     ),
     (
         "close <id>",
@@ -186,7 +190,7 @@ impl Verb for ArtifactVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|purge|close|doctor   durable versioned artifacts (tx artifact help)"
+        "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|purge|compact|close|doctor   durable versioned artifacts (tx artifact help)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -216,6 +220,7 @@ impl Verb for ArtifactVerb {
             "archive" => ctx.set_archived(rest, true)?,
             "unarchive" => ctx.set_archived(rest, false)?,
             "purge" => ctx.purge(rest)?,
+            "compact" => ctx.compact(rest)?,
             "close" => ctx.close(rest)?,
             "doctor" => ctx.doctor(rest)?,
             other => Outcome::Usage(format!("unknown subcommand '{other}'\n{}", help())),
@@ -390,6 +395,29 @@ impl Ctx<'_, '_> {
             self.print(&format!(
                 "Purged {count} archived artifact(s) ({} reclaimed)",
                 human_size(report.bytes)
+            ))?;
+        }
+        Ok(Outcome::Code(0))
+    }
+
+    fn compact(&mut self, argv: &[String]) -> Step {
+        let args = try_outcome!(parse(argv, &[], &["dry-run"]));
+        try_outcome!(positionals(&args, 0, 0));
+        let dry_run = args.switch("dry-run");
+        let report = try_outcome!(self.artifacts.compact(dry_run));
+        if report.revisions_compacted == 0 {
+            self.print("Artifacts are already compact.")?;
+        } else if dry_run {
+            self.print(&format!(
+                "Would compact {} historical revision(s) across {} artifact(s)",
+                report.revisions_compacted, report.artifacts_compacted
+            ))?;
+        } else {
+            self.print(&format!(
+                "Compacted {} historical revision(s) across {} artifact(s) ({} saved)",
+                report.revisions_compacted,
+                report.artifacts_compacted,
+                human_size(report.bytes_saved)
             ))?;
         }
         Ok(Outcome::Code(0))

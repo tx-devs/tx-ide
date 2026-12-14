@@ -1031,3 +1031,37 @@ fn multi_revision_artifact_compresses_history_and_keeps_diff_and_cow_clean() {
     assert!(diff.contains("+added line"), "{diff}");
     assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
 }
+
+#[test]
+fn compact_retroactively_compresses_legacy_uncompressed_revisions() {
+    let cli = Cli::new();
+    let base = "legacy uncompressed artifact line\n".repeat(100);
+    let id = create(&cli, "user", "legacy.md", &base);
+    let next = write_file(&cli, "legacy-v2.md", &format!("{base}v2\n"));
+    cli.ok(&["artifact", "modify", &id, &next]);
+
+    // Plant an uncompressed rev 0 like a pre-Wave-3 store.
+    let revs_dir = data_dir(&cli).join(&id).join("revs");
+    std::fs::remove_file(revs_dir.join("0.md.gz")).unwrap();
+    std::fs::write(revs_dir.join("0.md"), &base).unwrap();
+
+    let dry = cli.ok(&["artifact", "compact", "--dry-run"]);
+    assert!(
+        dry.contains("Would compact 1 historical revision(s)"),
+        "{dry}"
+    );
+    assert!(revs_dir.join("0.md").is_file());
+
+    let compacted = cli.ok(&["artifact", "compact"]);
+    assert!(
+        compacted.contains("Compacted 1 historical revision(s)"),
+        "{compacted}"
+    );
+    assert!(!revs_dir.join("0.md").exists());
+    assert!(revs_dir.join("0.md.gz").is_file());
+    assert_eq!(cli.ok(&["artifact", "doctor"]), "artifacts: clean\n");
+    assert_eq!(
+        cli.ok(&["artifact", "compact"]),
+        "Artifacts are already compact.\n"
+    );
+}
