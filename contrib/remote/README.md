@@ -16,6 +16,11 @@ agent in a local view so that typing and scrolling never wait on the network:
   message before/after, each held at the top; the rule above the view says which message
   that is ("message 3/7"). The box's rules are tmux's pane borders there,
   so no blank row separates box and view.
+- **background work**: with the box above the view, the rule between them counts the subagents
+  and background shells the agent has running, next to the host ("2 agents - 1 shell - vps");
+  no count means nothing is running. Read every 2 s from the engine's own files on the agent's machine
+  (`background_tasks.py`); "1 shell at 14:02" is the last known count while the connection is
+  down. Claude and Antigravity carry on by themselves when the work ends, Codex does not.
 - **direct mode**: ctrl-] switches to the agent's own screen and input and back
   (`toggle.sh`).
 - **artifacts**: prefix+a in a view lists the agent's artifacts on the server and opens a

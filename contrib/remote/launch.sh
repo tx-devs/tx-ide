@@ -44,10 +44,12 @@ host=$2 session=$3 engine=$4 view_name=${5:-composer-$session}
 # named after the view, not the agent: two machines' agents may share a name (tx-assistant)
 socket=composerproto-$view_name
 copy=$here/cache/scrollback-$view_name.ansi
-# when each message was sent (a tx agent's: message_times.sh), for the view's message counter
+# about a tx agent (agent_stream.sh): when each message was sent, for the view's message counter,
+# and how many subagents and shells it has running in the background
 times=$here/cache/times-$view_name.tsv
-mkdir -p "$here/cache"; rm -f "$copy" "$times"; touch "$copy" "$times"
-for pid in $(pgrep -f "message_time[s].sh [^ ]* [^ ]* $times "); do kill $pid; done
+background=$here/cache/background-$view_name.tsv
+mkdir -p "$here/cache"; rm -f "$copy" "$times" "$background"; touch "$copy" "$times"
+for pid in $(pgrep -f "[.]sh .* ($times|$background) "); do kill $pid; done
 for pid in $(pgrep -f "scrollbac[k].py $socket "); do kill $pid; done
 
 if [ -n "$tx_agent" ] && [ "$host" = local ]; then
@@ -112,7 +114,13 @@ tmux -L $socket kill-server 2>/dev/null
 tmux -L $socket -f /dev/null new-session -d -s remote-chat -x 200 -y 50 -n main
 # another machine's agent: copy its recorded scrollback while this server runs
 [ -n "$record" ] && nohup "$here/history_mirror.sh" $host "$record" "$copy" $socket >/dev/null 2>&1 &
-[ -n "$tx_agent" ] && nohup "$here/message_times.sh" $host "$session" "$times" $socket >/dev/null 2>&1 &
+if [ -n "$tx_agent" ]; then
+  touch "$background"
+  nohup "$here/agent_stream.sh" message_times.py $host "$session" "$times" $socket >/dev/null 2>&1 &
+  nohup "$here/agent_stream.sh" background_tasks.py $host "$session" "$background" $socket >/dev/null 2>&1 &
+else
+  background=''   # nothing tells: the view shows no count
+fi
 # tx's own server forwards prefix+a and prefix+C-h/j/k/l (as C-a <key>) into any pane
 # running tmux, expecting a nested tx session: take C-a as the prefix so they don't land
 # in the input box as text, and do there what tx does
@@ -160,7 +168,7 @@ raw_pane=$(tmux -L $socket display -p -t remote-chat:raw '#{pane_id}')
 raw_window=$(tmux -L $socket display -p -t remote-chat:raw '#{window_id}')
 main_window=$(tmux -L $socket display -p -t remote-chat:main '#{window_id}')
 view_pane=$(tmux -L $socket display -p -t remote-chat:main '#{pane_id}')
-tmux -L $socket respawn-pane -k -t "$view_pane" "$here/viewer.py $socket $raw_pane $copy $here/profiles/$engine.zsh $times"
+tmux -L $socket respawn-pane -k -t "$view_pane" "$here/viewer.py $socket $raw_pane $copy $here/profiles/$engine.zsh $times $background"
 # the input box sits above the view (the view then shows its pills at its top edge, next to
 # the box); TX_INPUT_POSITION=bottom puts it below, like the engines' own input
 above=-b

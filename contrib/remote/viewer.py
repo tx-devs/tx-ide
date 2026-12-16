@@ -18,9 +18,12 @@ new output arrived while scrolled up, or something sits below the agent's input 
 (subagents, shells, unsent text).
 
     viewer.py <tmux socket name> <raw pane> <history file> <engine profile> [message times]
+              [background work]
 
-The message times (message_times.sh keeps them: `<epoch> TAB <first line>` per message sent)
-add when a message was sent to the counter shown while scrolled back to it.
+The message times (agent_stream.sh keeps them: `<epoch> TAB <first line>` per message sent)
+add when a message was sent to the counter shown while scrolled back to it. The background work
+(agent_stream.sh too, from background_tasks.py) is how many subagents and shells the agent has
+running: shown in the rule between the input box and the view.
 
 The engine profile (profiles/<engine>.zsh) says what the engine's input area looks like:
 a rule line, then a line starting with `input_prompt`; and which text below that rule
@@ -120,6 +123,8 @@ URL_CHARACTERS = re.compile(r"[^\s<>\"'`]+")
 TRAILING_PUNCTUATION = ".,;:!?)]}"
 OPENER = os.environ.get("TX_OPEN", "open" if sys.platform == "darwin" else "xdg-open")
 OPENED_PILL_SECONDS = 2
+# background_tasks.py writes at least every 10 s: after this long without, its count is old
+BACKGROUND_STALE_SECONDS = 30
 
 
 def cells(line):
@@ -203,7 +208,7 @@ def plain(line):
 
 
 class Viewer:
-    def __init__(self, socket, raw_pane, history_path, profile_path, times_path=None):
+    def __init__(self, socket, raw_pane, history_path, profile_path, times_path=None, background_path=None):
         profile = read_profile(profile_path)
         self.input_prompt = profile["input_prompt"]
         self.hidden_markers = re.compile(profile["hidden_markers"])
@@ -236,6 +241,10 @@ class Viewer:
         self.times_pending = ""
         self.sent_times = []         # (epoch, first line) of every message sent, oldest first
         self.sent_lookup = (None, None)   # (what it was worked out for, when that was sent)
+        self.background_file = open(background_path) if background_path else None
+        self.background_pending = ""
+        self.background = None       # (subagents, shells), the latest known
+        self.background_label = None # what the view's border says about it
         self.pending = ""
         self.offset = 0          # lines scrolled up from the bottom
         self.anchor = None       # index of the top line while scrolled up
@@ -287,6 +296,33 @@ class Viewer:
             if line:   # an empty line is the stream's heartbeat
                 sent, text = line.split("\t", 1)
                 self.sent_times.append((float(sent), " ".join(text.split())))
+
+    def read_background(self):
+        """The agent's background work, for the view's border (the window option @tx_background,
+        shown in the rule between the input box and the view)."""
+        if not self.background_file:
+            return
+        self.background_pending += self.background_file.read()
+        *complete, self.background_pending = self.background_pending.split("\n")
+        for line in complete:
+            if line:   # an empty line is the stream's heartbeat
+                _, agents, shells = line.split("\t")
+                self.background = (int(agents), int(shells))
+        written = os.fstat(self.background_file.fileno()).st_mtime
+        label = self.describe_background(written, time.time() - written > BACKGROUND_STALE_SECONDS)
+        if label != self.background_label:
+            self.background_label = label
+            self.tmux("set", "-w", "-t", os.environ["TMUX_PANE"], "@tx_background", label)
+
+    def describe_background(self, written, stale):
+        if self.background is None:
+            return "background work unknown" if stale else ""
+        agents, shells = self.background
+        work = " - ".join(f"{count} {name}{'s' if count > 1 else ''}"
+                          for count, name in ((agents, "agent"), (shells, "shell")) if count)
+        if work and stale:   # the connection is down, or the engine's files changed
+            return f"{work} at {time.strftime('%H:%M', time.localtime(written))}"
+        return work
 
     def sent_at(self, messages, lines, number):
         """When message `number` (1-based) on screen was sent, or None. The screen's messages
@@ -642,7 +678,7 @@ class Viewer:
 
 
 def main():
-    viewer = Viewer(*sys.argv[1:6])
+    viewer = Viewer(*sys.argv[1:7])
     output = sys.stdout
     descriptor = sys.stdin.fileno()
     saved = termios.tcgetattr(descriptor)
@@ -658,6 +694,7 @@ def main():
                 viewer.handle_input(os.read(descriptor, 4096), page)
             viewer.read_history()
             viewer.read_times()
+            viewer.read_background()
             page = viewer.draw(output)
     except Exception:
         # a prototype: keep the reason (the pane may close before anyone reads it)
