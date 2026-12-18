@@ -67,7 +67,7 @@ fn engines_are_registered() {
     let cli = Cli::new();
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     assert!(cli.state().join("tmux.conf").is_file());
 }
@@ -95,7 +95,7 @@ fn core_errors_exit_1() {
     );
     assert_eq!(
         stderr,
-        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n"
+        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor, neywa)\n"
     );
     // Any name is an engine kind; one no active engine provides fails at launch, with the kinds
     // that are provided, and leaves no record and no worktree.
@@ -109,7 +109,7 @@ fn core_errors_exit_1() {
         arguments.extend_from_slice(&["--prompt", "start"]);
         assert_eq!(
             cli.fails(&arguments, 1),
-            "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+            "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor, neywa)\n"
         );
     }
     assert_eq!(cli.ok(&["ls"]), "");
@@ -134,7 +134,7 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
     assert!(cli.ok(&["plugins"]).contains("engine-codex\tdisabled"));
     let listed = cli.ok(&["ls", "--ended"]);
@@ -142,14 +142,14 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
     assert!(cli.ok(&["show", "old-codex"]).contains("\"codex\""));
     assert_eq!(
         cli.fails(&["respawn", "old-codex"], 1),
-        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n"
+        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor, neywa)\n"
     );
     // Re-enabled, the engine check passes and the Codex adapter itself answers: this record
     // never got a conversation to resume.
     cli.write_yaml("plugins:\n  engine-codex: { enabled: true }\n");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     let stderr = cli.fails(&["respawn", "old-codex"], 1);
     assert!(stderr.contains("codex cannot resume old-codex"), "{stderr}");
@@ -173,7 +173,7 @@ fn a_record_of_a_kind_no_engine_provides_lists_and_cannot_be_respawned() {
     );
     assert_eq!(
         cli.fails(&["respawn", "elsewhere"], 1),
-        "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor, neywa)\n"
     );
 }
 
