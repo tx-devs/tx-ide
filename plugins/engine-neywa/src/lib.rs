@@ -75,9 +75,13 @@ pub const ATTRIBUTION_HEADER_VARIABLE: &str = "CLAUDE_CODE_ATTRIBUTION_HEADER";
 /// Disables telemetry, update checks, and background non-essential requests.
 pub const DISABLE_NONESSENTIAL_TRAFFIC_VARIABLE: &str = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
 pub const DISABLE_AUTOUPDATER_VARIABLE: &str = "DISABLE_AUTOUPDATER";
+/// Stops Claude Code from firing background "You are naming a coding session" side requests
+/// against the local GPU (`tx` already names every session).
+pub const DISABLE_TERMINAL_TITLE_VARIABLE: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
 pub const MAX_OUTPUT_TOKENS_VARIABLE: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
 pub const AUTOCOMPACT_PCT_VARIABLE: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 pub const MAX_THINKING_TOKENS_VARIABLE: &str = "MAX_THINKING_TOKENS";
+pub const DISABLE_THINKING_VARIABLE: &str = "CLAUDE_CODE_DISABLE_THINKING";
 /// Moves per-worktree dynamic sections (cwd, git status) out of the system prompt so concurrent
 /// `tx` agents share one prefix cache.
 pub const EXCLUDE_DYNAMIC_PROMPT_FLAG: &str = "--exclude-dynamic-system-prompt-sections";
@@ -225,7 +229,8 @@ impl NeywaAdapter {
             .env(API_KEY_VARIABLE, "")
             .env(ATTRIBUTION_HEADER_VARIABLE, "0")
             .env(DISABLE_NONESSENTIAL_TRAFFIC_VARIABLE, "1")
-            .env(DISABLE_AUTOUPDATER_VARIABLE, "1");
+            .env(DISABLE_AUTOUPDATER_VARIABLE, "1")
+            .env(DISABLE_TERMINAL_TITLE_VARIABLE, "1");
         if !session_sets(MAX_OUTPUT_TOKENS_VARIABLE) {
             plan = plan.env(
                 MAX_OUTPUT_TOKENS_VARIABLE,
@@ -239,8 +244,13 @@ impl NeywaAdapter {
         }
         let thinking_disabled = data.get(THINKING_KEY) == Some(&Value::Bool(false))
             || data.get(EFFORT_KEY).and_then(Value::as_str) == Some("low");
-        if thinking_disabled && !session_sets(MAX_THINKING_TOKENS_VARIABLE) {
-            plan = plan.env(MAX_THINKING_TOKENS_VARIABLE, "0");
+        if thinking_disabled {
+            if !session_sets(MAX_THINKING_TOKENS_VARIABLE) {
+                plan = plan.env(MAX_THINKING_TOKENS_VARIABLE, "0");
+            }
+            if !session_sets(DISABLE_THINKING_VARIABLE) {
+                plan = plan.env(DISABLE_THINKING_VARIABLE, "1");
+            }
         }
         MODEL_VARIABLES.into_iter().fold(plan, |plan, variable| {
             plan.env(variable, recorded(data, MODEL_KEY))
@@ -930,9 +940,11 @@ mod tests {
             Some("1")
         );
         assert_eq!(env_of(&plan, DISABLE_AUTOUPDATER_VARIABLE), Some("1"));
+        assert_eq!(env_of(&plan, DISABLE_TERMINAL_TITLE_VARIABLE), Some("1"));
         assert_eq!(env_of(&plan, MAX_OUTPUT_TOKENS_VARIABLE), Some("16384"));
         assert_eq!(env_of(&plan, AUTOCOMPACT_PCT_VARIABLE), Some("65"));
         assert_eq!(env_of(&plan, MAX_THINKING_TOKENS_VARIABLE), Some("0"));
+        assert_eq!(env_of(&plan, DISABLE_THINKING_VARIABLE), Some("1"));
     }
 
     fn spawn_stub(
