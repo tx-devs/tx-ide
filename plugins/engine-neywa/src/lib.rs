@@ -282,6 +282,49 @@ impl NeywaAdapter {
             .map(String::as_str)
             .unwrap_or(&self.settings.base_url)
     }
+
+    fn ordered_models_at(&self, base_url: &str) -> Vec<String> {
+        let Ok(served) =
+            served_models_within(base_url, &self.settings.api_key, MODELS_RPC_TIMEOUT_SECONDS)
+        else {
+            return Vec::new();
+        };
+        let health =
+            server_health_within(base_url, &self.settings.api_key, MODELS_RPC_TIMEOUT_SECONDS).ok();
+        let candidates: Vec<String> = served
+            .into_iter()
+            .filter(|model| {
+                health
+                    .as_ref()
+                    .and_then(|status| non_text_model_kind(status, model))
+                    .is_none()
+            })
+            .collect();
+
+        let mut ordered = Vec::with_capacity(candidates.len());
+        let mut push_if_served = |candidate: &str| {
+            if candidates.iter().any(|model| model == candidate)
+                && !ordered.iter().any(|model| model == candidate)
+            {
+                ordered.push(candidate.to_owned());
+            }
+        };
+        if let Some((default_model, _)) = self.resolve_model(None) {
+            push_if_served(&default_model);
+        }
+        if let Some(loaded) = health
+            .as_ref()
+            .and_then(|status| status.loaded_model.as_deref())
+        {
+            push_if_served(loaded);
+        }
+        for model in candidates {
+            if !ordered.iter().any(|existing| existing == &model) {
+                ordered.push(model);
+            }
+        }
+        ordered
+    }
 }
 
 fn is_claude_cloud_model(model: &str) -> bool {
@@ -502,13 +545,21 @@ impl LlmEngine for NeywaAdapter {
             .get(MODEL_KEY)
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let (resolved_model, alias) = match self.resolve_model(requested_model.as_deref()) {
+        let target_url = base_url
+            .as_deref()
+            .or_else(|| data.get(BASE_URL_KEY).and_then(Value::as_str))
+            .unwrap_or(&self.settings.base_url)
+            .to_owned();
+        let (resolved_model, alias) = match self.resolve_model(requested_model.as_deref()).or_else(
+            || {
+                self.ordered_models_at(&target_url)
+                    .into_iter()
+                    .next()
+                    .map(|model| (model, None))
+            },
+        ) {
             Some(pair) => pair,
             None => {
-                let target_url = base_url
-                    .as_deref()
-                    .or_else(|| data.get(BASE_URL_KEY).and_then(Value::as_str))
-                    .unwrap_or(&self.settings.base_url);
                 return Err(refused(format!(
                     "a model is required (--model ID, or plugins.engine-neywa.settings.default_model): \
                      one the server lists, see `curl {}/v1/models`",
@@ -657,53 +708,9 @@ impl LlmEngine for NeywaAdapter {
 
     /// Queries the live server for text models (bounded to 2s), placing `default_model` or the
     /// currently loaded text model first and filtering out non-text models (e.g. `audio_stt`).
+    /// The first entry matches what `configure` resolves when no `--model` option is passed.
     fn models(&self) -> Vec<String> {
-        let Ok(served) = served_models_within(
-            &self.settings.base_url,
-            &self.settings.api_key,
-            MODELS_RPC_TIMEOUT_SECONDS,
-        ) else {
-            return Vec::new();
-        };
-        let health = server_health_within(
-            &self.settings.base_url,
-            &self.settings.api_key,
-            MODELS_RPC_TIMEOUT_SECONDS,
-        )
-        .ok();
-        let candidates: Vec<String> = served
-            .into_iter()
-            .filter(|model| {
-                health
-                    .as_ref()
-                    .and_then(|status| non_text_model_kind(status, model))
-                    .is_none()
-            })
-            .collect();
-
-        let mut ordered = Vec::with_capacity(candidates.len());
-        let mut push_if_served = |candidate: &str| {
-            if candidates.iter().any(|model| model == candidate)
-                && !ordered.iter().any(|model| model == candidate)
-            {
-                ordered.push(candidate.to_owned());
-            }
-        };
-        if let Some((default_model, _)) = self.resolve_model(None) {
-            push_if_served(&default_model);
-        }
-        if let Some(loaded) = health
-            .as_ref()
-            .and_then(|status| status.loaded_model.as_deref())
-        {
-            push_if_served(loaded);
-        }
-        for model in candidates {
-            if !ordered.iter().any(|existing| existing == &model) {
-                ordered.push(model);
-            }
-        }
-        ordered
+        self.ordered_models_at(&self.settings.base_url)
     }
 
     fn efforts(&self) -> Vec<String> {
@@ -1092,5 +1099,39 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(adapter.models(), vec!["qwen4-6bit", "other-llm"]);
+    }
+
+    #[test]
+    fn configure_without_model_matches_models_first_entry() {
+        let (base_url, _) = spawn_stub(vec![
+            (
+                "GET /v1/models",
+                "200 OK",
+                r#"{"data":[{"id":"other-llm"},{"id":"qwen4-6bit"}]}"#,
+            ),
+            (
+                "GET /health",
+                "200 OK",
+                r#"{"status":"healthy","loaded_model":"qwen4-6bit"}"#,
+            ),
+            (
+                "GET /v1/models",
+                "200 OK",
+                r#"{"data":[{"id":"other-llm"},{"id":"qwen4-6bit"}]}"#,
+            ),
+            (
+                "GET /health",
+                "200 OK",
+                r#"{"status":"healthy","loaded_model":"qwen4-6bit"}"#,
+            ),
+        ]);
+
+        let adapter = adapter_with(Settings {
+            base_url,
+            ..Settings::default()
+        });
+        let offered = adapter.models();
+        let data = adapter.configure(&test_session(), &json!({})).unwrap();
+        assert_eq!(data[MODEL_KEY], offered[0]);
     }
 }
