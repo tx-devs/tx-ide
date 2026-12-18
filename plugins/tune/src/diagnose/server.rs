@@ -38,7 +38,7 @@ pub struct PrefixCache {
 
 /// The JSON object `GET <base_url><path>` answers over plain HTTP; `None` if non-HTTP,
 /// unreachable, non-200, or not a JSON object.
-fn get(base_url: &str, path: &str) -> Option<Value> {
+pub(crate) fn get(base_url: &str, path: &str) -> Option<Value> {
     // shortcut: expects `http://host:port` and uses HTTP/1.0 to avoid chunked decoding;
     // upgrade if a local server uses a path prefix, HTTPS, or requires HTTP/1.1.
     let authority = base_url.strip_prefix("http://")?.trim_end_matches('/');

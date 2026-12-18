@@ -1,7 +1,7 @@
 //! `tx tune diagnose <agent>`: how a real agent's session went, read from its transcript.
 
 mod claude;
-mod server;
+pub(crate) mod server;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
