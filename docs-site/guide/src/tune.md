@@ -74,8 +74,9 @@ contacted. Only `PATH`, `HOME` and the like are taken from the caller's environm
 that isolation: whatever the operator's account or engine settings add to a real agent is not in
 the figures.
 
-**Engines.** `probe` stands in for the protocol Claude Code speaks, so it works for the `claude`
-engine. For another engine it says `no stand-in for engine <kind> yet` and exits 1. When the
+**Engines.** `probe` stands in for the protocol Claude Code speaks, so it works for the engines
+that run it: `claude`, and `neywa` (which needs `--model`, or its `default_model` setting; its
+model server does not have to be up). For another engine it says `no stand-in for engine <kind> yet` and exits 1. When the
 engine does not get through its turn (it asks to log in, it is not installed), the error shows
 what its screen last said.
 
@@ -101,9 +102,18 @@ happened in the session:
   that ended the turn with nothing done, noting whether `<tool_call>` appeared inside thinking),
   and `compaction`.
 - **Local server:** when engine data names a `base_url` (as `neywa` does), a read-only
-  `GET /health` (1 s timeout) reads `loaded_model` and `effective_context_limit`. The context
-  limit is applied to peak utilization only when the server currently holds the session's model;
-  the section is omitted quietly when the server is unreachable.
+  `GET /health` (1 s timeout) reads `loaded_model`, `effective_context_limit` and
+  `loaded_tool_parser`: a loaded model with no tool parser is said, since its tool calls then
+  arrive as plain text. The context limit is applied to peak utilization only when the server
+  currently holds the session's model; the section is omitted quietly when the server is
+  unreachable.
+- **Prefix cache:** from the same server, where it has them: whether the cache is on
+  (`/health`), how many checkpoints of a prompt it keeps (`/v1/settings`), and the share of
+  prompt tokens it found with what it holds in memory against its cap (`/v1/cache/stats`). These
+  are the server's figures over every client since the model was loaded, not this agent's: the
+  agent's own share is `from cache` above. Values only; `tx harness check --engine neywa` says
+  which are too low. In `--json` they are `server.loaded_tool_parser` and `server.apc`
+  (`enabled`, `token_hit_rate`, `checkpoint_entries`, `memory_max_bytes`, `resident_bytes`).
 
 Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
 `summary: null` and a note stating there is no reader for that engine yet.
@@ -119,9 +129,16 @@ toggle is in it only when `probe` shows what it changes.
 | `ask-user` | structured questions to the operator | `AskUserQuestion` disallowed | it asks in plain chat |
 | `web` | web search and fetch | `WebFetch`, `WebSearch` disallowed | it cannot look anything up |
 | `git-context` | the git status snapshot and commit instructions | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | it runs git itself to see the state |
+| `thinking` | thinking before it answers or calls a tool | `CLAUDE_CODE_DISABLE_THINKING=1` | every step is answered at once: quicker, and weaker where a step takes working out |
+| `attribution-header` | Claude Code's billing line, the first part of the system prompt | `CLAUDE_CODE_ATTRIBUTION_HEADER=0` | requests go without it: for a model server other than Anthropic's, whose prefix cache the line breaks |
 
 The three tool toggles are listed for every engine, since tx names tools the same for all of
-them; `git-context` is a Claude Code variable and is listed only for the `claude` engine.
+them. The other three are Claude Code variables, listed for the engines that run it: `claude`
+and `neywa`. `neywa` switches the billing line off in every launch itself, and an engine's launch
+is laid over an agent's own environment, so `attribution-header` is not listed for it.
+
+`thinking` costs no characters: what it changes is the request's `thinking` setting, which
+`probe` shows per request.
 
 There are two scopes. **A definition** is shared by every agent of it: off there is its own
 `disallowedTools` or `env`. **An agent** adds to its definition: off there is what `tx create

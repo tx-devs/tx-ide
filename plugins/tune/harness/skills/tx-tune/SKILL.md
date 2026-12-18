@@ -15,7 +15,8 @@ session, and propose toggle changes:
   of what the engine sends every step (no model, no cost).
 - `tx tune diagnose <agent> [--json]` — real session figures from the agent's transcript: prompt
   growth, cache share and full misses, median/longest step time, output and thinking figures,
-  thinking-only ends, compactions, and local server `/health` when present.
+  thinking-only ends, compactions, and for a local server (`neywa`) its loaded model, tool
+  parser and prefix cache (server-wide figures, not this agent's).
 - `tx tune set <agent> | --definition <name> <toggle> on|off` — records a pending change marked
   with your name (`✦` in the screen). Never modifies anything live.
 - `tx tune apply <agent>` — writes pending changes to that agent's record (takes effect at the next
