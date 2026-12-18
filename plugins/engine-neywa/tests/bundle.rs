@@ -32,8 +32,9 @@ fn the_manifest_says_what_the_adapter_answers() {
     )
     .unwrap();
     assert_eq!(engine.notes, adapter.notes());
-    // The new-agent form offers the manifest's models and efforts.
-    assert_eq!(engine.models, adapter.models());
+    // Models are queried dynamically from the server via `EngineMethod::Models`; the manifest
+    // leaves static `models` empty and sets efforts from Claude.
+    assert!(engine.models.is_empty());
     assert_eq!(engine.efforts, adapter.efforts());
     assert_eq!(
         engine.methods,
@@ -43,6 +44,7 @@ fn the_manifest_says_what_the_adapter_answers() {
             EngineMethod::Restore,
             EngineMethod::Tools,
             EngineMethod::Check,
+            EngineMethod::Models,
         ]
     );
     let fixed = engine.interrupt.unwrap();

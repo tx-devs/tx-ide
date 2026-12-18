@@ -59,6 +59,8 @@ pub const RECOMMENDED_APC_MEMORY_GB: f64 = 16.0;
 pub const CURL_BIN: &str = "curl";
 /// Seconds the server has to answer metadata requests (`/v1/models`, `/health`, `/v1/settings`).
 pub const SERVER_TIMEOUT_SECONDS: &str = "5";
+/// Seconds the server has to answer interactive `models` queries from the new-agent form.
+pub const MODELS_RPC_TIMEOUT_SECONDS: &str = "2";
 /// Seconds the server has to cold-load a model via `POST /v1/models/load`.
 pub const LOAD_TIMEOUT_SECONDS: &str = "180";
 /// Seconds `auto_start` waits for Nativ to come up after `open -g -a Nativ`.
@@ -337,6 +339,14 @@ fn curl_json(
 /// The ids of the models the server at `base_url` lists (`GET /v1/models`), asked through
 /// `curl`; the key goes in on stdin, not on the command line.
 pub fn served_models(base_url: &str, api_key: &str) -> Result<Vec<String>, EngineError> {
+    served_models_within(base_url, api_key, SERVER_TIMEOUT_SECONDS)
+}
+
+fn served_models_within(
+    base_url: &str,
+    api_key: &str,
+    timeout_seconds: &str,
+) -> Result<Vec<String>, EngineError> {
     #[derive(Deserialize)]
     struct Models {
         data: Vec<Model>,
@@ -348,7 +358,7 @@ pub fn served_models(base_url: &str, api_key: &str) -> Result<Vec<String>, Engin
 
     let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
     let refused = |reason: String| EngineError::Refused(format!("neywa: {reason}"));
-    let bytes = curl_json("GET", &url, api_key, SERVER_TIMEOUT_SECONDS, None).map_err(|detail| {
+    let bytes = curl_json("GET", &url, api_key, timeout_seconds, None).map_err(|detail| {
         refused(format!(
             "no model server at {base_url} ({detail}): start Nativ or `mlx_vlm server`, or name \
              the server with plugins.engine-neywa.settings.base_url or --option base_url=URL"
@@ -361,9 +371,17 @@ pub fn served_models(base_url: &str, api_key: &str) -> Result<Vec<String>, Engin
 
 /// Queries `GET <base_url>/health`.
 pub fn server_health(base_url: &str, api_key: &str) -> Result<ServerHealth, EngineError> {
+    server_health_within(base_url, api_key, SERVER_TIMEOUT_SECONDS)
+}
+
+fn server_health_within(
+    base_url: &str,
+    api_key: &str,
+    timeout_seconds: &str,
+) -> Result<ServerHealth, EngineError> {
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let refused = |reason: String| EngineError::Refused(format!("neywa: {reason}"));
-    let bytes = curl_json("GET", &url, api_key, SERVER_TIMEOUT_SECONDS, None)
+    let bytes = curl_json("GET", &url, api_key, timeout_seconds, None)
         .map_err(|detail| refused(format!("health check failed at {base_url}: {detail}")))?;
     serde_json::from_slice(&bytes)
         .map_err(|error| refused(format!("{url} is not valid health JSON: {error}")))
@@ -625,6 +643,57 @@ impl LlmEngine for NeywaAdapter {
         ]
         .map(str::to_owned)
         .to_vec()
+    }
+
+    /// Queries the live server for text models (bounded to 2s), placing `default_model` or the
+    /// currently loaded text model first and filtering out non-text models (e.g. `audio_stt`).
+    fn models(&self) -> Vec<String> {
+        let Ok(served) = served_models_within(
+            &self.settings.base_url,
+            &self.settings.api_key,
+            MODELS_RPC_TIMEOUT_SECONDS,
+        ) else {
+            return Vec::new();
+        };
+        let health = server_health_within(
+            &self.settings.base_url,
+            &self.settings.api_key,
+            MODELS_RPC_TIMEOUT_SECONDS,
+        )
+        .ok();
+        let candidates: Vec<String> = served
+            .into_iter()
+            .filter(|model| {
+                health
+                    .as_ref()
+                    .and_then(|status| non_text_model_kind(status, model))
+                    .is_none()
+            })
+            .collect();
+
+        let mut ordered = Vec::with_capacity(candidates.len());
+        let mut push_if_served = |candidate: &str| {
+            if candidates.iter().any(|model| model == candidate)
+                && !ordered.iter().any(|model| model == candidate)
+            {
+                ordered.push(candidate.to_owned());
+            }
+        };
+        if let Some((default_model, _)) = self.resolve_model(None) {
+            push_if_served(&default_model);
+        }
+        if let Some(loaded) = health
+            .as_ref()
+            .and_then(|status| status.loaded_model.as_deref())
+        {
+            push_if_served(loaded);
+        }
+        for model in candidates {
+            if !ordered.iter().any(|existing| existing == &model) {
+                ordered.push(model);
+            }
+        }
+        ordered
     }
 
     fn efforts(&self) -> Vec<String> {
@@ -989,5 +1058,27 @@ mod tests {
 
         let error = adapter.prepare(&session).unwrap_err().to_string();
         assert!(error.contains("audio_stt"), "{error}");
+    }
+
+    #[test]
+    fn models_lists_loaded_text_model_first_and_filters_non_text() {
+        let (base_url, _) = spawn_stub(vec![
+            (
+                "GET /v1/models",
+                "200 OK",
+                r#"{"data":[{"id":"granite-speech"},{"id":"other-llm"},{"id":"qwen4-6bit"}]}"#,
+            ),
+            (
+                "GET /health",
+                "200 OK",
+                r#"{"status":"healthy","loaded_model":"qwen4-6bit","loaded_models":{"stt":{"model":"granite-speech","model_kind":"audio_stt"}}}"#,
+            ),
+        ]);
+
+        let adapter = adapter_with(Settings {
+            base_url,
+            ..Settings::default()
+        });
+        assert_eq!(adapter.models(), vec!["qwen4-6bit", "other-llm"]);
     }
 }
