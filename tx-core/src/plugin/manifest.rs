@@ -199,6 +199,7 @@ pub enum EngineMethod {
     Warnings,
     Check,
     Tools,
+    Models,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

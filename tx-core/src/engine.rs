@@ -514,7 +514,9 @@ pub trait LlmEngine: Send + Sync {
     }
 
     /// The models the new-agent form offers, the one the CLI runs without a `model` option
-    /// first. Pure. The default offers none.
+    /// first. An engine may ask its model server for them, and then answers within a couple of
+    /// seconds, with none when the server does not: the form waits for the answer. The default
+    /// offers none.
     fn models(&self) -> Vec<String> {
         Vec::new()
     }
