@@ -43,7 +43,6 @@ fn the_manifest_says_what_the_adapter_answers() {
             EngineMethod::Restore,
             EngineMethod::Tools,
             EngineMethod::Check,
-            EngineMethod::Warnings,
         ]
     );
     let fixed = engine.interrupt.unwrap();

@@ -631,10 +631,6 @@ impl LlmEngine for NeywaAdapter {
         self.claude.efforts()
     }
 
-    fn warnings(&self, request: &DefinitionsRequest<'_>) -> Vec<Finding> {
-        self.claude.warnings(request)
-    }
-
     /// Claude Code harness validation plus live local server health and APC diagnostics.
     fn check(&self, request: &DefinitionsRequest<'_>) -> Result<EngineCheck, EngineError> {
         let mut report = self.claude.check(request)?;
