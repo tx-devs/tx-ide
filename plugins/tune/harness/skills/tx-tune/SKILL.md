@@ -17,6 +17,10 @@ session, and propose toggle changes:
   growth, cache share and full misses, median/longest step time, output and thinking figures,
   thinking-only ends, compactions, and for a local server (`neywa`) its loaded model, tool
   parser and prefix cache (server-wide figures, not this agent's).
+- `tx tune stats [--json]` — the model servers the running agents are on, live: state, model,
+  decode and prefill tokens/s and memory of the last request, the share of prompt tokens that
+  came from the prefix cache in the last requests, and any agent whose model is not the one
+  loaded. One read-only request per server; no model runs.
 - `tx tune set <agent> | --definition <name> <toggle> on|off` — records a pending change marked
   with your name (`✦` in the screen). Never modifies anything live.
 - `tx tune apply <agent>` — writes pending changes to that agent's record (takes effect at the next

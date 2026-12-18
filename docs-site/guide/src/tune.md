@@ -12,6 +12,7 @@ tx tune diagnose <agent> [--json]
 tx tune ls <agent> | --definition <name> [--measure] [--json]
 tx tune set <agent> | --definition <name> <toggle> on|off [--json]
 tx tune apply | discard <agent> | --definition <name> [--json]
+tx tune stats [--json | --status]
 tx tune ui <agent>
 ```
 
@@ -117,6 +118,55 @@ happened in the session:
 
 Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
 `summary: null` and a note stating there is no reader for that engine yet.
+
+## stats
+
+`tx tune stats` says how the model servers of the running agents are doing right now. An agent
+whose engine data names a `base_url` (the `neywa` engine's) runs on a local model server; each
+such server is a block, however many agents are on it:
+
+```text
+http://127.0.0.1:8095  ready  lmstudio-community/Qwen4-35B-A3B-MLX-6bit
+agents        coder, helper
+decode        49 tok/s
+prefill       1,067 tok/s
+cache         99% of prompt tokens, in the last requests
+memory        52.1 GB at the last request's peak
+last request  12s ago · prompt 5,060 of 1,048,576 tokens
+other model   helper wants mlx-community/Qwen3.6-27B-8bit: each of its turns makes the server load it
+```
+
+- **Where it comes from.** One `GET <base_url>/metrics` per server (Nativ and `mlx_vlm server`
+  both answer it): the server's last completed request, what it holds, and its counters. No
+  model runs for it, and tx times nothing itself. The speeds and the memory are the last
+  request's, and are left out when that request was another model's.
+- **cache** is the share of prompt tokens that came from the server's prefix cache in the
+  requests completed between two samples: what the cache's `matched_tokens` gained over what
+  `prompt_tokens_total` gained. The server's own `token_hit_rate` is not used: it reads 100% for
+  a model cached by checkpoints whatever happens. There is no share until a request has
+  completed between two samples, and none is taken while a request is in flight.
+- **The state** is `ready`, `loading` (with the percent, when the server gives one),
+  `load failed`, `no model loaded`, or `down` when the server does not answer within a second.
+  A server that requires a bearer token reads as `down`: none is sent.
+- **other model** names a running agent whose model is not the one the server holds.
+- **Asked once.** A sample is kept in the run directory for two seconds, so two readers at the
+  same moment make one request. Nothing older is kept: there is no history.
+
+`--json` prints a list of servers: `base_url`, `agents`, `other_model`, `health`, `model`,
+`load_percent`, `decode_tok_s`, `prefill_tok_s`, `last_prompt_tokens`, `peak_memory_gb`,
+`last_request_at`, `context_limit`, `in_flight`, `cache_share`, `sampled_at`.
+
+**In the status line.** `--status` prints the servers as one segment, which the `ide` plugin's
+status line shows left of the system resources while the `tune` plugin is on:
+
+```text
+Qwen4-35B-A3B-MLX-6bit · 49 tok/s · cache 99% · 52 GB
+```
+
+A server that is not ready, and an agent on another model (`helper wants Qwen3.6-27B-8bit`),
+are in the signal colour. With no running agent on a model server the segment is empty. tmux
+runs it once per `status-interval` (3 s) whatever the number of terminals, so a server in use is
+asked once every 3 s, and not at all otherwise.
 
 ## Toggles
 
