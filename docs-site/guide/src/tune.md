@@ -13,6 +13,7 @@ tx tune ls <agent> | --definition <name> [--measure] [--json]
 tx tune set <agent> | --definition <name> <toggle> on|off [--json]
 tx tune apply | discard <agent> | --definition <name> [--json]
 tx tune stats [--json | --status | --line <agent>]
+tx tune models [--server URL]
 tx tune ui <agent>
 ```
 
@@ -188,6 +189,44 @@ settings off), so the line stands under the prompt of the agent itself, in any t
 Code runs it after each message and every 5 s. The figures are the server's last request, which
 on a shared server may be another agent's. An agent that is on no model server prints nothing,
 and with the `tune` plugin off there is no line.
+
+## models
+
+`tx tune models` (prefix+M, the `keys.models` setting) is a menu over what a local model server
+holds: the models it serves, the ones in memory marked, and the running agents on each.
+
+```text
+http://127.0.0.1:8095
+ ● ibm-granite/granite-speech-5.0-470m-turboctc  loaded · audio_stt
+ ● lmstudio-community/Qwen4-35B-A3B-MLX-6bit     loaded · local-developer
+   mlx-community/Qwen3.5-4B-MLX-4bit
+   mlx-community/Qwen3.6-27B-8bit
+
+enter load · u unload all · r read again · q quit
+```
+
+- **enter** loads the selected model as the server's text model, in place of the one it holds.
+  The load runs beside the menu, whose first line shows how far the server is; leaving the menu
+  does not stop it. When running agents are on the model in memory the menu says who and asks
+  first: their next turn loads theirs back.
+- **u** unloads, after a `y`. The server cannot drop one model: it drops everything it holds,
+  the speech models too.
+- A server lists its speech models beside the text models and says which is which only of the
+  ones in memory. Loading one that is not a text model is refused by the server, and the menu
+  shows what it said.
+
+The server is the `neywa` engine's `base_url` setting; `--server URL` names another. The menu
+is a screen over the engine's own commands, which do the same without one and are what a script
+or the tx-assistant uses:
+
+```text
+tx neywa models [--server URL] [--json]
+tx neywa load <model> [--server URL]
+tx neywa unload [--server URL]
+```
+
+`load` takes a model id or a name the engine's `models` setting gives one, and goes to the
+server the `endpoints` setting gives that model. It answers when the model is in memory.
 
 ## Toggles
 
