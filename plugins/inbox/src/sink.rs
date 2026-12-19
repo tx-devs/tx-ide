@@ -4,7 +4,8 @@
 //!
 //! - idle, waiting: a `waiting` item, summarised by [`last_reply`].
 //! - idle, finished after working, for the agents `finished` covers: a `done` item, unless the
-//!   agent posted an open item itself (its own words beat a transcript excerpt).
+//!   agent posted an open item itself (its own words beat a transcript excerpt). The dispatcher's
+//!   temporary helpers ([`HELPER_TAGS`]) never get one: dispatch reports their answers itself.
 //! - working again, or ended: its open state item closes (`answered` / `dismissed`).
 
 use tx_client::tmux::Ui;
@@ -20,6 +21,17 @@ use crate::store::{Kind, Post, Priority, Source, Status};
 /// does so that this plugin does not link the assistant.
 const ASSISTANT_TAG: &str = "tx-system";
 const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
+/// The dispatcher's temporary helper agents (answering agents, Q&A forks, IDE jobs), repeated
+/// here so that this plugin does not link dispatch.
+pub const HELPER_TAGS: [&str; 3] = ["dispatch-ask", "dispatch-qa", "dispatch-job"];
+
+/// Whether `agent` is one of the dispatcher's temporary helpers.
+pub fn is_helper(agent: &Agent) -> bool {
+    agent
+        .tags
+        .iter()
+        .any(|tag| HELPER_TAGS.contains(&tag.as_str()))
+}
 
 pub struct Sink {
     settings: Settings,
@@ -36,11 +48,12 @@ impl Sink {
         let agent = core
             .get_agent(&event.id)
             .map_err(|error| error.to_string())?;
-        let finished_covers = match self.settings.finished {
-            Finished::All => true,
-            Finished::None => false,
-            Finished::Own => is_own(&core, &agent)?,
-        };
+        let finished_covers = !is_helper(&agent)
+            && match self.settings.finished {
+                Finished::All => true,
+                Finished::None => false,
+                Finished::Own => is_own(&core, &agent)?,
+            };
         let change = change_for(&agent, worked(event), finished_covers);
         let Some(change) = change else {
             return Ok(());
@@ -200,6 +213,21 @@ mod tests {
         assert_eq!(
             change_for(&agent(LlmEngineState::Starting, None), false, true),
             None
+        );
+    }
+
+    #[test]
+    fn the_dispatchers_helpers_are_told_apart_by_tag() {
+        let mut helper = agent(LlmEngineState::Idle, Some(IdleReason::Finished));
+        assert!(!is_helper(&helper));
+        for tag in HELPER_TAGS {
+            helper.tags = vec!["other".to_owned(), tag.to_owned()];
+            assert!(is_helper(&helper), "{tag}");
+        }
+        helper.tags = vec!["dispatch-change".to_owned()];
+        assert!(
+            !is_helper(&helper),
+            "a change fork is real work, reported as usual"
         );
     }
 }
