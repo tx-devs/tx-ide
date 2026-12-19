@@ -2,7 +2,7 @@
 //! flows run in tests against a fake. [`CoreTx`] is the real one: records are read in-process
 //! from the core; agents are forked, typed into, tagged and stopped through the core as `tx`
 //! does; a spawn goes through `tx create` (so the `agent:` defaults of the config apply); the
-//! inbox is the `inbox` plugin's CLI, and its absence is not an error.
+//! inbox is the `inbox` plugin's CLI, skipped when the plugin is not active.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +21,8 @@ use crate::{Error, Result};
 pub const VIA: &str = "dispatch";
 /// The tag of IDE-chore job agents.
 pub const JOB_TAG: &str = "dispatch-job";
+/// The `inbox` plugin's verb.
+const INBOX_VERB: &str = "inbox";
 
 /// What the dispatcher reads of an agent record.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +129,11 @@ impl<'a> CoreTx<'a> {
         Ok(AgentInfo::from_agent(&self.core.get_agent(id)?))
     }
 
+    /// The `inbox` plugin is active: its verb is in the core (as a proxy to its program).
+    fn has_inbox(&self) -> bool {
+        self.core.verb(INBOX_VERB).is_some()
+    }
+
     /// `tx <arguments>`: stdout, or `Err` naming the command and its stderr.
     fn run_tx(&self, arguments: &[&str]) -> Result<String> {
         let output = tx_command(self.core, arguments)
@@ -206,6 +213,9 @@ impl Tx for CoreTx<'_> {
     }
 
     fn inbox_items(&self) -> Vec<InboxItem> {
+        if !self.has_inbox() {
+            return Vec::new();
+        }
         match self.run_tx(&["inbox", "ls", "--json"]) {
             Ok(text) => parse_inbox_items(&text),
             Err(_) => Vec::new(),
@@ -213,6 +223,9 @@ impl Tx for CoreTx<'_> {
     }
 
     fn inbox_post(&self, post: &InboxPost) {
+        if !self.has_inbox() {
+            return;
+        }
         let dispatch_id = post.dispatch_id.to_string();
         let meta = serde_json::json!({ "dispatch_id": post.dispatch_id }).to_string();
         let posted = self.run_tx(&[
@@ -230,7 +243,16 @@ impl Tx for CoreTx<'_> {
             &meta,
         ]);
         if let Err(error) = posted {
-            eprintln!("tx dispatch: inbox post #{}: {error}", post.dispatch_id);
+            let first_line = error
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            eprintln!(
+                "tx dispatch: inbox post #{}: {first_line}",
+                post.dispatch_id
+            );
         }
     }
 }
