@@ -175,6 +175,11 @@ pub fn redirect_thread(
     invocation.run_capture(&["dispatch", "redirect", &id_text, agent])
 }
 
+pub fn close_thread(invocation: &TxInvocation, id: DispatchId) -> Result<String, String> {
+    let id_text = id.to_string();
+    invocation.run_capture(&["dispatch", "close-thread", &id_text])
+}
+
 pub fn merge_fork(invocation: &TxInvocation, id: DispatchId) -> Result<String, String> {
     let id_text = id.to_string();
     invocation.run_capture(&["dispatch", "merge-fork", &id_text])

@@ -1,166 +1,41 @@
-//! State machine for the dispatch front-door TUI: live threads list, detail pane selection,
-//! always-open input bar, the keyboard shortcuts overlay, and key handling. Pure state
-//! transitions with no terminal or process I/O so every interaction is testable directly. The
-//! inbox is its own resident session (`tx-inbox`), not a pane here.
+//! State machine for the dispatch front-door chat: the transcript of threads (oldest first, each
+//! the operator's line and a short outcome), the latest pending confirmation, the always-focused
+//! multiline input, the keyboard shortcuts overlay, and key handling. Pure state transitions with
+//! no terminal or process I/O so every interaction is testable directly. The inbox is its own
+//! resident session (`tx-inbox`), not part of this view.
+//!
+//! What Enter does with the input:
+//! - empty, with a confirmation pending: approves it (`tx dispatch confirm <id>`);
+//! - `y` / `yes`: approves it; `n` / `no` / `cancel`: closes it (`tx dispatch close-thread <id>`);
+//!   `no, <agent>` (or a candidate's name while it asks for a target): redirects it;
+//! - `/explain [N]`: toggles thread N's routing note (the latest thread without N); `/merge N`:
+//!   merges its change fork back; `/help`: the shortcuts overlay;
+//! - anything else: `tx dispatch -- <text>`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::types::{Action, DispatchId, LedgerEntry, Thread, ThreadStatus, WatchEvent};
+use crate::types::{Action, DispatchId, ForkKind, LedgerEntry, Thread, ThreadStatus, WatchEvent};
 
-use super::client::BackendMessage;
+use super::client::{BackendMessage, sanitize_single_line};
 
-/// Which pane currently owns keyboard input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Focus {
-    Input,
-    Threads,
-}
-
-impl Focus {
-    pub fn toggled(self) -> Self {
-        match self {
-            Focus::Input => Focus::Threads,
-            Focus::Threads => Focus::Input,
-        }
-    }
-}
-
-/// Which threads the Live Threads list shows (`f` toggles).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThreadFilter {
-    /// Everything not answered, sent, merged or closed: what may still need the operator.
-    #[default]
-    Active,
-    All,
-}
-
-impl ThreadFilter {
-    pub fn label(self) -> &'static str {
-        match self {
-            ThreadFilter::Active => "active",
-            ThreadFilter::All => "all",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            ThreadFilter::Active => ThreadFilter::All,
-            ThreadFilter::All => ThreadFilter::Active,
-        }
-    }
-
-    pub fn shows(self, thread: &Thread) -> bool {
-        match self {
-            ThreadFilter::Active => !matches!(
-                thread.status,
-                ThreadStatus::Answered
-                    | ThreadStatus::Sent
-                    | ThreadStatus::Merged
-                    | ThreadStatus::Closed
-            ),
-            ThreadFilter::All => true,
-        }
-    }
-}
-
-/// The threads list's share of the width, and its bounds and step for `[` / `]`.
-pub const SPLIT_DEFAULT: u16 = 42;
-pub const SPLIT_MINIMUM: u16 = 20;
-pub const SPLIT_MAXIMUM: u16 = 80;
-pub const SPLIT_STEP: u16 = 5;
-
-/// What pressing Enter in the always-open input bar will execute.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InputMode {
-    /// Normal dispatch line: `tx dispatch -- <line>`.
-    Dispatch,
-    /// Q&A fork question against an agent (input prefilled with `? @<agent> `).
-    AskQa { agent: String },
-    /// Redirect a dispatch thread to another agent: `tx dispatch redirect <id> <agent>`.
-    Redirect {
-        thread_id: DispatchId,
-        candidates: Vec<String>,
-    },
-}
+/// Transcript lines one PgUp / PgDn moves; Ctrl+U / Ctrl+D move half that, the wheel 3.
+pub const PAGE: u16 = 10;
+pub const WHEEL: u16 = 3;
 
 /// Side-effecting CLI action emitted by [`App::handle_key`], executed asynchronously by the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCommand {
     SubmitLine(String),
     ConfirmThread(DispatchId),
+    CloseThread(DispatchId),
     RedirectThread { id: DispatchId, agent: String },
     MergeFork(DispatchId),
-    GotoAgent(String),
 }
 
-/// Normalized status badge for a thread row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThreadBadge {
-    Queued,
-    Confirming,
-    Running,
-    QaFork,
-    ChangeFork,
-    MergeReady,
-    Conflict,
-    Blocked,
-    Done,
-    Failed,
-}
-
-impl ThreadBadge {
-    pub fn of(thread: &Thread) -> Self {
-        match thread.status {
-            ThreadStatus::Queued => ThreadBadge::Queued,
-            ThreadStatus::Confirming | ThreadStatus::AwaitingApproval | ThreadStatus::Asking => {
-                ThreadBadge::Confirming
-            }
-            ThreadStatus::Executing | ThreadStatus::WaitingForAgent | ThreadStatus::Running => {
-                ThreadBadge::Running
-            }
-            ThreadStatus::QaFork => ThreadBadge::QaFork,
-            ThreadStatus::ChangeFork => {
-                if thread
-                    .fork
-                    .as_ref()
-                    .is_some_and(|fork| fork.turn.done_at.is_some())
-                {
-                    ThreadBadge::MergeReady
-                } else {
-                    ThreadBadge::ChangeFork
-                }
-            }
-            ThreadStatus::MergeQueued => ThreadBadge::MergeReady,
-            ThreadStatus::MergeConflict => ThreadBadge::Conflict,
-            ThreadStatus::MergeBlocked => ThreadBadge::Blocked,
-            ThreadStatus::Failed => ThreadBadge::Failed,
-            ThreadStatus::Sent
-            | ThreadStatus::Answered
-            | ThreadStatus::Merged
-            | ThreadStatus::Done
-            | ThreadStatus::Closed => ThreadBadge::Done,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThreadBadge::Queued => "queued",
-            ThreadBadge::Confirming => "confirming",
-            ThreadBadge::Running => "running",
-            ThreadBadge::QaFork => "qa-fork",
-            ThreadBadge::ChangeFork => "change-fork",
-            ThreadBadge::MergeReady => "merge-ready",
-            ThreadBadge::Conflict => "conflict",
-            ThreadBadge::Blocked => "blocked",
-            ThreadBadge::Done => "done",
-            ThreadBadge::Failed => "failed",
-        }
-    }
-}
-
-/// Editable single-line UTF-8 text buffer with character cursor.
+/// Editable multiline UTF-8 text buffer with a character cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextInput {
     pub text: String,
@@ -207,8 +82,7 @@ impl TextInput {
     }
 
     pub fn delete(&mut self) {
-        let count = self.text.chars().count();
-        if self.cursor >= count {
+        if self.cursor >= self.text.chars().count() {
             return;
         }
         let start = self.byte_index(self.cursor);
@@ -221,8 +95,7 @@ impl TextInput {
     }
 
     pub fn move_right(&mut self) {
-        let count = self.text.chars().count();
-        if self.cursor < count {
+        if self.cursor < self.text.chars().count() {
             self.cursor += 1;
         }
     }
@@ -236,9 +109,6 @@ impl TextInput {
     }
 
     pub fn delete_word_backward(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
         let characters: Vec<char> = self.text.chars().collect();
         let mut target = self.cursor;
         while target > 0 && characters[target - 1].is_whitespace() {
@@ -254,23 +124,193 @@ impl TextInput {
     }
 }
 
+/// Whether a thread waits for the operator: confirm a write, approve a spawn, or pick a target.
+pub fn is_pending(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Confirming | ThreadStatus::AwaitingApproval | ThreadStatus::Asking
+    )
+}
+
+fn first_lines(text: &str, count: usize) -> Vec<String> {
+    let lines: Vec<String> = text
+        .lines()
+        .map(sanitize_single_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut kept: Vec<String> = lines.iter().take(count).cloned().collect();
+    if lines.len() > count
+        && let Some(last) = kept.last_mut()
+    {
+        last.push_str(" …");
+    }
+    kept
+}
+
+/// What the thread is waiting for, as a short proposal (`start agent x in y`).
+pub fn proposal(thread: &Thread) -> String {
+    match &thread.action {
+        Some(Action::Forward { target }) => format!("send to {target}"),
+        Some(Action::IdeChore) => "run an IDE job".to_owned(),
+        Some(Action::Spawn { name, cwd, project }) => {
+            let place = cwd
+                .as_ref()
+                .map(|directory| directory.display().to_string())
+                .or_else(|| project.clone());
+            match place {
+                Some(place) => format!("start agent {name} in {place}"),
+                None => format!("start agent {name} (no project known)"),
+            }
+        }
+        Some(Action::Ask { candidates, .. }) => {
+            let list = candidates
+                .iter()
+                .take(3)
+                .map(|candidate| {
+                    format!("{} {:.0}%", candidate.agent, candidate.probability * 100.0)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if list.is_empty() {
+                "pick a target agent".to_owned()
+            } else {
+                format!("pick a target agent ({list})")
+            }
+        }
+        Some(Action::Read { target, .. }) => match target {
+            Some(target) => format!("ask {target}"),
+            None => "answer it".to_owned(),
+        },
+        Some(Action::Redirect { target, of }) => format!("redirect #{of} to {target}"),
+        None => "decide it".to_owned(),
+    }
+}
+
+/// The thread's outcome as one or two lines, `#N · …`, for the transcript.
+pub fn outcome(thread: &Thread) -> Vec<String> {
+    let id = thread.id;
+    let target = thread.target.as_deref().unwrap_or("its target");
+    let fork = thread.fork.as_ref();
+    let one = |text: String| vec![text];
+    match thread.status {
+        ThreadStatus::Queued => one(format!("… routing (#{id})")),
+        ThreadStatus::Executing => one(format!("… #{id} · on its way to {target}")),
+        ThreadStatus::Confirming | ThreadStatus::AwaitingApproval => one(format!(
+            "#{id} · Waiting for confirmation: {}",
+            proposal(thread)
+        )),
+        ThreadStatus::Asking => one(format!("#{id} · Waiting for you: {}", proposal(thread))),
+        ThreadStatus::WaitingForAgent => one(format!("#{id} · Waiting for {target} to start.")),
+        ThreadStatus::Sent => one(format!("#{id} · Sent to {target}.")),
+        ThreadStatus::QaFork => match fork {
+            Some(fork) => one(format!(
+                "… #{id} · Asking {} in Q&A fork {}.",
+                fork.parent_agent, fork.fork_agent
+            )),
+            None => one(format!("… #{id} · Asking {target}.")),
+        },
+        ThreadStatus::ChangeFork => match fork {
+            Some(fork) if fork.turn.done_at.is_some() => one(format!(
+                "#{id} · Forked {} → {} (busy); ready to merge: /merge {id}",
+                fork.parent_agent, fork.fork_agent
+            )),
+            Some(fork) => one(format!(
+                "#{id} · Forked {} → {} (busy).",
+                fork.parent_agent, fork.fork_agent
+            )),
+            None => one(format!("#{id} · Forked {target} (busy).")),
+        },
+        ThreadStatus::MergeQueued => one(format!(
+            "… #{id} · Merge queued into {}.",
+            fork.map_or(target, |fork| fork.parent_agent.as_str())
+        )),
+        ThreadStatus::Merged => {
+            let commits = thread.merge.as_ref().map_or(0, |merge| merge.commits.len());
+            one(format!(
+                "#{id} · Merged {commits} commit(s) into {}.",
+                fork.map_or(target, |fork| fork.parent_agent.as_str())
+            ))
+        }
+        ThreadStatus::MergeConflict | ThreadStatus::MergeBlocked => {
+            let what = if thread.status == ThreadStatus::MergeConflict {
+                "Merge conflict"
+            } else {
+                "Merge blocked"
+            };
+            match thread
+                .merge
+                .as_ref()
+                .and_then(|merge| merge.note.as_deref())
+            {
+                Some(note) => one(format!("#{id} · {what}: {}", sanitize_single_line(note))),
+                None => one(format!("#{id} · {what}.")),
+            }
+        }
+        ThreadStatus::Running => one(format!(
+            "… #{id} · IDE job {} running.",
+            thread.job.as_ref().map_or(target, |job| job.agent.as_str())
+        )),
+        ThreadStatus::Answered | ThreadStatus::Done => match (&thread.answer, &thread.action) {
+            (Some(answer), Some(Action::Spawn { cwd: Some(cwd), .. }))
+                if answer.starts_with("started ") =>
+            {
+                one(format!(
+                    "#{id} · Started agent {} in {}.",
+                    answer.trim_start_matches("started "),
+                    cwd.display()
+                ))
+            }
+            (Some(answer), _) => {
+                let mut lines = first_lines(answer, 2);
+                match lines.first_mut() {
+                    Some(first) => *first = format!("#{id} · {first}"),
+                    None => lines.push(format!("#{id} · Done.")),
+                }
+                lines
+            }
+            (None, _) => one(format!("#{id} · Done.")),
+        },
+        ThreadStatus::Closed => one(format!("#{id} · Closed.")),
+        ThreadStatus::Failed => one(format!(
+            "#{id} · Failed: {}",
+            thread
+                .error
+                .as_deref()
+                .map(sanitize_single_line)
+                .unwrap_or_else(|| "no reason recorded".to_owned())
+        )),
+    }
+}
+
+/// The banner over the input for the latest pending thread.
+pub fn confirmation_prompt(thread: &Thread) -> String {
+    let id = thread.id;
+    match thread.status {
+        ThreadStatus::Asking => format!(
+            "Choose for #{id}: {}? type an agent or no, <agent> · [n] cancel",
+            proposal(thread)
+        ),
+        _ => format!(
+            "Confirm #{id}: {}? [Enter/y] approve · [n] cancel · or type no, <agent>",
+            proposal(thread)
+        ),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct App {
-    pub focus: Focus,
-    /// Every thread, sorted.
-    pub all_threads: Vec<Thread>,
-    /// What the list shows: `all_threads` through `filter`.
+    /// Every thread, oldest first.
     pub threads: Vec<Thread>,
-    pub filter: ThreadFilter,
-    /// The threads list's share of the width, in percent.
-    pub split_percent: u16,
-    pub selected_thread: usize,
     pub explanations: BTreeMap<DispatchId, Vec<LedgerEntry>>,
     pub requested_explanations: BTreeSet<DispatchId>,
+    /// Threads whose routing note is shown in the transcript (`/explain N`).
+    pub explained: BTreeSet<DispatchId>,
     pub input: TextInput,
-    pub input_mode: InputMode,
-    pub detail_scroll: u16,
-    /// The centered keyboard shortcuts overlay (`?` outside the input bar, F1 anywhere).
+    /// Transcript lines scrolled up from the bottom; 0 follows the newest.
+    pub scroll_from_bottom: u16,
+    /// The furthest the transcript can scroll, as of the last frame drawn.
+    pub max_scroll: Cell<u16>,
+    /// The centered keyboard shortcuts overlay.
     pub show_help: bool,
     pub last_ack: Option<String>,
     pub notice: Option<String>,
@@ -282,17 +322,13 @@ pub struct App {
 impl App {
     pub fn new(now: f64) -> Self {
         Self {
-            focus: Focus::Input,
-            all_threads: Vec::new(),
             threads: Vec::new(),
-            filter: ThreadFilter::default(),
-            split_percent: SPLIT_DEFAULT,
-            selected_thread: 0,
             explanations: BTreeMap::new(),
             requested_explanations: BTreeSet::new(),
+            explained: BTreeSet::new(),
             input: TextInput::default(),
-            input_mode: InputMode::Dispatch,
-            detail_scroll: 0,
+            scroll_from_bottom: 0,
+            max_scroll: Cell::new(0),
             show_help: false,
             last_ack: None,
             notice: None,
@@ -303,37 +339,20 @@ impl App {
     }
 
     pub fn set_threads(&mut self, threads: Vec<Thread>) {
-        self.all_threads = threads;
-        self.apply_filter();
+        self.threads = threads;
+        self.threads.sort_by_key(|thread| thread.id);
     }
 
     pub fn upsert_thread(&mut self, thread: Thread) {
         match self
-            .all_threads
+            .threads
             .iter_mut()
             .find(|existing| existing.id == thread.id)
         {
             Some(existing) => *existing = thread,
-            None => self.all_threads.push(thread),
+            None => self.threads.push(thread),
         }
-        self.apply_filter();
-    }
-
-    /// Rebuilds `threads` from `all_threads`; the selection stays on the same thread when it is
-    /// still shown, else it is clamped.
-    fn apply_filter(&mut self) {
-        let previous_id = self.selected_thread().map(|thread| thread.id);
-        sort_threads(&mut self.all_threads);
-        self.threads = self
-            .all_threads
-            .iter()
-            .filter(|thread| self.filter.shows(thread))
-            .cloned()
-            .collect();
-        self.selected_thread = previous_id
-            .and_then(|id| self.threads.iter().position(|thread| thread.id == id))
-            .unwrap_or(self.selected_thread)
-            .min(self.threads.len().saturating_sub(1));
+        self.threads.sort_by_key(|thread| thread.id);
     }
 
     pub fn push_ledger_entry(&mut self, entry: LedgerEntry) {
@@ -361,61 +380,48 @@ impl App {
                     self.last_ack = Some(format!("#{id} queued"));
                     self.notice = None;
                 }
-                Err(error) => {
-                    self.notice = Some(format!("dispatch failed: {error}"));
-                }
+                Err(error) => self.notice = Some(format!("dispatch failed: {error}")),
             },
             BackendMessage::ActionOutcome {
                 description,
                 result,
             } => match result {
-                Ok(output) => {
-                    let summary = output
-                        .lines()
-                        .next()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty());
-                    self.last_ack = Some(match summary {
-                        Some(line) => format!("{description}: {line}"),
-                        None => description,
-                    });
+                // The transcript shows what happened; the footer only acknowledges.
+                Ok(_) => {
+                    self.last_ack = Some(format!("{description} ✓"));
                     self.notice = None;
                 }
-                Err(error) => {
-                    self.notice = Some(format!("{description}: {error}"));
-                }
+                Err(error) => self.notice = Some(format!("{description}: {error}")),
             },
         }
     }
 
-    pub fn selected_thread(&self) -> Option<&Thread> {
-        self.threads.get(self.selected_thread)
+    /// The newest thread waiting for the operator.
+    pub fn pending(&self) -> Option<&Thread> {
+        self.threads.iter().rev().find(|thread| is_pending(thread))
     }
 
     pub fn active_threads_count(&self) -> usize {
-        self.all_threads
+        self.threads
             .iter()
             .filter(|thread| thread.status.is_active())
             .count()
     }
 
-    pub fn pending_confirm_count(&self) -> usize {
-        self.all_threads
+    pub fn pending_count(&self) -> usize {
+        self.threads
             .iter()
-            .filter(|thread| ThreadBadge::of(thread) == ThreadBadge::Confirming)
+            .filter(|thread| is_pending(thread))
             .count()
     }
 
-    /// Thread id needing a one-time `tx dispatch explain <id> --json` fetch, if any.
+    /// Thread id needing a one-time `tx dispatch explain <id> --json` fetch, if any: an
+    /// explained thread whose ledger entries are not loaded yet.
     pub fn next_explanation_to_fetch(&mut self) -> Option<DispatchId> {
-        let thread = self.selected_thread()?;
-        if thread.status == ThreadStatus::Queued {
-            return None;
-        }
-        let id = thread.id;
-        if self.explanations.contains_key(&id) || !self.requested_explanations.insert(id) {
-            return None;
-        }
+        let id = self.explained.iter().copied().find(|id| {
+            !self.explanations.contains_key(id) && !self.requested_explanations.contains(id)
+        })?;
+        self.requested_explanations.insert(id);
         Some(id)
     }
 
@@ -423,8 +429,17 @@ impl App {
         std::mem::take(&mut self.pending_commands)
     }
 
+    /// Scrolls the transcript `lines` up (positive) or down (negative), within what it holds.
+    pub fn scroll(&mut self, lines: i32) {
+        let next =
+            (i32::from(self.scroll_from_bottom) + lines).clamp(0, i32::from(self.max_scroll.get()));
+        self.scroll_from_bottom = next as u16;
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if key.code == KeyCode::Char('c') && control {
             self.quit = true;
             return;
         }
@@ -441,237 +456,161 @@ impl App {
             }
             return;
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.focus = self.focus.toggled();
-            return;
-        }
-        match self.focus {
-            Focus::Input => self.handle_input_key(key),
-            Focus::Threads => self.handle_list_key(key),
-        }
-    }
-
-    fn handle_input_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Enter => self.submit_input(),
-            KeyCode::Esc => {
-                if !self.input.is_empty() || self.input_mode != InputMode::Dispatch {
-                    self.input.clear();
-                    self.input_mode = InputMode::Dispatch;
-                    self.notice = None;
-                } else {
-                    self.focus = Focus::Threads;
-                }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
             }
+            KeyCode::Char('j') if control => self.input.insert('\n'),
+            KeyCode::Enter => self.submit_input(),
+            KeyCode::Esc if self.input.is_empty() => self.quit = true,
+            KeyCode::Esc => {
+                self.input.clear();
+                self.notice = None;
+            }
+            KeyCode::Char('?') if self.input.is_empty() => self.show_help = true,
+            KeyCode::PageUp => self.scroll(i32::from(PAGE)),
+            KeyCode::PageDown => self.scroll(-i32::from(PAGE)),
+            KeyCode::Char('u') if control => self.scroll(i32::from(PAGE / 2)),
+            KeyCode::Char('d') if control => self.scroll(-i32::from(PAGE / 2)),
+            KeyCode::Up => self.scroll(1),
+            KeyCode::Down => self.scroll(-1),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
             KeyCode::Left => self.input.move_left(),
             KeyCode::Right => self.input.move_right(),
             KeyCode::Home => self.input.move_home(),
             KeyCode::End => self.input.move_end(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.clear();
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.delete_word_backward();
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.move_home();
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.move_end();
-            }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.input.insert(character);
-            }
+            KeyCode::Char('a') if control => self.input.move_home(),
+            KeyCode::Char('e') if control => self.input.move_end(),
+            KeyCode::Char('w') if control => self.input.delete_word_backward(),
+            KeyCode::Char(character) if !control && !alt => self.input.insert(character),
             _ => {}
         }
     }
 
     fn submit_input(&mut self) {
         let text = self.input.text.trim().to_owned();
-        let mode = std::mem::replace(&mut self.input_mode, InputMode::Dispatch);
         self.input.clear();
-        if text.is_empty() {
-            return;
-        }
         self.notice = None;
-        match mode {
-            InputMode::Dispatch => {
-                self.last_ack = Some("submitting…".to_owned());
-                self.pending_commands.push(UiCommand::SubmitLine(text));
-            }
-            InputMode::AskQa { agent } => {
-                self.last_ack = Some(format!("opening Q&A on {agent}…"));
-                self.pending_commands.push(UiCommand::SubmitLine(text));
-            }
-            InputMode::Redirect { thread_id, .. } => {
-                self.last_ack = Some(format!("redirecting #{thread_id} → {text}…"));
-                self.pending_commands.push(UiCommand::RedirectThread {
-                    id: thread_id,
-                    agent: text,
-                });
-            }
-        }
-    }
-
-    fn handle_list_key(&mut self, key: KeyEvent) {
-        self.notice = None;
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-            KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char('f') => {
-                self.filter = self.filter.toggled();
-                self.detail_scroll = 0;
-                self.apply_filter();
-            }
-            KeyCode::Char('[') => {
-                self.split_percent = self
-                    .split_percent
-                    .saturating_sub(SPLIT_STEP)
-                    .max(SPLIT_MINIMUM);
-            }
-            KeyCode::Char(']') => {
-                self.split_percent = (self.split_percent + SPLIT_STEP).min(SPLIT_MAXIMUM);
-            }
-            KeyCode::Char('i') | KeyCode::Char('/') => {
-                self.input_mode = InputMode::Dispatch;
-                self.focus = Focus::Input;
-            }
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::Char('J') | KeyCode::PageDown => {
-                self.detail_scroll = self.detail_scroll.saturating_add(4);
-            }
-            KeyCode::Char('K') | KeyCode::PageUp => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(4);
-            }
-            KeyCode::Enter => self.handle_list_enter(),
-            KeyCode::Char('a') => self.start_ask_qa(),
-            KeyCode::Char('M') => self.trigger_merge_fork(),
-            KeyCode::Char('R') => self.start_redirect_thread(),
-            KeyCode::Char('g') => self.trigger_goto_agent(),
-            _ => {}
-        }
-    }
-
-    fn move_selection(&mut self, delta: isize) {
-        self.detail_scroll = 0;
-        if self.threads.is_empty() {
+        self.scroll_from_bottom = 0;
+        if let Some(command) = text.strip_prefix('/') {
+            self.slash_command(command);
             return;
         }
-        self.selected_thread = (self.selected_thread as isize + delta)
-            .clamp(0, (self.threads.len() - 1) as isize) as usize;
-    }
-
-    fn handle_list_enter(&mut self) {
-        let Some(thread) = self.selected_thread() else {
+        let Some(pending) = self.pending().cloned() else {
+            if !text.is_empty() {
+                self.dispatch(text);
+            }
             return;
         };
-        match thread.status {
-            ThreadStatus::Confirming | ThreadStatus::AwaitingApproval => {
-                let id = thread.id;
-                self.last_ack = Some(format!("confirming #{id}…"));
-                self.pending_commands.push(UiCommand::ConfirmThread(id));
-            }
-            ThreadStatus::Asking => self.start_redirect_thread(),
-            _ => {}
-        }
-    }
-
-    fn start_ask_qa(&mut self) {
-        let Some(agent) = self.context_agent() else {
-            self.notice = Some("no agent selected for Q&A".to_owned());
-            return;
-        };
-        self.input.set(format!("? @{agent} "));
-        self.input_mode = InputMode::AskQa { agent };
-        self.focus = Focus::Input;
-    }
-
-    fn trigger_merge_fork(&mut self) {
-        let Some(thread) = self.selected_thread() else {
-            self.notice = Some("no thread selected to merge".to_owned());
-            return;
-        };
-        if thread.fork.is_none() {
-            self.notice = Some(format!("#{} has no fork to merge", thread.id));
-            return;
-        }
-        let id = thread.id;
-        self.last_ack = Some(format!("merging #{id}…"));
-        self.pending_commands.push(UiCommand::MergeFork(id));
-    }
-
-    fn start_redirect_thread(&mut self) {
-        let Some(thread) = self.selected_thread() else {
-            self.notice = Some("no thread selected to redirect".to_owned());
-            return;
-        };
-        let candidates = match &thread.action {
+        let id = pending.id;
+        let lowered = text.to_lowercase();
+        let candidates: Vec<String> = match &pending.action {
             Some(Action::Ask { candidates, .. }) => candidates
                 .iter()
                 .map(|candidate| candidate.agent.clone())
                 .collect(),
             _ => Vec::new(),
         };
-        self.input_mode = InputMode::Redirect {
-            thread_id: thread.id,
-            candidates,
+        let redirect_target = lowered
+            .starts_with("no,")
+            .then(|| text[3..].trim().to_owned())
+            .filter(|agent| !agent.is_empty());
+        if let Some(agent) = redirect_target {
+            self.redirect(id, agent);
+        } else if candidates.contains(&text) {
+            self.redirect(id, text);
+        } else if matches!(lowered.as_str(), "n" | "no" | "cancel") {
+            self.last_ack = Some(format!("cancelling #{id}…"));
+            self.pending_commands.push(UiCommand::CloseThread(id));
+        } else if matches!(lowered.as_str(), "" | "y" | "yes") {
+            if pending.status == ThreadStatus::Asking {
+                self.notice = Some(format!(
+                    "#{id} needs a target: type an agent or no, <agent>"
+                ));
+            } else {
+                self.last_ack = Some(format!("confirming #{id}…"));
+                self.pending_commands.push(UiCommand::ConfirmThread(id));
+            }
+        } else {
+            self.dispatch(text);
+        }
+    }
+
+    fn dispatch(&mut self, text: String) {
+        self.last_ack = Some("submitting…".to_owned());
+        self.pending_commands.push(UiCommand::SubmitLine(text));
+    }
+
+    fn redirect(&mut self, id: DispatchId, agent: String) {
+        self.last_ack = Some(format!("redirecting #{id} → {agent}…"));
+        self.pending_commands
+            .push(UiCommand::RedirectThread { id, agent });
+    }
+
+    /// `/explain [N]`, `/merge N`, `/help`.
+    fn slash_command(&mut self, command: &str) {
+        let mut words = command.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let thread_id = match words.next().map(|word| word.trim_start_matches('#')) {
+            Some(text) => match text.parse::<DispatchId>() {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    self.notice = Some(format!("/{name}: {text:?} is not a thread number"));
+                    return;
+                }
+            },
+            None => None,
         };
-        self.input.clear();
-        self.focus = Focus::Input;
+        match name {
+            "help" => self.show_help = !self.show_help,
+            "explain" => {
+                let Some(id) = thread_id.or_else(|| self.threads.last().map(|thread| thread.id))
+                else {
+                    self.notice = Some("/explain: no thread yet".to_owned());
+                    return;
+                };
+                if !self.explained.remove(&id) {
+                    self.explained.insert(id);
+                }
+            }
+            "merge" => {
+                let Some(id) = thread_id else {
+                    self.notice = Some("/merge needs a thread number: /merge N".to_owned());
+                    return;
+                };
+                let has_change_fork = |thread: &Thread| {
+                    thread
+                        .fork
+                        .as_ref()
+                        .is_some_and(|fork| fork.kind == ForkKind::Change)
+                };
+                match self.threads.iter().find(|thread| thread.id == id) {
+                    Some(thread) if has_change_fork(thread) => {
+                        self.last_ack = Some(format!("merging #{id}…"));
+                        self.pending_commands.push(UiCommand::MergeFork(id));
+                    }
+                    Some(_) => self.notice = Some(format!("#{id} has no change fork to merge")),
+                    None => self.notice = Some(format!("no thread #{id}")),
+                }
+            }
+            other => {
+                self.notice = Some(format!(
+                    "unknown command /{other} (try /explain N, /merge N, /help)"
+                ));
+            }
+        }
     }
-
-    fn trigger_goto_agent(&mut self) {
-        let Some(agent) = self.goto_agent_name() else {
-            self.notice = Some("no agent to jump to".to_owned());
-            return;
-        };
-        self.pending_commands.push(UiCommand::GotoAgent(agent));
-    }
-
-    /// Agent name to ask Q&A about (prefers parent/target agent over a fork).
-    fn context_agent(&self) -> Option<String> {
-        let thread = self.selected_thread()?;
-        thread
-            .fork
-            .as_ref()
-            .map(|fork| fork.parent_agent.clone())
-            .or_else(|| thread.target.clone())
-            .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
-    }
-
-    /// Agent session name to jump to (`g`): prefers live fork agent on a thread, else target.
-    fn goto_agent_name(&self) -> Option<String> {
-        let thread = self.selected_thread()?;
-        thread
-            .fork
-            .as_ref()
-            .map(|fork| fork.fork_agent.clone())
-            .or_else(|| thread.target.clone())
-            .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
-    }
-}
-
-/// Active threads first (newest id first), then recent inactive threads (newest id first).
-pub fn sort_threads(threads: &mut [Thread]) {
-    threads.sort_by(|left, right| {
-        let left_inactive = u8::from(!left.status.is_active());
-        let right_inactive = u8::from(!right.status.is_active());
-        left_inactive
-            .cmp(&right_inactive)
-            .then_with(|| right.id.cmp(&left.id))
-    });
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::types::{AgentTurn, ForkKind, ForkThread};
+    use crate::types::{AgentTurn, Candidate, ForkThread};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -683,7 +622,13 @@ mod tests {
         }
     }
 
-    fn sample_thread(id: DispatchId, status: ThreadStatus, target: Option<&str>) -> Thread {
+    fn send(app: &mut App, text: &str) -> Vec<UiCommand> {
+        type_text(app, text);
+        app.handle_key(key(KeyCode::Enter));
+        app.drain_commands()
+    }
+
+    pub fn sample_thread(id: DispatchId, status: ThreadStatus, target: Option<&str>) -> Thread {
         Thread {
             id,
             text: format!("task {id}"),
@@ -706,204 +651,283 @@ mod tests {
         }
     }
 
-    #[test]
-    fn input_submission_clears_immediately_and_emits_command() {
-        let mut app = App::new(500.0);
-        assert_eq!(app.focus, Focus::Input);
-        type_text(&mut app, "fix retry");
-        assert_eq!(app.input.text, "fix retry");
-        app.handle_key(key(KeyCode::Enter));
-        assert!(app.input.is_empty());
-        assert_eq!(
-            app.drain_commands(),
-            vec![UiCommand::SubmitLine("fix retry".to_owned())]
-        );
-        app.apply_backend_message(BackendMessage::Submitted { result: Ok(42) });
-        assert_eq!(app.last_ack.as_deref(), Some("#42 queued"));
+    pub fn change_fork(id: DispatchId, done: bool) -> Thread {
+        let mut thread = sample_thread(id, ThreadStatus::ChangeFork, Some("alpha"));
+        thread.fork = Some(ForkThread {
+            dispatch_id: id,
+            kind: ForkKind::Change,
+            fork_agent: format!("alpha-change-{id}"),
+            parent_agent: "alpha".to_owned(),
+            parent_activity_at: Some(100.0),
+            parent_updated: false,
+            base_sha: "abcdef1234".to_owned(),
+            promoted: false,
+            turn: AgentTurn {
+                agent: format!("alpha-change-{id}"),
+                baseline: 100.0,
+                seen_working: true,
+                done_at: done.then_some(140.0),
+            },
+            created_at: 100.0,
+        });
+        thread
     }
 
     #[test]
-    fn tab_toggles_input_and_threads_and_q_quits_only_outside_input() {
+    fn threads_are_kept_oldest_first() {
         let mut app = App::new(500.0);
-        app.handle_key(key(KeyCode::Char('q')));
-        assert!(!app.quit);
-        assert_eq!(app.input.text, "q");
+        app.set_threads(vec![
+            sample_thread(3, ThreadStatus::Sent, Some("a")),
+            sample_thread(1, ThreadStatus::Sent, Some("a")),
+        ]);
+        app.upsert_thread(sample_thread(2, ThreadStatus::Queued, None));
+        let ids: Vec<DispatchId> = app.threads.iter().map(|thread| thread.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+    }
 
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Threads);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Input);
-        app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.focus, Focus::Threads);
+    #[test]
+    fn plain_text_dispatches_and_the_input_clears() {
+        let mut app = App::new(500.0);
+        assert_eq!(
+            send(&mut app, "fix retry"),
+            [UiCommand::SubmitLine("fix retry".to_owned())]
+        );
+        assert!(app.input.is_empty());
+        app.apply_backend_message(BackendMessage::Submitted { result: Ok(42) });
+        assert_eq!(app.last_ack.as_deref(), Some("#42 queued"));
+        app.apply_backend_message(BackendMessage::ActionOutcome {
+            description: "cancel #42".to_owned(),
+            result: Ok("#42    closed    fix retry\n".to_owned()),
+        });
+        assert_eq!(app.last_ack.as_deref(), Some("cancel #42 ✓"));
+        // Empty input with nothing pending does nothing; q and ? inside text are text.
+        assert!(send(&mut app, "").is_empty());
+        type_text(&mut app, "q?");
+        assert_eq!(app.input.text, "q?");
+        assert!(!app.quit && !app.show_help);
+    }
+
+    #[test]
+    fn shift_or_alt_enter_and_ctrl_j_insert_newlines() {
+        let mut app = App::new(500.0);
+        type_text(&mut app, "one");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_text(&mut app, "two");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        type_text(&mut app, "three");
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.text, "one\ntwo\nthree\n");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.drain_commands(),
+            [UiCommand::SubmitLine("one\ntwo\nthree".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_pending_confirmation_takes_enter_y_n_and_no_agent() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![
+            sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
+            sample_thread(2, ThreadStatus::Sent, Some("beta")),
+            sample_thread(3, ThreadStatus::Confirming, Some("gamma")),
+        ]);
+        assert_eq!(app.pending().unwrap().id, 3, "the latest pending");
+        assert_eq!(send(&mut app, ""), [UiCommand::ConfirmThread(3)]);
+        assert_eq!(send(&mut app, "Yes"), [UiCommand::ConfirmThread(3)]);
+        assert_eq!(send(&mut app, "y"), [UiCommand::ConfirmThread(3)]);
+        assert_eq!(send(&mut app, "n"), [UiCommand::CloseThread(3)]);
+        assert_eq!(send(&mut app, "cancel"), [UiCommand::CloseThread(3)]);
+        assert_eq!(send(&mut app, "no"), [UiCommand::CloseThread(3)]);
+        assert_eq!(
+            send(&mut app, "No, delta"),
+            [UiCommand::RedirectThread {
+                id: 3,
+                agent: "delta".to_owned()
+            }]
+        );
+        // Anything else is a new line, even while something is pending.
+        assert_eq!(
+            send(&mut app, "also add tests"),
+            [UiCommand::SubmitLine("also add tests".to_owned())]
+        );
+        // `?` on empty input is the help, not text.
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.show_help);
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn an_asking_thread_takes_a_candidate_name_and_refuses_a_bare_yes() {
+        let mut app = App::new(500.0);
+        let mut asking = sample_thread(4, ThreadStatus::Asking, None);
+        asking.action = Some(Action::Ask {
+            question: "which agent?".to_owned(),
+            candidates: vec![
+                Candidate {
+                    agent: "auth-refactor".to_owned(),
+                    probability: 0.62,
+                },
+                Candidate {
+                    agent: "login-tests".to_owned(),
+                    probability: 0.31,
+                },
+            ],
+        });
+        app.set_threads(vec![asking]);
+        assert!(send(&mut app, "").is_empty());
+        assert!(app.notice.as_deref().unwrap().contains("needs a target"));
+        assert_eq!(
+            send(&mut app, "login-tests"),
+            [UiCommand::RedirectThread {
+                id: 4,
+                agent: "login-tests".to_owned()
+            }]
+        );
+        assert!(
+            confirmation_prompt(app.pending().unwrap())
+                .contains("auth-refactor 62%, login-tests 31%")
+        );
+    }
+
+    #[test]
+    fn slash_commands_explain_merge_and_help() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![
+            change_fork(5, true),
+            sample_thread(6, ThreadStatus::Sent, Some("beta")),
+        ]);
+        assert!(send(&mut app, "/explain 5").is_empty());
+        assert!(app.explained.contains(&5));
+        assert_eq!(app.next_explanation_to_fetch(), Some(5));
+        assert_eq!(app.next_explanation_to_fetch(), None, "fetched once");
+        send(&mut app, "/explain #5");
+        assert!(!app.explained.contains(&5), "toggled off");
+        send(&mut app, "/explain");
+        assert!(app.explained.contains(&6), "the latest thread");
+
+        assert_eq!(send(&mut app, "/merge 5"), [UiCommand::MergeFork(5)]);
+        assert!(send(&mut app, "/merge 6").is_empty());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("#6 has no change fork to merge")
+        );
+        assert!(send(&mut app, "/merge").is_empty());
+        assert!(send(&mut app, "/merge x").is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("not a thread number")
+        );
+        assert!(send(&mut app, "/nope").is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("unknown command /nope")
+        );
+
+        send(&mut app, "/help");
+        assert!(app.show_help);
+        // While open, keys are swallowed; q closes it without quitting.
+        app.handle_key(key(KeyCode::Char('x')));
         app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.show_help && !app.quit);
+        assert!(app.input.is_empty());
+        app.handle_key(key(KeyCode::F(1)));
+        assert!(app.show_help);
+        app.handle_key(key(KeyCode::F(1)));
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn scrolling_stays_within_the_transcript_and_sending_returns_to_the_bottom() {
+        let mut app = App::new(500.0);
+        app.max_scroll.set(12);
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll_from_bottom, 10);
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll_from_bottom, 12);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll_from_bottom, 7);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll_from_bottom, 12);
+        app.scroll(-i32::from(WHEEL));
+        assert_eq!(app.scroll_from_bottom, 9);
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll_from_bottom, 0);
+        app.scroll(5);
+        send(&mut app, "next");
+        assert_eq!(app.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn esc_clears_then_quits_and_ctrl_c_quits() {
+        let mut app = App::new(500.0);
+        type_text(&mut app, "draft");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.input.is_empty() && !app.quit);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.quit);
+        let mut app = App::new(500.0);
+        type_text(&mut app, "draft");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.quit);
     }
 
     #[test]
-    fn help_opens_with_question_mark_outside_input_and_f1_anywhere() {
-        let mut app = App::new(500.0);
-        // In the input bar `?` is text; F1 opens the overlay.
-        app.handle_key(key(KeyCode::Char('?')));
-        assert_eq!(app.input.text, "?");
-        assert!(!app.show_help);
-        app.handle_key(key(KeyCode::F(1)));
-        assert!(app.show_help);
-        // While open, keys are swallowed and q closes it without quitting.
-        app.handle_key(key(KeyCode::Char('x')));
-        assert_eq!(app.input.text, "?");
-        app.handle_key(key(KeyCode::Char('q')));
-        assert!(!app.show_help);
-        assert!(!app.quit);
-
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('?')));
-        assert!(app.show_help);
-        app.handle_key(key(KeyCode::Char('?')));
-        assert!(!app.show_help);
-        app.handle_key(key(KeyCode::Char('?')));
-        app.handle_key(key(KeyCode::Esc));
-        assert!(!app.show_help);
-        assert!(!app.quit);
-        app.handle_key(key(KeyCode::F(1)));
-        app.handle_key(key(KeyCode::F(1)));
-        assert!(!app.show_help);
-    }
-
-    #[test]
-    fn threads_default_to_active_and_f_shows_all() {
-        let mut app = App::new(500.0);
-        app.set_threads(vec![
-            sample_thread(1, ThreadStatus::Sent, Some("alpha")),
-            sample_thread(2, ThreadStatus::Confirming, Some("beta")),
-            sample_thread(3, ThreadStatus::Merged, Some("alpha")),
-            sample_thread(4, ThreadStatus::Running, Some("gamma")),
-            sample_thread(5, ThreadStatus::Answered, Some("alpha")),
-            sample_thread(6, ThreadStatus::Closed, Some("alpha")),
-        ]);
-        let ids = |app: &App| {
-            app.threads
-                .iter()
-                .map(|thread| thread.id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(app.filter, ThreadFilter::Active);
-        assert_eq!(ids(&app), [4, 2]);
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.selected_thread().unwrap().id, 2);
-        app.handle_key(key(KeyCode::Char('f')));
-        assert_eq!(app.filter, ThreadFilter::All);
-        assert_eq!(ids(&app).len(), 6);
-        assert_eq!(app.selected_thread().unwrap().id, 2, "selection kept");
-        // A confirmed thread (now sent) leaves the active list live.
-        app.handle_key(key(KeyCode::Char('f')));
-        app.upsert_thread(sample_thread(2, ThreadStatus::Sent, Some("beta")));
-        assert_eq!(ids(&app), [4]);
-        assert_eq!(app.selected_thread().unwrap().id, 4);
-        // In the input bar `f` is text.
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('f')));
-        assert_eq!(app.filter, ThreadFilter::Active);
-        assert_eq!(app.input.text, "f");
-    }
-
-    #[test]
-    fn brackets_resize_the_split_in_steps_within_bounds_outside_input() {
-        let mut app = App::new(500.0);
-        app.handle_key(key(KeyCode::Char(']')));
-        assert_eq!(app.split_percent, SPLIT_DEFAULT, "typed into the input bar");
-        assert_eq!(app.input.text, "]");
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char(']')));
-        assert_eq!(app.split_percent, 47);
-        for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char(']')));
-        }
-        assert_eq!(app.split_percent, SPLIT_MAXIMUM);
-        for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char('[')));
-        }
-        assert_eq!(app.split_percent, SPLIT_MINIMUM);
-    }
-
-    #[test]
-    fn keybindings_ask_confirm_redirect_merge_goto() {
-        let mut app = App::new(500.0);
-        let mut change_thread = sample_thread(5, ThreadStatus::ChangeFork, Some("alpha"));
-        change_thread.fork = Some(ForkThread {
-            dispatch_id: 5,
-            kind: ForkKind::Change,
-            fork_agent: "alpha-change-5".to_owned(),
-            parent_agent: "alpha".to_owned(),
-            parent_activity_at: Some(100.0),
-            parent_updated: true,
-            base_sha: "abcdef1234".to_owned(),
-            promoted: false,
-            turn: AgentTurn {
-                agent: "alpha-change-5".to_owned(),
-                baseline: 100.0,
-                seen_working: true,
-                done_at: Some(140.0),
-            },
-            created_at: 100.0,
+    fn outcomes_read_as_one_or_two_short_lines() {
+        let mut spawn = sample_thread(2, ThreadStatus::Done, Some("rate-limits"));
+        spawn.action = Some(Action::Spawn {
+            name: "rate-limits".to_owned(),
+            project: Some("backend".to_owned()),
+            cwd: Some("/src/backend".into()),
         });
-        let confirm_thread = sample_thread(6, ThreadStatus::Confirming, Some("beta"));
-        app.set_threads(vec![change_thread, confirm_thread]);
-
-        // Threads: #6 is first (newest active), Enter confirms, R redirects.
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Threads);
-        assert_eq!(app.selected_thread().unwrap().id, 6);
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.drain_commands(), vec![UiCommand::ConfirmThread(6)]);
-
-        app.handle_key(key(KeyCode::Char('R')));
-        assert_eq!(app.focus, Focus::Input);
-        type_text(&mut app, "gamma");
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(
-            app.drain_commands(),
-            vec![UiCommand::RedirectThread {
-                id: 6,
-                agent: "gamma".to_owned(),
-            }]
-        );
-
-        // a prefills a Q&A fork on the selected thread's target.
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('a')));
-        assert_eq!(app.focus, Focus::Input);
-        assert_eq!(app.input.text, "? @beta ");
-        type_text(&mut app, "why redis?");
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(
-            app.drain_commands(),
-            vec![UiCommand::SubmitLine("? @beta why redis?".to_owned())]
-        );
-
-        // #5 (merge-ready change fork): M merges, g jumps to the fork agent.
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.selected_thread().unwrap().id, 5);
-        assert_eq!(
-            ThreadBadge::of(app.selected_thread().unwrap()),
-            ThreadBadge::MergeReady
-        );
-        app.handle_key(key(KeyCode::Char('M')));
-        app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(
-            app.drain_commands(),
-            vec![
-                UiCommand::MergeFork(5),
-                UiCommand::GotoAgent("alpha-change-5".to_owned()),
-            ]
-        );
-
-        // Inbox-only keys do nothing here.
-        for code in ['d', 's', 'r'] {
-            app.handle_key(key(KeyCode::Char(code)));
+        spawn.answer = Some("started rate-limits".to_owned());
+        let mut answered = sample_thread(3, ThreadStatus::Answered, Some("beta"));
+        answered.answer = Some("Timeout is 30s.\nSet in config.rs.\nAnd more.".to_owned());
+        let mut failed = sample_thread(4, ThreadStatus::Failed, Some("gamma"));
+        failed.error = Some("gamma ended\nbefore delivery".to_owned());
+        let mut approval = sample_thread(5, ThreadStatus::AwaitingApproval, None);
+        approval.action = spawn.action.clone();
+        let cases = [
+            (
+                sample_thread(1, ThreadStatus::Queued, None),
+                vec!["… routing (#1)"],
+            ),
+            (
+                sample_thread(1, ThreadStatus::Sent, Some("alpha")),
+                vec!["#1 · Sent to alpha."],
+            ),
+            (
+                spawn,
+                vec!["#2 · Started agent rate-limits in /src/backend."],
+            ),
+            (
+                answered,
+                vec!["#3 · Timeout is 30s.", "Set in config.rs. …"],
+            ),
+            (failed, vec!["#4 · Failed: gamma ended before delivery"]),
+            (
+                change_fork(6, false),
+                vec!["#6 · Forked alpha → alpha-change-6 (busy)."],
+            ),
+            (
+                change_fork(7, true),
+                vec!["#7 · Forked alpha → alpha-change-7 (busy); ready to merge: /merge 7"],
+            ),
+            (
+                approval.clone(),
+                vec!["#5 · Waiting for confirmation: start agent rate-limits in /src/backend"],
+            ),
+        ];
+        for (thread, expected) in cases {
+            assert_eq!(outcome(&thread), expected, "{:?}", thread.status);
         }
-        assert!(app.drain_commands().is_empty());
-        assert_eq!(app.focus, Focus::Threads);
+        assert_eq!(
+            confirmation_prompt(&approval),
+            "Confirm #5: start agent rate-limits in /src/backend? [Enter/y] approve · [n] cancel · or type no, <agent>"
+        );
     }
 }

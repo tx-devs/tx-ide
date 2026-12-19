@@ -1,6 +1,6 @@
 //! Terminal setup and event loop for the dispatch TUI.
 //!
-//! Runs `tx dispatch watch --json` on a background thread, executes every mutation asynchronously via `tx` CLI subprocesses so the input bar
+//! Runs `tx dispatch watch --json` on a background thread, captures the mouse for wheel scrolling, executes every mutation asynchronously via `tx` CLI subprocesses so the input bar
 //! never blocks, and parks cleanly with zero active watchers while a resident popup is detached.
 
 use std::io;
@@ -8,14 +8,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use tx_client::show::Show;
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use tx_client::tmux::Ui;
 use tx_core::TxCore;
 
-use super::app::{App, UiCommand};
+use super::app::{App, UiCommand, WHEEL};
 use super::client::{self, BackendMessage, TxInvocation, WatchHandle};
-use super::{GOTO_OPTION, PANE_OPTION, ui};
+use super::{PANE_OPTION, ui};
 
 const EVENT_POLL: Duration = Duration::from_millis(50);
 const REFRESH_TICK: Duration = Duration::from_secs(3);
@@ -26,7 +28,7 @@ pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
     tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
-/// Runs the dispatch TUI. When `resident` is `Some(session)`, `q` / `Esc` / `Ctrl+C` and `g`
+/// Runs the dispatch TUI. When `resident` is `Some(session)`, `Esc` on empty input and `Ctrl+C`
 /// detach the client instead of exiting the process.
 pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
     let tmux = Ui::from_core(core);
@@ -38,18 +40,19 @@ pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
     spawn_refresh(&invocation, &sender);
 
     let mut terminal = ratatui::try_init()?;
+    execute!(io::stdout(), EnableMouseCapture)?;
     let result = event_loop(
         &mut terminal,
         &mut app,
         &invocation,
         &sender,
         &receiver,
-        core,
         &tmux,
         resident,
         &mut watcher,
     );
     stop_watcher(&mut watcher);
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -91,7 +94,6 @@ fn event_loop(
     invocation: &TxInvocation,
     sender: &Sender<BackendMessage>,
     receiver: &Receiver<BackendMessage>,
-    core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
     watcher: &mut Option<WatchHandle>,
@@ -127,7 +129,7 @@ fn event_loop(
         }
 
         for command in app.drain_commands() {
-            execute_command(app, command, invocation, sender, core, tmux, resident)?;
+            execute_command(command, invocation, sender, tmux, resident);
         }
 
         if Instant::now() >= next_refresh {
@@ -151,26 +153,25 @@ fn event_loop(
 }
 
 fn handle_terminal_event(app: &mut App, event: Event) {
-    if let Event::Key(key) = event
-        && key.kind != KeyEventKind::Release
-    {
-        app.handle_key(key);
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => app.scroll(i32::from(WHEEL)),
+            MouseEventKind::ScrollDown => app.scroll(-i32::from(WHEEL)),
+            _ => {}
+        },
+        _ => {}
     }
 }
 
 fn execute_command(
-    app: &mut App,
     command: UiCommand,
     invocation: &TxInvocation,
     sender: &Sender<BackendMessage>,
-    core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
-) -> io::Result<()> {
+) {
     match command {
-        UiCommand::GotoAgent(agent) => {
-            jump_to_agent(app, &agent, core, tmux, resident)?;
-        }
         UiCommand::SubmitLine(text) => {
             let pane = match resident {
                 Some(session) => tmux.session_option(session, PANE_OPTION),
@@ -194,13 +195,17 @@ fn execute_command(
                 client::redirect_thread(inv, id, &agent)
             });
         }
+        UiCommand::CloseThread(id) => {
+            spawn_action(invocation, sender, format!("cancel #{id}"), move |inv| {
+                client::close_thread(inv, id)
+            });
+        }
         UiCommand::MergeFork(id) => {
             spawn_action(invocation, sender, format!("merge #{id}"), move |inv| {
                 client::merge_fork(inv, id)
             });
         }
     }
-    Ok(())
 }
 
 fn spawn_action(
@@ -218,45 +223,6 @@ fn spawn_action(
             result,
         });
     });
-}
-
-/// Jumps to `agent`: in resident mode, writes `GOTO_OPTION` and detaches so `_dispatch-attach`
-/// switches the outer client; in standalone mode, calls `show_session` directly.
-fn jump_to_agent(
-    app: &mut App,
-    agent: &str,
-    core: &TxCore,
-    tmux: &Ui,
-    resident: Option<&str>,
-) -> io::Result<()> {
-    let outcome = match resident {
-        Some(session) => tmux
-            .set_session_option(
-                session,
-                GOTO_OPTION,
-                &format!("{} {agent}", Show::Focus.name()),
-            )
-            .map_err(|error| error.to_string())
-            .and_then(|()| detach_session(tmux, session).map_err(|error| error.to_string())),
-        None => show_here(core, tmux, Show::Focus, agent),
-    };
-    if let Err(reason) = outcome {
-        app.notice = Some(format!("{agent}: {reason}"));
-    }
-    Ok(())
-}
-
-fn show_here(core: &TxCore, tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
-    let session = if tx_client::remote::split_target(name).is_some() {
-        tx_client::remote::ensure_proxy(core, tmux, name)?
-    } else {
-        name.to_owned()
-    };
-    let client = tmux
-        .display_message("#{client_name}", None)
-        .ok_or_else(|| "not inside tmux".to_owned())?;
-    let pane = tmux.current_pane_id();
-    tmux.show_session(&client, show, &session, pane.as_deref())
 }
 
 /// Parks a detached resident TUI with zero redraws or watchers until re-attached.
