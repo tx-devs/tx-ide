@@ -24,10 +24,10 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tx_core::{Tmux, TxCore, events};
@@ -49,6 +49,13 @@ const STOP_FILE: &str = "neywa-talk.stop";
 /// the server may have a last piece to transcribe.
 const STOP_POLL: Duration = Duration::from_millis(50);
 const LIVE_STOP_POLLS: u32 = 600;
+/// How a live recorder's pace is taken: its first bytes are let by, then those of one window
+/// are counted; more than this many times what the sample rate makes is not what was said.
+/// And how often it is opened again before `talk` gives up.
+const PACE_SKIP: Duration = Duration::from_millis(250);
+const PACE_WINDOW: Duration = Duration::from_millis(500);
+const PACE_TOLERANCE: f64 = 1.6;
+const RECORDER_TRIES: u32 = 4;
 /// The sample rate of a recording that is transcribed whole.
 const FILE_SAMPLE_RATE: u32 = 16_000;
 /// How long a recorder that cannot record takes to say so.
@@ -394,8 +401,101 @@ pub fn talk(
 enum Heard {
     /// The server said something.
     Said(Said),
+    /// The recorder records at the pace of time: what it records goes to the server from here.
+    Listening,
+    /// The recorder does not: what it gives is not what was said.
+    Garbled,
     /// The recorder's audio has ended.
     Silence,
+}
+
+/// Whether `bytes` of 16-bit samples in [`PACE_WINDOW`] are what a recorder at `sample_rate`
+/// makes in that time. ffmpeg now and then takes a microphone's samples for another format
+/// than they are in (seen with a USB headset, one opening in five): it then hands on twice
+/// the bytes, of noise.
+fn in_pace(bytes: usize, sample_rate: u32) -> bool {
+    let expected = f64::from(sample_rate) * 2.0 * PACE_WINDOW.as_secs_f64();
+    (bytes as f64) < expected * PACE_TOLERANCE
+}
+
+/// The pace of a recorder, taken once: after its first bytes, which come in a burst, the
+/// bytes of one window are counted.
+#[derive(Default)]
+struct Pace {
+    first: Option<Instant>,
+    counted: usize,
+}
+
+impl Pace {
+    /// `count` more bytes came at `now`. None while it is still counting; then whether the
+    /// recorder keeps pace with a `sample_rate` of 16-bit samples.
+    fn verdict(&mut self, count: usize, now: Instant, sample_rate: u32) -> Option<bool> {
+        let since = now.duration_since(*self.first.get_or_insert(now));
+        if since < PACE_SKIP {
+            return None;
+        }
+        if since < PACE_SKIP + PACE_WINDOW {
+            self.counted += count;
+            return None;
+        }
+        Some(in_pace(self.counted, sample_rate))
+    }
+}
+
+/// Starts the recorder of a live session, and the thread that sends what it records to the
+/// server. What it records first is held back until it has shown its pace ([`Pace`]): then
+/// it reports [`Heard::Listening`] and sends on, or [`Heard::Garbled`] and ends.
+fn record_live(
+    run: &Path,
+    microphone: &str,
+    sample_rate: u32,
+    sender: &live::Sender,
+    reports: &mpsc::Sender<Heard>,
+) -> Result<Child, String> {
+    // Raw samples on its output, each packet as it is recorded.
+    let mut recorder = recorder(run, microphone, sample_rate)?
+        .args(["-f", "s16le", "-flush_packets", "1", "-"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("neywa: {RECORDER_BIN}: {error}"))?;
+    let mut audio = recorder
+        .stdout
+        .take()
+        .expect("the recorder's output is piped");
+    let (sender, reports) = (sender.clone(), reports.clone());
+    thread::spawn(move || {
+        let mut pace = Some(Pace::default());
+        // A message carries whole samples, of two bytes: an odd one waits for its other half.
+        let mut pending = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(count @ 1..) = audio.read(&mut buffer) {
+            pending.extend(&buffer[..count]);
+            if let Some(taken) = &mut pace {
+                match taken.verdict(count, Instant::now(), sample_rate) {
+                    None => continue,
+                    Some(true) => {
+                        pace = None;
+                        let _ = reports.send(Heard::Listening);
+                    }
+                    Some(false) => {
+                        let _ = reports.send(Heard::Garbled);
+                        return;
+                    }
+                }
+            }
+            let whole = pending.len() & !1;
+            if whole == 0 {
+                continue;
+            }
+            // A server that takes no more has said why, or is about to: that is its to tell.
+            if sender.send(&live::append(&pending[..whole])).is_err() {
+                return;
+            }
+            pending.drain(..whole);
+        }
+        let _ = reports.send(Heard::Silence);
+    });
+    Ok(recorder)
 }
 
 /// Listens live, until a later press ends it: the microphone goes to the speech `model` of the
@@ -444,38 +544,11 @@ fn hear_live(
         sample_rate,
     } = live::open(base_url, &settings.api_key, model)
         .map_err(|detail| format!("neywa: no live transcription by {model}: {detail}"))?;
-    // Raw samples on its output, each packet as it is recorded.
-    let mut recorder = recorder(run, &settings.microphone, sample_rate)?
-        .args(["-f", "s16le", "-flush_packets", "1", "-"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("neywa: {RECORDER_BIN}: {error}"))?;
-    announce();
-
     let (reports, heard_events) = mpsc::channel();
-    let mut audio = recorder
-        .stdout
-        .take()
-        .expect("the recorder's output is piped");
-    let (microphone, audio_reports) = (sender.clone(), reports.clone());
-    thread::spawn(move || {
-        // A message carries whole samples, of two bytes: an odd one waits for its other half.
-        let mut pending = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while let Ok(count @ 1..) = audio.read(&mut buffer) {
-            pending.extend(&buffer[..count]);
-            let whole = pending.len() & !1;
-            if whole == 0 {
-                continue;
-            }
-            // A server that takes no more has said why, or is about to: that is its to tell.
-            if microphone.send(&live::append(&pending[..whole])).is_err() {
-                return;
-            }
-            pending.drain(..whole);
-        }
-        let _ = audio_reports.send(Heard::Silence);
-    });
+    let record = || record_live(run, &settings.microphone, sample_rate, &sender, &reports);
+    let mut recorder = record()?;
+    let mut garbled = 0;
+    let text_reports = reports.clone();
     thread::spawn(move || {
         loop {
             let said = receiver.receive().map_or_else(
@@ -483,7 +556,7 @@ fn hear_live(
                 |message| live::said(&message),
             );
             let last = matches!(said, Said::Completed | Said::Failed(_));
-            if reports.send(Heard::Said(said)).is_err() || last {
+            if text_reports.send(Heard::Said(said)).is_err() || last {
                 break;
             }
         }
@@ -525,6 +598,23 @@ fn hear_live(
                 break Err(format!("neywa: live transcription failed: {detail}"));
             }
             Ok(Heard::Said(Said::Other)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Heard::Listening) => announce(),
+            // It is opened again: what it garbled was held back, and is lost with it.
+            Ok(Heard::Garbled) => {
+                garbled += 1;
+                let _ = recorder.kill();
+                let _ = recorder.wait();
+                if garbled == RECORDER_TRIES {
+                    break Err(format!(
+                        "neywa: {RECORDER_BIN} garbled what it recorded from {:?}, {garbled} times of {garbled}",
+                        settings.microphone
+                    ));
+                }
+                recorder = match record() {
+                    Ok(recorder) => recorder,
+                    Err(complaint) => break Err(complaint),
+                };
+            }
             Ok(Heard::Silence) if ending.is_some() => {
                 if let Err(error) = sender.send(&live::commit()) {
                     break Err(format!("neywa: live transcription failed: {error}"));
@@ -631,6 +721,36 @@ mod tests {
         let text_only: ServerHealth =
             serde_json::from_str(r#"{"loaded_model":"org/qwen4"}"#).unwrap();
         assert_eq!(speech_model(&Settings::default(), &text_only), None);
+    }
+
+    #[test]
+    fn a_recorder_that_hands_on_twice_the_bytes_is_out_of_pace() {
+        // Half a second at 16 kHz is 16 000 bytes of 16-bit samples.
+        assert!(in_pace(16_000, 16_000));
+        assert!(
+            in_pace(18_500, 16_000),
+            "a late read's backlog is not noise"
+        );
+        assert!(!in_pace(32_000, 16_000));
+        assert!(
+            in_pace(0, 16_000),
+            "a recorder that is slow to start is not garbling"
+        );
+
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        let mut pace = Pace::default();
+        // The burst it starts with is not counted, the window after it is.
+        assert_eq!(pace.verdict(26_000, at(0), 16_000), None);
+        assert_eq!(pace.verdict(4_000, at(100), 16_000), None);
+        assert_eq!(pace.verdict(8_000, at(300), 16_000), None);
+        assert_eq!(pace.verdict(8_000, at(600), 16_000), None);
+        assert_eq!(pace.verdict(2_000, at(760), 16_000), Some(true));
+        let mut doubled = Pace::default();
+        assert_eq!(doubled.verdict(26_000, at(0), 16_000), None);
+        assert_eq!(doubled.verdict(16_000, at(300), 16_000), None);
+        assert_eq!(doubled.verdict(16_000, at(600), 16_000), None);
+        assert_eq!(doubled.verdict(2_000, at(760), 16_000), Some(false));
     }
 
     #[test]
