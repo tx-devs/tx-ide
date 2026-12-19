@@ -188,11 +188,14 @@ impl DispatchVerb {
             mock: arguments.has("--mock"),
         };
         let store = store(core);
+        let sync = arguments.has("--sync");
+        if !sync {
+            // Before the line is queued: a worker replaced for a new key never decides it.
+            daemon::ensure_running(core, &store, self.jev().is_some())?;
+        }
         let item = worker::enqueue(&store, line, tx_core::events::now())?;
-        if arguments.has("--sync") {
+        if sync {
             self.with_dispatcher(core, |dispatcher| dispatcher.drain(&tx_core::events::now))?;
-        } else {
-            daemon::ensure_running(core, &store)?;
         }
         if arguments.has("--json") {
             json_line(io.stdout, &serde_json::json!({ "id": item.id }))?;
@@ -459,7 +462,7 @@ impl DispatchVerb {
         if let Some(note) = thread.merge.as_ref().and_then(|merge| merge.note.as_ref()) {
             say(io.stdout, &format!("  {note}\n"))?;
         }
-        daemon::ensure_running(core, &store)?;
+        daemon::ensure_running(core, &store, self.jev().is_some())?;
         Ok(i32::from(
             thread.status != crate::types::ThreadStatus::Merged
                 && thread.status != crate::types::ThreadStatus::MergeQueued,
@@ -518,7 +521,7 @@ impl DispatchVerb {
                 let cwd = arguments.value("--cwd").map(PathBuf::from);
                 let thread =
                     self.with_dispatcher(core, |dispatcher| dispatcher.confirm(id, cwd, now()))?;
-                daemon::ensure_running(core, &store(core))?;
+                daemon::ensure_running(core, &store(core), self.jev().is_some())?;
                 say(io.stdout, &format!("{}\n", thread_line(&thread)))?;
                 Ok(0)
             }
@@ -529,7 +532,7 @@ impl DispatchVerb {
                 };
                 let thread =
                     self.with_dispatcher(core, |dispatcher| dispatcher.redirect(id, agent, now()))?;
-                daemon::ensure_running(core, &store(core))?;
+                daemon::ensure_running(core, &store(core), self.jev().is_some())?;
                 say(io.stdout, &format!("{}\n", thread_line(&thread)))?;
                 Ok(i32::from(
                     thread.status == crate::types::ThreadStatus::Failed,
@@ -542,7 +545,7 @@ impl DispatchVerb {
                     return usage_error(io, "followup: expected ID -- TEXT".to_owned());
                 }
                 let thread = ask::followup(&store(core), &CoreTx::new(core), id, &text, now())?;
-                daemon::ensure_running(core, &store(core))?;
+                daemon::ensure_running(core, &store(core), self.jev().is_some())?;
                 say(io.stdout, &format!("{}\n", thread_line(&thread)))?;
                 Ok(0)
             }
