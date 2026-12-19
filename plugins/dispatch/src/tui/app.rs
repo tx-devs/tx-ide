@@ -4,10 +4,15 @@
 //! no terminal or process I/O so every interaction is testable directly. The inbox is its own
 //! resident session (`tx-inbox`), not part of this view.
 //!
-//! What Enter does with the input:
-//! - empty, with a confirmation pending: approves it (`tx dispatch confirm <id>`);
-//! - `y` / `yes`: approves it; `n` / `no` / `cancel`: closes it (`tx dispatch close-thread <id>`);
-//!   `no, <agent>` (or a candidate's name while it asks for a target): redirects it;
+//! While threads wait for the operator, a numbered choice card ([`choices`]) for one of them —
+//! "Decision K/N" — sits over the input; Tab / Shift+Tab (and ←/→ on empty input) move between
+//! the decisions, the newest first shown. With the input empty: ↑/↓ move its `▸`, Enter picks the
+//! `▸` option, `1`–`9` pick that option, `y` approves (confirm and spawn cards), `n` cancels.
+//! `Other` turns the input into a reply to that thread (Esc cancels): one word redirects it to
+//! that agent; anything longer closes it and dispatches the reply with the original as context
+//! (`Regarding "<line>": <reply>`).
+//!
+//! What Enter does with typed input — never blocked by a card:
 //! - `/explain [N]`: toggles thread N's routing note (the latest thread without N); `/merge N`:
 //!   merges its change fork back; `/help`: the shortcuts overlay;
 //! - anything else: `tx dispatch -- <text>`.
@@ -280,19 +285,82 @@ pub fn outcome(thread: &Thread) -> Vec<String> {
     }
 }
 
-/// The banner over the input for the latest pending thread.
-pub fn confirmation_prompt(thread: &Thread) -> String {
+/// What picking a choice-card option does to the pending thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChoiceAction {
+    Confirm,
+    Cancel,
+    Redirect(String),
+    /// The next line is a target agent (one word) or a new message.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    pub action: ChoiceAction,
+}
+
+fn choice(label: String, action: ChoiceAction) -> Choice {
+    Choice { label, action }
+}
+
+/// The choice card's question for a pending thread.
+pub fn card_question(thread: &Thread) -> String {
     let id = thread.id;
-    match thread.status {
-        ThreadStatus::Asking => format!(
-            "Choose for #{id}: {}? type an agent or no, <agent> · [n] cancel",
-            proposal(thread)
-        ),
-        _ => format!(
-            "Confirm #{id}: {}? [Enter/y] approve · [n] cancel · or type no, <agent>",
-            proposal(thread)
-        ),
+    match (&thread.status, &thread.action) {
+        (ThreadStatus::Asking, _) => format!("#{id} · Which agent should get this?"),
+        (ThreadStatus::AwaitingApproval, _) => format!("#{id} · Start a new agent?"),
+        (_, Some(Action::IdeChore)) => format!("#{id} · Run this as an IDE job?"),
+        _ => format!("#{id} · Confirm this write?"),
     }
+}
+
+/// The numbered options of a pending thread's choice card: approve (saying exactly what happens:
+/// typed in, or a fork of a busy agent), cancel, other; or, while it asks, each candidate.
+pub fn choices(thread: &Thread) -> Vec<Choice> {
+    let other = |label: &str| choice(label.to_owned(), ChoiceAction::Other);
+    if let Some(Action::Ask { candidates, .. }) = &thread.action {
+        let mut options: Vec<Choice> = candidates
+            .iter()
+            .map(|candidate| {
+                choice(
+                    format!(
+                        "Send to {} ({:.0}%)",
+                        candidate.agent,
+                        candidate.probability * 100.0
+                    ),
+                    ChoiceAction::Redirect(candidate.agent.clone()),
+                )
+            })
+            .collect();
+        options.push(choice("Cancel / ignore".to_owned(), ChoiceAction::Cancel));
+        options.push(other("Other — type a target agent below"));
+        return options;
+    }
+    let approve = match &thread.action {
+        Some(Action::Spawn { name, cwd, project }) => {
+            match cwd
+                .as_ref()
+                .map(|directory| directory.display().to_string())
+                .or_else(|| project.clone())
+            {
+                Some(place) => format!("Yes — spawn {name} in {place}"),
+                None => format!("Yes — spawn {name} (no project known)"),
+            }
+        }
+        Some(Action::Forward { target }) if thread.target_working == Some(true) => {
+            format!("Yes — fork {target} (currently working)")
+        }
+        Some(Action::Forward { target }) => format!("Yes — send to {target}"),
+        Some(Action::IdeChore) => "Yes — run IDE chore".to_owned(),
+        _ => format!("Yes — {}", proposal(thread)),
+    };
+    vec![
+        choice(approve, ChoiceAction::Confirm),
+        choice("No — cancel".to_owned(), ChoiceAction::Cancel),
+        other("Other — type a target agent or a message below"),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +378,15 @@ pub struct App {
     pub max_scroll: Cell<u16>,
     /// The centered keyboard shortcuts overlay.
     pub show_help: bool,
+    /// The choice card's `▸`, and the pending thread it belongs to: a newer pending thread
+    /// starts back at the first option.
+    pub choice_cursor: usize,
+    pub choice_thread: Option<DispatchId>,
+    /// `Other` was picked for this pending thread: the next line is a target or a message.
+    pub other_for: Option<DispatchId>,
+    /// The decision the card shows, picked with Tab / ←/→; `None` (or no longer pending): the
+    /// newest.
+    pub decision: Option<DispatchId>,
     pub last_ack: Option<String>,
     pub notice: Option<String>,
     pub pending_commands: Vec<UiCommand>,
@@ -328,6 +405,10 @@ impl App {
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             show_help: false,
+            choice_cursor: 0,
+            choice_thread: None,
+            other_for: None,
+            decision: None,
             last_ack: None,
             notice: None,
             pending_commands: Vec::new(),
@@ -395,8 +476,42 @@ impl App {
     }
 
     /// The newest thread waiting for the operator.
+    /// Every thread waiting for the operator, oldest first.
+    pub fn decisions(&self) -> Vec<&Thread> {
+        self.threads
+            .iter()
+            .filter(|thread| is_pending(thread))
+            .collect()
+    }
+
+    /// The decision the card shows: the one picked with Tab / ←/→, else the newest.
     pub fn pending(&self) -> Option<&Thread> {
-        self.threads.iter().rev().find(|thread| is_pending(thread))
+        let decisions = self.decisions();
+        decisions
+            .iter()
+            .find(|thread| Some(thread.id) == self.decision)
+            .or(decisions.last())
+            .copied()
+    }
+
+    /// The card's decision's place among them, 1-based, and how many there are.
+    pub fn decision_position(&self) -> Option<(usize, usize)> {
+        let decisions = self.decisions();
+        let current = self.pending()?.id;
+        let index = decisions.iter().position(|thread| thread.id == current)?;
+        Some((index + 1, decisions.len()))
+    }
+
+    /// Moves the card `step` decisions on, wrapping.
+    fn cycle_decision(&mut self, step: isize) {
+        let identifiers: Vec<DispatchId> =
+            self.decisions().iter().map(|thread| thread.id).collect();
+        let Some((position, count)) = self.decision_position() else {
+            return;
+        };
+        let next = (position as isize - 1 + step).rem_euclid(count as isize) as usize;
+        self.decision = Some(identifiers[next]);
+        self.other_for = None;
     }
 
     pub fn active_threads_count(&self) -> usize {
@@ -421,6 +536,94 @@ impl App {
         })?;
         self.requested_explanations.insert(id);
         Some(id)
+    }
+
+    /// Where the choice card's `▸` is for the pending thread.
+    pub fn cursor(&self) -> usize {
+        match self.pending() {
+            Some(thread) if self.choice_thread == Some(thread.id) => self.choice_cursor,
+            _ => 0,
+        }
+    }
+
+    /// The pending thread and its card, while the card takes keys: the input is empty.
+    fn active_card(&self) -> Option<(Thread, Vec<Choice>)> {
+        if !self.input.is_empty() {
+            return None;
+        }
+        let thread = self.pending()?.clone();
+        let options = choices(&thread);
+        Some((thread, options))
+    }
+
+    /// A key for the choice card; whether it took it.
+    fn handle_card_key(&mut self, key: KeyEvent) -> bool {
+        let Some((thread, options)) = self.active_card() else {
+            return false;
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let last = options.len() - 1;
+        let pick = match key.code {
+            KeyCode::Left => {
+                self.cycle_decision(-1);
+                return true;
+            }
+            KeyCode::Right => {
+                self.cycle_decision(1);
+                return true;
+            }
+            KeyCode::Up => {
+                self.choice_cursor = self.cursor().saturating_sub(1);
+                self.choice_thread = Some(thread.id);
+                return true;
+            }
+            KeyCode::Down => {
+                self.choice_cursor = (self.cursor() + 1).min(last);
+                self.choice_thread = Some(thread.id);
+                return true;
+            }
+            KeyCode::Enter if plain => self.cursor(),
+            KeyCode::Char('y') if plain && thread.status != ThreadStatus::Asking => 0,
+            KeyCode::Char('n') if plain => options
+                .iter()
+                .position(|option| option.action == ChoiceAction::Cancel)
+                .expect("every card can cancel"),
+            KeyCode::Char(digit @ '1'..='9') if plain => {
+                let index = digit as usize - '1' as usize;
+                if index > last {
+                    return false;
+                }
+                index
+            }
+            _ => return false,
+        };
+        self.pick(&thread, options[pick].action.clone());
+        true
+    }
+
+    fn pick(&mut self, thread: &Thread, action: ChoiceAction) {
+        let id = thread.id;
+        self.notice = None;
+        self.scroll_from_bottom = 0;
+        match action {
+            ChoiceAction::Confirm => {
+                self.last_ack = Some(format!("confirming #{id}…"));
+                self.pending_commands.push(UiCommand::ConfirmThread(id));
+            }
+            ChoiceAction::Cancel => {
+                self.last_ack = Some(format!("cancelling #{id}…"));
+                self.pending_commands.push(UiCommand::CloseThread(id));
+            }
+            ChoiceAction::Redirect(agent) => self.redirect(id, agent),
+            ChoiceAction::Other => {
+                self.other_for = Some(id);
+                self.last_ack = Some(format!(
+                    "reply to #{id}: an agent name redirects it, anything else replaces it (Esc cancels)"
+                ));
+            }
+        }
     }
 
     pub fn drain_commands(&mut self) -> Vec<UiCommand> {
@@ -452,6 +655,26 @@ impl App {
             ) {
                 self.show_help = false;
             }
+            return;
+        }
+        match key.code {
+            KeyCode::Tab => {
+                self.cycle_decision(1);
+                return;
+            }
+            KeyCode::BackTab => {
+                self.cycle_decision(-1);
+                return;
+            }
+            KeyCode::Esc if self.other_for.is_some() => {
+                self.other_for = None;
+                self.input.clear();
+                self.last_ack = None;
+                return;
+            }
+            _ => {}
+        }
+        if self.other_for.is_none() && self.handle_card_key(key) {
             return;
         }
         match key.code {
@@ -499,44 +722,29 @@ impl App {
             self.slash_command(command);
             return;
         }
-        let Some(pending) = self.pending().cloned() else {
-            if !text.is_empty() {
-                self.dispatch(text);
-            }
+        if text.is_empty() {
+            return;
+        }
+        let replying_to = self
+            .other_for
+            .take()
+            .and_then(|id| self.threads.iter().find(|thread| thread.id == id).cloned())
+            .filter(is_pending);
+        let Some(original) = replying_to else {
+            self.dispatch(text);
             return;
         };
-        let id = pending.id;
-        let lowered = text.to_lowercase();
-        let candidates: Vec<String> = match &pending.action {
-            Some(Action::Ask { candidates, .. }) => candidates
-                .iter()
-                .map(|candidate| candidate.agent.clone())
-                .collect(),
-            _ => Vec::new(),
-        };
-        let redirect_target = lowered
-            .starts_with("no,")
-            .then(|| text[3..].trim().to_owned())
-            .filter(|agent| !agent.is_empty());
-        if let Some(agent) = redirect_target {
-            self.redirect(id, agent);
-        } else if candidates.contains(&text) {
+        let id = original.id;
+        if text.split_whitespace().count() == 1 {
             self.redirect(id, text);
-        } else if matches!(lowered.as_str(), "n" | "no" | "cancel") {
-            self.last_ack = Some(format!("cancelling #{id}…"));
-            self.pending_commands.push(UiCommand::CloseThread(id));
-        } else if matches!(lowered.as_str(), "" | "y" | "yes") {
-            if pending.status == ThreadStatus::Asking {
-                self.notice = Some(format!(
-                    "#{id} needs a target: type an agent or no, <agent>"
-                ));
-            } else {
-                self.last_ack = Some(format!("confirming #{id}…"));
-                self.pending_commands.push(UiCommand::ConfirmThread(id));
-            }
-        } else {
-            self.dispatch(text);
+            return;
         }
+        self.pending_commands.push(UiCommand::CloseThread(id));
+        self.dispatch(format!(
+            "Regarding \"{}\": {text}",
+            sanitize_single_line(&original.text)
+        ));
+        self.last_ack = Some(format!("#{id} closed · sending your reply…"));
     }
 
     fn dispatch(&mut self, text: String) {
@@ -723,8 +931,83 @@ pub(crate) mod tests {
         );
     }
 
+    fn press(app: &mut App, code: KeyCode) -> Vec<UiCommand> {
+        app.handle_key(key(code));
+        app.drain_commands()
+    }
+
+    fn asking(id: DispatchId) -> Thread {
+        let mut thread = sample_thread(id, ThreadStatus::Asking, None);
+        thread.action = Some(Action::Ask {
+            question: "which agent?".to_owned(),
+            candidates: vec![
+                Candidate {
+                    agent: "auth-refactor".to_owned(),
+                    probability: 0.38,
+                },
+                Candidate {
+                    agent: "login-tests".to_owned(),
+                    probability: 0.05,
+                },
+            ],
+        });
+        thread
+    }
+
     #[test]
-    fn a_pending_confirmation_takes_enter_y_n_and_no_agent() {
+    fn the_card_says_what_approving_does() {
+        let labels = |thread: &Thread| -> Vec<String> {
+            choices(thread)
+                .into_iter()
+                .map(|choice| choice.label)
+                .collect()
+        };
+        let mut idle = sample_thread(1, ThreadStatus::Confirming, Some("alpha"));
+        idle.target_working = Some(false);
+        assert_eq!(
+            labels(&idle),
+            [
+                "Yes — send to alpha",
+                "No — cancel",
+                "Other — type a target agent or a message below"
+            ]
+        );
+        assert_eq!(card_question(&idle), "#1 · Confirm this write?");
+        let mut busy = idle.clone();
+        busy.target_working = Some(true);
+        assert_eq!(labels(&busy)[0], "Yes — fork alpha (currently working)");
+        let mut chore = sample_thread(2, ThreadStatus::Confirming, None);
+        chore.action = Some(Action::IdeChore);
+        assert_eq!(labels(&chore)[0], "Yes — run IDE chore");
+        assert_eq!(card_question(&chore), "#2 · Run this as an IDE job?");
+        let mut spawn = sample_thread(3, ThreadStatus::AwaitingApproval, None);
+        spawn.action = Some(Action::Spawn {
+            name: "add-rate-limiting".to_owned(),
+            project: Some("backend".to_owned()),
+            cwd: Some("/src/backend".into()),
+        });
+        assert_eq!(
+            labels(&spawn)[0],
+            "Yes — spawn add-rate-limiting in /src/backend"
+        );
+        assert_eq!(card_question(&spawn), "#3 · Start a new agent?");
+        assert_eq!(
+            labels(&asking(4)),
+            [
+                "Send to auth-refactor (38%)",
+                "Send to login-tests (5%)",
+                "Cancel / ignore",
+                "Other — type a target agent below"
+            ]
+        );
+        assert_eq!(
+            card_question(&asking(4)),
+            "#4 · Which agent should get this?"
+        );
+    }
+
+    #[test]
+    fn on_empty_input_the_card_takes_arrows_enter_digits_y_and_n() {
         let mut app = App::new(500.0);
         app.set_threads(vec![
             sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
@@ -732,24 +1015,96 @@ pub(crate) mod tests {
             sample_thread(3, ThreadStatus::Confirming, Some("gamma")),
         ]);
         assert_eq!(app.pending().unwrap().id, 3, "the latest pending");
-        assert_eq!(send(&mut app, ""), [UiCommand::ConfirmThread(3)]);
-        assert_eq!(send(&mut app, "Yes"), [UiCommand::ConfirmThread(3)]);
-        assert_eq!(send(&mut app, "y"), [UiCommand::ConfirmThread(3)]);
-        assert_eq!(send(&mut app, "n"), [UiCommand::CloseThread(3)]);
-        assert_eq!(send(&mut app, "cancel"), [UiCommand::CloseThread(3)]);
-        assert_eq!(send(&mut app, "no"), [UiCommand::CloseThread(3)]);
+        assert_eq!(app.cursor(), 0);
         assert_eq!(
-            send(&mut app, "No, delta"),
+            press(&mut app, KeyCode::Enter),
+            [UiCommand::ConfirmThread(3)]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            [UiCommand::ConfirmThread(3)]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('n')),
+            [UiCommand::CloseThread(3)]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('2')),
+            [UiCommand::CloseThread(3)]
+        );
+        assert!(press(&mut app, KeyCode::Char('9')).is_empty());
+        assert_eq!(app.input.text, "9", "no such option: typed");
+        app.input.clear();
+        // ↓ moves ▸, clamped; Enter picks it.
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor(), 1);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.cursor(), 2);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(press(&mut app, KeyCode::Enter), [UiCommand::CloseThread(3)]);
+        assert_eq!(
+            app.scroll_from_bottom, 0,
+            "↑/↓ moved the card, not the transcript"
+        );
+        // A newer pending thread starts at its first option.
+        app.upsert_thread(sample_thread(4, ThreadStatus::Confirming, Some("delta")));
+        assert_eq!(app.cursor(), 0);
+        // Other: the next line is a target (one word) or a message.
+        assert!(press(&mut app, KeyCode::Char('3')).is_empty());
+        assert_eq!(app.other_for, Some(4));
+        assert_eq!(
+            send(&mut app, "epsilon"),
             [UiCommand::RedirectThread {
-                id: 3,
-                agent: "delta".to_owned()
+                id: 4,
+                agent: "epsilon".to_owned()
             }]
         );
-        // Anything else is a new line, even while something is pending.
+        // Anything longer replaces the proposition: #4 closes, the reply goes out with context.
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(
+            send(&mut app, "also add retries please"),
+            [
+                UiCommand::CloseThread(4),
+                UiCommand::SubmitLine("Regarding \"task 4\": also add retries please".to_owned())
+            ]
+        );
+        assert_eq!(app.other_for, None);
+        // Esc stops replying without quitting.
+        press(&mut app, KeyCode::Char('3'));
+        type_text(&mut app, "draft");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            (app.other_for, app.quit, app.input.is_empty()),
+            (None, false, true)
+        );
+    }
+
+    #[test]
+    fn typing_never_waits_on_the_card() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![sample_thread(
+            3,
+            ThreadStatus::Confirming,
+            Some("gamma"),
+        )]);
+        // Any other key types; with text in the input the card steps aside.
         assert_eq!(
             send(&mut app, "also add tests"),
             [UiCommand::SubmitLine("also add tests".to_owned())]
         );
+        type_text(&mut app, "x");
+        assert!(press(&mut app, KeyCode::Up).is_empty());
+        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(app.cursor(), 0, "with text typed, ↑/↓ scroll instead");
+        app.input.clear();
+        // Typed words are new lines, even ones that look like answers.
+        for typed in ["Yes", "cancel", "No, delta"] {
+            assert_eq!(
+                send(&mut app, typed),
+                [UiCommand::SubmitLine(typed.to_owned())]
+            );
+        }
         // `?` on empty input is the help, not text.
         app.handle_key(key(KeyCode::Char('?')));
         assert!(app.show_help);
@@ -757,35 +1112,80 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_asking_thread_takes_a_candidate_name_and_refuses_a_bare_yes() {
+    fn tab_and_arrows_cycle_through_every_pending_decision() {
         let mut app = App::new(500.0);
-        let mut asking = sample_thread(4, ThreadStatus::Asking, None);
-        asking.action = Some(Action::Ask {
-            question: "which agent?".to_owned(),
-            candidates: vec![
-                Candidate {
-                    agent: "auth-refactor".to_owned(),
-                    probability: 0.62,
-                },
-                Candidate {
-                    agent: "login-tests".to_owned(),
-                    probability: 0.31,
-                },
-            ],
-        });
-        app.set_threads(vec![asking]);
-        assert!(send(&mut app, "").is_empty());
-        assert!(app.notice.as_deref().unwrap().contains("needs a target"));
+        app.set_threads(vec![
+            sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
+            sample_thread(2, ThreadStatus::Sent, Some("beta")),
+            asking(3),
+            sample_thread(4, ThreadStatus::Confirming, Some("gamma")),
+        ]);
+        assert_eq!(app.decision_position(), Some((3, 3)), "the newest first");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            (app.pending().unwrap().id, app.decision_position()),
+            (1, Some((1, 3)))
+        );
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.pending().unwrap().id, 3);
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.pending().unwrap().id, 4, "wraps");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('n')),
+            [UiCommand::CloseThread(1)]
+        );
+        // The picked decision is settled: the card falls back to the newest.
+        app.upsert_thread(sample_thread(1, ThreadStatus::Closed, Some("alpha")));
+        assert_eq!(app.decision_position(), Some((2, 2)));
+        assert_eq!(app.pending().unwrap().id, 4);
+        // With text typed, ←/→ move the cursor, not the card.
+        type_text(&mut app, "ab");
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!((app.input.cursor, app.pending().unwrap().id), (1, 4));
+    }
+
+    #[test]
+    fn an_asking_card_picks_candidates_and_y_types() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![asking(4)]);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [UiCommand::RedirectThread {
+                id: 4,
+                agent: "auth-refactor".to_owned()
+            }]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('2')),
+            [UiCommand::RedirectThread {
+                id: 4,
+                agent: "login-tests".to_owned()
+            }]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('3')),
+            [UiCommand::CloseThread(4)]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('n')),
+            [UiCommand::CloseThread(4)]
+        );
+        assert!(
+            press(&mut app, KeyCode::Char('y')).is_empty(),
+            "no yes to a question"
+        );
+        assert_eq!(app.input.text, "y");
+        app.input.clear();
+        // Other, then an agent name: redirected there.
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(
             send(&mut app, "login-tests"),
             [UiCommand::RedirectThread {
                 id: 4,
                 agent: "login-tests".to_owned()
             }]
-        );
-        assert!(
-            confirmation_prompt(app.pending().unwrap())
-                .contains("auth-refactor 62%, login-tests 31%")
         );
     }
 
@@ -933,8 +1333,8 @@ pub(crate) mod tests {
             assert_eq!(outcome(&thread), expected, "{:?}", thread.status);
         }
         assert_eq!(
-            confirmation_prompt(&approval),
-            "Confirm #5: start agent rate-limits in /src/backend? [Enter/y] approve · [n] cancel · or type no, <agent>"
+            choices(&approval)[0].label,
+            "Yes — spawn rate-limits in /src/backend"
         );
     }
 }

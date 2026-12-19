@@ -5,7 +5,8 @@
 //! - Transcript (the rest): every thread oldest first — `> <line>`, then its outcome in a line or
 //!   two (`#N · Sent to alpha.`), then its routing note when `/explain N` asked for it. Follows
 //!   the newest thread unless scrolled up.
-//! - Confirmation banner (1–2 rows, only while a thread waits for the operator): the latest one.
+//! - Choice card (only while a thread waits for the operator): the latest one's question and its
+//!   numbered options, `▸` on the one Enter picks, and a hint line.
 //! - Input (5 rows inside a border): always focused, wraps, grows to new lines on Alt/Shift+Enter.
 //! - Footer (1 row): the last acknowledgement or error, and the keys, ending in `? help`.
 //! - `?` on empty input, `/help` or F1: a centered keyboard shortcuts overlay.
@@ -25,7 +26,7 @@ use tx_client::theme::{Role, active};
 
 use crate::types::{ClassifierKind, Correction, LedgerEntry, Stage, Thread, ThreadStatus};
 
-use super::app::{App, confirmation_prompt, is_pending, outcome};
+use super::app::{App, Choice, card_question, choices, is_pending, outcome};
 use super::client::sanitize_single_line;
 
 /// Rows of text inside the input box.
@@ -35,7 +36,9 @@ const CONTINUATION: &str = "  ";
 const NOTE_INDENT: &str = "    ";
 
 const KEYS: &str =
-    "Enter send · Alt+Enter newline · PgUp/PgDn scroll · /explain N · /merge N · Esc quit · ? help";
+    "Enter send · ↑/↓ 1-9 y/n card · Alt+Enter newline · PgUp/PgDn scroll · Esc quit · ? help";
+const CARD_HINT: &str =
+    "↑/↓ choose · Enter pick · 1-9 pick · y approve · n cancel · or just type a message";
 
 /// Every binding, grouped, as shown in the `?` / F1 overlay.
 pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
@@ -56,13 +59,21 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "Confirmation (banner shown)",
+        "Choice card (while something waits for you, input empty)",
         &[
-            ("Enter / y / yes", "approve"),
-            ("n / no / cancel", "cancel the thread"),
+            ("↑/↓", "move ▸ between the options"),
+            ("Enter", "pick the ▸ option"),
+            ("1-9", "pick that option"),
+            ("y / n", "approve (confirm and spawn cards) / cancel"),
+            ("Tab/S-Tab, ←/→", "next / previous decision (Decision K/N)"),
             (
-                "no, <agent>",
-                "redirect it to <agent> (or type a listed agent)",
+                "Other",
+                "reply to it: an agent name redirects, else replaces it",
+            ),
+            ("Esc (replying)", "stop replying"),
+            (
+                "any other key",
+                "types a new line as usual; the card never blocks",
             ),
         ],
     ),
@@ -82,7 +93,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("PgUp/PgDn", "scroll a page"),
             ("Ctrl+U / Ctrl+D", "scroll half a page"),
-            ("↑/↓, mouse wheel", "scroll"),
+            ("↑/↓ (no card), wheel", "scroll"),
         ],
     ),
     (
@@ -318,20 +329,22 @@ pub fn render(app: &App, frame: &mut Frame) {
         );
         return;
     }
-    let banner = app
+    let card = app
         .pending()
-        .map(|thread| wrap(" ", &confirmation_prompt(thread), usize::from(area.width)));
-    let banner_rows = banner.as_ref().map_or(0, |rows| rows.len().min(2) as u16);
+        .map(|thread| (card_question(thread), choices(thread)));
+    let card_rows = card
+        .as_ref()
+        .map_or(0, |(_, options)| options.len() as u16 + 3);
     let [
         header_area,
         transcript_area,
-        banner_area,
+        card_area,
         input_area,
         footer_area,
     ] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(banner_rows),
+        Constraint::Length(card_rows),
         Constraint::Length(INPUT_ROWS + 2),
         Constraint::Length(1),
     ])
@@ -339,19 +352,8 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     render_transcript(app, frame, transcript_area);
     render_header(app, frame, header_area);
-    if let Some(rows) = banner {
-        let style = active()
-            .style(Role::Signal)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-        let lines: Vec<Line> = rows
-            .into_iter()
-            .take(2)
-            .map(|row| {
-                let padded = format!("{row:<width$}", width = usize::from(area.width));
-                Line::styled(padded, style)
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), banner_area);
+    if let Some((question, options)) = card {
+        render_card(app, frame, card_area, &question, &options);
     }
     render_input(app, frame, input_area);
     render_footer(app, frame, footer_area);
@@ -405,11 +407,62 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).scroll((max_scroll - scroll, 0)), area);
 }
 
+/// The pending thread's question, its numbered options with `▸` on the cursor, and a hint.
+fn render_card(app: &App, frame: &mut Frame, area: Rect, question: &str, options: &[Choice]) {
+    let theme = active();
+    let cursor = app.cursor();
+    let mut lines: Vec<Line> = options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let marker = if index == cursor { "▸" } else { " " };
+            let text = format!("{marker} {}. {}", index + 1, option.label);
+            if index == cursor {
+                Line::styled(
+                    text,
+                    theme
+                        .style(Role::Selection)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                )
+            } else {
+                Line::styled(text, theme.style(Role::Text))
+            }
+        })
+        .collect();
+    let hint = match (app.other_for, app.pending(), app.decision_position()) {
+        (Some(other), Some(thread), _) if other == thread.id => {
+            "Replying below: an agent name redirects it, anything else replaces it · Esc stops"
+                .to_owned()
+        }
+        (_, _, Some((_, count))) if count > 1 => format!("{CARD_HINT} · Tab next decision"),
+        _ => CARD_HINT.to_owned(),
+    };
+    lines.push(Line::styled(hint, theme.style(Role::Muted)));
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.style(Role::Signal))
+                .title(Span::styled(
+                    match app.decision_position() {
+                        Some((position, count)) => {
+                            format!(" Decision {position}/{count} · {question} ")
+                        }
+                        None => format!(" {question} "),
+                    },
+                    theme.style(Role::Signal).add_modifier(Modifier::BOLD),
+                )),
+        ),
+        area,
+    );
+}
+
 fn render_input(app: &App, frame: &mut Frame, area: Rect) {
     let theme = active();
-    let title = match app.pending() {
-        Some(thread) if app.input.is_empty() && thread.status != ThreadStatus::Asking => {
-            format!(" Enter approves #{} · y / n / no, <agent> ", thread.id)
+    let title = match (app.other_for, app.pending()) {
+        (Some(id), _) => format!(" Reply to #{id} (Esc cancels) "),
+        (None, Some(_)) if app.input.is_empty() => {
+            " ↑/↓ Enter 1-9 y/n answer the card · or type a new line ".to_owned()
         }
         _ => " Dispatch · Enter sends · Alt+Enter new line · ? help ".to_owned(),
     };
@@ -491,10 +544,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .max()
         .unwrap_or(0);
     let mut lines = Vec::new();
-    for (index, (group, bindings)) in SHORTCUTS.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-        }
+    // No blank lines between groups: the whole table fits the 31-row popup.
+    for (group, bindings) in SHORTCUTS.iter() {
         lines.push(Line::styled(
             *group,
             theme.style(Role::Accent).add_modifier(Modifier::BOLD),
@@ -630,7 +681,7 @@ mod tests {
             "Thread Detail",
             "Routing Explanation",
             "Inbox",
-            "Confirm #",
+            "▸ 1.",
         ] {
             assert!(!text.contains(gone), "{gone}: {text}");
         }
@@ -642,10 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn the_transcript_reads_oldest_first_with_the_banner_over_the_input() {
+    fn the_transcript_reads_oldest_first_with_the_choice_card_over_the_input() {
         let app = conversation();
-        let text = render_snapshot(&app, 100, 24);
-        check_snapshot("chat-100x24.txt", &text);
+        let text = render_snapshot(&app, 100, 30);
+        check_snapshot("chat-100x30.txt", &text);
         let position = |needle: &str| {
             text.find(needle)
                 .unwrap_or_else(|| panic!("{needle}: {text}"))
@@ -662,35 +713,66 @@ mod tests {
             text.contains("#4 · Forked alpha → alpha-change-4 (busy)."),
             "{text}"
         );
-        let banner = text
+        let card_top = text
             .lines()
-            .find(|line| line.contains("Confirm #2"))
-            .unwrap();
+            .position(|line| line.contains("Decision 1/1 · #2 · Start a new agent?"))
+            .unwrap_or_else(|| panic!("{text}"));
+        let lines: Vec<&str> = text.lines().collect();
         assert!(
-            banner.contains(
-                "Confirm #2: start agent add-rate-limiting in /src/backend? [Enter/y] approve · [n] cancel"
-            ),
+            lines[card_top + 1].contains("▸ 1. Yes — spawn add-rate-limiting in /src/backend"),
             "{text}"
         );
-        let banner_row = text
-            .lines()
-            .position(|line| line.contains("Confirm #2"))
-            .unwrap();
-        let input_top = text
-            .lines()
-            .position(|line| line.contains("Enter approves #2"))
-            .unwrap();
-        assert_eq!(
-            banner_row + 2,
-            input_top,
-            "the banner (two rows at this width) sits right above the input"
+        assert!(lines[card_top + 2].contains("  2. No — cancel"), "{text}");
+        assert!(
+            lines[card_top + 3].contains("  3. Other — type a target agent or a message below"),
+            "{text}"
+        );
+        assert!(
+            lines[card_top + 4]
+                .contains("↑/↓ choose · Enter pick · 1-9 pick · y approve · n cancel"),
+            "{text}"
+        );
+        assert!(
+            lines[card_top + 6].contains("answer the card · or type a new line"),
+            "the card sits right above the input: {text}"
+        );
+        assert!(text.ends_with("? help\n"), "{text}");
+
+        // ↓ moves the ▸.
+        let mut moved = conversation();
+        moved.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Down,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = render_snapshot(&moved, 100, 30);
+        assert!(text.contains("│▸ 2. No — cancel"), "{text}");
+        assert!(text.contains("│  1. Yes — spawn"), "{text}");
+
+        // Two decisions: K/N in the title, Tab in the hint; Other turns the input into a reply.
+        let mut two = conversation();
+        two.upsert_thread(sample_thread(5, ThreadStatus::Confirming, Some("alpha")));
+        let text = render_snapshot(&two, 110, 32);
+        assert!(
+            text.contains("Decision 2/2 · #5 · Confirm this write?"),
+            "{text}"
+        );
+        assert!(text.contains("· Tab next decision"), "{text}");
+        two.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('3'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = render_snapshot(&two, 110, 32);
+        assert!(text.contains("Reply to #5 (Esc cancels)"), "{text}");
+        assert!(
+            text.contains("Replying below: an agent name redirects it"),
+            "{text}"
         );
 
-        // No pending thread: no banner.
+        // No pending thread: no card.
         let mut settled = conversation();
         settled.upsert_thread(sample_thread(2, ThreadStatus::Closed, None));
-        let text = render_snapshot(&settled, 100, 24);
-        assert!(!text.contains("Confirm #"), "{text}");
+        let text = render_snapshot(&settled, 100, 30);
+        assert!(!text.contains("Start a new agent?"), "{text}");
         assert!(text.contains("#2 · Closed."), "{text}");
     }
 
