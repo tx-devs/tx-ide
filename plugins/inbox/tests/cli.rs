@@ -1,0 +1,349 @@
+//! `tx inbox` verbs against a real core in a temporary data directory (no agents, no tmux).
+
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use tx_core::{CoreConfig, TxCore, Verb, VerbIo};
+
+struct World {
+    _directory: tempfile::TempDir,
+    core: TxCore,
+}
+
+fn world() -> World {
+    let directory = tempfile::Builder::new()
+        .prefix("tx-inbox-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let core = TxCore::open(CoreConfig::new(tx_core::Directories::under(
+        directory.path().join("state"),
+    )))
+    .unwrap();
+    World {
+        _directory: directory,
+        core,
+    }
+}
+
+fn verb() -> Arc<dyn Verb> {
+    tx_inbox::verbs::verbs()
+        .into_iter()
+        .find(|verb| verb.name() == "inbox")
+        .unwrap()
+}
+
+/// `tx inbox <words>`: exit code, stdout, stderr.
+fn inbox(world: &World, words: &[&str]) -> (i32, String, String) {
+    let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let code = verb()
+        .run(
+            &world.core,
+            &mut VerbIo {
+                stdin: &mut io::empty(),
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+            },
+            &argv,
+        )
+        .unwrap();
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
+}
+
+fn json(world: &World, words: &[&str]) -> Value {
+    let (code, stdout, stderr) = inbox(world, words);
+    assert_eq!(code, 0, "{stderr}");
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn post_ls_show_and_one_item_per_agent() {
+    let world = world();
+    let first = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "waiting",
+            "--summary",
+            "Which DB?",
+            "--json",
+        ],
+    );
+    assert_eq!(first["status"], "new");
+    assert_eq!(first["priority"], "normal");
+    let second = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "done",
+            "--summary",
+            "Migrated.",
+            "--artifact",
+            "abc123",
+            "--json",
+        ],
+    );
+    assert_eq!(first["id"], second["id"]);
+    assert_eq!(second["history"][0]["summary"], "Which DB?");
+    json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "beta",
+            "--kind",
+            "blocked",
+            "--summary",
+            "No creds.",
+            "--json",
+        ],
+    );
+
+    let listing = json(&world, &["ls", "--json"]);
+    let agents: Vec<&str> = listing
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["agent"].as_str().unwrap())
+        .collect();
+    assert_eq!(agents, ["beta", "alpha"], "blocked above done");
+
+    let (code, text, _) = inbox(&world, &["ls"]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("\tdone\talpha\tMigrated.\tabc123\n"),
+        "{text}"
+    );
+
+    let (code, detail, _) = inbox(&world, &["show", "alpha"]);
+    assert_eq!(code, 0);
+    assert!(detail.contains("artifact: abc123"), "{detail}");
+    assert!(detail.contains("history:"), "{detail}");
+    let shown = json(
+        &world,
+        &["show", &second["id"].as_str().unwrap()[..6], "--json"],
+    );
+    assert_eq!(shown["summary"], "Migrated.");
+}
+
+#[test]
+fn dispatch_items_do_not_touch_agent_items() {
+    let world = world();
+    let state = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "waiting",
+            "--summary",
+            "q",
+            "--json",
+        ],
+    );
+    let ack = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "dispatch-ack",
+            "--summary",
+            "#7 → alpha",
+            "--meta",
+            r#"{"dispatch_id":7}"#,
+            "--json",
+        ],
+    );
+    let answer = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "answer",
+            "--summary",
+            "#7 answered",
+            "--dispatch-id",
+            "7",
+            "--json",
+        ],
+    );
+    assert_ne!(state["id"], ack["id"]);
+    assert_eq!(ack["id"], answer["id"]);
+    assert_eq!(answer["key"], "dispatch:7");
+    let alpha = json(&world, &["show", state["id"].as_str().unwrap(), "--json"]);
+    assert_eq!(alpha["summary"], "q");
+    assert_eq!(alpha["kind"], "waiting");
+}
+
+#[test]
+fn lifecycle_verbs() {
+    let world = world();
+    json(
+        &world,
+        &["post", "--agent", "alpha", "--summary", "fyi", "--json"],
+    );
+    let (code, line, _) = inbox(&world, &["mark-seen", "alpha"]);
+    assert_eq!(code, 0);
+    assert!(line.contains("\tseen\t"), "{line}");
+    let (_, line, _) = inbox(&world, &["snooze", "alpha", "--minutes", "5"]);
+    assert!(line.contains("\tsnoozed\t"), "{line}");
+    let snoozed = json(&world, &["show", "alpha", "--json"]);
+    assert!(snoozed["snooze_until"].as_f64().is_some());
+    // not an agent: the reply is only kept
+    let (code, out, err) = inbox(&world, &["reply", "alpha", "--", "thanks,", "noted"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "alpha: answered\n");
+    assert_eq!(json(&world, &["ls", "--json"]), Value::Array(vec![]));
+    let all = json(&world, &["ls", "--all", "--json"]);
+    assert_eq!(
+        all[0]["history"].as_array().unwrap().last().unwrap()["note"],
+        "reply: thanks, noted"
+    );
+
+    json(
+        &world,
+        &["post", "--agent", "beta", "--summary", "second", "--json"],
+    );
+    let (_, next, _) = inbox(&world, &["next"]);
+    assert!(next.contains("\tseen\t") && next.contains("beta"), "{next}");
+    let (_, line, _) = inbox(&world, &["dismiss", "beta"]);
+    assert!(line.contains("\tdismissed\t"), "{line}");
+    assert_eq!(inbox(&world, &["next"]).1, "nothing needs you\n");
+    assert_eq!(inbox(&world, &["bar"]).1, "\n");
+}
+
+#[test]
+fn misuse_is_exit_2() {
+    let world = world();
+    for words in [
+        &["post", "--agent", "a"][..],
+        &["post", "--summary", "x", "--kind", "bogus"],
+        &["reply", "a", "no-separator"],
+        &["snooze", "a", "--minutes", "-1"],
+        &["frobnicate"],
+        &["ls", "--bogus"],
+    ] {
+        let (code, _, stderr) = inbox(&world, words);
+        assert_eq!(code, 2, "{words:?}");
+        assert!(stderr.starts_with("tx inbox: "), "{stderr}");
+    }
+    // outside an agent's session, post needs --agent
+    if std::env::var(tx_core::core::SESSION_ID_ENV).is_err() {
+        assert_eq!(inbox(&world, &["post", "--summary", "x"]).0, 2);
+    }
+    let argv = vec!["show".to_owned(), "nobody".to_owned()];
+    let error = verb()
+        .run(
+            &world.core,
+            &mut VerbIo {
+                stdin: &mut io::empty(),
+                stdout: &mut Vec::new(),
+                stderr: &mut Vec::new(),
+            },
+            &argv,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), r#"no inbox item "nobody""#);
+}
+
+/// Keeps what it is given and fails the write after `lines` writes: the reader went away.
+struct Reader {
+    seen: Arc<Mutex<String>>,
+    writes: usize,
+    lines: usize,
+}
+
+impl Write for Reader {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push_str(&String::from_utf8_lossy(buffer));
+        self.writes += 1;
+        if self.writes >= self.lines {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"));
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn watch_streams_a_snapshot_then_changes() {
+    let world = world();
+    json(
+        &world,
+        &["post", "--agent", "alpha", "--summary", "first", "--json"],
+    );
+    let data = world.core.config().directories.data.clone();
+    let poster = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let core = TxCore::open(CoreConfig::new(tx_core::Directories::under(
+            data.parent().unwrap().to_path_buf(),
+        )))
+        .unwrap();
+        let argv: Vec<String> = ["post", "--agent", "beta", "--summary", "second"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+        verb()
+            .run(
+                &core,
+                &mut VerbIo {
+                    stdin: &mut io::empty(),
+                    stdout: &mut Vec::new(),
+                    stderr: &mut Vec::new(),
+                },
+                &argv,
+            )
+            .unwrap();
+    });
+    let seen = Arc::new(Mutex::new(String::new()));
+    let mut reader = Reader {
+        seen: seen.clone(),
+        writes: 0,
+        lines: 2,
+    };
+    let code = verb()
+        .run(
+            &world.core,
+            &mut VerbIo {
+                stdin: &mut io::empty(),
+                stdout: &mut reader,
+                stderr: &mut Vec::new(),
+            },
+            &["watch".to_owned(), "--json".to_owned()],
+        )
+        .unwrap();
+    poster.join().unwrap();
+    assert_eq!(code, 0);
+    let seen = seen.lock().unwrap().clone();
+    let lines: Vec<Value> = seen
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["event"], "snapshot");
+    assert_eq!(lines[0]["items"][0]["agent"], "alpha");
+    assert_eq!(lines[1]["event"], "upsert");
+    assert_eq!(lines[1]["item"]["agent"], "beta");
+}

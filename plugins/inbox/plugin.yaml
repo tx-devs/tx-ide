@@ -1,0 +1,37 @@
+api: 1
+id: inbox
+description: The operator's inbox, one open item per agent, in a message viewer (prefix+I); no notifications.
+tier: ide
+requires: [ide]
+settings:
+  finished: own                  # which finished turns become items: own (the agents you started), all, none
+  keys:
+    open: I                      # prefix+I: the inbox in a popup (set it to Space once attention is off)
+
+verbs:
+  - name: inbox
+    usage: "inbox [ls [--all] [--json] | show <item> | post --summary T | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui]   the operator's inbox"
+    bin: tx-inbox
+    args: [inbox]
+  - name: _inbox-resident
+    usage: "_inbox-resident   the popup's resident inbox; q detaches (internal)"
+    bin: tx-inbox
+    args: [_inbox-resident]
+  - name: _inbox-open
+    usage: "_inbox-open <pane> <client>   prefix+I: the resident inbox in a popup (internal)"
+    bin: tx-inbox
+    args: [_inbox-open]
+  - name: _inbox-attach
+    usage: "_inbox-attach [<pane> <client>]   start or attach the resident inbox; q detaches (internal)"
+    bin: tx-inbox
+    args: [_inbox-attach]
+
+on-event:
+  events: [state-changed]
+  bin: tx-inbox
+  args: [--tx-event]
+
+resources:
+  - keys/inbox.tmux
+  - harness/roles/COMMON.d/inbox.md
+  - harness/skills/tx-inbox/SKILL.md

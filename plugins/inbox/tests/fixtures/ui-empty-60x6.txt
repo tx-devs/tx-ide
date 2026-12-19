@@ -1,0 +1,6 @@
+ Inbox  0 open · 0 new
+┌──────────────────────────────────────────────────────────┐
+│Nothing needs you.                                        │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g go to

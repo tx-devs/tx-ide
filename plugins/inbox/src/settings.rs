@@ -1,0 +1,70 @@
+//! The plugin's settings block of `config.yaml`: every key optional, a wrong value refused by name.
+
+use serde_json::Value;
+
+/// Which finished turns become inbox items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// The agents the operator started: no parent, or the assistant as parent.
+    Own,
+    All,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub finished: Finished,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            finished: Finished::Own,
+        }
+    }
+}
+
+impl Settings {
+    pub fn parse(settings: &Value) -> Result<Self, String> {
+        let finished = match settings.get("finished") {
+            None => Finished::Own,
+            Some(value) => match value.as_str() {
+                Some("own") => Finished::Own,
+                Some("all") => Finished::All,
+                Some("none") => Finished::None,
+                _ => {
+                    return Err(format!(
+                        "settings.finished must be one of: own, all, none, got {value}"
+                    ));
+                }
+            },
+        };
+        Ok(Self { finished })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn defaults_and_values() {
+        assert_eq!(Settings::parse(&Value::Null), Ok(Settings::default()));
+        assert_eq!(
+            Settings::parse(&json!({"finished": "own"})),
+            Ok(Settings::default())
+        );
+        assert_eq!(
+            Settings::parse(&json!({"finished": "all"}))
+                .unwrap()
+                .finished,
+            Finished::All
+        );
+        assert_eq!(
+            Settings::parse(&json!({"finished": "mine"})).unwrap_err(),
+            r#"settings.finished must be one of: own, all, none, got "mine""#
+        );
+    }
+}

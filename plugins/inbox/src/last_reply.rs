@@ -1,0 +1,500 @@
+//! An agent's last public reply, as a one-line summary, read straight from its transcript
+//! (`TxCore::conversation`) without starting its engine. Per engine, [`classify`] allowlists the
+//! public text shapes (W0-A, artifact `21c02620`): Claude assistant text blocks with
+//! `end_turn`/`stop_sequence` (final) or `tool_use` (commentary), never sidechains, API errors or
+//! aborted streams; Codex `response_item` messages with `phase` `final_answer` or `commentary`;
+//! Antigravity `PLANNER_RESPONSE` content with status `DONE`. Thinking, tool arguments and tool
+//! results are never read.
+//!
+//! [`scan`] reads at most a [`TAIL_BUDGET`] tail in append order, starts over at each genuine
+//! user turn, and keeps the current turn's latest final and latest public candidate; [`select`]
+//! picks between them by the agent's fresh state. Anything else is a state fallback, never an
+//! older turn's answer.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use serde_json::Value;
+use tx_core::{Agent, EngineKind, IdleReason, LlmEngineState, TxCore};
+
+/// The most of a transcript's end that is read: an engineering bound, not an engine limit.
+pub const TAIL_BUDGET: u64 = 8 * 1024 * 1024;
+/// The longest summary, in characters, before an ellipsis.
+pub const SUMMARY_CHARACTERS: usize = 280;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Engine {
+    pub fn of(kind: &EngineKind) -> Option<Self> {
+        if *kind == EngineKind::CLAUDE {
+            Some(Engine::Claude)
+        } else if *kind == EngineKind::CODEX {
+            Some(Engine::Codex)
+        } else if *kind == EngineKind::ANTIGRAVITY {
+            Some(Engine::Antigravity)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyKind {
+    Final,
+    Commentary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub text: String,
+    pub kind: ReplyKind,
+}
+
+fn blocks(content: &Value, expected: &str) -> Option<String> {
+    let text = content
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == expected)
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then(|| text.trim().to_owned())
+}
+
+/// One transcript record's public reply text, if it is one (an external JSON boundary).
+pub fn classify(engine: Engine, record: &Value) -> Option<Candidate> {
+    let (text, kind) = match engine {
+        Engine::Claude => {
+            if record["type"] != "assistant"
+                || record["isSidechain"] == true
+                || record["isApiErrorMessage"] == true
+                || record["isAbortedMidStream"] == true
+            {
+                return None;
+            }
+            let message = &record["message"];
+            if message["role"] != "assistant" {
+                return None;
+            }
+            let kind = match message["stop_reason"].as_str() {
+                Some("end_turn" | "stop_sequence") => ReplyKind::Final,
+                Some("tool_use") => ReplyKind::Commentary,
+                _ => return None,
+            };
+            (blocks(&message["content"], "text")?, kind)
+        }
+        Engine::Codex => {
+            let payload = &record["payload"];
+            if record["type"] != "response_item"
+                || payload["type"] != "message"
+                || payload["role"] != "assistant"
+            {
+                return None;
+            }
+            if !payload["status"].is_null() && payload["status"] != "completed" {
+                return None;
+            }
+            let channel = payload["channel"].as_str();
+            if matches!(channel, Some("analysis" | "summary")) {
+                return None;
+            }
+            let kind = match payload["phase"].as_str().or(channel) {
+                Some("final_answer" | "final") => ReplyKind::Final,
+                Some("commentary") => ReplyKind::Commentary,
+                _ => return None,
+            };
+            (blocks(&payload["content"], "output_text")?, kind)
+        }
+        Engine::Antigravity => {
+            if record["type"] != "PLANNER_RESPONSE" || record["status"] != "DONE" {
+                return None;
+            }
+            let text = record["content"].as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let has_tools = record["tool_calls"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty());
+            let kind = if has_tools {
+                ReplyKind::Commentary
+            } else {
+                ReplyKind::Final
+            };
+            (text.to_owned(), kind)
+        }
+    };
+    Some(Candidate { text, kind })
+}
+
+/// Whether `record` starts a genuine user turn: what came before it is no longer current.
+pub fn is_turn_boundary(engine: Engine, record: &Value) -> bool {
+    match engine {
+        Engine::Claude => {
+            if record["type"] != "user" || record["isSidechain"] == true || record["isMeta"] == true
+            {
+                return false;
+            }
+            match &record["message"]["content"] {
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(content) => {
+                    content.iter().any(|block| block["type"] == "text")
+                        && !content.iter().any(|block| block["type"] == "tool_result")
+                }
+                _ => false,
+            }
+        }
+        Engine::Codex => {
+            let payload = &record["payload"];
+            (record["type"] == "event_msg" && payload["type"] == "task_started")
+                || (record["type"] == "response_item"
+                    && payload["type"] == "message"
+                    && payload["role"] == "user")
+        }
+        Engine::Antigravity => record["type"] == "USER_INPUT",
+    }
+}
+
+/// One line: whitespace collapsed, control characters dropped, at most
+/// [`SUMMARY_CHARACTERS`] characters then `…`.
+pub fn summarize(text: &str) -> String {
+    let collapsed = text
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|character| !character.is_control())
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut characters = collapsed.chars();
+    let summary: String = characters.by_ref().take(SUMMARY_CHARACTERS).collect();
+    if characters.next().is_some() {
+        format!("{summary}…")
+    } else {
+        summary
+    }
+}
+
+/// What a bounded read of one transcript found in its current turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub latest_final: Option<String>,
+    /// The latest public candidate of either kind.
+    pub latest: Option<Candidate>,
+    pub boundary_seen: bool,
+    /// The read began after the file's start.
+    pub truncated: bool,
+    pub malformed_lines: usize,
+    /// The last line is not (yet) a JSON record: a writer is mid-line.
+    pub incomplete_tail: bool,
+}
+
+/// The last `budget` bytes of `path`, and whether that is not the whole file.
+pub fn read_tail(path: &Path, budget: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(budget);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((length - start) as usize);
+    file.take(length - start).read_to_end(&mut bytes)?;
+    Ok((bytes, start > 0))
+}
+
+/// Walks `bytes` (a transcript, or its tail when `truncated`) in append order.
+pub fn scan(engine: Engine, bytes: &[u8], truncated: bool) -> Scan {
+    let mut result = Scan {
+        truncated,
+        ..Scan::default()
+    };
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if truncated && !lines.is_empty() {
+        // the read began mid-line
+        lines.remove(0);
+    }
+    // Claude writes one record per content block: same message, same slot, joined.
+    let mut current_message: Option<(String, ReplyKind)> = None;
+    let mut seen_uuids: Vec<String> = Vec::new();
+    let last = lines.len().saturating_sub(1);
+    for (number, line) in lines.iter().enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let record: Value = match serde_json::from_slice(line) {
+            Ok(record) => record,
+            Err(_) => {
+                result.malformed_lines += 1;
+                if number == last {
+                    result.incomplete_tail = true;
+                }
+                continue;
+            }
+        };
+        if is_turn_boundary(engine, &record) {
+            result.boundary_seen = true;
+            result.latest_final = None;
+            result.latest = None;
+            current_message = None;
+            continue;
+        }
+        if engine == Engine::Claude
+            && let Some(uuid) = record["uuid"].as_str()
+        {
+            if seen_uuids.iter().any(|seen| seen == uuid) {
+                continue;
+            }
+            seen_uuids.push(uuid.to_owned());
+        }
+        let Some(mut candidate) = classify(engine, &record) else {
+            continue;
+        };
+        let message_id = record["message"]["id"].as_str().map(str::to_owned);
+        if let (Some(message_id), Some(latest)) = (&message_id, &result.latest)
+            && current_message.as_ref() == Some(&(message_id.clone(), candidate.kind))
+        {
+            candidate.text = format!("{}\n{}", latest.text, candidate.text);
+        }
+        current_message = message_id.map(|id| (id, candidate.kind));
+        if candidate.kind == ReplyKind::Final {
+            result.latest_final = Some(candidate.text.clone());
+        }
+        result.latest = Some(candidate);
+    }
+    result
+}
+
+/// Why there is no transcript summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FallbackReason {
+    EngineUnsupported,
+    ConversationUnknown,
+    ConversationUnavailable(String),
+    TranscriptMissing,
+    TranscriptUnreadable(String),
+    NoCurrentPublicReply,
+    ScanLimit,
+    NotIdle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplySource {
+    Transcript { kind: ReplyKind },
+    StateFallback(FallbackReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastReply {
+    pub summary: String,
+    pub source: ReplySource,
+}
+
+impl LastReply {
+    pub fn is_fallback(&self) -> bool {
+        matches!(self.source, ReplySource::StateFallback(_))
+    }
+}
+
+/// The reply a scan offers for an agent in `state`: a finished turn's final answer, a waiting
+/// agent's latest public text, nothing while it starts or works.
+pub fn select(
+    scan: &Scan,
+    state: LlmEngineState,
+    idle_reason: Option<IdleReason>,
+) -> Result<Candidate, FallbackReason> {
+    if state != LlmEngineState::Idle {
+        return Err(FallbackReason::NotIdle);
+    }
+    if scan.truncated && !scan.boundary_seen {
+        return Err(FallbackReason::ScanLimit);
+    }
+    let candidate = match idle_reason {
+        Some(IdleReason::Waiting) => scan.latest.clone(),
+        Some(IdleReason::Finished) | None => scan.latest_final.clone().map(|text| Candidate {
+            text,
+            kind: ReplyKind::Final,
+        }),
+    };
+    candidate.ok_or(FallbackReason::NoCurrentPublicReply)
+}
+
+/// What the inbox says when the transcript says nothing usable.
+pub fn fallback_text(agent: &Agent) -> String {
+    match (agent.state, agent.idle_reason) {
+        (LlmEngineState::Idle, Some(IdleReason::Waiting)) => {
+            format!("{} is waiting for input.", agent.name)
+        }
+        (LlmEngineState::Idle, _) => format!("{} finished a turn.", agent.name),
+        (state, _) => format!("{} is {}.", agent.name, state.as_str()),
+    }
+}
+
+fn transcript_reply(core: &TxCore, agent: &Agent) -> Result<Candidate, FallbackReason> {
+    let engine = Engine::of(&agent.engine).ok_or(FallbackReason::EngineUnsupported)?;
+    let conversation = core
+        .conversation(&agent.id)
+        .map_err(|error| FallbackReason::ConversationUnavailable(error.to_string()))?
+        .ok_or(FallbackReason::ConversationUnknown)?;
+    let (bytes, truncated) =
+        read_tail(&conversation.transcript_path, TAIL_BUDGET).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                FallbackReason::TranscriptMissing
+            } else {
+                FallbackReason::TranscriptUnreadable(error.to_string())
+            }
+        })?;
+    select(
+        &scan(engine, &bytes, truncated),
+        agent.state,
+        agent.idle_reason,
+    )
+}
+
+/// `agent`'s last reply by its fresh record: a transcript summary, else a state fallback.
+pub fn last_reply(core: &TxCore, agent: &Agent) -> LastReply {
+    match transcript_reply(core, agent) {
+        Ok(candidate) => LastReply {
+            summary: summarize(&candidate.text),
+            source: ReplySource::Transcript {
+                kind: candidate.kind,
+            },
+        },
+        Err(reason) => LastReply {
+            summary: fallback_text(agent),
+            source: ReplySource::StateFallback(reason),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/transcripts")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn finished(scan: &Scan) -> Result<Candidate, FallbackReason> {
+        select(scan, LlmEngineState::Idle, Some(IdleReason::Finished))
+    }
+
+    fn waiting(scan: &Scan) -> Result<Candidate, FallbackReason> {
+        select(scan, LlmEngineState::Idle, Some(IdleReason::Waiting))
+    }
+
+    #[test]
+    fn claude_final_joins_blocks_and_skips_thinking_sidechains_and_errors() {
+        let scan = scan(Engine::Claude, &fixture("claude.jsonl"), false);
+        assert_eq!(scan.malformed_lines, 0);
+        assert_eq!(
+            finished(&scan).unwrap().text,
+            "Finished the migration.\nAll tests pass."
+        );
+    }
+
+    #[test]
+    fn claude_waiting_shows_commentary_of_the_current_turn() {
+        let scan = scan(Engine::Claude, &fixture("claude-waiting.jsonl"), false);
+        let candidate = waiting(&scan).unwrap();
+        assert_eq!(
+            candidate,
+            Candidate {
+                text: "I need to run the migration; approve?".to_owned(),
+                kind: ReplyKind::Commentary
+            }
+        );
+        // a finished read of the same turn has no final: never the previous turn's
+        assert_eq!(finished(&scan), Err(FallbackReason::NoCurrentPublicReply));
+    }
+
+    #[test]
+    fn codex_final_answer_only_from_response_items() {
+        let scan = scan(Engine::Codex, &fixture("codex.jsonl"), false);
+        assert_eq!(
+            finished(&scan).unwrap().text,
+            "Retry policy is now exponential."
+        );
+        assert_eq!(scan.latest.unwrap().kind, ReplyKind::Final);
+    }
+
+    #[test]
+    fn antigravity_planner_content_and_tool_only_steps() {
+        let scan = scan(Engine::Antigravity, &fixture("antigravity.jsonl"), false);
+        assert_eq!(finished(&scan).unwrap().text, "Review posted on PR 2449.");
+    }
+
+    #[test]
+    fn a_new_user_turn_forgets_the_previous_answer() {
+        let bytes = br#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"old answer"}
+{"type":"USER_INPUT","content":"next question"}
+{"type":"PLANNER_RESPONSE","status":"DONE","content":"reading","tool_calls":[{"name":"read_file"}]}
+"#;
+        let scan = scan(Engine::Antigravity, bytes, false);
+        assert!(scan.boundary_seen);
+        assert_eq!(finished(&scan), Err(FallbackReason::NoCurrentPublicReply));
+        assert_eq!(waiting(&scan).unwrap().kind, ReplyKind::Commentary);
+    }
+
+    #[test]
+    fn torn_tail_and_missing_newline() {
+        let complete = br#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#;
+        let scan_complete = scan(Engine::Antigravity, complete, false);
+        assert_eq!(finished(&scan_complete).unwrap().text, "done");
+        let torn = br#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}
+{"type":"PLANNER_RES"#;
+        let scan_torn = scan(Engine::Antigravity, torn, false);
+        assert_eq!(scan_torn.malformed_lines, 1);
+        assert!(scan_torn.incomplete_tail);
+        assert_eq!(finished(&scan_torn).unwrap().text, "done");
+        assert_eq!(scan(Engine::Claude, b"", false), Scan::default());
+    }
+
+    #[test]
+    fn a_truncated_read_without_a_boundary_is_a_scan_limit() {
+        let bytes = br#"partial line from the middle"}
+{"type":"PLANNER_RESPONSE","status":"DONE","content":"maybe old"}
+"#;
+        let scan = scan(Engine::Antigravity, bytes, true);
+        assert_eq!(scan.malformed_lines, 0, "the cut first line is dropped");
+        assert_eq!(finished(&scan), Err(FallbackReason::ScanLimit));
+    }
+
+    #[test]
+    fn read_tail_bounds_the_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(read_tail(&path, 4).unwrap(), (b"6789".to_vec(), true));
+        assert_eq!(
+            read_tail(&path, 100).unwrap(),
+            (b"0123456789".to_vec(), false)
+        );
+    }
+
+    #[test]
+    fn working_agents_have_no_reply() {
+        let scan = scan(Engine::Antigravity, &fixture("antigravity.jsonl"), false);
+        assert_eq!(
+            select(&scan, LlmEngineState::Working, None),
+            Err(FallbackReason::NotIdle)
+        );
+    }
+
+    #[test]
+    fn summaries_are_one_bounded_line() {
+        assert_eq!(summarize("  a\n\tb \u{1b}[31mc  "), "a b [31mc");
+        let long = "é".repeat(SUMMARY_CHARACTERS + 1);
+        let summary = summarize(&long);
+        assert_eq!(summary.chars().count(), SUMMARY_CHARACTERS + 1);
+        assert!(summary.ends_with('…'));
+    }
+}

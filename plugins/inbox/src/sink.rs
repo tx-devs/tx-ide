@@ -1,0 +1,205 @@
+//! The `state-changed` sink: the agents' own state makes and closes items. The event carries
+//! only the agent's id (`{ts,type,id,name,actor,detail}`), so its fresh record says what
+//! changed. It never waits: one bounded transcript read, one store write, the status line.
+//!
+//! - idle, waiting: a `waiting` item, summarised by [`last_reply`].
+//! - idle, finished after working, for the agents `finished` covers: a `done` item, unless the
+//!   agent posted an open item itself (its own words beat a transcript excerpt).
+//! - working again, or ended: its open state item closes (`answered` / `dismissed`).
+
+use tx_client::tmux::Ui;
+use tx_core::{Agent, CoreConfig, Event, EventSink, IdleReason, LlmEngineState, TxCore};
+
+use crate::bar;
+use crate::last_reply::last_reply;
+use crate::service::{state_meta, store};
+use crate::settings::{Finished, Settings};
+use crate::store::{Kind, Post, Priority, Source, Status};
+
+/// What marks the assistant's session (`tx_assistant::TAG` and `ROLE`), repeated as attention
+/// does so that this plugin does not link the assistant.
+const ASSISTANT_TAG: &str = "tx-system";
+const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
+
+pub struct Sink {
+    settings: Settings,
+    config: CoreConfig,
+}
+
+impl Sink {
+    pub fn new(settings: Settings, config: CoreConfig) -> Self {
+        Self { settings, config }
+    }
+
+    fn handle(&self, event: &Event) -> Result<(), String> {
+        let core = TxCore::open(self.config.clone()).map_err(|error| error.to_string())?;
+        let agent = core
+            .get_agent(&event.id)
+            .map_err(|error| error.to_string())?;
+        let finished_covers = match self.settings.finished {
+            Finished::All => true,
+            Finished::None => false,
+            Finished::Own => is_own(&core, &agent)?,
+        };
+        let change = change_for(&agent, worked(event), finished_covers);
+        let Some(change) = change else {
+            return Ok(());
+        };
+        let summary = match change {
+            Change::Upsert(_) => Some(last_reply(&core, &agent)),
+            Change::Resolve(..) => None,
+        };
+        let now = tx_core::events::now();
+        let inbox = store(&core)
+            .update(|inbox| {
+                match change {
+                    Change::Upsert(kind) => {
+                        let reply = summary.expect("read for an upsert");
+                        let posted_open = inbox
+                            .open_index(&format!("agent:{}", agent.name))
+                            .is_some_and(|index| inbox.items[index].source == Source::Post);
+                        if kind == Kind::Done && posted_open {
+                            return inbox.clone();
+                        }
+                        inbox.upsert(
+                            Post {
+                                agent: agent.name.clone(),
+                                agent_id: Some(agent.id.to_string()),
+                                kind,
+                                summary: reply.summary.clone(),
+                                artifact: None,
+                                priority: Priority::Normal,
+                                meta: Some(state_meta(reply.is_fallback())),
+                                source: Source::State,
+                            },
+                            now,
+                        );
+                    }
+                    Change::Resolve(status, note) => {
+                        inbox.resolve_state_item(&agent.name, status, now, note);
+                    }
+                }
+                inbox.clone()
+            })
+            .map_err(|error| error.to_string())?;
+        bar::refresh(&Ui::from_core(&core), &inbox);
+        Ok(())
+    }
+}
+
+/// What an agent's fresh record asks of the inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Upsert(Kind),
+    Resolve(Status, &'static str),
+}
+
+/// The change for `agent` after a state event; `worked`: the event left `working`;
+/// `finished_covers`: the `finished` setting covers this agent.
+pub fn change_for(agent: &Agent, worked: bool, finished_covers: bool) -> Option<Change> {
+    match (agent.state, agent.idle_reason) {
+        (LlmEngineState::Idle, Some(IdleReason::Waiting)) => Some(Change::Upsert(Kind::Waiting)),
+        (LlmEngineState::Idle, _) => {
+            (worked && finished_covers).then_some(Change::Upsert(Kind::Done))
+        }
+        (LlmEngineState::Working, _) => {
+            Some(Change::Resolve(Status::Answered, "agent working again"))
+        }
+        (LlmEngineState::Ended, _) => Some(Change::Resolve(Status::Dismissed, "agent ended")),
+        (LlmEngineState::Starting, _) => None,
+    }
+}
+
+/// Whether `event` is a state change away from `working`: its detail is `<from> → <to>`.
+fn worked(event: &Event) -> bool {
+    event.detail.starts_with(LlmEngineState::Working.as_str())
+}
+
+/// Whether the operator started `agent`: nobody did it for them, or the assistant did.
+fn is_own(core: &TxCore, agent: &Agent) -> Result<bool, String> {
+    match &agent.parent_id {
+        None => Ok(true),
+        Some(parent) => core
+            .get_agent(parent)
+            .map(|parent| {
+                parent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
+                    && parent.roles.iter().any(|role| role == ASSISTANT_ROLE)
+            })
+            .map_err(|error| error.to_string()),
+    }
+}
+
+impl EventSink for Sink {
+    fn on_event(&self, event: &Event) {
+        if let Err(error) = self.handle(event) {
+            eprintln!("tx inbox: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tx_core::AgentId;
+
+    use super::*;
+
+    fn agent(state: LlmEngineState, idle_reason: Option<IdleReason>) -> Agent {
+        Agent {
+            id: "id-alpha".parse::<AgentId>().unwrap(),
+            name: "alpha".into(),
+            engine: tx_core::EngineKind::CLAUDE,
+            working_directory: PathBuf::from("/r"),
+            roles: vec![],
+            definition: None,
+            state,
+            idle_reason,
+            created_at: 1.0,
+            last_modified_at: 1.0,
+            last_activity_at: None,
+            tags: vec![],
+            env: Vec::new(),
+            parent_id: None,
+            ext: Default::default(),
+            other: Default::default(),
+        }
+    }
+
+    #[test]
+    fn what_each_state_asks_of_the_inbox() {
+        let waiting = agent(LlmEngineState::Idle, Some(IdleReason::Waiting));
+        assert_eq!(
+            change_for(&waiting, false, false),
+            Some(Change::Upsert(Kind::Waiting))
+        );
+        let finished = agent(LlmEngineState::Idle, Some(IdleReason::Finished));
+        assert_eq!(
+            change_for(&finished, true, true),
+            Some(Change::Upsert(Kind::Done))
+        );
+        // idle straight from starting, or not covered by `finished`: nothing
+        assert_eq!(change_for(&finished, false, true), None);
+        assert_eq!(change_for(&finished, true, false), None);
+        // no reason reads as finished, as attention does
+        let unknown = agent(LlmEngineState::Idle, None);
+        assert_eq!(
+            change_for(&unknown, true, true),
+            Some(Change::Upsert(Kind::Done))
+        );
+        let working = agent(LlmEngineState::Working, None);
+        assert_eq!(
+            change_for(&working, false, true),
+            Some(Change::Resolve(Status::Answered, "agent working again"))
+        );
+        let ended = agent(LlmEngineState::Ended, None);
+        assert_eq!(
+            change_for(&ended, false, true),
+            Some(Change::Resolve(Status::Dismissed, "agent ended"))
+        );
+        assert_eq!(
+            change_for(&agent(LlmEngineState::Starting, None), false, true),
+            None
+        );
+    }
+}

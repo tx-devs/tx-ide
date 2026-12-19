@@ -1,0 +1,12 @@
+{"type":"user","uuid":"u1","isSidechain":false,"message":{"role":"user","content":"Migrate the schema."}}
+{"type":"assistant","uuid":"a1","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"secret plan"}]}}
+{"type":"assistant","uuid":"a2","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Running the migration."}]}}
+{"type":"assistant","uuid":"a3","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make migrate"}}]}}
+{"type":"user","uuid":"u2","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"assistant","uuid":"s1","isSidechain":true,"message":{"id":"m9","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"subagent text"}]}}
+{"type":"assistant","uuid":"e1","isSidechain":false,"isApiErrorMessage":true,"message":{"id":"m8","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"API Error: overloaded"}]}}
+{"type":"assistant","uuid":"a4","isSidechain":false,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"more secrets"}]}}
+{"type":"assistant","uuid":"a5","isSidechain":false,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Finished the migration."}]}}
+{"type":"assistant","uuid":"a5","isSidechain":false,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Finished the migration."}]}}
+{"type":"assistant","uuid":"a6","isSidechain":false,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"All tests pass."}]}}
+{"type":"user","uuid":"u3","isMeta":true,"isSidechain":false,"message":{"role":"user","content":"<local-command-caveat>meta</local-command-caveat>"}}
