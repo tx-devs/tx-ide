@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # keys: open models
-# unset: @tx-model-stats
+# unset: @tx-model-stats @tx-model-servers
 # tx key plugin `tune`. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 #
 #   prefix+u          (`keys.open`) the tune screen (`tx tune ui`) in a popup for the agent in the
@@ -11,7 +11,10 @@
 #                     --status`), shown by the ide's status-right
 #
 # `#{E:@tx-model-stats}` expands the option on every redraw, and tmux runs the `#()` in it at
-# most once per `status-interval`, whatever the number of clients: the server is asked once.
+# most once per `status-interval`. The ide's status-right expands it only while
+# `@tx-model-servers` is set, which `tx tune stats` does: set by an agent's own status line
+# (`--line`) and by asking by hand, unset by `--status` once no running agent is on a server.
+# An IDE with no local model runs nothing for the segment.
 #
 # Composes a tmux.conf fragment and source-file's it, so tmux's own parser handles the quoting.
 # The user's own <config>/tmux.conf is sourced after every fragment, so anything it re-binds wins.

@@ -199,8 +199,20 @@ fn the_status_line_of_a_view_shows_the_server_of_a_running_agent() {
     }));
     assert!(
         cli.tmux_out(&["show-option", "-gv", "status-right"])
-            .contains("#{E:@tx-model-stats}")
+            .contains("#{?@tx-model-servers,#{E:@tx-model-stats},}")
     );
+    // The status line asks for the segment only once it was told that a server is in use:
+    // until then nothing runs for it, however often the line is drawn.
+    let in_use = || cli.tmux_out(&["show-option", "-gqv", "@tx-model-servers"]);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!((asked.load(Ordering::SeqCst), in_use().as_str()), (0, ""));
+    assert!(!status_line(&cli).contains("qwen4"));
+    // A neywa agent's own status line tells it, every few seconds.
+    assert!(
+        cli.ok(&["tune", "stats", "--line", "coder"])
+            .contains("qwen4")
+    );
+    assert_eq!(in_use(), "1");
     assert!(
         cli.wait_for(20, || status_line(&cli)
             .contains("qwen4 · 49 tok/s · 52 GB")),
@@ -211,4 +223,10 @@ fn the_status_line_of_a_view_shows_the_server_of_a_running_agent() {
     std::thread::sleep(std::time::Duration::from_secs(4));
     let requests = asked.load(Ordering::SeqCst);
     assert!((1..=8).contains(&requests), "{requests} requests");
+
+    // With the last agent on a server gone, the line's own asking takes the mark away, and
+    // with it the segment and the asking.
+    cli.ok(&["stop", "coder"]);
+    assert!(cli.wait_for(20, || in_use().is_empty()));
+    assert!(cli.wait_for(20, || !status_line(&cli).contains("qwen4")));
 }

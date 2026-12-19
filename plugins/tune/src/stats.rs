@@ -16,13 +16,15 @@
 //! which is in the agent's pane whatever shows the pane.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_client::theme::{Role, Theme, active};
-use tx_core::{CoreError, ListFilter, TxCore, VerbError, VerbIo, events};
+use tx_core::{CoreError, ListFilter, Tmux, TxCore, VerbError, VerbIo, events};
 
 use crate::diagnose::server;
 use crate::output::{self, duration, thousands};
@@ -230,6 +232,28 @@ fn sample(run: &Path, base_url: &str, now: f64) -> std::io::Result<Sample> {
     std::fs::write(&draft, serde_json::to_vec(&sample).unwrap())?;
     std::fs::rename(&draft, &file)?;
     Ok(sample)
+}
+
+/// The tmux option that says a running agent is on a model server. The status line asks for
+/// the segment only while it is set (`plugins/ide/conf/tmux.conf`), so that an IDE with no
+/// local model runs nothing for it.
+pub const IN_USE_OPTION: &str = "@tx-model-servers";
+
+/// Sets [`IN_USE_OPTION`] on the IDE's tmux server, or unsets it.
+fn mark(core: &TxCore, in_use: bool) {
+    let tmux = Tmux::new("tmux", core.socket_path(), core.config().tmux_conf_path());
+    let arguments = match in_use {
+        true => vec!["set-option", "-g", IN_USE_OPTION, "1"],
+        false => vec!["set-option", "-gu", IN_USE_OPTION],
+    };
+    let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    // No server, no status line to tell.
+    let _ = Command::new(tmux.binary())
+        .args(tmux.argv(&arguments))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// The model servers the running agents are on, by address, each sampled once.
@@ -496,6 +520,8 @@ fn run_line(core: &TxCore, io: &mut VerbIo<'_>, target: &str) -> Result<i32, Ver
         events::now(),
     )
     .map_err(|error| VerbError::Failed(format!("tune stats: {error}")))?;
+    // An agent's own status line is what wakes the one of the home view.
+    mark(core, true);
     let wanted = data.and_then(|data| data["model"].as_str());
     output::text(io, &line(agent.engine.as_str(), wanted, &sample))?;
     Ok(0)
@@ -513,6 +539,13 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
         }
     };
     let servers = collect(core)?;
+    // The status line's own asking keeps the mark as it is while there are servers, and
+    // takes it away with the last of them; asking by hand sets it.
+    match (servers.is_empty(), form) {
+        (true, _) => mark(core, false),
+        (false, "--status") => {}
+        (false, _) => mark(core, true),
+    }
     match form {
         "--json" => output::json(io, &servers)?,
         "--status" => output::text(io, &segment(&servers, active()))?,
