@@ -138,3 +138,22 @@ mod tests {
         assert_eq!(indexed(Color::Red), Color::Red);
     }
 }
+
+/// Claude Code's calm terminal palette, used by the front door (dispatch) and the inbox: the
+/// terminal's own background (no solid blocks) and foreground for body text, muted gray rules and
+/// metadata, a terracotta accent (selection, prompt, `[INSERT]`), sky blue (`[NORMAL]`, agent
+/// names), and soft status colours.
+pub mod calm {
+    use ratatui_core::style::Color;
+
+    pub const RULE: Color = Color::Rgb(105, 110, 120);
+    pub const ACCENT: Color = Color::Rgb(217, 119, 87);
+    pub const SKY: Color = Color::Rgb(125, 180, 220);
+    pub const MUTED: Color = Color::Rgb(140, 145, 155);
+    /// Pending confirmations, waiting.
+    pub const AMBER: Color = Color::Rgb(229, 192, 123);
+    /// Done, ok.
+    pub const SAGE: Color = Color::Rgb(152, 195, 121);
+    /// Failed, urgent.
+    pub const ROSE: Color = Color::Rgb(224, 108, 117);
+}
