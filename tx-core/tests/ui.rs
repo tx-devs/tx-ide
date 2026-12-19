@@ -49,9 +49,11 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-attention-next 'Space'\n\
      set -g @tx-key-board-open 'b'\n\
      set -g @tx-key-chat-fork 'f'\n\
+     set -g @tx-key-dispatch-open 'D'\n\
      set -g @tx-key-edit-edit 'e'\n\
      set -g @tx-key-graph-open 'g'\n\
      set -g @tx-key-home-open 'm'\n\
+     set -g @tx-key-inbox-open 'I'\n\
      set -g @tx-key-keymap-open '?'\n\
      set -g @tx-key-kill-kill 'X'\n\
      set -g @tx-key-labels-sessions 'S'\n\
@@ -86,9 +88,11 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/attention.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/board.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/chat.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/dispatch.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/edit.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/graph.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/home.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/inbox.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/kill.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/labels.tmux\"\n\
