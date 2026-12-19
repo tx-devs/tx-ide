@@ -157,17 +157,28 @@ engine it has a verb for the server itself:
 - **Push to talk.** prefix+v starts recording the microphone; prefix+v again stops, has the
   recording transcribed, and types what was heard into the pane the key was pressed in, where
   it waits at the prompt to be read, mended and sent. That is any agent's prompt, whatever its
-  engine. Ending with prefix+V instead asks the text of the tx-assistant, which is how tx itself
-  is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v drops
-  the recording. Either key starts one; the key that ends it says where the text goes. The
+  engine. Started with prefix+V instead, the text is asked of the tx-assistant, which is how tx
+  itself is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v
+  drops the recording. The key that starts says where the text goes; either one ends it. The
   outcome (`● recording…`, `heard: …`, or what went wrong) shows on tmux's message line.
+
+  **Live.** With `settings.live_speech_model` the text is typed *while* you speak: the
+  microphone goes to the server as it is recorded (a WebSocket session on
+  `/v1/audio/transcriptions/realtime`), and each piece of text is typed into the pane as the
+  server sends it. The key again ends the utterance, and the last words follow; prefix+C-v
+  takes back what was typed. It needs a speech model that transcribes while it is fed, a
+  streaming one, such as `mlx-community/nemotron-3.5-asr-streaming-0.6b`: the server refuses
+  the others (`Model does not support live-input STT`), and the press says so. The server
+  holds one speech model beside the text model, so the agents' model stays in memory, while
+  another speech model in use (Nativ's own dictation) is swapped with this one on demand. An
+  utterance is two minutes at most, the server's limit. Nothing is written to disk.
 
   The recorder is `ffmpeg` (`brew install ffmpeg`), on `settings.microphone`: `:default`, or
   `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
-  from. The recording stays in the run directory until it is transcribed and is deleted then;
-  nothing listens before the key is pressed, and an agent only ever gets text.
+  from. A recording that is not live stays in the run directory until it is transcribed and
+  is deleted then; nothing listens before the key is pressed, and an agent only ever gets text.
 
 ## The IDE
 
