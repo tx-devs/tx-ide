@@ -8,6 +8,11 @@ settings:
   api_key: nativ
   max_output_tokens: 16384
   preload: true
+verbs:
+  - name: neywa
+    usage: "neywa models | load <model> | unload [--server URL]              what a model server holds: list it, load a model, unload everything"
+    bin: tx-engine-neywa
+    args: [neywa]
 engine:
   kind: neywa
   ext_key: neywa

@@ -21,6 +21,8 @@
 //! - a status line under Claude Code's prompt ([`STATUS_LINE_COMMAND`]) that names the engine,
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
+pub mod models;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -160,6 +162,20 @@ pub struct ServerHealth {
     pub apc_enabled: Option<bool>,
     #[serde(default)]
     pub loaded_models: BTreeMap<String, LoadedModelSlot>,
+    #[serde(default)]
+    pub model_load_progress: Option<LoadProgress>,
+}
+
+/// How far the server's last load of a model is: a `stage` other than `ready`, `failed` or
+/// `cancelled` is a load under way.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LoadProgress {
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub stage_percent: Option<f64>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -862,11 +878,13 @@ impl tx_core::Plugin for NeywaPlugin {
                 }
             })?,
         };
-        registry.engine(Box::new(NeywaAdapter::new(
+        let adapter = NeywaAdapter::new(
             ClaudeAdapter::new(tx_engine_claude::claude_home_from_env())
                 .trust_file(tx_engine_claude::claude_config_file_from_env()),
             settings,
-        )));
+        );
+        registry.verb(models::Neywa::new(adapter.clone()));
+        registry.engine(Box::new(adapter));
         Ok(())
     }
 }
