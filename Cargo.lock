@@ -1927,6 +1927,7 @@ dependencies = [
 name = "tx-dispatch"
 version = "0.3.1"
 dependencies = [
+ "ratatui",
  "serde",
  "serde_json",
  "tempfile",

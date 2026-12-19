@@ -160,7 +160,8 @@ pub fn role_of(entry: PickerEntry<'_>) -> &'static str {
             | ViewKind::Tutor
             | ViewKind::Mockup
             | ViewKind::Board
-            | ViewKind::Inbox => "other",
+            | ViewKind::Inbox
+            | ViewKind::Dispatch => "other",
         },
     }
 }
@@ -575,6 +576,7 @@ mod tests {
             (ViewKind::Board, "other"),
             (ViewKind::Remote, "llm"),
             (ViewKind::Inbox, "other"),
+            (ViewKind::Dispatch, "other"),
         ];
         assert_eq!(roles.map(|(kind, _)| kind), ViewKind::ALL);
         for (kind, role) in roles {

@@ -18,6 +18,7 @@ tx-assistant = { path = "../assistant" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ratatui = "0.30"
 
 [dev-dependencies]
 tempfile.workspace = true

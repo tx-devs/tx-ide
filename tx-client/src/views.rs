@@ -60,10 +60,12 @@ pub enum ViewKind {
     Remote,
     /// The resident inbox message viewer (`tx inbox ui`).
     Inbox,
+    /// The resident front-door dispatcher TUI behind prefix+D.
+    Dispatch,
 }
 
 impl ViewKind {
-    pub const ALL: [ViewKind; 12] = [
+    pub const ALL: [ViewKind; 13] = [
         ViewKind::Home,
         ViewKind::Editor,
         ViewKind::Diff,
@@ -76,6 +78,7 @@ impl ViewKind {
         ViewKind::Board,
         ViewKind::Remote,
         ViewKind::Inbox,
+        ViewKind::Dispatch,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -92,6 +95,7 @@ impl ViewKind {
             ViewKind::Board => "board",
             ViewKind::Remote => "remote",
             ViewKind::Inbox => "inbox",
+            ViewKind::Dispatch => "dispatch",
         }
     }
 
@@ -104,7 +108,7 @@ impl ViewKind {
 
     /// Whether the picker's Enter may replace one of this view's shell panes with a nested
     /// attach: the home base and the tutor (its viewer pane) are built for that; a shell,
-    /// editor, diff, tour, mockup, timeline, graph, board or inbox view is the operator's own and gets the client
+    /// editor, diff, tour, mockup, timeline, graph, board, inbox or dispatch view is the operator's own and gets the client
     /// switched.
     pub fn hosts_nested_attaches(self) -> bool {
         matches!(self, ViewKind::Home | ViewKind::Tutor)
@@ -113,7 +117,7 @@ impl ViewKind {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "unknown view kind {0:?} (expected home, editor, diff, tour, shell, timeline, graph, tutor, mockup, board, remote or inbox)"
+    "unknown view kind {0:?} (expected home, editor, diff, tour, shell, timeline, graph, tutor, mockup, board, remote, inbox or dispatch)"
 )]
 pub struct InvalidViewKind(pub String);
 
@@ -727,6 +731,7 @@ mod tests {
             ViewKind::Board,
             ViewKind::Remote,
             ViewKind::Inbox,
+            ViewKind::Dispatch,
         ] {
             assert!(!kind.hosts_nested_attaches(), "{kind}");
         }
