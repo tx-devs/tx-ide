@@ -1,0 +1,36 @@
+api: 1
+id: dispatch
+description: "The front door (`tx dispatch`): a durable queue routed by direct Jev to agents, Q&A and change forks with merge-back, spawns and IDE jobs."
+tier: ide
+requires: [ide, assistant]
+needs: [git, curl]
+settings:
+  confirm_first: true                                  # shadow mode: a write the classifier routed waits for `tx dispatch confirm <id>`
+  jev_api_url: https://api.typesafe.ai/v1/systemone    # the direct TypeSafe AI System One endpoint
+  jev_model: jev-1.16.0                                # pinned, so the calibrated thresholds never drift with an alias
+  jev_api_key_env: TYPESAFE_API_KEY                    # the variable holding the key; unset: the heuristic fallback classifier
+  sticky_ttl_secs: 60                                  # how long the last write's agent is offered as a follow-up target
+  qa_idle_ttl_mins: 45                                 # an unpromoted Q&A fork idle this long is stopped
+  keys:
+    open: D                                            # prefix+D: the front-door TUI in a popup (bound once the TUI lands)
+
+verbs:
+  - name: dispatch
+    usage: "dispatch LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--json] | ls | show ID | explain ID | confirm ID | redirect ID AGENT | followup ID -- TEXT | promote ID | close-thread ID | merge-fork ID | route LINE | eval FILE | watch [--json] | worker | ui   the front door: queue a line (prints #id at once) and route it to an agent, a Q&A or change fork, a spawn or an IDE job; inspect, confirm, redirect and merge back"
+    bin: tx-dispatch
+    args: [dispatch]
+  - name: _dispatch-resident
+    usage: "_dispatch-resident   the popup's resident front-door TUI; q detaches (internal)"
+    bin: tx-dispatch
+    args: [_dispatch-resident]
+  - name: _dispatch-open
+    usage: "_dispatch-open <pane> <client>   the resident front-door TUI in a popup (internal)"
+    bin: tx-dispatch
+    args: [_dispatch-open]
+  - name: _dispatch-attach
+    usage: "_dispatch-attach [<pane> <client>]   start or attach the resident front-door TUI; q detaches (internal)"
+    bin: tx-dispatch
+    args: [_dispatch-attach]
+
+resources:
+  - keys/dispatch.tmux

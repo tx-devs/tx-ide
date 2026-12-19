@@ -1924,6 +1924,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-dispatch"
+version = "0.3.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tx-assistant",
+ "tx-client",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-edit"
 version = "0.3.1"
 dependencies = [

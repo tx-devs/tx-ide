@@ -1,0 +1,980 @@
+//! End-to-end flows of the dispatcher against a fake `Tx` (agents in memory, forks as real git
+//! worktrees) and a scripted classifier: confirm-first, spawn approval with a parked follow-up,
+//! busy-agent forks and merge-back (cherry-pick, conflict-abort, dirty parent, queued merge), Q&A
+//! forks, redirects, and queue/cursor idempotency.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tx_core::state::{IdleReason, LlmEngineState};
+use tx_dispatch::route::classifier::{Classifier, ClassifierInput};
+use tx_dispatch::store::Store;
+use tx_dispatch::tx::{AgentInfo, InboxItem, InboxPost, Tx};
+use tx_dispatch::types::{
+    Action, Classification, ClassifierKind, Correction, Cursor, ForkKind, LedgerEntry, ThreadStatus,
+};
+use tx_dispatch::worker::{self, Dispatcher, Line};
+use tx_dispatch::{Error, Result, Settings, ask, fork_merge};
+
+// ----- a fake tx ---------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeTx {
+    agents: RefCell<Vec<AgentInfo>>,
+    sent: RefCell<Vec<(String, String)>>,
+    posts: RefCell<Vec<InboxPost>>,
+    stopped: RefCell<Vec<String>>,
+    spawned: RefCell<Vec<(String, PathBuf)>>,
+    inbox: Vec<InboxItem>,
+    /// Where fork worktrees go.
+    worktrees: PathBuf,
+}
+
+impl FakeTx {
+    fn new(worktrees: &Path) -> Self {
+        Self {
+            worktrees: worktrees.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn add(&self, name: &str, state: LlmEngineState, directory: &Path) {
+        self.agents.borrow_mut().push(AgentInfo {
+            id: format!("{name}-id"),
+            name: name.to_owned(),
+            state,
+            idle_reason: (state == LlmEngineState::Idle).then_some(IdleReason::Finished),
+            working_directory: directory.to_owned(),
+            tags: vec![],
+            parent_id: None,
+            created_at: 0.0,
+            last_activity_at: Some(1.0),
+        });
+    }
+
+    /// Moves `name` to `state`, its activity stamped `at`.
+    fn set(&self, name: &str, state: LlmEngineState, at: f64) {
+        let mut agents = self.agents.borrow_mut();
+        let agent = agents
+            .iter_mut()
+            .rev()
+            .find(|agent| agent.name == name)
+            .expect("an agent");
+        agent.state = state;
+        agent.last_activity_at = Some(at);
+    }
+
+    fn sent_to(&self, name: &str) -> Vec<String> {
+        self.sent
+            .borrow()
+            .iter()
+            .filter(|(to, _)| to == name)
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    fn new_agent(
+        &self,
+        name: &str,
+        directory: PathBuf,
+        tags: Vec<String>,
+        parent: Option<String>,
+    ) -> AgentInfo {
+        let agent = AgentInfo {
+            id: format!("{name}-id"),
+            name: name.to_owned(),
+            state: LlmEngineState::Starting,
+            idle_reason: None,
+            working_directory: directory,
+            tags,
+            parent_id: parent,
+            created_at: 100.0,
+            last_activity_at: None,
+        };
+        self.agents.borrow_mut().push(agent.clone());
+        agent
+    }
+}
+
+impl Tx for FakeTx {
+    fn agents(&self) -> Result<Vec<AgentInfo>> {
+        Ok(self
+            .agents
+            .borrow()
+            .iter()
+            .filter(|agent| agent.state != LlmEngineState::Ended)
+            .cloned()
+            .collect())
+    }
+
+    fn agent(&self, name: &str) -> Result<Option<AgentInfo>> {
+        Ok(self
+            .agents
+            .borrow()
+            .iter()
+            .rev()
+            .find(|agent| agent.name == name)
+            .cloned())
+    }
+
+    fn send(&self, agent: &str, text: &str) -> Result<()> {
+        self.sent
+            .borrow_mut()
+            .push((agent.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    fn fork(&self, source: &str, name: &str, tag: &str, _prompt: &str) -> Result<AgentInfo> {
+        let parent = self
+            .agent(source)?
+            .ok_or_else(|| Error::failed("no source"))?;
+        let directory = self.worktrees.join(name);
+        git(
+            &parent.working_directory,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                directory.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        Ok(self.new_agent(name, directory, vec![tag.to_owned()], Some(parent.id)))
+    }
+
+    fn spawn(&self, name: &str, cwd: &Path, _prompt: &str) -> Result<AgentInfo> {
+        self.spawned
+            .borrow_mut()
+            .push((name.to_owned(), cwd.to_owned()));
+        Ok(self.new_agent(name, cwd.to_owned(), vec![], None))
+    }
+
+    fn job(&self, name: &str, _prompt: &str) -> Result<AgentInfo> {
+        Ok(self.new_agent(
+            name,
+            PathBuf::from("/assistant-home"),
+            vec!["dispatch-job".to_owned()],
+            None,
+        ))
+    }
+
+    fn set_tags(&self, agent: &str, tags: Vec<String>) -> Result<()> {
+        let mut agents = self.agents.borrow_mut();
+        agents
+            .iter_mut()
+            .rev()
+            .find(|info| info.name == agent)
+            .expect("an agent")
+            .tags = tags;
+        Ok(())
+    }
+
+    fn stop(&self, agent: &str) -> Result<()> {
+        self.set(agent, LlmEngineState::Ended, 999.0);
+        self.stopped.borrow_mut().push(agent.to_owned());
+        Ok(())
+    }
+
+    fn inbox_items(&self) -> Vec<InboxItem> {
+        self.inbox.clone()
+    }
+
+    fn inbox_post(&self, post: &InboxPost) {
+        self.posts.borrow_mut().push(post.clone());
+    }
+}
+
+// ----- a scripted classifier ---------------------------------------------------------------------
+
+struct Scripted(BTreeMap<String, Classification>);
+
+impl Classifier for Scripted {
+    fn kind(&self) -> ClassifierKind {
+        ClassifierKind::Jev
+    }
+
+    fn classify(&self, input: &ClassifierInput<'_>) -> std::result::Result<Classification, String> {
+        self.0
+            .get(input.line)
+            .cloned()
+            .ok_or_else(|| format!("no script for {:?}", input.line))
+    }
+}
+
+fn classification(is_read: f64, action: &str, targets: &[(&str, f64)]) -> Classification {
+    let mut actions: BTreeMap<String, f64> =
+        ["existing_agent", "new_agent", "ide_chore", "unclear"]
+            .iter()
+            .map(|action| ((*action).to_owned(), 0.01))
+            .collect();
+    actions.insert(action.to_owned(), 0.97);
+    Classification {
+        classifier: ClassifierKind::Jev,
+        is_read,
+        action: actions,
+        target: targets
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), *value))
+            .collect(),
+        spawn_project: [("UNKNOWN".to_owned(), 1.0)].into(),
+        spawn_effort: 2.0,
+    }
+}
+
+// ----- git ---------------------------------------------------------------------------------------
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A checkout with one commit of `file.txt`.
+fn repository(path: &Path) -> PathBuf {
+    std::fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@localhost"]);
+    std::fs::write(path.join("file.txt"), "one\ntwo\nthree\n").unwrap();
+    git(path, &["add", "file.txt"]);
+    git(path, &["commit", "-q", "-m", "initial"]);
+    path.to_owned()
+}
+
+fn commit(directory: &Path, file: &str, content: &str, message: &str) {
+    std::fs::write(directory.join(file), content).unwrap();
+    git(directory, &["add", file]);
+    git(directory, &["commit", "-q", "-m", message]);
+}
+
+// ----- the harness -------------------------------------------------------------------------------
+
+struct Harness {
+    _root: tempfile::TempDir,
+    root: PathBuf,
+    store: Store,
+    tx: FakeTx,
+    settings: Settings,
+    script: Scripted,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        Self {
+            store: Store::new(path.join("dispatch")),
+            tx: FakeTx::new(&path.join("worktrees")),
+            settings: Settings::default(),
+            script: Scripted(BTreeMap::new()),
+            root: path,
+            _root: root,
+        }
+    }
+
+    fn script(&mut self, line: &str, classification: Classification) {
+        self.script.0.insert(line.to_owned(), classification);
+    }
+
+    fn dispatcher(&self) -> Dispatcher<'_> {
+        Dispatcher {
+            store: &self.store,
+            tx: &self.tx,
+            settings: &self.settings,
+            classifier: Some(&self.script),
+        }
+    }
+
+    /// Queues `text` and drains; its id.
+    fn dispatch(&self, text: &str) -> u64 {
+        let item = worker::enqueue(
+            &self.store,
+            Line {
+                text: text.to_owned(),
+                ..Line::default()
+            },
+            10.0,
+        )
+        .unwrap();
+        self.dispatcher().drain(&|| 10.0).unwrap();
+        item.id
+    }
+
+    fn status(&self, id: u64) -> ThreadStatus {
+        self.store.thread(id).unwrap().status
+    }
+
+    fn corrections(&self) -> Vec<(u64, Correction)> {
+        self.store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                LedgerEntry::Correction { id, correction, .. } => Some((id, correction)),
+                LedgerEntry::Decision { .. } => None,
+            })
+            .collect()
+    }
+}
+
+// ----- flows -------------------------------------------------------------------------------------
+
+#[test]
+fn confirm_first_holds_a_classified_write_until_confirmed() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    harness.script(
+        "add jitter to retries",
+        classification(0.02, "existing_agent", &[("alpha", 0.96), ("NONE", 0.04)]),
+    );
+    let id = harness.dispatch("add jitter to retries");
+    assert_eq!(harness.status(id), ThreadStatus::Confirming);
+    assert!(
+        harness.tx.sent.borrow().is_empty(),
+        "nothing typed before confirm"
+    );
+    let question = harness.tx.posts.borrow().last().cloned().unwrap();
+    assert_eq!(question.kind, "dispatch-question");
+    assert_eq!(question.dispatch_id, id);
+    assert!(
+        question.summary.contains("alpha (96%)"),
+        "{}",
+        question.summary
+    );
+    let LedgerEntry::Decision {
+        shadowed, decision, ..
+    } = &harness.store.ledger().unwrap()[0]
+    else {
+        panic!()
+    };
+    assert!(*shadowed);
+    assert_eq!(
+        decision.classification.as_ref().unwrap().classifier,
+        ClassifierKind::Jev
+    );
+
+    let thread = harness.dispatcher().confirm(id, None, 20.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Sent);
+    assert_eq!(
+        harness.tx.sent_to("alpha"),
+        [format!("[via dispatch #{id}] add jitter to retries")]
+    );
+    assert_eq!(harness.corrections(), [(id, Correction::Confirm)]);
+    assert_eq!(harness.store.sticky().unwrap().unwrap().agent, "alpha");
+    assert!(
+        harness.dispatcher().confirm(id, None, 21.0).is_err(),
+        "confirmed once"
+    );
+}
+
+#[test]
+fn explicit_addresses_bypass_shadow_mode_and_auto_routes_when_it_is_off() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    harness.script("add jitter", classification(0.02, "existing_agent", &[]));
+    let id = harness.dispatch("@alpha add jitter");
+    assert_eq!(harness.status(id), ThreadStatus::Sent);
+
+    harness.settings.confirm_first = false;
+    harness.script(
+        "bump the timeout",
+        classification(0.02, "existing_agent", &[("alpha", 0.95), ("NONE", 0.05)]),
+    );
+    let id = harness.dispatch("bump the timeout");
+    assert_eq!(harness.status(id), ThreadStatus::Sent);
+    assert_eq!(harness.tx.sent_to("alpha").len(), 2);
+}
+
+#[test]
+fn the_fallback_classifier_runs_without_a_key_and_is_logged() {
+    let harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    let dispatcher = Dispatcher {
+        classifier: None,
+        ..harness.dispatcher()
+    };
+    worker::enqueue(
+        &harness.store,
+        Line {
+            text: "what is alpha doing?".to_owned(),
+            ..Line::default()
+        },
+        10.0,
+    )
+    .unwrap();
+    dispatcher.drain(&|| 10.0).unwrap();
+    let LedgerEntry::Decision { decision, .. } = &harness.store.ledger().unwrap()[0] else {
+        panic!()
+    };
+    assert_eq!(
+        decision.classification.as_ref().unwrap().classifier,
+        ClassifierKind::Fallback
+    );
+    let thread = harness.store.thread(1).unwrap();
+    assert_eq!(
+        thread.status,
+        ThreadStatus::Answered,
+        "a status question: Tier 0, no fork"
+    );
+    assert!(thread.answer.unwrap().starts_with("alpha: idle"));
+}
+
+#[test]
+fn a_spawn_waits_for_approval_and_a_follow_up_waits_for_the_new_agent() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
+    harness.script(
+        "fix flaky login",
+        classification(0.0, "new_agent", &[("NONE", 1.0)]),
+    );
+    let spawn = harness.dispatch("/new fix flaky login");
+    assert_eq!(harness.status(spawn), ThreadStatus::AwaitingApproval);
+    let thread = harness.store.thread(spawn).unwrap();
+    let Some(Action::Spawn { name, .. }) = &thread.action else {
+        panic!("{thread:?}")
+    };
+    assert_eq!(name, "fix-flaky-login");
+    assert!(
+        harness.tx.spawned.borrow().is_empty(),
+        "never without approval"
+    );
+
+    // The pending card takes a follow-up at once; it parks until the agent exists and is idle.
+    harness.script(
+        "also test expired tokens",
+        classification(0.02, "existing_agent", &[]),
+    );
+    let follow_up = harness.dispatch("@fix-flaky-login also test expired tokens");
+    assert_eq!(harness.status(follow_up), ThreadStatus::WaitingForAgent);
+
+    // No project known: confirm needs a directory.
+    assert!(
+        harness
+            .dispatcher()
+            .confirm(spawn, None, 20.0)
+            .unwrap_err()
+            .to_string()
+            .contains("--cwd")
+    );
+    let thread = harness
+        .dispatcher()
+        .confirm(spawn, Some(checkout.clone()), 20.0)
+        .unwrap();
+    assert_eq!(thread.status, ThreadStatus::Done);
+    assert_eq!(
+        harness.tx.spawned.borrow()[0],
+        ("fix-flaky-login".to_owned(), checkout)
+    );
+    assert_eq!(harness.corrections(), [(spawn, Correction::Confirm)]);
+
+    // Starting, then the early idle: still parked.
+    harness.dispatcher().tick(21.0).unwrap();
+    harness
+        .tx
+        .set("fix-flaky-login", LlmEngineState::Idle, 100.25);
+    harness.dispatcher().tick(22.0).unwrap();
+    assert_eq!(harness.status(follow_up), ThreadStatus::WaitingForAgent);
+    // Its first turn done: delivered.
+    harness
+        .tx
+        .set("fix-flaky-login", LlmEngineState::Idle, 130.0);
+    harness.dispatcher().tick(23.0).unwrap();
+    assert_eq!(harness.status(follow_up), ThreadStatus::Sent);
+    assert_eq!(
+        harness.tx.sent_to("fix-flaky-login"),
+        [format!(
+            "[via dispatch #{follow_up}] @fix-flaky-login also test expired tokens"
+        )]
+    );
+}
+
+#[test]
+fn the_duplicate_guard_and_ambiguity_ask_and_redirect_answers() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("auth-refactor", LlmEngineState::Idle, Path::new("/wt/a"));
+    harness
+        .tx
+        .add("login-tests", LlmEngineState::Idle, Path::new("/wt/b"));
+    harness.script(
+        "start an agent for auth retries",
+        classification(0.0, "new_agent", &[("auth-refactor", 0.4), ("NONE", 0.6)]),
+    );
+    let duplicate = harness.dispatch("start an agent for auth retries");
+    assert_eq!(harness.status(duplicate), ThreadStatus::Asking);
+    assert!(
+        harness
+            .tx
+            .posts
+            .borrow()
+            .last()
+            .unwrap()
+            .summary
+            .contains("auth-refactor already works on this")
+    );
+
+    harness.script(
+        "fix the login bug",
+        classification(
+            0.04,
+            "existing_agent",
+            &[
+                ("auth-refactor", 0.62),
+                ("login-tests", 0.31),
+                ("NONE", 0.07),
+            ],
+        ),
+    );
+    let ambiguous = harness.dispatch("fix the login bug");
+    assert_eq!(harness.status(ambiguous), ThreadStatus::Asking);
+    let thread = harness
+        .dispatcher()
+        .redirect(ambiguous, "login-tests", 30.0)
+        .unwrap();
+    assert_eq!(thread.status, ThreadStatus::Sent);
+    assert_eq!(
+        harness.tx.sent_to("login-tests"),
+        [format!("[via dispatch #{ambiguous}] fix the login bug")]
+    );
+    assert!(harness.tx.sent_to("auth-refactor").is_empty());
+}
+
+#[test]
+fn no_beta_redirects_a_sent_line_and_tells_the_first_agent_to_ignore_it() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/a"));
+    harness
+        .tx
+        .add("beta", LlmEngineState::Idle, Path::new("/wt/b"));
+    harness.script("use redis", classification(0.02, "existing_agent", &[]));
+    let first = harness.dispatch("@alpha use redis");
+    let redirect = harness.dispatch("no, beta");
+    assert_eq!(harness.status(redirect), ThreadStatus::Done);
+    assert_eq!(harness.status(first), ThreadStatus::Sent);
+    assert_eq!(
+        harness.store.thread(first).unwrap().target.as_deref(),
+        Some("beta")
+    );
+    assert_eq!(
+        harness.tx.sent_to("alpha"),
+        [
+            format!("[via dispatch #{first}] @alpha use redis"),
+            format!("[via dispatch #{first}] ignore #{first}: it was meant for beta")
+        ]
+    );
+    assert_eq!(
+        harness.tx.sent_to("beta"),
+        [format!("[via dispatch #{first}] @alpha use redis")]
+    );
+    assert_eq!(
+        harness.corrections(),
+        [(
+            first,
+            Correction::Redirect {
+                target: "beta".to_owned()
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_question_forks_the_agent_and_the_thread_follows_the_fork() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script(
+        "why linear backoff",
+        classification(0.9, "existing_agent", &[]),
+    );
+    let id = harness.dispatch("? @alpha why linear backoff");
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::QaFork);
+    let fork = thread.fork.unwrap();
+    assert_eq!(fork.kind, ForkKind::Qa);
+    assert_eq!(fork.fork_agent, format!("alpha-qa-{id}"));
+    assert_eq!(fork.base_sha, git(&checkout, &["rev-parse", "HEAD"]));
+    assert!(
+        thread.answer.unwrap().starts_with("alpha: working"),
+        "Tier 0 first"
+    );
+    assert!(
+        harness.tx.sent.borrow().is_empty(),
+        "the parent is never typed into"
+    );
+
+    // The parent moves on: the thread shows it.
+    harness.tx.set("alpha", LlmEngineState::Idle, 50.0);
+    harness
+        .tx
+        .set(&fork.fork_agent, LlmEngineState::Working, 101.0);
+    harness.dispatcher().tick(30.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::QaFork);
+    assert!(thread.fork.as_ref().unwrap().parent_updated);
+    harness
+        .tx
+        .set(&fork.fork_agent, LlmEngineState::Idle, 104.0);
+    harness.dispatcher().tick(31.0).unwrap();
+    assert_eq!(harness.status(id), ThreadStatus::Answered);
+    assert_eq!(harness.tx.posts.borrow().last().unwrap().kind, "answer");
+
+    // A follow-up goes to the fork; promotion makes it a change fork.
+    let thread = ask::followup(&harness.store, &harness.tx, id, "and for timeouts?", 40.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::QaFork);
+    assert_eq!(
+        harness.tx.sent_to(&fork.fork_agent),
+        [format!("[via dispatch #{id}] and for timeouts?")]
+    );
+    let thread = ask::promote(&harness.store, &harness.tx, id, 41.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::ChangeFork);
+    assert!(thread.fork.unwrap().promoted);
+    assert_eq!(
+        harness.tx.agent(&fork.fork_agent).unwrap().unwrap().tags,
+        ["dispatch-change"]
+    );
+}
+
+#[test]
+fn an_idle_qa_fork_is_reaped_after_its_ttl_and_close_stops_it() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
+    harness.script("why", classification(0.9, "existing_agent", &[]));
+    let id = harness.dispatch("? @alpha why");
+    let fork = harness.store.thread(id).unwrap().fork.unwrap().fork_agent;
+    harness.tx.set(&fork, LlmEngineState::Idle, 200.0);
+    let ttl = harness.settings.qa_idle_ttl_mins * 60;
+    assert!(
+        ask::reap_idle(
+            &harness.store,
+            &harness.tx,
+            harness.settings.qa_idle_ttl_mins,
+            200.0 + ttl as f64 - 1.0
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        ask::reap_idle(
+            &harness.store,
+            &harness.tx,
+            harness.settings.qa_idle_ttl_mins,
+            200.0 + ttl as f64
+        )
+        .unwrap(),
+        [id]
+    );
+    assert_eq!(harness.status(id), ThreadStatus::Closed);
+    assert_eq!(*harness.tx.stopped.borrow(), [fork]);
+
+    let second = harness.dispatch("? @alpha why");
+    let fork = harness
+        .store
+        .thread(second)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    ask::close_thread(&harness.store, &harness.tx, second, 300.0).unwrap();
+    assert_eq!(harness.status(second), ThreadStatus::Closed);
+    assert!(harness.tx.stopped.borrow().contains(&fork));
+}
+
+#[test]
+fn a_write_to_a_busy_agent_forks_and_merges_back_by_cherry_pick() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script(
+        "make backoff exponential",
+        classification(0.02, "existing_agent", &[]),
+    );
+    let id = harness.dispatch("@alpha make backoff exponential");
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::ChangeFork);
+    let fork = thread.fork.unwrap();
+    assert_eq!(fork.kind, ForkKind::Change);
+    assert!(
+        harness.tx.sent_to("alpha").is_empty(),
+        "a working agent is never interrupted"
+    );
+    let fork_directory = harness
+        .tx
+        .agent(&fork.fork_agent)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    commit(
+        &fork_directory,
+        "backoff.txt",
+        "exponential\n",
+        "exponential backoff",
+    );
+    commit(
+        &fork_directory,
+        "file.txt",
+        "one\ntwo\nthree\nfour\n",
+        "a fourth line",
+    );
+
+    // Parent still working: queued, worktree untouched.
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 50.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeQueued);
+    assert!(!checkout.join("backoff.txt").exists());
+
+    // Idle: the tick merges.
+    harness.tx.set("alpha", LlmEngineState::Idle, 60.0);
+    harness.dispatcher().tick(61.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Merged, "{:?}", thread.merge);
+    let merge = thread.merge.unwrap();
+    assert_eq!(merge.commits.len(), 2);
+    assert_eq!(merge.files, ["backoff.txt", "file.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("backoff.txt")).unwrap(),
+        "exponential\n"
+    );
+    assert_eq!(
+        git(&checkout, &["log", "-1", "--format=%s"]),
+        "a fourth line"
+    );
+    let summary = harness.tx.sent_to("alpha").pop().unwrap();
+    assert!(
+        summary.contains(&format!("Merged fork {}", fork.fork_agent)),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("exponential backoff") && summary.contains("Re-read"),
+        "{summary}"
+    );
+    assert_eq!(*harness.tx.stopped.borrow(), [fork.fork_agent.as_str()]);
+    assert_eq!(
+        fork_merge::resolve(&harness.store, &fork.fork_agent).unwrap(),
+        id
+    );
+}
+
+#[test]
+fn a_conflicting_merge_is_aborted_with_a_note_and_a_dirty_parent_blocks() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script(
+        "rewrite line two",
+        classification(0.02, "existing_agent", &[]),
+    );
+    let id = harness.dispatch("@alpha rewrite line two");
+    let fork = harness.store.thread(id).unwrap().fork.unwrap();
+    let fork_directory = harness
+        .tx
+        .agent(&fork.fork_agent)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    commit(
+        &fork_directory,
+        "file.txt",
+        "one\nTWO (fork)\nthree\n",
+        "fork edit",
+    );
+    commit(
+        &checkout,
+        "file.txt",
+        "one\nTWO (parent)\nthree\n",
+        "parent edit",
+    );
+    harness.tx.set("alpha", LlmEngineState::Idle, 60.0);
+
+    // Uncommitted parent changes: stop before touching anything.
+    std::fs::write(checkout.join("file.txt"), "dirty\n").unwrap();
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 61.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeBlocked);
+    assert!(thread.merge.unwrap().note.unwrap().contains("uncommitted"));
+    git(&checkout, &["checkout", "--", "file.txt"]);
+
+    let parent_head = git(&checkout, &["rev-parse", "HEAD"]);
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 62.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeConflict);
+    let note_path = thread.merge.unwrap().note_path.unwrap();
+    assert!(
+        std::fs::read_to_string(&note_path)
+            .unwrap()
+            .contains("Merge conflict: dispatch")
+    );
+    assert_eq!(
+        git(&checkout, &["rev-parse", "HEAD"]),
+        parent_head,
+        "aborted: HEAD unchanged"
+    );
+    assert_eq!(
+        git(
+            &checkout,
+            &["status", "--porcelain", "--untracked-files=no"]
+        ),
+        "",
+        "aborted: clean"
+    );
+    assert!(
+        harness.tx.stopped.borrow().is_empty(),
+        "the fork is kept for resolution"
+    );
+}
+
+#[test]
+fn a_fork_with_nothing_committed_does_not_merge() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script("x", classification(0.02, "existing_agent", &[]));
+    let id = harness.dispatch("@alpha x");
+    harness.tx.set("alpha", LlmEngineState::Idle, 60.0);
+    let fork = harness.store.thread(id).unwrap().fork.unwrap();
+    let fork_directory = harness
+        .tx
+        .agent(&fork.fork_agent)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    std::fs::write(fork_directory.join("file.txt"), "edited, not committed\n").unwrap();
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 61.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeBlocked);
+    assert!(
+        thread
+            .merge
+            .unwrap()
+            .note
+            .unwrap()
+            .contains("ask it to commit")
+    );
+    git(&fork_directory, &["checkout", "--", "file.txt"]);
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 62.0).unwrap();
+    assert!(thread.merge.unwrap().note.unwrap().contains("no commits"));
+}
+
+#[test]
+fn the_queue_is_decided_once_even_across_a_crash() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/a"));
+    harness.script("one", classification(0.02, "existing_agent", &[]));
+    let id = harness.dispatch("@alpha one");
+    assert_eq!(harness.store.cursor().unwrap(), Cursor { decided: id });
+    // Draining again does nothing.
+    assert_eq!(harness.dispatcher().drain(&|| 11.0).unwrap(), 0);
+    assert_eq!(harness.tx.sent_to("alpha").len(), 1);
+
+    // A crash after the decision but before the cursor moved: the item is skipped, not resent.
+    {
+        let _lock = harness.store.lock().unwrap();
+        harness.store.set_cursor(Cursor { decided: 0 }).unwrap();
+    }
+    assert_eq!(harness.dispatcher().drain(&|| 12.0).unwrap(), 1);
+    assert_eq!(harness.tx.sent_to("alpha").len(), 1);
+    assert_eq!(harness.store.cursor().unwrap(), Cursor { decided: id });
+    let decisions = harness
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .filter(|entry| matches!(entry, LedgerEntry::Decision { .. }))
+        .count();
+    assert_eq!(decisions, 1);
+
+    // A crash mid-action: the next worker marks the thread failed instead of acting again.
+    harness
+        .store
+        .update_thread(id, 13.0, |thread| thread.status = ThreadStatus::Executing)
+        .unwrap();
+    harness.dispatcher().recover(14.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(thread.error.unwrap().contains("check the target"));
+}
+
+#[test]
+fn writes_to_one_agent_keep_their_order_while_it_starts() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Starting, Path::new("/wt/a"));
+    harness.script("first", classification(0.02, "existing_agent", &[]));
+    harness.script("second", classification(0.02, "existing_agent", &[]));
+    let first = harness.dispatch("@alpha first");
+    let second = harness.dispatch("@alpha second");
+    assert_eq!(harness.status(first), ThreadStatus::WaitingForAgent);
+    assert_eq!(harness.status(second), ThreadStatus::WaitingForAgent);
+    harness.tx.set("alpha", LlmEngineState::Idle, 5.0);
+    harness.dispatcher().tick(20.0).unwrap();
+    assert_eq!(harness.status(first), ThreadStatus::Sent);
+    assert_eq!(
+        harness.status(second),
+        ThreadStatus::WaitingForAgent,
+        "one per agent per tick"
+    );
+    harness.dispatcher().tick(21.0).unwrap();
+    assert_eq!(harness.status(second), ThreadStatus::Sent);
+    let sent = harness.tx.sent_to("alpha");
+    assert!(sent[0].ends_with("first") && sent[1].ends_with("second"));
+}
+
+#[test]
+fn an_ide_chore_runs_as_a_job_behind_its_envelope() {
+    let mut harness = Harness::new();
+    harness.settings.confirm_first = false;
+    harness.script(
+        "open my pair layout",
+        classification(0.05, "ide_chore", &[("NONE", 1.0)]),
+    );
+    let item = worker::enqueue(
+        &harness.store,
+        Line {
+            text: "open my pair layout".to_owned(),
+            focus_envelope: Some("<tx-command-prompt session-name='home'/>".to_owned()),
+            ..Line::default()
+        },
+        10.0,
+    )
+    .unwrap();
+    harness.dispatcher().drain(&|| 10.0).unwrap();
+    let thread = harness.store.thread(item.id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Running);
+    let job = thread.job.unwrap().agent;
+    assert_eq!(job, format!("dispatch-job-{}", item.id));
+    harness.tx.set(&job, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness.tx.set(&job, LlmEngineState::Idle, 104.0);
+    harness.dispatcher().tick(104.5).unwrap();
+    assert_eq!(harness.status(item.id), ThreadStatus::Done);
+    assert!(
+        harness.dispatcher().has_followups(105.0).unwrap(),
+        "the job is still to stop"
+    );
+    harness
+        .dispatcher()
+        .tick(104.5 + worker::JOB_STOP_GRACE)
+        .unwrap();
+    assert_eq!(*harness.tx.stopped.borrow(), [job]);
+}
