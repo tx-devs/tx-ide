@@ -1983,6 +1983,7 @@ version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "tx-core",
  "tx-engine-claude",
 ]

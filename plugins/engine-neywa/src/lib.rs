@@ -22,6 +22,7 @@
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
 pub mod models;
+pub mod speech;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -60,6 +61,10 @@ pub const RECOMMENDED_APC_CHECKPOINTS: u64 = 8;
 /// Recommended resident APC RAM budget in GiB before advising a tuning bump.
 pub const RECOMMENDED_APC_MEMORY_GB: f64 = 16.0;
 
+/// The plugin's id: where its settings are, and what its keys are named after.
+pub const PLUGIN_ID: &str = "engine-neywa";
+/// The system's default audio input, in ffmpeg's `avfoundation` words.
+pub const DEFAULT_MICROPHONE: &str = ":default";
 pub const CURL_BIN: &str = "curl";
 /// Seconds the server has to answer metadata requests (`/v1/models`, `/health`, `/v1/settings`).
 pub const SERVER_TIMEOUT_SECONDS: &str = "5";
@@ -125,6 +130,13 @@ pub struct Settings {
     pub auto_start: bool,
     /// When true, preload the target model via `POST /v1/models/load` during `prepare`.
     pub preload: bool,
+    /// The speech model `transcribe` and `talk` ask; none: the one the server holds.
+    pub speech_model: Option<String>,
+    /// The language spoken, as the server takes it (`en`, `pl`); none: the model's own guess.
+    pub speech_language: Option<String>,
+    /// The audio input `talk` records, as ffmpeg's `avfoundation` names it: `:default`, or
+    /// `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`.
+    pub microphone: String,
 }
 
 impl Default for Settings {
@@ -139,6 +151,9 @@ impl Default for Settings {
             autocompact_pct: None,
             auto_start: false,
             preload: true,
+            speech_model: None,
+            speech_language: None,
+            microphone: DEFAULT_MICROPHONE.to_owned(),
         }
     }
 }
@@ -398,12 +413,17 @@ fn curl_json(
             .args(["--header", "Content-Type: application/json", "--data-raw"])
             .arg(payload.to_string());
     }
+    command.arg(url);
+    curl(command, api_key)
+}
+
+/// Runs a `curl` that reads its headers from stdin (`--header @-`), where the key goes: what
+/// the server answered, else what it or curl complained of.
+fn curl(mut command: Command, api_key: &str) -> Result<Vec<u8>, String> {
     command
-        .arg(url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
     let mut child = command
         .spawn()
         .map_err(|error| format!("{CURL_BIN}: {error}"))?;
@@ -865,18 +885,23 @@ pub struct NeywaPlugin;
 
 impl tx_core::Plugin for NeywaPlugin {
     fn id(&self) -> &'static str {
-        "engine-neywa"
+        PLUGIN_ID
     }
 
     fn register(&self, registry: &mut tx_core::Registry) -> Result<(), tx_core::PluginError> {
-        let settings: Settings = match registry.settings() {
+        // `keys`, the plugin's key table, is the IDE's to read (`tx_core::keys`).
+        let mut given = registry.settings().clone();
+        if let Some(table) = given.as_object_mut() {
+            table.remove(tx_core::keys::KEYS);
+        }
+        let settings: Settings = match given {
             Value::Null => Settings::default(),
-            value => serde_json::from_value(value.clone()).map_err(|error| {
-                tx_core::PluginError::Register {
-                    plugin: "engine-neywa".to_owned(),
+            value => {
+                serde_json::from_value(value).map_err(|error| tx_core::PluginError::Register {
+                    plugin: PLUGIN_ID.to_owned(),
                     reason: format!("settings: {error}"),
-                }
-            })?,
+                })?
+            }
         };
         let adapter = NeywaAdapter::new(
             ClaudeAdapter::new(tx_engine_claude::claude_home_from_env())

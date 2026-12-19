@@ -1,4 +1,5 @@
-//! `tx neywa models | load | unload`: what a model server holds, changed by hand.
+//! The `neywa` verb, and `tx neywa models | load | unload`: what a model server holds, changed
+//! by hand. Its other two subcommands, `transcribe` and `talk`, are [`crate::speech`]'s.
 //!
 //! A server holds one text model at a time, and `prepare` loads the one an agent names. These
 //! say what is there before an agent starts, put a model in ahead of time, and free the memory
@@ -17,13 +18,14 @@ use std::sync::Arc;
 use serde::Serialize;
 use tx_core::{ListFilter, TxCore, Verb, VerbError, VerbIo};
 
+use crate::speech::{self, Listener};
 use crate::{
     BASE_URL_KEY, EXT_KEY, KIND, NeywaAdapter, SERVER_TIMEOUT_SECONDS, ServerHealth, curl_json,
     load_model, served_models, server_health,
 };
 use tx_engine_claude::MODEL_KEY;
 
-const USAGE: &str = "usage: tx neywa models [--server URL] [--json]\n       tx neywa load <model> [--server URL]\n       tx neywa unload [--server URL]\n";
+const USAGE: &str = "usage: tx neywa models [--server URL] [--json]\n       tx neywa load <model> [--server URL]\n       tx neywa unload [--server URL]\n       tx neywa transcribe <audio file> [--server URL]\n       tx neywa talk <pane> <client> | --assistant <client> | --cancel <client>\n";
 /// The kind of a model that answers an agent.
 const TEXT_KIND: &str = "text_generation";
 
@@ -196,7 +198,7 @@ impl Verb for Neywa {
     }
 
     fn usage(&self) -> &'static str {
-        "neywa models | load <model> | unload [--server URL]              what a model server holds: list it, load a model, unload everything"
+        "neywa models | load <model> | unload | transcribe <file> | talk   a model server by hand: its models, and speech turned into text"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -254,6 +256,41 @@ impl Verb for Neywa {
                         false => format!("{base_url} held no model\n"),
                     },
                 )?;
+            }
+            Some((["transcribe", file], server)) => {
+                let heard = self
+                    .adapter
+                    .hear(&address(server), std::path::Path::new(file))
+                    .map_err(VerbError::Failed)?;
+                written(io, format!("{heard}\n"))?;
+            }
+            // A key's: what happened goes to the message line of the terminal it was pressed in.
+            Some((["talk", rest @ ..], None)) => {
+                let (said, client) = match rest {
+                    [pane, client] if !pane.starts_with('-') => (
+                        speech::talk(&self.adapter, core, &Listener::Pane(pane)),
+                        client,
+                    ),
+                    ["--assistant", client] => (
+                        speech::talk(&self.adapter, core, &Listener::Assistant),
+                        client,
+                    ),
+                    ["--cancel", client] => (Ok(speech::cancel(core)), client),
+                    _ => {
+                        let _ = io.stderr.write_all(USAGE.as_bytes());
+                        return Ok(2);
+                    }
+                };
+                match said {
+                    Ok(said) => {
+                        speech::tell(core, client, &said);
+                        written(io, format!("{said}\n"))?;
+                    }
+                    Err(complaint) => {
+                        speech::tell(core, client, &complaint);
+                        return Err(VerbError::Failed(complaint));
+                    }
+                }
             }
             _ => {
                 let _ = io.stderr.write_all(USAGE.as_bytes());

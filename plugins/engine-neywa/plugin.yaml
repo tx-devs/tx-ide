@@ -8,11 +8,18 @@ settings:
   api_key: nativ
   max_output_tokens: 16384
   preload: true
+  microphone: ":default"         # what `tx neywa talk` records: ffmpeg's avfoundation audio input
+  keys:
+    talk: v                      # prefix+v: record; again: what was heard is typed into the pane
+    talk_assistant: V            # prefix+V: the same, asked of the tx-assistant
+    talk_cancel: C-v             # prefix+C-v: drop the recording
 verbs:
   - name: neywa
-    usage: "neywa models | load <model> | unload [--server URL]              what a model server holds: list it, load a model, unload everything"
+    usage: "neywa models | load <model> | unload | transcribe <file> | talk   a model server by hand: its models, and speech turned into text"
     bin: tx-engine-neywa
     args: [neywa]
+resources:
+  - keys/engine-neywa.tmux
 engine:
   kind: neywa
   ext_key: neywa

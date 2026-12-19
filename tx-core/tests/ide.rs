@@ -46,6 +46,9 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ide-pane_left 'C-h'\n\
      set -g @tx-key-board-open 'b'\n\
      set -g @tx-key-chat-fork 'f'\n\
      set -g @tx-key-edit-edit 'e'\n\
+     set -g @tx-key-engine-neywa-talk 'v'\n\
+     set -g @tx-key-engine-neywa-talk_assistant 'V'\n\
+     set -g @tx-key-engine-neywa-talk_cancel 'C-v'\n\
      set -g @tx-key-graph-open 'g'\n\
      set -g @tx-key-home-open 'm'\n\
      set -g @tx-key-keymap-open '?'\n\
@@ -84,6 +87,7 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/board.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/chat.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/edit.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/engine-neywa.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/graph.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/home.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
@@ -310,6 +314,7 @@ fn update_materialises_resources() {
         ("artifacts", "keys=a"),
         ("timeline", "keys=T"),
         ("tune", "keys=u"),
+        ("engine-neywa", "keys=v V C-v"),
         ("graph", "keys=g"),
         ("usage", "keys=U"),
         ("home", "keys=m"),
@@ -335,10 +340,13 @@ fn update_materialises_resources() {
             .split_once(' ')
             .unwrap();
         let key = key.trim_matches('\'');
-        let (id, _) = option.split_once('-').unwrap();
+        // The option is `<plugin>-<action>`, and a plugin's id may hold a dash itself.
         let record = installed
             .lines()
-            .find(|line| line.starts_with(&format!("{id}\t")))
+            .find(|line| {
+                let id = line.split('\t').next().unwrap();
+                option.starts_with(&format!("{id}-"))
+            })
             .unwrap();
         let bound: Vec<&str> = record
             .split('\t')

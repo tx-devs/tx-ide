@@ -22,7 +22,10 @@ fn the_manifest_matches_the_plugin() {
 #[test]
 fn the_manifest_says_what_the_adapter_answers() {
     let manifest = tx_core::testing::check_manifest(Path::new(env!("CARGO_MANIFEST_DIR")));
-    let settings: Settings = serde_json::from_value(manifest.settings.clone()).unwrap();
+    // The key table is the IDE's to read; the rest are the adapter's settings.
+    let mut given = manifest.settings.clone();
+    given.as_object_mut().unwrap().remove("keys");
+    let settings: Settings = serde_json::from_value(given).unwrap();
     assert_eq!(settings, Settings::default());
     let engine = manifest.engine.unwrap();
     let adapter = NeywaAdapter::new(ClaudeAdapter::new("/nowhere"), settings);

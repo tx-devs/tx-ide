@@ -16,5 +16,8 @@ tx-engine-claude = { path = "../engine-claude" }
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
