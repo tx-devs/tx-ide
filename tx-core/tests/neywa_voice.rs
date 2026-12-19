@@ -285,7 +285,8 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         talk(&[&pane, "nobody"]),
         "● recording: the key again sends it, prefix+C-v drops it\n"
     );
-    assert!(state.is_file() && audio.is_file());
+    // The recorder writes when it gets to: a stand-in is a shell, and may take a moment.
+    assert!(state.is_file() && cli.wait_for(5, || audio.is_file()));
     assert!(
         seen.lock().unwrap().is_empty(),
         "nothing is sent while recording"
