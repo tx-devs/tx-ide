@@ -10,6 +10,10 @@
 //! The share of prompt tokens that came from the server's prefix cache is not something the
 //! server reports usably (its own rate reads 100% for a model cached by checkpoints), so it is
 //! taken from two counters it does keep, between one sample and the next.
+//!
+//! Three places show it: `tx tune stats` as text or JSON, tmux's status line (`--status`), which
+//! only a home view draws, and the status line of an agent's own engine (`--line <agent>`),
+//! which is in the agent's pane whatever shows the pane.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,12 +22,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_client::theme::{Role, Theme, active};
-use tx_core::{ListFilter, TxCore, VerbError, VerbIo, events};
+use tx_core::{CoreError, ListFilter, TxCore, VerbError, VerbIo, events};
 
 use crate::diagnose::server;
 use crate::output::{self, duration, thousands};
 
-const USAGE: &str = "usage: tx tune stats [--json | --status]\n";
+const USAGE: &str = "usage: tx tune stats [--json | --status | --line <agent>]\n";
 /// How long a sample stands in for a new one.
 const FRESH_SECONDS: f64 = 2.0;
 /// The model's name in the status line is cut to this many characters.
@@ -286,6 +290,37 @@ fn whole_percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
+/// A sample in words: what is wrong with the server, else its model and the figures there are.
+fn words(sample: &Sample) -> Vec<String> {
+    let name = sample.model.as_deref().map(short);
+    let named = |what: &str| match &name {
+        Some(name) => format!("{what} {name}"),
+        None => what.to_owned(),
+    };
+    match sample.health {
+        Health::Down => vec!["model server down".to_owned()],
+        Health::NoModel => vec!["no model loaded".to_owned()],
+        Health::LoadFailed => vec![named("load failed")],
+        Health::Loading => vec![match sample.load_percent {
+            Some(percent) => format!("{} {percent:.0}%", named("loading")),
+            None => named("loading"),
+        }],
+        Health::Ready => [
+            name,
+            sample.decode_tok_s.map(|speed| format!("{speed:.0} tok/s")),
+            sample
+                .cache_share
+                .map(|share| format!("cache {}", whole_percent(share))),
+            sample
+                .peak_memory_gb
+                .map(|memory| format!("{memory:.0} GB")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    }
+}
+
 /// The servers as one segment of tmux's status line, with the space that parts it from what
 /// follows; nothing when there is no server. A server that is ready is its model and figures,
 /// muted; anything else, and an agent on another model, is in the signal colour.
@@ -296,46 +331,11 @@ pub fn segment(servers: &[ServerStats], theme: &Theme) -> String {
     );
     let mut text = String::new();
     for server in servers {
-        let sample = &server.sample;
-        let name = sample.model.as_deref().map(short);
-        let (style, mut parts) = match sample.health {
-            Health::Down => (&signal, vec!["model server down".to_owned()]),
-            Health::NoModel => (&signal, vec!["no model loaded".to_owned()]),
-            Health::LoadFailed => (
-                &signal,
-                vec![format!("load failed {}", name.unwrap_or_default())],
-            ),
-            Health::Loading => (
-                &signal,
-                vec![format!(
-                    "loading {}{}",
-                    name.unwrap_or_default(),
-                    sample
-                        .load_percent
-                        .map(|percent| format!(" {percent:.0}%"))
-                        .unwrap_or_default()
-                )],
-            ),
-            Health::Ready => (
-                &muted,
-                [
-                    name,
-                    sample.decode_tok_s.map(|speed| format!("{speed:.0} tok/s")),
-                    sample
-                        .cache_share
-                        .map(|share| format!("cache {}", whole_percent(share))),
-                    sample
-                        .peak_memory_gb
-                        .map(|memory| format!("{memory:.0} GB")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            ),
+        let style = match server.sample.health {
+            Health::Ready => &muted,
+            _ => &signal,
         };
-        for part in &mut parts {
-            *part = part.trim_end().to_owned();
-        }
+        let parts = words(&server.sample);
         let _ = write!(text, "#[{style}]{}#[default]", parts.join(" · "));
         if let Some(first) = server.other_model.first() {
             let more = match server.other_model.len() - 1 {
@@ -352,6 +352,28 @@ pub fn segment(servers: &[ServerStats], theme: &Theme) -> String {
         text.push_str("  ");
     }
     text
+}
+
+/// One agent's server as a line of plain text, for the status line an engine's own program
+/// draws: the engine's kind, then the server in the words of the segment. `wanted` is the
+/// agent's model; a ready server that holds another says so in place of that one's figures.
+pub fn line(engine: &str, wanted: Option<&str>, sample: &Sample) -> String {
+    let mut parts = vec![engine.to_owned()];
+    match wanted
+        .filter(|wanted| sample.health == Health::Ready && sample.model.as_deref() != Some(*wanted))
+    {
+        Some(wanted) => {
+            parts.push(format!("{} is not loaded", short(wanted)));
+            parts.extend(
+                sample
+                    .model
+                    .as_deref()
+                    .map(|held| format!("the server holds {}", short(held))),
+            );
+        }
+        None => parts.extend(words(sample)),
+    }
+    parts.join(" · ")
 }
 
 /// The servers as text, a block each.
@@ -453,10 +475,37 @@ pub fn render(servers: &[ServerStats], now: f64) -> String {
     text
 }
 
-/// `tx tune stats [--json | --status]`.
+/// `tx tune stats --line <agent>`: nothing for an agent that is on no model server.
+fn run_line(core: &TxCore, io: &mut VerbIo<'_>, target: &str) -> Result<i32, VerbError> {
+    let agent_id = match core.resolve(target) {
+        Ok(id) => id,
+        Err(CoreError::NotFound(_)) => {
+            let _ = writeln!(io.stderr, "tune stats: agent '{target}' not found");
+            return Ok(1);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let agent = core.get_agent(&agent_id)?;
+    let data = agent.ext.get(agent.engine.as_str());
+    let Some(base_url) = data.and_then(|data| data["base_url"].as_str()) else {
+        return Ok(0);
+    };
+    let sample = sample(
+        &core.config().directories.run,
+        base_url.trim_end_matches('/'),
+        events::now(),
+    )
+    .map_err(|error| VerbError::Failed(format!("tune stats: {error}")))?;
+    let wanted = data.and_then(|data| data["model"].as_str());
+    output::text(io, &line(agent.engine.as_str(), wanted, &sample))?;
+    Ok(0)
+}
+
+/// `tx tune stats [--json | --status | --line <agent>]`.
 pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
     let form = match argv {
         [] => "",
+        [flag, agent] if flag == "--line" => return run_line(core, io, agent),
         [flag] if ["--json", "--status"].contains(&flag.as_str()) => flag.as_str(),
         _ => {
             let _ = io.stderr.write_all(USAGE.as_bytes());
@@ -615,6 +664,33 @@ mod tests {
         assert_eq!(
             segment(&[stats(Sample::down(1.0))], theme),
             format!("#[{signal}]model server down#[default]  ")
+        );
+    }
+
+    #[test]
+    fn the_line_of_an_agent_is_its_engine_then_its_server_in_plain_text() {
+        let first = read(&metrics(1000, 0), None, 1.0);
+        let ready = read(&metrics(2000, 990), Some(&first), 4.0);
+        assert_eq!(
+            line("neywa", Some("org/qwen4"), &ready),
+            "neywa · qwen4 · 49 tok/s · cache 99% · 52 GB"
+        );
+        assert_eq!(
+            line("neywa", Some("org/qwen3"), &ready),
+            "neywa · qwen3 is not loaded · the server holds qwen4"
+        );
+        assert_eq!(
+            line("neywa", Some("org/qwen4"), &Sample::down(1.0)),
+            "neywa · model server down"
+        );
+        // While another model loads, that is what is said, not that the agent's is missing.
+        let mut loading = metrics(1000, 0);
+        loading["server"]["preload_in_progress"] = json!(true);
+        loading["server"]["model_load_progress"] =
+            json!({ "stage": "loading", "stage_percent": 42.0, "model": "org/qwen3" });
+        assert_eq!(
+            line("neywa", Some("org/qwen4"), &read(&loading, None, 1.0)),
+            "neywa · loading qwen3 42%"
         );
     }
 

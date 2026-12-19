@@ -123,7 +123,21 @@ fn the_servers_of_the_running_agents_are_each_asked_once() {
         cli.ok(&["tune", "stats"])
             .contains("decode        49 tok/s\n")
     );
+    // One agent's line, as its engine's own status line shows it: plain text, the engine first.
+    assert_eq!(
+        cli.ok(&["tune", "stats", "--line", "coder"]),
+        "neywa · qwen4 · 49 tok/s · 52 GB"
+    );
+    assert_eq!(
+        cli.ok(&["tune", "stats", "--line", "helper"]),
+        "neywa · qwen3 is not loaded · the server holds qwen4"
+    );
     assert_eq!(asked.load(Ordering::SeqCst), 1, "the server was asked once");
+    assert_eq!(
+        cli.fails(&["tune", "stats", "--line", "nobody"], 1),
+        "tune stats: agent 'nobody' not found\n"
+    );
+    cli.fails(&["tune", "stats", "--line"], 2);
 
     write_agent(
         &cli,
