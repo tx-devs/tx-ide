@@ -185,9 +185,9 @@ pub fn spawn_context(
          - the engine, model and effort the request asks for (`--engine`, `--model`, `--effort`), \
            else the defaults;\n\
          - {directory};\n\
-         - a meaningful `--tag` (the project or the topic) and `--prompt` carrying the operator's \
-           request;\n\
-         - then group it: `tx group <name> <group>`.\n\n\
+         - a meaningful, non-empty `--tag` (required: the project or the topic) and `--prompt` \
+           carrying the operator's request;\n\
+         - then always group it (required): `tx group <name> <group>`.\n\n\
          Start nothing else and edit no files. Reply in 1-2 sentences that begin exactly with \
          `Spawned <name>`, then give its engine/model, tag/group and working directory.\n\n\
          ## Focus envelope\n\n{focus}\n\n\
@@ -572,7 +572,8 @@ mod tests {
             "clean, descriptive kebab-case name",
             "`--engine`, `--model`, `--effort`",
             "choose the best match yourself",
-            "`tx group <name> <group>`",
+            "a meaningful, non-empty `--tag` (required",
+            "always group it (required): `tx group <name> <group>`",
             "begin exactly with `Spawned <name>`",
             "<tx-command-prompt session-name='home'/>",
             "## Known checkouts\n\n- /src/backend (backend)\n\n",

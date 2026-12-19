@@ -40,6 +40,10 @@ pub struct AgentInfo {
     pub parent_id: Option<String>,
     pub created_at: f64,
     pub last_activity_at: Option<f64>,
+    /// `claude`, `codex`, …
+    pub engine: String,
+    /// The model it was launched with (its engine data's `model`); `None`: the engine's default.
+    pub model: Option<String>,
 }
 
 impl AgentInfo {
@@ -54,6 +58,13 @@ impl AgentInfo {
             parent_id: agent.parent_id.as_ref().map(ToString::to_string),
             created_at: agent.created_at,
             last_activity_at: agent.last_activity_at,
+            engine: agent.engine.to_string(),
+            model: agent
+                .ext
+                .get(agent.engine.as_str())
+                .and_then(|data| data.get("model"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         }
     }
 
@@ -77,8 +88,8 @@ pub struct InboxItem {
     pub summary: String,
 }
 
-/// A dispatch item for the inbox (`dispatch-ack`, `dispatch-question`, `answer`), keyed by its
-/// dispatch id so it never replaces the agent's own state item.
+/// A dispatch item for the inbox, keyed by its dispatch id so it never replaces the agent's own
+/// state item. Only `dispatch-question`s are posted: acks and answers stay in the dispatch chat.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InboxPost {
     pub dispatch_id: DispatchId,

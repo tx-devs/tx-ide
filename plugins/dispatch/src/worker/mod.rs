@@ -63,6 +63,30 @@ enum TurnOutcome {
     Ended,
 }
 
+/// A spawn job's answer from tx's own record of what it started:
+/// `Spawned <name> [tags: …] (<engine>/<model>, <cwd>)`, then the job's reply in brief.
+pub fn spawn_report(spawned: Option<&AgentInfo>, reply: &str) -> String {
+    let Some(agent) = spawned else {
+        return format!(
+            "No new session could be verified. The assistant said: {}",
+            summarize(reply)
+        );
+    };
+    let tags = if agent.tags.is_empty() {
+        "none".to_owned()
+    } else {
+        agent.tags.join(", ")
+    };
+    format!(
+        "Spawned {} [tags: {tags}] ({}/{}, {})\n{}",
+        agent.name,
+        agent.engine,
+        agent.model.as_deref().unwrap_or("default model"),
+        agent.working_directory.display(),
+        summarize(reply)
+    )
+}
+
 pub struct Dispatcher<'a> {
     pub store: &'a Store,
     pub tx: &'a dyn Tx,
@@ -361,7 +385,6 @@ impl Dispatcher<'_> {
                 thread.target = Some(target.to_owned());
                 thread.answer = Some(answer.clone());
             })?;
-            self.post(id, Some(target), "answer", format!("#{id}: {answer}"));
             return Ok(());
         };
         let fork = match ask::start_qa(self.tx, id, &parent, &thread.text, now) {
@@ -378,19 +401,12 @@ impl Dispatcher<'_> {
                 return Ok(());
             }
         };
-        let fork_agent = fork.fork_agent.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::QaFork;
             thread.target = Some(parent.name.clone());
             thread.answer = None;
             thread.fork = Some(fork);
         })?;
-        self.post(
-            id,
-            Some(&parent.name),
-            "dispatch-ack",
-            format!("#{id} → Q&A fork {fork_agent} of {}", parent.name),
-        );
         Ok(())
     }
 
@@ -418,7 +434,6 @@ impl Dispatcher<'_> {
             &prompt,
             self.settings.ask_launch(),
         )?;
-        let name = agent.name.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::Reading;
             thread.answer = None;
@@ -429,12 +444,6 @@ impl Dispatcher<'_> {
                 done_at: None,
             });
         })?;
-        self.post(
-            id,
-            None,
-            "dispatch-ack",
-            format!("#{id} → answering agent {name}"),
-        );
         Ok(())
     }
 
@@ -499,7 +508,6 @@ impl Dispatcher<'_> {
                     &self.store.thread(id)?.text,
                     now,
                 )?;
-                let fork_agent = fork.fork_agent.clone();
                 self.update(id, now, |thread| {
                     thread.status = ThreadStatus::ChangeFork;
                     thread.target = Some(target.to_owned());
@@ -509,12 +517,6 @@ impl Dispatcher<'_> {
                     agent: target.to_owned(),
                     at: now,
                 })?;
-                self.post(
-                    id,
-                    Some(target),
-                    "dispatch-ack",
-                    format!("#{id} → change fork {fork_agent} ({target} is busy)"),
-                );
                 Ok(())
             }
             LlmEngineState::Idle => self.send(id, &agent.name, now),
@@ -536,12 +538,6 @@ impl Dispatcher<'_> {
             agent: target.to_owned(),
             at: now,
         })?;
-        self.post(
-            id,
-            Some(target),
-            "dispatch-ack",
-            format!("#{id} → {target}"),
-        );
         Ok(())
     }
 
@@ -558,7 +554,6 @@ impl Dispatcher<'_> {
             thread.text
         );
         let agent = self.tx.job(&format!("dispatch-job-{id}"), &prompt)?;
-        let name = agent.name.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::Running;
             thread.job = Some(AgentTurn {
@@ -568,7 +563,6 @@ impl Dispatcher<'_> {
                 done_at: None,
             });
         })?;
-        self.post(id, None, "dispatch-ack", format!("#{id} → IDE job {name}"));
         Ok(())
     }
 
@@ -622,7 +616,6 @@ impl Dispatcher<'_> {
             &format!("dispatch-spawn-{id}"),
             &ask::spawn_prompt(id, &context_path),
         )?;
-        let name = agent.name.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::Running;
             thread.job = Some(AgentTurn {
@@ -632,12 +625,6 @@ impl Dispatcher<'_> {
                 done_at: None,
             });
         })?;
-        self.post(
-            id,
-            None,
-            "dispatch-ack",
-            format!("#{id} → assistant job {name} is starting the new session"),
-        );
         Ok(())
     }
 
@@ -808,15 +795,6 @@ impl Dispatcher<'_> {
                 thread.status = ThreadStatus::Answered;
                 thread.answer = Some(answer.clone());
             })?;
-            self.post(
-                id,
-                Some(&fork_agent),
-                "answer",
-                format!(
-                    "#{id}: {}; follow up: tx dispatch followup {id} -- <text>",
-                    summarize(&answer)
-                ),
-            );
             return Ok(());
         }
         if progress == Progress::Pending && unchanged {
@@ -838,14 +816,6 @@ impl Dispatcher<'_> {
                 thread.error = Some(ended_error.clone());
             }
         })?;
-        let summary = match (progress, kind) {
-            (Progress::Finished, ForkKind::Change) => format!(
-                "#{id}: change fork {fork_agent} finished its turn; merge: tx dispatch merge-fork {id}"
-            ),
-            (Progress::Ended, _) => format!("#{id}: {ended_error}"),
-            _ => return Ok(()),
-        };
-        self.post(id, Some(&fork_agent), "answer", summary);
         Ok(())
     }
 
@@ -877,38 +847,68 @@ impl Dispatcher<'_> {
         };
         let name = turn.agent.clone();
         let id = thread.id;
+        let planned = match &thread.action {
+            Some(Action::Spawn { name, .. }) => Some(name.clone()),
+            _ => None,
+        };
+        // A spawn job's answer is what tx says it started, not just what the job says.
+        let (answer, spawned) = match (&outcome, &planned) {
+            (TurnOutcome::Replied(reply), Some(_)) => {
+                let spawned = self.spawned_by(&name, reply)?;
+                (Some(spawn_report(spawned.as_ref(), reply)), spawned)
+            }
+            (TurnOutcome::Replied(reply), None) => (Some(reply.clone()), None),
+            (TurnOutcome::Ended, _) => (None, None),
+        };
         self.update(id, now, |thread| {
             thread.job = Some(turn);
-            match &outcome {
-                TurnOutcome::Replied(answer) => {
+            match &answer {
+                Some(answer) => {
                     thread.status = ThreadStatus::Done;
                     thread.answer = Some(answer.clone());
                 }
-                TurnOutcome::Ended => {
+                None => {
                     thread.status = ThreadStatus::Failed;
                     thread.error = Some(format!("IDE job {name} ended before finishing"));
                 }
             }
         })?;
-        let summary = match &outcome {
-            TurnOutcome::Replied(answer) => format!("#{id}: IDE job {name}: {}", summarize(answer)),
-            TurnOutcome::Ended => format!("#{id}: IDE job {name} ended before finishing"),
-        };
-        self.post(id, Some(&name), "answer", summary);
-        // A spawn job: the session it reports starting takes the thread and its parked writes;
-        // the job is stopped at once, its work done.
-        if let Some(Action::Spawn { name: planned, .. }) = &thread.action {
-            if let TurnOutcome::Replied(answer) = &outcome
-                && let Some(spawned) = ask::spawned_name(answer)
-                && let Some(agent) = self.running(&spawned)?
-            {
-                self.adopt_spawned(id, planned, &agent, now)?;
+        // A spawn job: the session it started takes the thread and its parked writes; the job is
+        // stopped at once, its work done.
+        if let Some(planned) = &planned {
+            if let Some(agent) = &spawned {
+                self.adopt_spawned(id, planned, agent, now)?;
             }
             if self.running(&name)?.is_some() {
                 self.tx.stop(&name)?;
             }
         }
         Ok(())
+    }
+
+    /// The session spawn job `job` started: the one its reply names when it runs, else the newest
+    /// running non-helper agent whose parent is the job.
+    fn spawned_by(&self, job: &str, reply: &str) -> Result<Option<AgentInfo>> {
+        if let Some(named) = ask::spawned_name(reply)
+            && let Some(agent) = self.running(&named)?
+        {
+            return Ok(Some(agent));
+        }
+        let Some(job) = self.tx.agent(job)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .tx
+            .agents()?
+            .into_iter()
+            .filter(|agent| {
+                agent.parent_id.as_deref() == Some(job.id.as_str())
+                    && !agent
+                        .tags
+                        .iter()
+                        .any(|tag| cards::UNROUTABLE_TAGS.contains(&tag.as_str()))
+            })
+            .max_by(|left, right| left.created_at.total_cmp(&right.created_at)))
     }
 
     /// A global question's answering agent: its reply becomes the answer, then it is stopped.
@@ -931,9 +931,6 @@ impl Dispatcher<'_> {
                 }
             }
         })?;
-        if let TurnOutcome::Replied(answer) = &outcome {
-            self.post(id, None, "answer", format!("#{id}: {}", summarize(answer)));
-        }
         if self.running(&name)?.is_some() {
             self.tx.stop(&name)?;
         }

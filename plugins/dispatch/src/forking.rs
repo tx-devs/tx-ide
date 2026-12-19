@@ -126,6 +126,8 @@ mod tests {
             parent_id: None,
             created_at: 100.0,
             last_activity_at,
+            engine: "claude".to_owned(),
+            model: None,
         }
     }
 

@@ -61,6 +61,8 @@ impl FakeTx {
             parent_id: None,
             created_at: 0.0,
             last_activity_at: Some(1.0),
+            engine: "claude".to_owned(),
+            model: None,
         });
     }
 
@@ -107,6 +109,8 @@ impl FakeTx {
             parent_id: parent,
             created_at: 100.0,
             last_activity_at: None,
+            engine: "claude".to_owned(),
+            model: None,
         };
         self.agents.borrow_mut().push(agent.clone());
         agent
@@ -592,6 +596,15 @@ fn a_spawn_waits_for_approval_then_an_assistant_job_starts_it_and_parked_writes_
     harness
         .tx
         .add("login-flake-fixer", LlmEngineState::Starting, &checkout);
+    {
+        let mut agents = harness.tx.agents.borrow_mut();
+        let spawned = agents
+            .iter_mut()
+            .find(|agent| agent.name == "login-flake-fixer")
+            .unwrap();
+        spawned.tags = vec!["backend".to_owned(), "auth".to_owned()];
+        spawned.model = Some("opus".to_owned());
+    }
     harness.tx.set(&job, LlmEngineState::Idle, 104.0);
     let reply = format!(
         "Spawned login-flake-fixer on claude/opus, tag backend, group backend, in {}.",
@@ -605,7 +618,14 @@ fn a_spawn_waits_for_approval_then_an_assistant_job_starts_it_and_parked_writes_
     harness.dispatcher().tick(105.0).unwrap();
     let thread = harness.store.thread(spawn).unwrap();
     assert_eq!(thread.status, ThreadStatus::Done);
-    assert_eq!(thread.answer.as_deref(), Some(reply.as_str()));
+    assert_eq!(
+        thread.answer.unwrap(),
+        format!(
+            "Spawned login-flake-fixer [tags: backend, auth] (claude/opus, {})\n{reply}",
+            checkout.display()
+        ),
+        "the ground truth from tx, then the job's words"
+    );
     assert_eq!(thread.target.as_deref(), Some("login-flake-fixer"));
     assert_eq!(
         harness.tx.stopped.borrow().as_slice(),
@@ -632,6 +652,90 @@ fn a_spawn_waits_for_approval_then_an_assistant_job_starts_it_and_parked_writes_
         [format!(
             "[via dispatch #{follow_up}] @fix-flaky-login also test expired tokens"
         )]
+    );
+}
+
+#[test]
+fn a_spawn_job_that_does_not_name_its_session_is_checked_against_tx() {
+    let mut harness = Harness::new();
+    harness.settings.confirm_first = false;
+    let checkout = repository(&harness.root.join("backend"));
+    harness.script(
+        "write the docs site",
+        classification(0.0, "new_agent", &[("NONE", 1.0)]),
+    );
+    let run_job = |harness: &Harness, spawn: u64, reply: &str, at: f64| -> String {
+        harness
+            .dispatcher()
+            .confirm(spawn, Some(checkout.clone()), at)
+            .unwrap();
+        let job = format!("dispatch-spawn-{spawn}");
+        harness.tx.set(&job, LlmEngineState::Working, at + 101.5);
+        harness.dispatcher().tick(at + 102.0).unwrap();
+        harness.tx.set(&job, LlmEngineState::Idle, at + 104.0);
+        harness
+            .tx
+            .replies
+            .borrow_mut()
+            .insert(job.clone(), reply.to_owned());
+        job
+    };
+
+    // The reply names nothing, but tx knows the job's child: that is the session.
+    let spawn = harness.dispatch("/new write the docs site");
+    let job = run_job(&harness, spawn, "Done, the docs session is up.", 20.0);
+    harness
+        .tx
+        .add("docs-site", LlmEngineState::Starting, &checkout);
+    {
+        let mut agents = harness.tx.agents.borrow_mut();
+        let child = agents
+            .iter_mut()
+            .find(|agent| agent.name == "docs-site")
+            .unwrap();
+        child.parent_id = Some(format!("{job}-id"));
+        child.engine = "codex".to_owned();
+    }
+    harness.dispatcher().tick(130.0).unwrap();
+    let thread = harness.store.thread(spawn).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Done);
+    assert!(
+        thread.answer.as_deref().unwrap().starts_with(&format!(
+            "Spawned docs-site [tags: none] (codex/default model, {})",
+            checkout.display()
+        )),
+        "{thread:?}"
+    );
+    assert_eq!(thread.target.as_deref(), Some("docs-site"));
+
+    // Nothing started: said plainly, the job's words kept.
+    harness.script(
+        "write the api guide",
+        classification(0.0, "new_agent", &[("NONE", 1.0)]),
+    );
+    let second = harness.dispatch("/new write the api guide");
+    run_job(
+        &harness,
+        second,
+        "I could not find a checkout for it.",
+        200.0,
+    );
+    harness.dispatcher().tick(310.0).unwrap();
+    let thread = harness.store.thread(second).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Done);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some(
+            "No new session could be verified. The assistant said: I could not find a checkout for it."
+        )
+    );
+    assert!(
+        harness
+            .tx
+            .posts
+            .borrow()
+            .iter()
+            .all(|post| post.kind == "dispatch-question")
     );
 }
 
@@ -835,9 +939,10 @@ fn a_question_forks_the_agent_and_the_thread_follows_the_fork() {
         thread.answer.as_deref(),
         Some("Linear because the upstream rate limit resets every second.")
     );
-    let post = harness.tx.posts.borrow().last().cloned().unwrap();
-    assert_eq!(post.kind, "answer");
-    assert!(post.summary.contains("Linear because"), "{}", post.summary);
+    assert!(
+        harness.tx.posts.borrow().is_empty(),
+        "the answer is in the dispatch chat, not the inbox"
+    );
 
     // A follow-up goes to the fork; promotion makes it a change fork.
     let thread = ask::followup(&harness.store, &harness.tx, id, "and for timeouts?", 40.0).unwrap();
@@ -1218,14 +1323,8 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
         "stopped once read"
     );
     assert!(
-        harness
-            .tx
-            .posts
-            .borrow()
-            .last()
-            .unwrap()
-            .summary
-            .contains("nothing is waiting on you")
+        harness.tx.posts.borrow().is_empty(),
+        "no dispatch chatter in the inbox"
     );
 
     // No reply ever reaches the transcript: a fallback after the wait, and the agent stops.
@@ -1344,12 +1443,9 @@ fn a_qa_fork_that_ends_before_answering_fails_the_thread_and_refuses_follow_ups(
     let thread = harness.store.thread(id).unwrap();
     assert_eq!(thread.status, ThreadStatus::Failed);
     assert!(thread.error.unwrap().contains("ended before answering"));
-    let post = harness.tx.posts.borrow().last().cloned().unwrap();
-    assert_eq!((post.kind, post.dispatch_id), ("answer", id));
     assert!(
-        post.summary.contains("ended before answering"),
-        "{}",
-        post.summary
+        harness.tx.posts.borrow().is_empty(),
+        "the failure shows in the chat only"
     );
     assert!(
         !harness.dispatcher().has_followups(31.0).unwrap(),
