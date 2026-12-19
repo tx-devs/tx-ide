@@ -2,9 +2,10 @@
 //! `_dispatch-open`, `_dispatch-attach`).
 //!
 //! Strict UI isolation (P5): reads only [`crate::types`] via `tx dispatch ls|explain|watch --json`
-//! and `tx inbox ls|watch --json`, and acts only through CLI verbs. Runs as a resident `tx` view
-//! (`tx-dispatch`, `ViewKind::Dispatch`), switchable via `prefix+s`, embeddable in layouts via
-//! `command: tx dispatch ui`, and reachable in a popup via `keys.open` (`@tx-key-dispatch-open`).
+//! and acts only through CLI verbs; the inbox is its own resident session (`tx-inbox`). Runs as a
+//! resident `tx` view (`tx-dispatch`, `ViewKind::Dispatch`) with the status line on, switchable
+//! via `prefix+s`, embeddable in layouts via `command: tx dispatch ui`, and reachable in a popup
+//! via `keys.open` (`@tx-key-dispatch-open`).
 
 pub mod app;
 pub mod client;
@@ -33,9 +34,9 @@ pub const PANE_OPTION: &str = "@tx_dispatch_pane";
 const POPUP_LOCK: &str = "popup.lock";
 const POPUP_COLUMNS: &str = "124";
 const POPUP_ROWS: &str = "34";
-/// The popup's inside (less its border): the resident's window is sized to this on attach.
+/// The popup's inside, less its border and the status line: the window is sized to this on attach.
 const POPUP_INSIDE_COLUMNS: &str = "122";
-const POPUP_INSIDE_ROWS: &str = "32";
+const POPUP_INSIDE_ROWS: &str = "31";
 
 fn failed(error: impl std::fmt::Display) -> Error {
     Error::failed(error.to_string())
@@ -98,10 +99,9 @@ pub fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<()> {
             },
         )
         .map_err(failed)?;
-        for (option, value) in [("status", "off"), (BUILD_OPTION, stamp.as_str())] {
-            ui.set_session_option(POPUP_SESSION, option, value)
-                .map_err(failed)?;
-        }
+        // Status stays on: switched to via prefix+s, the resident reads as a real tx session.
+        ui.set_session_option(POPUP_SESSION, BUILD_OPTION, &stamp)
+            .map_err(failed)?;
     }
     let window = format!("={POPUP_SESSION}:");
     ui.run(&[

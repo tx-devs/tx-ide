@@ -30,9 +30,9 @@ const BUILD_OPTION: &str = "@tx_inbox_build";
 const POPUP_LOCK: &str = "popup.lock";
 const POPUP_COLUMNS: &str = "110";
 const POPUP_ROWS: &str = "30";
-/// The popup's inside (less its border): the resident's window is exactly this.
+/// The popup's inside, less its border and the status line: the resident's window is exactly this.
 const POPUP_INSIDE_COLUMNS: &str = "108";
-const POPUP_INSIDE_ROWS: &str = "28";
+const POPUP_INSIDE_ROWS: &str = "27";
 /// How often `watch` looks at the store.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -619,10 +619,9 @@ fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
             },
         )
         .map_err(failed)?;
-        for (option, value) in [("status", "off"), (BUILD_OPTION, stamp.as_str())] {
-            ui.set_session_option(POPUP_SESSION, option, value)
-                .map_err(failed)?;
-        }
+        // Status stays on: switched to via prefix+s, the resident reads as a real tx session.
+        ui.set_session_option(POPUP_SESSION, BUILD_OPTION, &stamp)
+            .map_err(failed)?;
     }
     let window = format!("={POPUP_SESSION}:");
     ui.run(&[
