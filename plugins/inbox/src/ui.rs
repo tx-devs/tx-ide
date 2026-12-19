@@ -44,7 +44,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("s", "snooze the item"),
             ("g", "go to the item's agent"),
             ("o", "open the item's artifact"),
-            ("f", "filter: needs reply (default) / all open"),
+            ("f", "filter: needs you (default) / all open"),
             ("?", "toggle this help"),
             ("q / Esc", "detach (resident) or quit"),
         ],
@@ -97,30 +97,31 @@ impl Pane {
 /// Which open items the list shows (`f` toggles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
-    /// Waiting, decision, blocked and dispatch-question items: what asks for a reply.
+    /// What needs the operator: waiting, decision, blocked and dispatch-question items, and
+    /// finished work (`done`); fyi, answers and dispatch acks wait behind `f`.
     #[default]
-    NeedsReply,
+    NeedsYou,
     AllOpen,
 }
 
 impl Filter {
     pub fn label(self) -> &'static str {
         match self {
-            Filter::NeedsReply => "needs reply",
+            Filter::NeedsYou => "needs you",
             Filter::AllOpen => "all open",
         }
     }
 
     pub fn toggled(self) -> Self {
         match self {
-            Filter::NeedsReply => Filter::AllOpen,
-            Filter::AllOpen => Filter::NeedsReply,
+            Filter::NeedsYou => Filter::AllOpen,
+            Filter::AllOpen => Filter::NeedsYou,
         }
     }
 
     fn shows(self, item: &Item) -> bool {
         match self {
-            Filter::NeedsReply => item.kind.needs_reply(),
+            Filter::NeedsYou => item.kind.needs_you(),
             Filter::AllOpen => true,
         }
     }
@@ -527,8 +528,8 @@ pub fn render(app: &App, frame: &mut Frame) {
     );
     let empty = match (app.pane, app.filter) {
         (Pane::Detail, _) => "No item selected in the list pane.",
-        (_, Filter::NeedsReply) if open > 0 => "Nothing needs your reply. f shows all open items.",
-        _ => "Nothing needs you.",
+        (_, Filter::NeedsYou) if open > 0 => "Nothing needs you. f shows all open items.",
+        _ => "Nothing open.",
     };
     match app.pane {
         _ if app.items.is_empty() => frame.render_widget(

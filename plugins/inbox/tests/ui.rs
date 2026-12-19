@@ -196,32 +196,38 @@ fn help_overlay_toggles_and_lists_every_binding() {
 }
 
 #[test]
-fn the_list_shows_what_needs_a_reply_until_f_shows_all_open() {
+fn the_list_shows_what_needs_you_and_finished_work_until_f_shows_all_open() {
     let mut app = App::new(&inbox(), NOW, Pane::Both);
-    assert_eq!(app.filter, Filter::NeedsReply);
+    assert_eq!(app.filter, Filter::NeedsYou);
     let agents =
         |app: &App| -> Vec<String> { app.items.iter().map(|item| item.agent.clone()).collect() };
-    assert_eq!(agents(&app), ["alpha"]);
+    assert_eq!(
+        agents(&app),
+        ["alpha", "beta"],
+        "waiting and done; the fyi waits behind f"
+    );
     let screen = draw(&app, 100, 16);
     assert!(
-        screen.contains("needs reply · 1 of 3 open · 2 new  (f: all open)"),
+        screen.contains("needs you · 2 of 3 open · 2 new  (f: all open)"),
         "{screen}"
     );
     app.handle_key(key(KeyCode::Char('f')));
     assert_eq!(agents(&app), ["alpha", "gamma", "beta"]);
     check_snapshot("ui-all-open-100x16.txt", &draw(&app, 100, 16));
-    // The selection stays on its item across the toggle; back to the default when it is hidden.
+    // The selection stays on its item across the toggle.
+    app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Char('f')));
-    assert_eq!(app.selected_item().unwrap().agent, "alpha");
+    assert_eq!(app.selected_item().unwrap().agent, "beta");
 
     let mut quiet = Inbox::default();
     quiet.upsert(post("gamma", Kind::Fyi, "Docs rebuilt."), NOW);
+    quiet.upsert(post("delta", Kind::Answer, "#3: 30s."), NOW);
     let app = App::new(&quiet, NOW, Pane::Both);
-    assert!(app.items.is_empty());
+    assert!(app.items.is_empty(), "fyi and answers wait behind f");
     let screen = draw(&app, 80, 8);
     assert!(
-        screen.contains("Nothing needs your reply. f shows all open items."),
+        screen.contains("Nothing needs you. f shows all open items."),
         "{screen}"
     );
 }

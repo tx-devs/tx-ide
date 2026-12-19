@@ -66,7 +66,13 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 
-    /// The kinds that ask the operator for a reply: the inbox's default filter.
+    /// What the inbox shows by default: what asks for a reply, and finished work. The rest
+    /// (fyi, answers, dispatch acks) waits behind `f`.
+    pub fn needs_you(self) -> bool {
+        self.needs_reply() || self == Kind::Done
+    }
+
+    /// The kinds that ask the operator for a reply.
     pub fn needs_reply(self) -> bool {
         matches!(
             self,

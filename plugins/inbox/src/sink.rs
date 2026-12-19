@@ -3,7 +3,8 @@
 //! changed. It never waits: one bounded transcript read, one store write, the status line.
 //!
 //! - idle, waiting: a `waiting` item, summarised by [`last_reply`].
-//! - idle, finished after working, for the agents `finished` covers: a `done` item, unless the
+//! - idle, finished after working, for the agents `finished` covers (`own`: the operator's, the
+//!   assistant's and dispatch jobs' starts): a `done` item, unless the
 //!   agent posted an open item itself (its own words beat a transcript excerpt). The dispatcher's
 //!   temporary helpers ([`HELPER_TAGS`]) never get one: dispatch reports their answers itself.
 //! - working again, or ended: its open state item closes (`answered` / `dismissed`).
@@ -23,7 +24,9 @@ const ASSISTANT_TAG: &str = "tx-system";
 const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
 /// The dispatcher's temporary helper agents (answering agents, Q&A forks, IDE jobs), repeated
 /// here so that this plugin does not link dispatch.
-pub const HELPER_TAGS: [&str; 3] = ["dispatch-ask", "dispatch-qa", "dispatch-job"];
+pub const HELPER_TAGS: [&str; 3] = ["dispatch-ask", "dispatch-qa", DISPATCH_JOB_TAG];
+/// Dispatch's IDE and spawn jobs: helpers themselves, but what they start is the operator's.
+const DISPATCH_JOB_TAG: &str = "dispatch-job";
 
 /// Whether `agent` is one of the dispatcher's temporary helpers.
 pub fn is_helper(agent: &Agent) -> bool {
@@ -134,12 +137,17 @@ fn is_own(core: &TxCore, agent: &Agent) -> Result<bool, String> {
         None => Ok(true),
         Some(parent) => core
             .get_agent(parent)
-            .map(|parent| {
-                parent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
-                    && parent.roles.iter().any(|role| role == ASSISTANT_ROLE)
-            })
+            .map(|parent| starts_for_the_operator(&parent))
             .map_err(|error| error.to_string()),
     }
+}
+
+/// Whether what `parent` starts is the operator's own: the assistant, and dispatch's jobs (a
+/// confirmed spawn is a `dispatch-job` that runs `tx create` for the operator).
+pub fn starts_for_the_operator(parent: &Agent) -> bool {
+    let assistant = parent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
+        && parent.roles.iter().any(|role| role == ASSISTANT_ROLE);
+    assistant || parent.tags.iter().any(|tag| tag == DISPATCH_JOB_TAG)
 }
 
 impl EventSink for Sink {
@@ -229,5 +237,23 @@ mod tests {
             !is_helper(&helper),
             "a change fork is real work, reported as usual"
         );
+    }
+
+    #[test]
+    fn the_assistant_and_dispatch_jobs_start_agents_for_the_operator() {
+        let mut parent = agent(LlmEngineState::Idle, None);
+        assert!(
+            !starts_for_the_operator(&parent),
+            "another agent's fork is not the operator's"
+        );
+        parent.tags = vec!["dispatch-job".to_owned()];
+        assert!(starts_for_the_operator(&parent), "a dispatch spawn job");
+        parent.tags = vec![ASSISTANT_TAG.to_owned()];
+        assert!(
+            !starts_for_the_operator(&parent),
+            "the tag alone is not the assistant"
+        );
+        parent.roles = vec![ASSISTANT_ROLE.to_owned()];
+        assert!(starts_for_the_operator(&parent), "the assistant");
     }
 }

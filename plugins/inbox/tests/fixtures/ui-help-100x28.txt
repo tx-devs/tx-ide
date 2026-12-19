@@ -1,14 +1,14 @@
- Inbox  needs reply · 1 of 3 open · 2 new  (f: all open)
+ Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
 ┌ Items ───────────┌ Keyboard Shortcuts · Esc closes ──────────────────────────┐───────────────────┐
 │▸● ! waiting   alp│Items                                                      │rgent              │
-│                  │  j/k ↓/↑      select an item                              │                   │
+│ ●   done      bet│  j/k ↓/↑      select an item                              │                   │
 │                  │  Enter        mark the item seen                          │                   │
 │                  │  r            reply to the item's agent                   │d? Approve or deny.│
 │                  │  d            dismiss the item                            │                   │
 │                  │  s            snooze the item                             │                   │
 │                  │  g            go to the item's agent                      │at the retry       │
 │                  │  o            open the item's artifact                    │                   │
-│                  │  f            filter: needs reply (default) / all open    │                   │
+│                  │  f            filter: needs you (default) / all open      │                   │
 │                  │  ?            toggle this help                            │                   │
 │                  │  q / Esc      detach (resident) or quit                   │                   │
 │                  │Split view (--pane both)                                   │                   │
