@@ -15,6 +15,7 @@ use tx_core::{
     TxCore,
 };
 
+use crate::settings::AskLaunch;
 use crate::types::DispatchId;
 use crate::{Error, Result};
 
@@ -99,9 +100,10 @@ pub trait Tx {
     fn fork(&self, source: &str, name: &str, tag: &str, prompt: &str) -> Result<AgentInfo>;
     /// A fresh headless TX-ASSISTANT job (COMMON + TX-ASSISTANT, in the assistant's home).
     fn job(&self, name: &str, prompt: &str) -> Result<AgentInfo>;
-    /// `tx create <name> --cwd <assistant home> --tag dispatch-ask --prompt <prompt>`: a
-    /// temporary agent that answers one global question.
-    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo>;
+    /// `tx create <name> --cwd <assistant home> --tag dispatch-ask --agent <agent> --role COMMON
+    /// [--model M] [--effort E] --prompt <prompt>`: a light temporary agent that answers one
+    /// global question.
+    fn ask(&self, name: &str, prompt: &str, launch: AskLaunch<'_>) -> Result<AgentInfo>;
     /// The final reply of `agent`'s current turn, read from its transcript; `None` while there is
     /// none (still working, not flushed yet, an unsupported engine, no transcript).
     fn last_reply(&self, agent: &str) -> Option<String>;
@@ -221,12 +223,29 @@ impl Tx for CoreTx<'_> {
         self.info(&id)
     }
 
-    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo> {
+    fn ask(&self, name: &str, prompt: &str, launch: AskLaunch<'_>) -> Result<AgentInfo> {
         let home = tx_assistant::ensure_home(self.core)?;
         let home = home.to_string_lossy();
-        let id = self.run_tx(&[
-            "create", name, "--cwd", &home, "--tag", ASK_TAG, "--prompt", prompt,
-        ])?;
+        let mut arguments = vec![
+            "create",
+            name,
+            "--cwd",
+            &home,
+            "--tag",
+            ASK_TAG,
+            "--agent",
+            launch.agent,
+            "--role",
+            tx_assistant::COMMON_ROLE,
+        ];
+        if let Some(model) = launch.model {
+            arguments.extend(["--model", model]);
+        }
+        if let Some(effort) = launch.effort {
+            arguments.extend(["--effort", effort]);
+        }
+        arguments.extend(["--prompt", prompt]);
+        let id = self.run_tx(&arguments)?;
         self.info(&self.id(id.trim())?)
     }
 

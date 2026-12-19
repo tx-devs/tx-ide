@@ -10,6 +10,7 @@ use std::process::Command;
 
 use tx_core::state::{IdleReason, LlmEngineState};
 use tx_dispatch::route::classifier::{Classifier, ClassifierInput};
+use tx_dispatch::settings::AskLaunch;
 use tx_dispatch::store::Store;
 use tx_dispatch::tx::{AgentInfo, InboxItem, InboxPost, Tx};
 use tx_dispatch::types::{
@@ -31,6 +32,8 @@ struct FakeTx {
     replies: RefCell<BTreeMap<String, String>>,
     /// The answering agents started: name and prompt.
     asked: RefCell<Vec<(String, String)>>,
+    /// How each answering agent was launched.
+    ask_launches: RefCell<Vec<String>>,
     stopped: RefCell<Vec<String>>,
     /// The TX-ASSISTANT jobs started: name and prompt.
     jobs: RefCell<Vec<(String, String)>>,
@@ -169,10 +172,16 @@ impl Tx for FakeTx {
         ))
     }
 
-    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo> {
+    fn ask(&self, name: &str, prompt: &str, launch: AskLaunch<'_>) -> Result<AgentInfo> {
         self.asked
             .borrow_mut()
             .push((name.to_owned(), prompt.to_owned()));
+        self.ask_launches.borrow_mut().push(format!(
+            "--agent {} --model {} --effort {}",
+            launch.agent,
+            launch.model.unwrap_or("-"),
+            launch.effort.unwrap_or("-")
+        ));
         Ok(self.new_agent(
             name,
             PathBuf::from("/assistant-home"),
@@ -1159,6 +1168,11 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
     assert_eq!(asker, format!("dispatch-ask-{id}"));
     let (name, prompt) = harness.tx.asked.borrow()[0].clone();
     assert_eq!(name, asker);
+    assert_eq!(
+        harness.tx.ask_launches.borrow()[0],
+        "--agent claude --model claude-sonnet-5-5 --effort 1",
+        "a light, quick answering agent by default"
+    );
     let context_path = harness.store.path(&format!("asks/ask-{id}.md"));
     assert!(
         prompt.contains(&context_path.display().to_string()),
@@ -1169,7 +1183,7 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
         "a pointer to the full history: {prompt}"
     );
     assert!(
-        prompt.len() < 512,
+        prompt.len() < 1024,
         "the prompt stays far under the tmux limit"
     );
     let context = std::fs::read_to_string(&context_path).unwrap();

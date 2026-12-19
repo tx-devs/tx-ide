@@ -23,6 +23,10 @@ use tx_inbox::last_reply::summarize;
 pub const MEMORY_TURNS: usize = 60;
 /// The longest outcome a recalled turn shows, in characters.
 const MEMORY_CHARACTERS: usize = 200;
+/// How a global question's answering agent replies: briefly, in plain words.
+pub const ANSWER_STYLE: &str = "Skip any self-introduction. Reply in 1-3 short, direct sentences \
+     max (plain text, no headers, no bullet essays, no filler). Only inspect files if strictly \
+     needed.";
 /// Agents listed in a global question's context.
 const GLOBAL_LIMIT: usize = 12;
 
@@ -134,6 +138,7 @@ pub fn ask_context(
     );
     format!(
         "# Dispatch #{id}: the operator's question\n\n{text}\n\n{note}\
+         ## How to answer\n\n{ANSWER_STYLE}\n\n\
          ## Agents (live Agent Cards)\n\n{}\n\n\
          ## Open inbox items\n\n{items}\n\n\
          ## Recent dispatch chat (oldest first, for follow-ups)\n\n{}\n",
@@ -227,8 +232,8 @@ pub fn spawned_name(reply: &str) -> Option<String> {
 pub fn ask_prompt(id: DispatchId, context: &Path, threads: &Path) -> String {
     format!(
         "[dispatch #{id}] Read {} (the operator's question, the live agents, the open inbox and the \
-         recent dispatch chat; older dispatch history is in {}) and answer the question concisely \
-         in plain text. Read-only: do not edit, create or delete any files, and do not start, \
+         recent dispatch chat; older dispatch history is in {}) and answer the question. \
+         {ANSWER_STYLE} Read-only: do not edit, create or delete any files, and do not start, \
          message or stop agents.",
         context.display(),
         threads.display()
@@ -477,6 +482,10 @@ mod tests {
             &[],
         );
         assert!(
+            empty.contains(&format!("## How to answer\n\n{ANSWER_STYLE}")),
+            "{empty}"
+        );
+        assert!(
             empty.starts_with("# Dispatch #8: the operator's question\n\nstatus?\n\nNote: alpha could not be forked yet.\n\n"),
             "{empty}"
         );
@@ -534,8 +543,9 @@ mod tests {
             prompt.contains("do not edit, create or delete any files"),
             "{prompt}"
         );
+        assert!(prompt.contains(ANSWER_STYLE), "{prompt}");
         assert!(
-            !prompt.contains('\n') && prompt.len() < 512,
+            !prompt.contains('\n') && prompt.len() < 1024,
             "safe for tmux: {prompt}"
         );
     }

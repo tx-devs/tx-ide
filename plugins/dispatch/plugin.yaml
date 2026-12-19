@@ -11,6 +11,9 @@ settings:
   jev_api_key_env: TYPESAFE_API_KEY                    # the variable holding the key; unset: the heuristic fallback classifier
   sticky_ttl_secs: 60                                  # how long the last write's agent is offered as a follow-up target
   qa_idle_ttl_mins: 45                                 # an unpromoted Q&A fork idle this long is stopped
+  ask_agent: claude                                    # the agent definition answering global questions: plain Claude Code, no skills or MCP servers
+  ask_model: claude-sonnet-5-5                         # its model; null or empty: the definition's default
+  ask_effort: "1"                                      # its effort (claude: 1-5 or low…max); empty: the definition's default
   keys:
     open: D                                            # prefix+D: the front-door TUI in a popup (bound once the TUI lands)
 

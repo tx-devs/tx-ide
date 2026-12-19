@@ -413,7 +413,11 @@ impl Dispatcher<'_> {
         let context = ask::ask_context(id, &thread.text, note, cards, inbox, &recent);
         let context_path = self.store.write_ask_context(id, &context)?;
         let prompt = ask::ask_prompt(id, &context_path, &self.store.path(THREADS_FILE));
-        let agent = self.tx.ask(&format!("dispatch-ask-{id}"), &prompt)?;
+        let agent = self.tx.ask(
+            &format!("dispatch-ask-{id}"),
+            &prompt,
+            self.settings.ask_launch(),
+        )?;
         let name = agent.name.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::Reading;
