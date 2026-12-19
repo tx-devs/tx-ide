@@ -27,6 +27,50 @@ impl Focus {
     }
 }
 
+/// Which threads the Live Threads list shows (`f` toggles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadFilter {
+    /// Everything not answered, sent, merged or closed: what may still need the operator.
+    #[default]
+    Active,
+    All,
+}
+
+impl ThreadFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThreadFilter::Active => "active",
+            ThreadFilter::All => "all",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            ThreadFilter::Active => ThreadFilter::All,
+            ThreadFilter::All => ThreadFilter::Active,
+        }
+    }
+
+    pub fn shows(self, thread: &Thread) -> bool {
+        match self {
+            ThreadFilter::Active => !matches!(
+                thread.status,
+                ThreadStatus::Answered
+                    | ThreadStatus::Sent
+                    | ThreadStatus::Merged
+                    | ThreadStatus::Closed
+            ),
+            ThreadFilter::All => true,
+        }
+    }
+}
+
+/// The threads list's share of the width, and its bounds and step for `[` / `]`.
+pub const SPLIT_DEFAULT: u16 = 42;
+pub const SPLIT_MINIMUM: u16 = 20;
+pub const SPLIT_MAXIMUM: u16 = 80;
+pub const SPLIT_STEP: u16 = 5;
+
 /// What pressing Enter in the always-open input bar will execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputMode {
@@ -213,7 +257,13 @@ impl TextInput {
 #[derive(Clone, Debug)]
 pub struct App {
     pub focus: Focus,
+    /// Every thread, sorted.
+    pub all_threads: Vec<Thread>,
+    /// What the list shows: `all_threads` through `filter`.
     pub threads: Vec<Thread>,
+    pub filter: ThreadFilter,
+    /// The threads list's share of the width, in percent.
+    pub split_percent: u16,
     pub selected_thread: usize,
     pub explanations: BTreeMap<DispatchId, Vec<LedgerEntry>>,
     pub requested_explanations: BTreeSet<DispatchId>,
@@ -233,7 +283,10 @@ impl App {
     pub fn new(now: f64) -> Self {
         Self {
             focus: Focus::Input,
+            all_threads: Vec::new(),
             threads: Vec::new(),
+            filter: ThreadFilter::default(),
+            split_percent: SPLIT_DEFAULT,
             selected_thread: 0,
             explanations: BTreeMap::new(),
             requested_explanations: BTreeSet::new(),
@@ -250,28 +303,33 @@ impl App {
     }
 
     pub fn set_threads(&mut self, threads: Vec<Thread>) {
-        let previous_id = self.selected_thread().map(|thread| thread.id);
-        self.threads = threads;
-        sort_threads(&mut self.threads);
-        self.reselect(previous_id);
+        self.all_threads = threads;
+        self.apply_filter();
     }
 
     pub fn upsert_thread(&mut self, thread: Thread) {
-        let previous_id = self.selected_thread().map(|existing| existing.id);
         match self
-            .threads
+            .all_threads
             .iter_mut()
             .find(|existing| existing.id == thread.id)
         {
             Some(existing) => *existing = thread,
-            None => self.threads.push(thread),
+            None => self.all_threads.push(thread),
         }
-        sort_threads(&mut self.threads);
-        self.reselect(previous_id);
+        self.apply_filter();
     }
 
-    /// Keeps the selection on the same thread after a re-sort, else clamps it.
-    fn reselect(&mut self, previous_id: Option<DispatchId>) {
+    /// Rebuilds `threads` from `all_threads`; the selection stays on the same thread when it is
+    /// still shown, else it is clamped.
+    fn apply_filter(&mut self) {
+        let previous_id = self.selected_thread().map(|thread| thread.id);
+        sort_threads(&mut self.all_threads);
+        self.threads = self
+            .all_threads
+            .iter()
+            .filter(|thread| self.filter.shows(thread))
+            .cloned()
+            .collect();
         self.selected_thread = previous_id
             .and_then(|id| self.threads.iter().position(|thread| thread.id == id))
             .unwrap_or(self.selected_thread)
@@ -335,14 +393,14 @@ impl App {
     }
 
     pub fn active_threads_count(&self) -> usize {
-        self.threads
+        self.all_threads
             .iter()
             .filter(|thread| thread.status.is_active())
             .count()
     }
 
     pub fn pending_confirm_count(&self) -> usize {
-        self.threads
+        self.all_threads
             .iter()
             .filter(|thread| ThreadBadge::of(thread) == ThreadBadge::Confirming)
             .count()
@@ -465,6 +523,20 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('f') => {
+                self.filter = self.filter.toggled();
+                self.detail_scroll = 0;
+                self.apply_filter();
+            }
+            KeyCode::Char('[') => {
+                self.split_percent = self
+                    .split_percent
+                    .saturating_sub(SPLIT_STEP)
+                    .max(SPLIT_MINIMUM);
+            }
+            KeyCode::Char(']') => {
+                self.split_percent = (self.split_percent + SPLIT_STEP).min(SPLIT_MAXIMUM);
+            }
             KeyCode::Char('i') | KeyCode::Char('/') => {
                 self.input_mode = InputMode::Dispatch;
                 self.focus = Focus::Input;
@@ -695,6 +767,63 @@ mod tests {
         app.handle_key(key(KeyCode::F(1)));
         app.handle_key(key(KeyCode::F(1)));
         assert!(!app.show_help);
+    }
+
+    #[test]
+    fn threads_default_to_active_and_f_shows_all() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![
+            sample_thread(1, ThreadStatus::Sent, Some("alpha")),
+            sample_thread(2, ThreadStatus::Confirming, Some("beta")),
+            sample_thread(3, ThreadStatus::Merged, Some("alpha")),
+            sample_thread(4, ThreadStatus::Running, Some("gamma")),
+            sample_thread(5, ThreadStatus::Answered, Some("alpha")),
+            sample_thread(6, ThreadStatus::Closed, Some("alpha")),
+        ]);
+        let ids = |app: &App| {
+            app.threads
+                .iter()
+                .map(|thread| thread.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(app.filter, ThreadFilter::Active);
+        assert_eq!(ids(&app), [4, 2]);
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_thread().unwrap().id, 2);
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.filter, ThreadFilter::All);
+        assert_eq!(ids(&app).len(), 6);
+        assert_eq!(app.selected_thread().unwrap().id, 2, "selection kept");
+        // A confirmed thread (now sent) leaves the active list live.
+        app.handle_key(key(KeyCode::Char('f')));
+        app.upsert_thread(sample_thread(2, ThreadStatus::Sent, Some("beta")));
+        assert_eq!(ids(&app), [4]);
+        assert_eq!(app.selected_thread().unwrap().id, 4);
+        // In the input bar `f` is text.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.filter, ThreadFilter::Active);
+        assert_eq!(app.input.text, "f");
+    }
+
+    #[test]
+    fn brackets_resize_the_split_in_steps_within_bounds_outside_input() {
+        let mut app = App::new(500.0);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.split_percent, SPLIT_DEFAULT, "typed into the input bar");
+        assert_eq!(app.input.text, "]");
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.split_percent, 47);
+        for _ in 0..20 {
+            app.handle_key(key(KeyCode::Char(']')));
+        }
+        assert_eq!(app.split_percent, SPLIT_MAXIMUM);
+        for _ in 0..20 {
+            app.handle_key(key(KeyCode::Char('[')));
+        }
+        assert_eq!(app.split_percent, SPLIT_MINIMUM);
     }
 
     #[test]

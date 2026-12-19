@@ -2,8 +2,9 @@
 //!
 //! Layout:
 //! - Header bar (1 row): title, active threads count, pending confirm count.
-//! - Body (left 42% / right 58%):
-//!   - Left: Live Threads (`#id`, status badge, target agent, `[parent updated]` badge).
+//! - Body (left 42% / right 58% by default; `[` / `]` move the split in 5% steps, 20–80%):
+//!   - Left: Live Threads (`#id`, status badge, target agent, `[parent updated]` badge), active
+//!     ones only until `f` shows all.
 //!   - Right: Thread Detail (confirm/approval/ask banner when applicable, Q&A / change fork and
 //!     merge state, routing explanation).
 //! - Bottom: Always-open input bar (3 rows) + keybind/status footer (1 row) ending in `? help`.
@@ -29,8 +30,7 @@ use crate::types::{
 use super::app::{App, Focus, InputMode, ThreadBadge};
 use super::client::sanitize_single_line;
 
-const KEYS_LIST: &str =
-    "Tab input  j/k move  Enter confirm  a ask  M merge  R redirect  g goto  q quit  ? help";
+const KEYS_LIST: &str = "Tab input  j/k move  Enter confirm  a ask  M merge  R redirect  g goto  f filter  [/] split  q quit  ? help";
 const KEYS_INPUT: &str = "Enter send  Esc cancel/threads  Tab threads  F1 help";
 
 /// Every binding, grouped, as shown in the `?` / F1 overlay.
@@ -62,6 +62,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("M", "merge a change fork back"),
             ("R", "redirect the thread to another agent"),
             ("g", "go to the target (or fork) agent"),
+            ("f", "filter: active (default) / all threads"),
+            (
+                "[ / ]",
+                "narrow / widen the threads list (5% steps, 20–80%)",
+            ),
             ("i or /", "focus the input bar"),
             ("?", "toggle this help"),
             ("q / Esc", "detach (resident) or quit"),
@@ -135,9 +140,11 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     render_header(app, frame, header_area);
 
-    let [threads_area, detail_area] =
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .areas(body_area);
+    let [threads_area, detail_area] = Layout::horizontal([
+        Constraint::Percentage(app.split_percent),
+        Constraint::Percentage(100 - app.split_percent),
+    ])
+    .areas(body_area);
 
     render_threads(app, frame, threads_area);
     render_detail(app, frame, detail_area);
@@ -248,15 +255,26 @@ fn badge_style(badge: ThreadBadge) -> Style {
 fn render_threads(app: &App, frame: &mut Frame, area: Rect) {
     let theme = active();
     let focused = app.focus == Focus::Threads;
-    let title = format!(" Live Threads ({}) ", app.threads.len());
+    let title = format!(
+        " Live Threads · {} {} of {} (f: {}) ",
+        app.filter.label(),
+        app.threads.len(),
+        app.all_threads.len(),
+        app.filter.toggled().label()
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(focused))
         .title(Span::styled(title, title_style(focused)));
 
     if app.threads.is_empty() {
+        let empty = if app.all_threads.is_empty() {
+            "No dispatch threads yet — type below and press Enter."
+        } else {
+            "Nothing active — f shows all threads."
+        };
         frame.render_widget(
-            Paragraph::new("No dispatch threads yet — type below and press Enter.")
+            Paragraph::new(empty)
                 .style(theme.style(Role::Muted))
                 .wrap(Wrap { trim: true })
                 .block(block),
@@ -812,7 +830,10 @@ mod tests {
         let app = App::new(1_000.0);
         let text = render_snapshot(&app, 110, 30);
         assert!(text.contains("tx dispatch"), "{text}");
-        assert!(text.contains("Live Threads (0)"), "{text}");
+        assert!(
+            text.contains("Live Threads · active 0 of 0 (f: all)"),
+            "{text}"
+        );
         assert!(text.contains("No dispatch threads yet"), "{text}");
         assert!(text.contains("Thread Detail"), "{text}");
         assert!(text.contains("Dispatch Input"), "{text}");
@@ -942,6 +963,10 @@ mod tests {
         app.last_ack = Some("#42 queued".to_owned());
 
         let text = render_snapshot(&app, 120, 32);
+        assert!(
+            text.contains("Live Threads · active 2 of 2 (f: all)"),
+            "{text}"
+        );
         assert!(text.contains("1 awaiting confirm"), "{text}");
         assert!(text.contains("alpha"), "{text}");
         assert!(text.contains("[confirming]"), "{text}");
@@ -950,5 +975,46 @@ mod tests {
         assert!(text.contains("Routing Explanation"), "{text}");
         assert!(text.contains("classifier: jev"), "{text}");
         assert!(text.contains("#42 queued"), "{text}");
+    }
+
+    #[test]
+    fn the_split_follows_the_brackets_and_the_title_counts_hidden_threads() {
+        let mut app = App::new(1_000.0);
+        let done = Thread {
+            id: 7,
+            text: "use redis".to_owned(),
+            status: ThreadStatus::Sent,
+            action: None,
+            target: Some("alpha".to_owned()),
+            reason: String::new(),
+            answer: None,
+            fork: None,
+            job: None,
+            merge: None,
+            inbox_item: None,
+            focus_envelope: None,
+            cwd: None,
+            error: None,
+            created_at: 900.0,
+            updated_at: 900.0,
+        };
+        app.set_threads(vec![done]);
+        let text = render_snapshot(&app, 100, 20);
+        assert!(text.contains("active 0 of 1 (f: all)"), "{text}");
+        assert!(
+            text.contains("Nothing active — f shows all threads."),
+            "{text}"
+        );
+        let detail_corner = |text: &str| {
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .chars()
+                .position(|character| character == '┐')
+        };
+        assert_eq!(detail_corner(&text), Some(41), "{text}");
+        app.split_percent = 60;
+        let text = render_snapshot(&app, 100, 20);
+        assert_eq!(detail_corner(&text), Some(59), "{text}");
     }
 }
