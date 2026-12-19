@@ -177,8 +177,16 @@ engine it has a verb for the server itself:
   `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
-  from. A recording that is not live stays in the run directory until it is transcribed and
-  is deleted then; nothing listens before the key is pressed, and an agent only ever gets text.
+  from. A recording that is not live is kept in memory, is a file in the run directory for
+  the moment the server transcribes it, and is dropped if nobody ends it in ten minutes;
+  nothing listens before the key is pressed, and an agent only ever gets text.
+
+  The message that it records (`● recording…`, `● listening…`) comes about a second after
+  the key: what the recorder gives first is held back while its pace is taken, and is heard
+  all the same. ffmpeg now and then takes a microphone's samples for another format than they
+  are in and hands on twice the bytes, of noise (seen with a USB headset, about one opening
+  in five); a recorder out of pace is opened again, up to four times, and what was said
+  before it kept pace is then lost.
 
 ## The IDE
 
