@@ -35,6 +35,7 @@ tier `ide`, and `full`, the default, adds tier `extra`.
 | `timeline` | ide | `tx-timeline` |
 | `tune` | ide | `tx-tune` |
 | `usage` | ide | `tx-usage` |
+| `engine-neywa` | extra | `tx-engine-neywa` |
 | `mockup` | extra | `tx-mockup` |
 | `tour` | extra | `tx-tour` |
 | `tutor` | extra | `tx-tutor` |
@@ -140,6 +141,33 @@ together with your global `~/.gemini/config` servers, so those load too, along w
 hooks, skills and rules and `~/.agents/skills`. agy expands no `${VAR}`: a stdio server's `env`
 may pass a variable only under its own name, and a header naming one is refused. `tx harness
 check --engine antigravity` lists all of this.
+
+**`engine-neywa`** runs Claude Code against a local model server (Nativ, or `mlx_vlm server`)
+that speaks the Anthropic Messages API: the launch is `engine-claude`'s, with the environment
+that keeps every request on the server (`settings.base_url`) and its prefix cache warm, and a
+status line under the prompt that names the engine, the model and the server's figures
+([Tune](tune.md#stats)). `prepare` checks the server and loads the agent's model. Beside the
+engine it has a verb for the server itself:
+
+- `tx neywa models | load <model> | unload [--server URL]`: what the server holds, by hand; the
+  `tune` plugin's menu (prefix+M) is the screen over these ([Tune](tune.md#models)).
+- `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
+  (`POST /v1/audio/transcriptions`): the model named by `settings.speech_model`, else the speech
+  model the server holds; `settings.speech_language` names the language.
+- **Push to talk.** prefix+v starts recording the microphone; prefix+v again stops, has the
+  recording transcribed, and types what was heard into the pane the key was pressed in, where
+  it waits at the prompt to be read, mended and sent. That is any agent's prompt, whatever its
+  engine. Ending with prefix+V instead asks the text of the tx-assistant, which is how tx itself
+  is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v drops
+  the recording. Either key starts one; the key that ends it says where the text goes. The
+  outcome (`● recording…`, `heard: …`, or what went wrong) shows on tmux's message line.
+
+  The recorder is `ffmpeg` (`brew install ffmpeg`), on `settings.microphone`: `:default`, or
+  `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
+  runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
+  macOS asks once for microphone access for the terminal app the IDE's tmux server was started
+  from. The recording stays in the run directory until it is transcribed and is deleted then;
+  nothing listens before the key is pressed, and an agent only ever gets text.
 
 ## The IDE
 
