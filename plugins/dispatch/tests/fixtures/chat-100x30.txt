@@ -18,13 +18,13 @@
 │▸ 1. Yes — spawn add-rate-limiting in /src/backend                                                │
 │  2. No — cancel                                                                                  │
 │  3. Other — type a target agent or a message below                                               │
-│↑/↓ choose · Enter pick · 1-9 pick · y approve · n cancel · or just type a message                │
+│Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ ↑/↓ Enter 1-9 y/n answer the card · or type a new line ──────────────────────────────────────────┐
+┌ [INSERT]  Enter sends · Alt+Enter new line · Esc NORMAL ─────────────────────────────────────────┐
 │> Type what you want done…                                                                        │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- Enter send · ↑/↓ 1-9 y/n card · Alt+Enter newline · PgUp/PgDn scroll · Esc quit · ? help
+ Enter send · Alt+Enter newline · Esc NORMAL · PgUp/PgDn scroll · Tab decision · F1 help

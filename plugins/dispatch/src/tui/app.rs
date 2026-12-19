@@ -4,13 +4,17 @@
 //! no terminal or process I/O so every interaction is testable directly. The inbox is its own
 //! resident session (`tx-inbox`), not part of this view.
 //!
+//! Input is Vim-modal ([`InputMode`]). INSERT (the default) is typing: Enter sends, Alt+Enter or
+//! Ctrl+J starts a new line, Esc goes to NORMAL. NORMAL keys are commands: the choice card, chat
+//! scrolling (j/k without a card, Ctrl-u/Ctrl-d, gg/G), input edits (i a o I A, w b 0 $, x, dd),
+//! `?` for the shortcuts and `q` to detach or quit.
+//!
 //! While threads wait for the operator, a numbered choice card ([`choices`]) for one of them —
-//! "Decision K/N" — sits over the input; Tab / Shift+Tab (and ←/→ on empty input) move between
-//! the decisions, the newest first shown. With the input empty: ↑/↓ move its `▸`, Enter picks the
-//! `▸` option, `1`–`9` pick that option, `y` approves (confirm and spawn cards), `n` cancels.
-//! `Other` turns the input into a reply to that thread (Esc cancels): one word redirects it to
-//! that agent; anything longer closes it and dispatches the reply with the original as context
-//! (`Regarding "<line>": <reply>`).
+//! "Decision K/N" — sits over the input. In NORMAL: h/l (or Tab / Shift+Tab, in either mode) move
+//! between the decisions, j/k move its `▸`, Enter picks the `▸` option, `1`–`9` pick that option,
+//! `y` approves (confirm and spawn cards), `n` cancels. `Other` switches to INSERT replying to that
+//! thread (Esc cancels): one word redirects it to that agent; anything longer closes it and
+//! dispatches the reply with the original as context (`<reply> (re #N: "<line>")`).
 //!
 //! What Enter does with typed input — never blocked by a card:
 //! - `/explain [N]`: toggles thread N's routing note (the latest thread without N); `/merge N`:
@@ -29,6 +33,23 @@ use super::client::{BackendMessage, sanitize_single_line};
 /// Transcript lines one PgUp / PgDn moves; Ctrl+U / Ctrl+D move half that, the wheel 3.
 pub const PAGE: u16 = 10;
 pub const WHEEL: u16 = 3;
+
+/// Vim-style input modes: typing, or keys as commands (the choice card, scrolling, edits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
+impl InputMode {
+    pub fn badge(self) -> &'static str {
+        match self {
+            InputMode::Insert => "[INSERT]",
+            InputMode::Normal => "[NORMAL]",
+        }
+    }
+}
 
 /// Side-effecting CLI action emitted by [`App::handle_key`], executed asynchronously by the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +132,80 @@ impl TextInput {
 
     pub fn move_end(&mut self) {
         self.cursor = self.text.chars().count();
+    }
+
+    /// Where the cursor's line starts (just after the previous newline).
+    fn line_start_index(&self) -> usize {
+        let characters: Vec<char> = self.text.chars().collect();
+        let mut index = self.cursor.min(characters.len());
+        while index > 0 && characters[index - 1] != '\n' {
+            index -= 1;
+        }
+        index
+    }
+
+    /// Where the cursor's line ends (at the next newline, or the end).
+    fn line_end_index(&self) -> usize {
+        let characters: Vec<char> = self.text.chars().collect();
+        let mut index = self.cursor;
+        while index < characters.len() && characters[index] != '\n' {
+            index += 1;
+        }
+        index
+    }
+
+    /// Vim `0`.
+    pub fn move_line_start(&mut self) {
+        self.cursor = self.line_start_index();
+    }
+
+    /// Vim `$` (and `A`'s target).
+    pub fn move_line_end(&mut self) {
+        self.cursor = self.line_end_index();
+    }
+
+    /// Vim `w`: to the start of the next word.
+    pub fn move_word_forward(&mut self) {
+        let characters: Vec<char> = self.text.chars().collect();
+        let mut index = self.cursor;
+        while index < characters.len() && !characters[index].is_whitespace() {
+            index += 1;
+        }
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+        self.cursor = index;
+    }
+
+    /// Vim `b`: to the start of this or the previous word.
+    pub fn move_word_backward(&mut self) {
+        let characters: Vec<char> = self.text.chars().collect();
+        let mut index = self.cursor;
+        while index > 0 && characters[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !characters[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        self.cursor = index;
+    }
+
+    /// Vim `dd`: removes the cursor's line (and its newline).
+    pub fn delete_line(&mut self) {
+        let start = self.line_start_index();
+        let end = self.line_end_index();
+        let characters: Vec<char> = self.text.chars().collect();
+        let (from, to) = if end < characters.len() {
+            (start, end + 1)
+        } else if start > 0 {
+            (start - 1, end)
+        } else {
+            (start, end)
+        };
+        let (from_byte, to_byte) = (self.byte_index(from), self.byte_index(to));
+        self.text.replace_range(from_byte..to_byte, "");
+        self.cursor = from.min(self.text.chars().count());
+        self.cursor = self.line_start_index();
     }
 
     pub fn delete_word_backward(&mut self) {
@@ -384,6 +479,9 @@ pub struct App {
     pub choice_thread: Option<DispatchId>,
     /// `Other` was picked for this pending thread: the next line is a target or a message.
     pub other_for: Option<DispatchId>,
+    pub mode: InputMode,
+    /// A NORMAL-mode key waiting for its second (`g` of `gg`, `d` of `dd`).
+    pub operator: Option<char>,
     /// The decision the card shows, picked with Tab / ←/→; `None` (or no longer pending): the
     /// newest.
     pub decision: Option<DispatchId>,
@@ -409,6 +507,8 @@ impl App {
             choice_thread: None,
             other_for: None,
             decision: None,
+            mode: InputMode::Insert,
+            operator: None,
             last_ack: None,
             notice: None,
             pending_commands: Vec::new(),
@@ -546,9 +646,10 @@ impl App {
         }
     }
 
-    /// The pending thread and its card, while the card takes keys: the input is empty.
+    /// The pending thread and its card, while the card takes NORMAL-mode keys: not while
+    /// replying to a thread.
     fn active_card(&self) -> Option<(Thread, Vec<Choice>)> {
-        if !self.input.is_empty() {
+        if self.other_for.is_some() {
             return None;
         }
         let thread = self.pending()?.clone();
@@ -556,51 +657,11 @@ impl App {
         Some((thread, options))
     }
 
-    /// A key for the choice card; whether it took it.
-    fn handle_card_key(&mut self, key: KeyEvent) -> bool {
-        let Some((thread, options)) = self.active_card() else {
-            return false;
-        };
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
-        let last = options.len() - 1;
-        let pick = match key.code {
-            KeyCode::Left => {
-                self.cycle_decision(-1);
-                return true;
-            }
-            KeyCode::Right => {
-                self.cycle_decision(1);
-                return true;
-            }
-            KeyCode::Up => {
-                self.choice_cursor = self.cursor().saturating_sub(1);
-                self.choice_thread = Some(thread.id);
-                return true;
-            }
-            KeyCode::Down => {
-                self.choice_cursor = (self.cursor() + 1).min(last);
-                self.choice_thread = Some(thread.id);
-                return true;
-            }
-            KeyCode::Enter if plain => self.cursor(),
-            KeyCode::Char('y') if plain && thread.status != ThreadStatus::Asking => 0,
-            KeyCode::Char('n') if plain => options
-                .iter()
-                .position(|option| option.action == ChoiceAction::Cancel)
-                .expect("every card can cancel"),
-            KeyCode::Char(digit @ '1'..='9') if plain => {
-                let index = digit as usize - '1' as usize;
-                if index > last {
-                    return false;
-                }
-                index
-            }
-            _ => return false,
-        };
-        self.pick(&thread, options[pick].action.clone());
-        true
+    /// Moves the card's `▸` by `step`, clamped.
+    fn move_choice(&mut self, thread: &Thread, options: &[Choice], step: isize) {
+        let next = (self.cursor() as isize + step).clamp(0, options.len() as isize - 1);
+        self.choice_cursor = next as usize;
+        self.choice_thread = Some(thread.id);
     }
 
     fn pick(&mut self, thread: &Thread, action: ChoiceAction) {
@@ -619,6 +680,7 @@ impl App {
             ChoiceAction::Redirect(agent) => self.redirect(id, agent),
             ChoiceAction::Other => {
                 self.other_for = Some(id);
+                self.mode = InputMode::Insert;
                 self.last_ack = Some(format!(
                     "reply to #{id}: an agent name redirects it, anything else replaces it (Esc cancels)"
                 ));
@@ -639,7 +701,6 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Char('c') && control {
             self.quit = true;
             return;
@@ -658,26 +719,29 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Tab => {
-                self.cycle_decision(1);
-                return;
-            }
-            KeyCode::BackTab => {
-                self.cycle_decision(-1);
-                return;
-            }
-            KeyCode::Esc if self.other_for.is_some() => {
-                self.other_for = None;
-                self.input.clear();
-                self.last_ack = None;
-                return;
-            }
-            _ => {}
+            KeyCode::PageUp => self.scroll(i32::from(PAGE)),
+            KeyCode::PageDown => self.scroll(-i32::from(PAGE)),
+            KeyCode::Tab => self.cycle_decision(1),
+            KeyCode::BackTab => self.cycle_decision(-1),
+            _ => match self.mode {
+                InputMode::Insert => self.insert_key(key),
+                InputMode::Normal => self.normal_key(key),
+            },
         }
-        if self.other_for.is_none() && self.handle_card_key(key) {
-            return;
-        }
+    }
+
+    /// INSERT: typing. Esc leaves for NORMAL (and stops a reply to a thread).
+    fn insert_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Esc => {
+                if self.other_for.take().is_some() {
+                    self.input.clear();
+                    self.last_ack = None;
+                }
+                self.mode = InputMode::Normal;
+            }
             KeyCode::Enter
                 if key
                     .modifiers
@@ -687,16 +751,6 @@ impl App {
             }
             KeyCode::Char('j') if control => self.input.insert('\n'),
             KeyCode::Enter => self.submit_input(),
-            KeyCode::Esc if self.input.is_empty() => self.quit = true,
-            KeyCode::Esc => {
-                self.input.clear();
-                self.notice = None;
-            }
-            KeyCode::Char('?') if self.input.is_empty() => self.show_help = true,
-            KeyCode::PageUp => self.scroll(i32::from(PAGE)),
-            KeyCode::PageDown => self.scroll(-i32::from(PAGE)),
-            KeyCode::Char('u') if control => self.scroll(i32::from(PAGE / 2)),
-            KeyCode::Char('d') if control => self.scroll(-i32::from(PAGE / 2)),
             KeyCode::Up => self.scroll(1),
             KeyCode::Down => self.scroll(-1),
             KeyCode::Backspace => self.input.backspace(),
@@ -709,6 +763,100 @@ impl App {
             KeyCode::Char('e') if control => self.input.move_end(),
             KeyCode::Char('w') if control => self.input.delete_word_backward(),
             KeyCode::Char(character) if !control && !alt => self.input.insert(character),
+            _ => {}
+        }
+    }
+
+    /// NORMAL: the choice card (h/l/Tab decisions, j/k option, Enter, y/n, 1-9), scrolling
+    /// (j/k without a card, Ctrl-u/Ctrl-d, gg/G), input edits (i a o I A w b 0 $ x dd), ? and q.
+    fn normal_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let operator = self.operator.take();
+        let card = self.active_card();
+        match (operator, key.code) {
+            (Some('g'), KeyCode::Char('g')) => {
+                self.scroll_from_bottom = self.max_scroll.get();
+                return;
+            }
+            (Some('d'), KeyCode::Char('d')) => {
+                self.input.delete_line();
+                return;
+            }
+            _ => {}
+        }
+        match key.code {
+            KeyCode::Char('u') if control => self.scroll(i32::from(PAGE / 2)),
+            KeyCode::Char('d') if control => self.scroll(-i32::from(PAGE / 2)),
+            _ if control => {}
+            KeyCode::Char('h') => self.cycle_decision(-1),
+            KeyCode::Char('l') => self.cycle_decision(1),
+            KeyCode::Char('j') | KeyCode::Down => match &card {
+                Some((thread, options)) => self.move_choice(thread, options, 1),
+                None => self.scroll(-1),
+            },
+            KeyCode::Char('k') | KeyCode::Up => match &card {
+                Some((thread, options)) => self.move_choice(thread, options, -1),
+                None => self.scroll(1),
+            },
+            KeyCode::Enter => match card {
+                Some((thread, options)) => {
+                    let action = options[self.cursor()].action.clone();
+                    self.pick(&thread, action);
+                }
+                None => self.submit_input(),
+            },
+            KeyCode::Char('y') => {
+                if let Some((thread, options)) = card
+                    && thread.status != ThreadStatus::Asking
+                {
+                    self.pick(&thread, options[0].action.clone());
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some((thread, _)) = card {
+                    self.pick(&thread, ChoiceAction::Cancel);
+                }
+            }
+            KeyCode::Char(digit @ '1'..='9') => {
+                let index = digit as usize - '1' as usize;
+                if let Some((thread, options)) = card
+                    && let Some(option) = options.get(index)
+                {
+                    self.pick(&thread, option.action.clone());
+                }
+            }
+            KeyCode::Char('g') => self.operator = Some('g'),
+            KeyCode::Char('G') => self.scroll_from_bottom = 0,
+            KeyCode::Char('d') => self.operator = Some('d'),
+            KeyCode::Char('i') => self.mode = InputMode::Insert,
+            KeyCode::Char('a') => {
+                self.input.move_right();
+                self.mode = InputMode::Insert;
+            }
+            KeyCode::Char('I') => {
+                self.input.move_line_start();
+                self.mode = InputMode::Insert;
+            }
+            KeyCode::Char('A') => {
+                self.input.move_line_end();
+                self.mode = InputMode::Insert;
+            }
+            KeyCode::Char('o') => {
+                self.input.move_line_end();
+                if !self.input.is_empty() {
+                    self.input.insert('\n');
+                }
+                self.mode = InputMode::Insert;
+            }
+            KeyCode::Char('w') => self.input.move_word_forward(),
+            KeyCode::Char('b') => self.input.move_word_backward(),
+            KeyCode::Char('0') => self.input.move_line_start(),
+            KeyCode::Char('$') => self.input.move_line_end(),
+            KeyCode::Char('x') => self.input.delete(),
+            KeyCode::Left => self.input.move_left(),
+            KeyCode::Right => self.input.move_right(),
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('q') => self.quit = true,
             _ => {}
         }
     }
@@ -740,8 +888,9 @@ impl App {
             return;
         }
         self.pending_commands.push(UiCommand::CloseThread(id));
+        // The reply leads, so a spawn named after the line is named after what the operator wants.
         self.dispatch(format!(
-            "Regarding \"{}\": {text}",
+            "{text} (re #{id}: \"{}\")",
             sanitize_single_line(&original.text)
         ));
         self.last_ack = Some(format!("#{id} closed · sending your reply…"));
@@ -1006,16 +1155,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// Esc from INSERT: NORMAL.
+    fn normal(app: &mut App) {
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, InputMode::Normal);
+    }
+
     #[test]
-    fn on_empty_input_the_card_takes_arrows_enter_digits_y_and_n() {
+    fn insert_mode_is_pure_typing_even_with_a_card() {
+        let mut app = App::new(500.0);
+        app.set_threads(vec![sample_thread(
+            3,
+            ThreadStatus::Confirming,
+            Some("gamma"),
+        )]);
+        assert_eq!(app.mode, InputMode::Insert);
+        assert!(
+            press(&mut app, KeyCode::Enter).is_empty(),
+            "empty Enter does nothing"
+        );
+        type_text(&mut app, "yn1?q");
+        assert_eq!(app.input.text, "yn1?q");
+        assert!(!app.show_help && !app.quit);
+        app.input.clear();
+        for typed in ["Yes", "cancel", "No, delta", "also add tests"] {
+            assert_eq!(
+                send(&mut app, typed),
+                [UiCommand::SubmitLine(typed.to_owned())]
+            );
+        }
+        normal(&mut app);
+        assert!(!app.quit, "Esc only changes the mode");
+    }
+
+    #[test]
+    fn normal_mode_answers_the_card() {
         let mut app = App::new(500.0);
         app.set_threads(vec![
             sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
             sample_thread(2, ThreadStatus::Sent, Some("beta")),
             sample_thread(3, ThreadStatus::Confirming, Some("gamma")),
         ]);
+        normal(&mut app);
         assert_eq!(app.pending().unwrap().id, 3, "the latest pending");
-        assert_eq!(app.cursor(), 0);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [UiCommand::ConfirmThread(3)]
@@ -1033,26 +1215,22 @@ pub(crate) mod tests {
             [UiCommand::CloseThread(3)]
         );
         assert!(press(&mut app, KeyCode::Char('9')).is_empty());
-        assert_eq!(app.input.text, "9", "no such option: typed");
-        app.input.clear();
-        // ↓ moves ▸, clamped; Enter picks it.
-        app.handle_key(key(KeyCode::Down));
+        assert!(app.input.is_empty(), "NORMAL never types");
+        // j/k move ▸, clamped; Enter picks it; the chat does not scroll.
+        app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.cursor(), 1);
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.cursor(), 2);
-        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(press(&mut app, KeyCode::Enter), [UiCommand::CloseThread(3)]);
-        assert_eq!(
-            app.scroll_from_bottom, 0,
-            "↑/↓ moved the card, not the transcript"
-        );
+        assert_eq!(app.scroll_from_bottom, 0);
         // A newer pending thread starts at its first option.
         app.upsert_thread(sample_thread(4, ThreadStatus::Confirming, Some("delta")));
         assert_eq!(app.cursor(), 0);
-        // Other: the next line is a target (one word) or a message.
+        // Other: INSERT, replying to #4. One word redirects.
         assert!(press(&mut app, KeyCode::Char('3')).is_empty());
-        assert_eq!(app.other_for, Some(4));
+        assert_eq!((app.other_for, app.mode), (Some(4), InputMode::Insert));
         assert_eq!(
             send(&mut app, "epsilon"),
             [UiCommand::RedirectThread {
@@ -1060,59 +1238,30 @@ pub(crate) mod tests {
                 agent: "epsilon".to_owned()
             }]
         );
-        // Anything longer replaces the proposition: #4 closes, the reply goes out with context.
+        // Anything longer replaces it: #4 closes, the reply leads, the original follows.
+        normal(&mut app);
         press(&mut app, KeyCode::Char('3'));
         assert_eq!(
             send(&mut app, "also add retries please"),
             [
                 UiCommand::CloseThread(4),
-                UiCommand::SubmitLine("Regarding \"task 4\": also add retries please".to_owned())
+                UiCommand::SubmitLine("also add retries please (re #4: \"task 4\")".to_owned())
             ]
         );
         assert_eq!(app.other_for, None);
-        // Esc stops replying without quitting.
+        // Esc stops replying: NORMAL, input cleared, nothing sent.
+        normal(&mut app);
         press(&mut app, KeyCode::Char('3'));
         type_text(&mut app, "draft");
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(
-            (app.other_for, app.quit, app.input.is_empty()),
-            (None, false, true)
+            (app.other_for, app.mode, app.quit, app.input.is_empty()),
+            (None, InputMode::Normal, false, true)
         );
     }
 
     #[test]
-    fn typing_never_waits_on_the_card() {
-        let mut app = App::new(500.0);
-        app.set_threads(vec![sample_thread(
-            3,
-            ThreadStatus::Confirming,
-            Some("gamma"),
-        )]);
-        // Any other key types; with text in the input the card steps aside.
-        assert_eq!(
-            send(&mut app, "also add tests"),
-            [UiCommand::SubmitLine("also add tests".to_owned())]
-        );
-        type_text(&mut app, "x");
-        assert!(press(&mut app, KeyCode::Up).is_empty());
-        assert_eq!(app.scroll_from_bottom, 0);
-        assert_eq!(app.cursor(), 0, "with text typed, ↑/↓ scroll instead");
-        app.input.clear();
-        // Typed words are new lines, even ones that look like answers.
-        for typed in ["Yes", "cancel", "No, delta"] {
-            assert_eq!(
-                send(&mut app, typed),
-                [UiCommand::SubmitLine(typed.to_owned())]
-            );
-        }
-        // `?` on empty input is the help, not text.
-        app.handle_key(key(KeyCode::Char('?')));
-        assert!(app.show_help);
-        assert!(app.input.is_empty());
-    }
-
-    #[test]
-    fn tab_and_arrows_cycle_through_every_pending_decision() {
+    fn tab_and_h_l_cycle_through_every_pending_decision() {
         let mut app = App::new(500.0);
         app.set_threads(vec![
             sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
@@ -1122,16 +1271,18 @@ pub(crate) mod tests {
         ]);
         assert_eq!(app.decision_position(), Some((3, 3)), "the newest first");
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input.text, "", "Tab cycles even in INSERT");
         assert_eq!(
             (app.pending().unwrap().id, app.decision_position()),
             (1, Some((1, 3)))
         );
-        app.handle_key(key(KeyCode::Right));
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(app.pending().unwrap().id, 3);
-        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Char('h')));
         app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.pending().unwrap().id, 4, "wraps");
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(
             press(&mut app, KeyCode::Char('n')),
             [UiCommand::CloseThread(1)]
@@ -1140,16 +1291,13 @@ pub(crate) mod tests {
         app.upsert_thread(sample_thread(1, ThreadStatus::Closed, Some("alpha")));
         assert_eq!(app.decision_position(), Some((2, 2)));
         assert_eq!(app.pending().unwrap().id, 4);
-        // With text typed, ←/→ move the cursor, not the card.
-        type_text(&mut app, "ab");
-        app.handle_key(key(KeyCode::Left));
-        assert_eq!((app.input.cursor, app.pending().unwrap().id), (1, 4));
     }
 
     #[test]
-    fn an_asking_card_picks_candidates_and_y_types() {
+    fn an_asking_card_picks_candidates_and_has_no_yes() {
         let mut app = App::new(500.0);
         app.set_threads(vec![asking(4)]);
+        normal(&mut app);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [UiCommand::RedirectThread {
@@ -1176,8 +1324,6 @@ pub(crate) mod tests {
             press(&mut app, KeyCode::Char('y')).is_empty(),
             "no yes to a question"
         );
-        assert_eq!(app.input.text, "y");
-        app.input.clear();
         // Other, then an agent name: redirected there.
         press(&mut app, KeyCode::Char('4'));
         assert_eq!(
@@ -1187,6 +1333,79 @@ pub(crate) mod tests {
                 agent: "login-tests".to_owned()
             }]
         );
+    }
+
+    #[test]
+    fn normal_mode_edits_the_input_vim_style() {
+        let mut app = App::new(500.0);
+        app.input.set("one two\nthree four");
+        normal(&mut app);
+        let at = |app: &App| app.input.cursor;
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(at(&app), 8, "start of the cursor's line");
+        app.handle_key(key(KeyCode::Char('$')));
+        assert_eq!(at(&app), 18);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(at(&app), 14);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(at(&app), 8);
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(at(&app), 14);
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.input.text, "one two\nthree our");
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.input.text, "one two");
+        assert_eq!(at(&app), 0);
+        // i a I A o: into INSERT at the right place.
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!((app.mode, at(&app)), (InputMode::Insert, 7));
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('I')));
+        assert_eq!(at(&app), 0);
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(at(&app), 1);
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!((app.input.text.as_str(), at(&app)), ("one two\n", 8));
+        type_text(&mut app, "x");
+        assert_eq!(app.input.text, "one two\nx");
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.mode, InputMode::Insert);
+        // Enter in NORMAL with no card sends what was typed.
+        normal(&mut app);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [UiCommand::SubmitLine("one two\nx".to_owned())]
+        );
+    }
+
+    #[test]
+    fn normal_mode_scrolls_the_chat_and_quits_on_q() {
+        let mut app = App::new(500.0);
+        app.max_scroll.set(30);
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.scroll_from_bottom, 1, "no card: k scrolls up");
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.scroll_from_bottom, 0);
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.scroll_from_bottom, 30, "gg: the oldest");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll_from_bottom, 25);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll_from_bottom, 30);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.scroll_from_bottom, 0, "G: the newest");
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.show_help);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.show_help && !app.quit, "q first closes the help");
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.quit);
     }
 
     #[test]
@@ -1248,6 +1467,7 @@ pub(crate) mod tests {
         assert_eq!(app.scroll_from_bottom, 10);
         app.handle_key(key(KeyCode::PageUp));
         assert_eq!(app.scroll_from_bottom, 12);
+        app.handle_key(key(KeyCode::Esc));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert_eq!(app.scroll_from_bottom, 7);
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -1257,17 +1477,23 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.scroll_from_bottom, 0);
         app.scroll(5);
+        app.handle_key(key(KeyCode::Char('i')));
         send(&mut app, "next");
         assert_eq!(app.scroll_from_bottom, 0);
     }
 
     #[test]
-    fn esc_clears_then_quits_and_ctrl_c_quits() {
+    fn esc_goes_to_normal_and_ctrl_c_quits_from_either_mode() {
         let mut app = App::new(500.0);
         type_text(&mut app, "draft");
         app.handle_key(key(KeyCode::Esc));
-        assert!(app.input.is_empty() && !app.quit);
+        assert_eq!(
+            (app.mode, app.input.text.as_str(), app.quit),
+            (InputMode::Normal, "draft", false)
+        );
         app.handle_key(key(KeyCode::Esc));
+        assert!(!app.quit, "Esc in NORMAL does nothing");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.quit);
         let mut app = App::new(500.0);
         type_text(&mut app, "draft");
