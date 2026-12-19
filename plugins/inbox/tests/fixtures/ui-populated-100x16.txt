@@ -13,4 +13,4 @@
 │                                                     ││                                           │
 │                                                     ││                                           │
 └─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit  ? help

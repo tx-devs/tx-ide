@@ -156,3 +156,37 @@ fn refresh_keeps_the_selection_on_its_item() {
     assert_eq!(app.items[0].agent, "delta");
     assert_eq!(app.selected_item().unwrap().agent, "beta");
 }
+
+#[test]
+fn help_overlay_toggles_and_lists_every_binding() {
+    let mut app = App::new(&inbox(), NOW);
+    assert!(draw(&app, 100, 28).contains("? help"));
+    app.handle_key(key(KeyCode::Char('?')));
+    assert!(app.show_help);
+    // While open, keys are swallowed: no action, no quit.
+    app.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(app.action.take(), None);
+    let screen = draw(&app, 100, 28);
+    check_snapshot("ui-help-100x28.txt", &screen);
+    for (_, bindings) in tx_inbox::ui::SHORTCUTS {
+        for (keys, description) in bindings.iter() {
+            assert!(screen.contains(keys), "{keys}: {screen}");
+            assert!(screen.contains(description), "{description}: {screen}");
+        }
+    }
+    for close in [KeyCode::Esc, KeyCode::Char('?'), KeyCode::Char('q')] {
+        app.show_help = true;
+        app.handle_key(key(close));
+        assert!(!app.show_help);
+    }
+    assert!(!app.quit);
+    // In the reply prompt `?` is text; F1 opens and closes the overlay.
+    app.handle_key(key(KeyCode::Char('r')));
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.input.as_deref(), Some("?"));
+    app.handle_key(key(KeyCode::F(1)));
+    assert!(app.show_help);
+    app.handle_key(key(KeyCode::F(1)));
+    assert!(!app.show_help);
+    assert_eq!(app.input.as_deref(), Some("?"));
+}

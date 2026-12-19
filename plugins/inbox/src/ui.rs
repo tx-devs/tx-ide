@@ -1,6 +1,7 @@
 //! The message viewer's state and drawing: the open items on the left (status, priority, kind,
 //! agent, summary, artifact badge), the selected one's detail and history on the right, the
-//! keys or a reply prompt at the bottom. Input becomes an [`Action`] that [`crate::run`] carries
+//! keys or a reply prompt at the bottom, and a centered keyboard shortcuts overlay (`?`, or F1
+//! even while replying). Input becomes an [`Action`] that [`crate::run`] carries
 //! out, so drawing and keys are testable without a terminal.
 
 use ratatui::Frame;
@@ -8,13 +9,43 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use tx_client::render::reltime;
 
 use crate::store::{Inbox, Item, Priority, Status};
 
 pub const KEYS_HELP: &str =
-    "j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit";
+    "j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit  ? help";
+
+/// Every binding, grouped, as shown in the `?` / F1 overlay.
+pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Items",
+        &[
+            ("j/k ↓/↑", "select an item"),
+            ("Enter", "mark the item seen"),
+            ("r", "reply to the item's agent"),
+            ("d", "dismiss the item"),
+            ("s", "snooze the item"),
+            ("g", "go to the item's agent"),
+            ("o", "open the item's artifact"),
+            ("?", "toggle this help"),
+            ("q / Esc", "detach (resident) or quit"),
+        ],
+    ),
+    (
+        "Reply prompt",
+        &[("Enter", "send the reply"), ("Esc", "cancel the reply")],
+    ),
+    (
+        "Anywhere",
+        &[
+            ("F1", "toggle this help"),
+            ("Ctrl+C", "detach (resident) or quit"),
+        ],
+    ),
+    ("Help", &[("Esc / ? / q", "close this help")]),
+];
 
 /// What a key asked for, by item id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +67,8 @@ pub struct App {
     /// The reply being typed to the selected item.
     pub input: Option<String>,
     pub notice: Option<String>,
+    /// The centered keyboard shortcuts overlay.
+    pub show_help: bool,
     pub quit: bool,
     pub action: Option<Action>,
 }
@@ -67,6 +100,19 @@ impl App {
             self.quit = true;
             return;
         }
+        if key.code == KeyCode::F(1) {
+            self.show_help = !self.show_help;
+            return;
+        }
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.show_help = false;
+            }
+            return;
+        }
         if let Some(input) = &mut self.input {
             match key.code {
                 KeyCode::Esc => self.input = None,
@@ -91,6 +137,7 @@ impl App {
         self.notice = None;
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.selected + 1 < self.items.len() {
                     self.selected += 1;
@@ -260,7 +307,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         (Some(input), _) => {
             let agent = app.selected_item().map_or("", |item| item.agent.as_str());
             Line::from(format!(
-                " reply to {agent}: {input}█   (Enter sends, Esc cancels)"
+                " reply to {agent}: {input}█   (Enter sends, Esc cancels, F1 help)"
             ))
         }
         (None, Some(notice)) => Line::from(format!(" {notice}")),
@@ -270,6 +317,53 @@ pub fn render(app: &App, frame: &mut Frame) {
         ),
     };
     frame.render_widget(Paragraph::new(footer_line), footer);
+    if app.show_help {
+        render_help(frame, frame.area());
+    }
+}
+
+/// The centered keyboard shortcuts overlay.
+fn render_help(frame: &mut Frame, area: Rect) {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let key_width = SHORTCUTS
+        .iter()
+        .flat_map(|(_, bindings)| bindings.iter())
+        .map(|(keys, _)| keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for (index, (group, bindings)) in SHORTCUTS.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(
+            *group,
+            bold.add_modifier(Modifier::UNDERLINED),
+        ));
+        for (keys, description) in bindings.iter() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {keys:<key_width$}  "), bold),
+                Span::raw(*description),
+            ]));
+        }
+    }
+    let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Span::styled(" Keyboard Shortcuts · Esc closes ", bold)),
+        ),
+        popup,
+    );
 }
 
 fn render_list(app: &App, frame: &mut Frame, area: Rect) {
