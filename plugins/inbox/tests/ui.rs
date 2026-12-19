@@ -319,3 +319,38 @@ fn brackets_resize_the_split_in_steps_within_bounds() {
     list.handle_key(key(KeyCode::Char(']')));
     assert_eq!(list.split_percent, 55);
 }
+
+#[test]
+fn the_calm_palette_no_solid_blocks_accent_selection_sky_agents_rose_urgent() {
+    use ratatui::style::Color;
+    use tx_client::palette::calm;
+    let mut app = App::new(&inbox(), NOW, Pane::Both);
+    app.handle_key(key(KeyCode::Char('f')));
+    let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    terminal.draw(|frame| render(&app, frame)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    for cell in buffer.content() {
+        assert_eq!(cell.bg, Color::Reset, "no solid blocks: {cell:?}");
+    }
+    let text = draw(&app, 100, 16);
+    let find = |needle: &str| -> (u16, u16) {
+        let (row, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {text}"));
+        let column = line[..line.find(needle).unwrap()].chars().count();
+        (column as u16, row as u16)
+    };
+    let (x, y) = find("▸");
+    assert_eq!(buffer[(x, y)].fg, calm::ACCENT, "the selection");
+    let (x, y) = find("! waiting");
+    assert_eq!(buffer[(x, y)].fg, calm::ROSE, "urgent");
+    assert_eq!(buffer[(x + 2, y)].fg, calm::AMBER, "needs a reply");
+    let (x, y) = find("gamma");
+    assert_eq!(buffer[(x, y)].fg, calm::SKY, "agent names");
+    let (x, y) = find("done ");
+    assert_eq!(buffer[(x, y)].fg, calm::SAGE, "done");
+    let (x, y) = find("┌ Items");
+    assert_eq!(buffer[(x, y)].fg, calm::RULE, "muted rules");
+}

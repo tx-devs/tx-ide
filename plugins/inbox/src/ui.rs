@@ -13,12 +13,14 @@ use std::collections::BTreeMap;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Color;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use tx_client::palette::calm;
 use tx_client::render::reltime;
 
-use crate::store::{Inbox, Item, Priority, Status};
+use crate::store::{Inbox, Item, Kind, Priority, Status};
 
 pub const KEYS_HELP: &str = "j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help";
 pub const KEYS_DETAIL: &str = "j/k scroll  PgUp/PgDn page  q quit  ? help";
@@ -355,57 +357,109 @@ fn priority_mark(priority: Priority) -> &'static str {
     }
 }
 
+fn foreground(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+/// Needs a reply: amber; done: sage; the rest: muted.
+fn kind_color(item: &Item) -> Color {
+    match item.kind {
+        _ if item.kind.needs_reply() => calm::AMBER,
+        Kind::Done | Kind::Answer => calm::SAGE,
+        _ => calm::MUTED,
+    }
+}
+
 fn row(item: &Item) -> ListItem<'static> {
-    let style = match item.status {
-        Status::New => Style::default().add_modifier(Modifier::BOLD),
-        Status::Snoozed => Style::default().add_modifier(Modifier::DIM),
-        _ => Style::default(),
+    let snoozed = item.status == Status::Snoozed;
+    let tone = |color: Color| {
+        let style = foreground(if snoozed { calm::MUTED } else { color });
+        if item.status == Status::New {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
+    };
+    let priority_color = match item.priority {
+        Priority::Urgent => calm::ROSE,
+        _ => calm::MUTED,
     };
     let badge = if item.artifact.is_some() { " ▣" } else { "" };
     ListItem::new(Line::from(vec![
         Span::styled(
-            format!(
-                "{} {} {:<9} {:<12} ",
-                status_glyph(item.status),
-                priority_mark(item.priority),
-                item.kind.as_str(),
-                item.agent
-            ),
-            style,
+            format!("{} ", status_glyph(item.status)),
+            tone(kind_color(item)),
         ),
-        Span::raw(item.display_summary()),
         Span::styled(
-            badge.to_owned(),
-            Style::default().add_modifier(Modifier::BOLD),
+            format!("{} ", priority_mark(item.priority)),
+            foreground(priority_color).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(
+            format!("{:<9} ", item.kind.as_str()),
+            tone(kind_color(item)),
+        ),
+        Span::styled(format!("{:<12} ", item.agent), tone(calm::SKY)),
+        Span::styled(
+            item.display_summary(),
+            if snoozed {
+                foreground(calm::MUTED)
+            } else {
+                Style::default()
+            },
+        ),
+        Span::styled(badge.to_owned(), foreground(calm::ACCENT)),
     ]))
+}
+
+/// A bordered box in the calm palette: muted gray rules, a muted title.
+fn calm_block(title: &str) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(foreground(calm::RULE))
+        .title(Span::styled(title, foreground(calm::MUTED)))
 }
 
 fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
     let now = app.now;
     let bold = Style::default().add_modifier(Modifier::BOLD);
+    let muted = foreground(calm::MUTED);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(item.agent.clone(), bold),
-            Span::raw(format!(
-                "  {} · {} · {}",
-                item.kind.as_str(),
-                item.status.as_str(),
-                item.priority.as_str()
-            )),
+            Span::styled(
+                item.agent.clone(),
+                foreground(calm::SKY).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}", item.kind.as_str()),
+                foreground(kind_color(item)),
+            ),
+            Span::styled(
+                format!(" · {} · {}", item.status.as_str(), item.priority.as_str()),
+                if item.priority == Priority::Urgent {
+                    foreground(calm::ROSE)
+                } else {
+                    muted
+                },
+            ),
         ]),
-        Line::from(format!(
-            "updated {} · created {}",
-            reltime(Some(item.updated_at), now),
-            reltime(Some(item.created_at), now)
-        )),
+        Line::styled(
+            format!(
+                "updated {} · created {}",
+                reltime(Some(item.updated_at), now),
+                reltime(Some(item.created_at), now)
+            ),
+            muted,
+        ),
     ];
     if let Some(artifact) = &item.artifact {
-        lines.push(Line::from(format!("artifact {artifact}  (o opens)")));
+        lines.push(Line::styled(
+            format!("artifact {artifact}  (o opens)"),
+            muted,
+        ));
     }
     if let Some(until) = item.snooze_until {
         let minutes = ((until - now) / 60.0).ceil().max(0.0);
-        lines.push(Line::from(format!("snoozed, back in {minutes}m")));
+        lines.push(Line::styled(format!("snoozed, back in {minutes}m"), muted));
     }
     lines.push(Line::default());
     lines.push(Line::from(item.display_summary()));
@@ -416,7 +470,11 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
     {
         lines.push(Line::default());
         lines.push(Line::styled("Artifact", bold));
-        lines.extend(preview.lines().map(|line| Line::from(format!("  {line}"))));
+        lines.extend(
+            preview
+                .lines()
+                .map(|line| Line::styled(format!("  {line}"), muted)),
+        );
     }
     if !item.history.is_empty() {
         lines.push(Line::default());
@@ -432,7 +490,7 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
             if let Some(note) = &entry.note {
                 text.push_str(&format!(" — {}", crate::last_reply::summarize(note)));
             }
-            lines.push(Line::from(text));
+            lines.push(Line::styled(text, muted));
         }
     }
     lines
@@ -463,7 +521,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" Inbox", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(header),
+            Span::styled(header, foreground(calm::MUTED)),
         ])),
         title,
     );
@@ -474,7 +532,9 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     match app.pane {
         _ if app.items.is_empty() => frame.render_widget(
-            Paragraph::new(empty).block(Block::default().borders(Borders::ALL)),
+            Paragraph::new(empty)
+                .style(foreground(calm::MUTED))
+                .block(calm_block("")),
             body,
         ),
         Pane::Both => {
@@ -492,9 +552,16 @@ pub fn render(app: &App, frame: &mut Frame) {
     let footer_line = match (&app.input, &app.notice) {
         (Some(input), _) => {
             let agent = app.selected_item().map_or("", |item| item.agent.as_str());
-            Line::from(format!(
-                " reply to {agent}: {input}█   (Enter sends, Esc cancels, F1 help)"
-            ))
+            Line::from(vec![
+                Span::styled(" reply to ", foreground(calm::ACCENT)),
+                Span::styled(agent.to_owned(), foreground(calm::SKY)),
+                Span::styled(": ", foreground(calm::ACCENT)),
+                Span::raw(format!("{input}█")),
+                Span::styled(
+                    "   (Enter sends, Esc cancels, F1 help)",
+                    foreground(calm::MUTED),
+                ),
+            ])
         }
         (None, Some(notice)) => Line::from(format!(" {notice}")),
         (None, None) => Line::styled(
@@ -506,7 +573,7 @@ pub fn render(app: &App, frame: &mut Frame) {
                     KEYS_HELP
                 }
             ),
-            Style::default().add_modifier(Modifier::DIM),
+            foreground(calm::MUTED),
         ),
     };
     frame.render_widget(Paragraph::new(footer_line), footer);
@@ -523,7 +590,7 @@ fn render_detail(app: &App, frame: &mut Frame, area: Rect) {
         Paragraph::new(detail(item, app))
             .wrap(Wrap { trim: false })
             .scroll((app.detail_scroll, 0))
-            .block(Block::default().borders(Borders::ALL).title(" Detail ")),
+            .block(calm_block(" Detail ")),
         area,
     );
 }
@@ -547,7 +614,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         for (keys, description) in bindings.iter() {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {keys:<key_width$}  "), bold),
-                Span::raw(*description),
+                Span::styled(*description, foreground(calm::MUTED)),
             ]));
         }
     }
@@ -564,6 +631,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(foreground(calm::RULE))
                 .title(Span::styled(" Keyboard Shortcuts · Esc closes ", bold)),
         ),
         popup,
@@ -572,9 +640,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
 
 fn render_list(app: &App, frame: &mut Frame, area: Rect) {
     let list = List::new(app.items.iter().map(row).collect::<Vec<_>>())
-        .block(Block::default().borders(Borders::ALL).title(" Items "))
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("▸");
+        .block(calm_block(" Items "))
+        // Bold, not recoloured: the row keeps its status colours; the ▸ carries the accent.
+        .highlight_style(Style::default().add_modifier(Modifier::BOLD))
+        .highlight_symbol(Line::styled("▸", foreground(calm::ACCENT)));
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
 }
