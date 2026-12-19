@@ -4,6 +4,10 @@
 //! behind the popup (`_inbox-resident`), the viewer cannot reach the outer client: it leaves
 //! `<what> <target>` in [`GOTO_OPTION`] on its own session and detaches, and `_inbox-attach`,
 //! running on the outer client, does it; `q` detaches and the process waits to be attached again.
+//!
+//! `--pane list` writes the selection to [`crate::focus`] on startup and on every change;
+//! `--pane detail` reads the store and that file every [`DETAIL_TICK`] and shows what the list
+//! selected, without reconciling (the list pane does that).
 
 use std::io;
 use std::process::{Command, Stdio};
@@ -14,21 +18,33 @@ use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, TxCore};
 
+use crate::focus::{self, Focus};
 use crate::service::{self, DEFAULT_SNOOZE_MINUTES, agent_of};
 use crate::store::{Status, Store};
-use crate::ui::{self, Action, App};
+use crate::ui::{self, Action, App, Pane};
 
 /// How often the store is read again while idle.
 pub const TICK: Duration = Duration::from_secs(2);
+/// How often a detail pane reads the store and the list pane's focus.
+pub const DETAIL_TICK: Duration = Duration::from_millis(100);
+/// How much of an artifact the detail previews.
+const PREVIEW_LINES: usize = 12;
 /// Session option on the resident's session: `focus <agent>` or `artifact <id>`.
 pub const GOTO_OPTION: &str = "@tx_inbox_goto";
 pub const GOTO_ARTIFACT: &str = "artifact";
 
-pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
+pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> {
     let ui = Ui::from_core(core);
     let store = service::store(core);
     let now = tx_core::events::now();
-    let mut app = App::new(&service::reconcile(core, &store, now)?, now);
+    let mut app = match pane {
+        Pane::Detail => {
+            let mut app = App::new(&store.read()?, now, pane);
+            follow_focus(&mut app, &store, now)?;
+            app
+        }
+        Pane::Both | Pane::List => App::new(&service::reconcile(core, &store, now)?, now, pane),
+    };
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app, core, &ui, &store, resident);
     ratatui::restore();
@@ -43,9 +59,22 @@ fn event_loop(
     store: &Store,
     resident: Option<&str>,
 ) -> io::Result<()> {
-    let mut next_tick = Instant::now() + TICK;
+    let tick = match app.pane {
+        Pane::Detail => DETAIL_TICK,
+        Pane::Both | Pane::List => TICK,
+    };
+    let mut next_tick = Instant::now() + tick;
     let mut pending: Option<Event> = None;
+    // The focus last written by a list pane; `None` until the first write.
+    let mut published: Option<Option<String>> = None;
     loop {
+        if app.pane == Pane::List {
+            publish_focus(app, store, &mut published)?;
+        }
+        if let Some(artifact) = app.artifact_to_preview() {
+            let preview = artifact_preview(core, &artifact);
+            app.artifact_previews.insert(artifact, preview);
+        }
         terminal.draw(|frame| ui::render(app, frame))?;
         let event = match pending.take() {
             Some(event) => Some(event),
@@ -78,13 +107,97 @@ fn event_loop(
         }
         if Instant::now() >= next_tick {
             let now = tx_core::events::now();
-            // A store hiccup keeps the last frame; the next tick retries.
-            if let Ok(inbox) = service::reconcile(core, store, now) {
-                app.refresh(&inbox, now);
+            // A store or focus hiccup keeps the last frame; the next tick retries.
+            match app.pane {
+                Pane::Detail => {
+                    let _ = follow_focus(app, store, now);
+                }
+                Pane::Both | Pane::List => {
+                    if let Ok(inbox) = service::reconcile(core, store, now) {
+                        app.refresh(&inbox, now);
+                    }
+                }
             }
-            next_tick = Instant::now() + TICK;
+            next_tick = Instant::now() + tick;
         }
     }
+}
+
+/// A detail pane: the store as last written, and the item the list pane selected.
+fn follow_focus(app: &mut App, store: &Store, now: f64) -> io::Result<()> {
+    let inbox = store.read()?;
+    let focused = focus::read(store.directory())?.and_then(|focus| focus.item_id);
+    app.refresh(&inbox, now);
+    app.follow(focused.as_deref());
+    Ok(())
+}
+
+/// A list pane: writes the selection when it changed since the last write.
+fn publish_focus(
+    app: &App,
+    store: &Store,
+    published: &mut Option<Option<String>>,
+) -> io::Result<()> {
+    let selected = app.selected_item().map(|item| item.id.clone());
+    if published.as_ref() == Some(&selected) {
+        return Ok(());
+    }
+    focus::write(
+        store.directory(),
+        &Focus {
+            item_id: selected.clone(),
+            updated_at: tx_core::events::now(),
+        },
+    )?;
+    *published = Some(selected);
+    Ok(())
+}
+
+/// The first lines of an artifact's current revision (`tx artifact path <id>`), for the detail.
+fn artifact_preview(core: &TxCore, artifact: &str) -> String {
+    let unavailable = || "(preview unavailable)".to_owned();
+    let Ok(output) = Command::new(tx_core::sdk::tx_bin())
+        .args(core.config().cli_arguments())
+        .args(["artifact", "path", artifact])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return unavailable();
+    };
+    if !output.status.success() {
+        return unavailable();
+    }
+    let directory = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let current = std::fs::read_dir(&directory).ok().and_then(|entries| {
+        entries.flatten().map(|entry| entry.path()).find(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("current."))
+        })
+    });
+    match current.and_then(|path| std::fs::read_to_string(path).ok()) {
+        Some(text) => preview_of(&text),
+        None => unavailable(),
+    }
+}
+
+/// The first [`PREVIEW_LINES`] lines, control characters dropped, `…` when there is more.
+pub fn preview_of(text: &str) -> String {
+    let mut lines: Vec<String> = text
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(|line| {
+            line.chars()
+                .filter(|character| !character.is_control())
+                .collect()
+        })
+        .collect();
+    if text.lines().count() > PREVIEW_LINES {
+        lines.push("…".to_owned());
+    }
+    lines.join("\n")
 }
 
 /// Parks a detached resident with no redraws until attached again; the key that woke it.

@@ -1,0 +1,16 @@
+ Inbox  all open · 3 of 3 open · 2 new  (f: needs reply)
+┌ Items ──────────────────────────────────────────────┐┌ Detail ───────────────────────────────────┐
+│▸● ! waiting   alpha        Run the migration on prod││alpha  waiting · new · urgent              │
+│ ○   fyi       gamma        Docs rebuilt.            ││updated 1m · created 5m                    │
+│ ●   done      beta         Migrated the schema; all ││                                           │
+│                                                     ││Run the migration on prod? Approve or deny.│
+│                                                     ││                                           │
+│                                                     ││History                                    │
+│                                                     ││1m new waiting: Looking at the retry       │
+│                                                     ││module.                                    │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+│                                                     ││                                           │
+└─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help

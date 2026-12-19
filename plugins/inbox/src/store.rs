@@ -66,6 +66,14 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 
+    /// The kinds that ask the operator for a reply: the inbox's default filter.
+    pub fn needs_reply(self) -> bool {
+        matches!(
+            self,
+            Kind::Waiting | Kind::Decision | Kind::Blocked | Kind::DispatchQuestion
+        )
+    }
+
     /// The kinds that belong to a dispatch thread when they carry its id.
     pub fn is_dispatch(self) -> bool {
         matches!(

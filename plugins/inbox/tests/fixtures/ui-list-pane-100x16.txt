@@ -1,0 +1,16 @@
+ Inbox  needs reply · 1 of 3 open · 2 new  (f: all open)
+┌ Items ───────────────────────────────────────────────────────────────────────────────────────────┐
+│▸● ! waiting   alpha        Run the migration on prod? Approve or deny.                           │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help

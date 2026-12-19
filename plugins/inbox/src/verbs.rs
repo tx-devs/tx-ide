@@ -20,6 +20,7 @@ use tx_core::{LlmEngineState, TxCore, Verb, VerbError, VerbIo};
 use crate::run::{self, GOTO_ARTIFACT, GOTO_OPTION};
 use crate::service::{self, DEFAULT_SNOOZE_MINUTES, agent_of};
 use crate::store::{self, Inbox, Item, Kind, Post, Priority, Source, Status};
+use crate::ui::Pane;
 use crate::{PLUGIN_ID, bar};
 
 pub const RESIDENT_VERB: &str = "_inbox-resident";
@@ -36,7 +37,7 @@ const POPUP_INSIDE_ROWS: &str = "27";
 /// How often `watch` looks at the store.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
-const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post --summary T | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui]   the operator's inbox";
+const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post --summary T | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox";
 const USAGE: &str = "\
 usage: tx inbox [ls] [--all] [--json]
        tx inbox show <item> [--json]
@@ -49,7 +50,7 @@ usage: tx inbox [ls] [--all] [--json]
        tx inbox next [<client>]
        tx inbox watch [--json]
        tx inbox bar
-       tx inbox ui
+       tx inbox ui [--pane both|list|detail]
 <item> is an item id, a unique id prefix (4+ characters), or the agent of an open item.
 <kind> is waiting, done, decision, blocked, fyi (the default), dispatch-ack, dispatch-question or answer.
 ";
@@ -541,8 +542,21 @@ impl Verb for InboxVerb {
                 say(io.stdout, &format!("{}\n", bar::render(&inbox)))?;
                 Ok(0)
             }
-            Some("ui") if rest.is_empty() => {
-                run::run(core, None).map_err(failed)?;
+            Some("ui") => {
+                let pane = match rest {
+                    [] => Pane::Both,
+                    [flag, value] if flag == "--pane" => match Pane::parse(value) {
+                        Some(pane) => pane,
+                        None => {
+                            return misuse(
+                                io,
+                                &format!("--pane is both, list or detail, got '{value}'"),
+                            );
+                        }
+                    },
+                    _ => return misuse(io, "usage: tx inbox ui [--pane both|list|detail]"),
+                };
+                run::run(core, None, pane).map_err(failed)?;
                 Ok(0)
             }
             Some(other) => misuse(io, &format!("unknown subcommand '{other}'")),
@@ -566,7 +580,7 @@ impl Verb for Resident {
             say(io.stderr, "usage: tx _inbox-resident\n")?;
             return Ok(2);
         }
-        run::run(core, Some(POPUP_SESSION)).map_err(failed)?;
+        run::run(core, Some(POPUP_SESSION), Pane::Both).map_err(failed)?;
         Ok(0)
     }
 }

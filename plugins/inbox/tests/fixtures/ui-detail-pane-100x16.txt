@@ -1,0 +1,16 @@
+ Inbox  detail · 3 open · 2 new
+┌ Detail ──────────────────────────────────────────────────────────────────────────────────────────┐
+│alpha  waiting · new · urgent                                                                     │
+│updated 1m · created 5m                                                                           │
+│                                                                                                  │
+│Run the migration on prod? Approve or deny.                                                       │
+│                                                                                                  │
+│History                                                                                           │
+│1m new waiting: Looking at the retry module.                                                      │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ j/k scroll  PgUp/PgDn page  q quit  ? help

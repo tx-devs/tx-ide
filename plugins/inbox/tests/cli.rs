@@ -347,3 +347,20 @@ fn watch_streams_a_snapshot_then_changes() {
     assert_eq!(lines[1]["event"], "upsert");
     assert_eq!(lines[1]["item"]["agent"], "beta");
 }
+
+#[test]
+fn ui_refuses_an_unknown_pane() {
+    let world = world();
+    let (code, _, stderr) = inbox(&world, &["ui", "--pane", "sideways"]);
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("--pane is both, list or detail, got 'sideways'"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = inbox(&world, &["ui", "--pane"]);
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("tx inbox ui [--pane both|list|detail]"),
+        "{stderr}"
+    );
+}

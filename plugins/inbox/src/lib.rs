@@ -7,6 +7,7 @@
 //! count. No desktop, sound or command notifications: the operator opens the inbox.
 
 pub mod bar;
+pub mod focus;
 pub mod last_reply;
 pub mod run;
 pub mod service;

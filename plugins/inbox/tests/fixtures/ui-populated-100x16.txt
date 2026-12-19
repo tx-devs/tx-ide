@@ -1,8 +1,8 @@
- Inbox  3 open · 2 new
+ Inbox  needs reply · 1 of 3 open · 2 new  (f: all open)
 ┌ Items ──────────────────────────────────────────────┐┌ Detail ───────────────────────────────────┐
 │▸● ! waiting   alpha        Run the migration on prod││alpha  waiting · new · urgent              │
-│ ○   fyi       gamma        Docs rebuilt.            ││updated 1m · created 5m                    │
-│ ●   done      beta         Migrated the schema; all ││                                           │
+│                                                     ││updated 1m · created 5m                    │
+│                                                     ││                                           │
 │                                                     ││Run the migration on prod? Approve or deny.│
 │                                                     ││                                           │
 │                                                     ││History                                    │
@@ -13,4 +13,4 @@
 │                                                     ││                                           │
 │                                                     ││                                           │
 └─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit  ? help
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help

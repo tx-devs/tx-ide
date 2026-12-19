@@ -3,6 +3,12 @@
 //! keys or a reply prompt at the bottom, and a centered keyboard shortcuts overlay (`?`, or F1
 //! even while replying). Input becomes an [`Action`] that [`crate::run`] carries
 //! out, so drawing and keys are testable without a terminal.
+//!
+//! [`Pane`] picks what one terminal draws: both boxes split by `[` / `]` (the default), the list
+//! alone, or the detail alone; a list pane and a detail pane in two tmux panes stay in step
+//! through [`crate::focus`].
+
+use std::collections::BTreeMap;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -14,8 +20,15 @@ use tx_client::render::reltime;
 
 use crate::store::{Inbox, Item, Priority, Status};
 
-pub const KEYS_HELP: &str =
-    "j/k move  Enter seen  r reply  d dismiss  s snooze  g go to agent  o artifact  q quit  ? help";
+pub const KEYS_HELP: &str = "j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help";
+pub const KEYS_DETAIL: &str = "j/k scroll  PgUp/PgDn page  q quit  ? help";
+
+/// The list's share of the width in the split view, and its bounds and step for `[` / `]`.
+pub const SPLIT_DEFAULT: u16 = 55;
+pub const SPLIT_MINIMUM: u16 = 20;
+pub const SPLIT_MAXIMUM: u16 = 80;
+pub const SPLIT_STEP: u16 = 5;
+const PAGE: u16 = 10;
 
 /// Every binding, grouped, as shown in the `?` / F1 overlay.
 pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
@@ -29,8 +42,20 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("s", "snooze the item"),
             ("g", "go to the item's agent"),
             ("o", "open the item's artifact"),
+            ("f", "filter: needs reply (default) / all open"),
             ("?", "toggle this help"),
             ("q / Esc", "detach (resident) or quit"),
+        ],
+    ),
+    (
+        "Split view (--pane both)",
+        &[("[ / ]", "narrow / widen the list (5% steps, 20–80%)")],
+    ),
+    (
+        "Detail pane (--pane detail)",
+        &[
+            ("j/k ↓/↑", "scroll the detail"),
+            ("PgUp/PgDn", "scroll a page"),
         ],
     ),
     (
@@ -41,11 +66,63 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "Anywhere",
         &[
             ("F1", "toggle this help"),
+            ("Esc / ? / q", "close this help"),
             ("Ctrl+C", "detach (resident) or quit"),
         ],
     ),
-    ("Help", &[("Esc / ? / q", "close this help")]),
 ];
+
+/// What one terminal draws (`tx inbox ui --pane both|list|detail`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pane {
+    #[default]
+    Both,
+    List,
+    Detail,
+}
+
+impl Pane {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "both" => Some(Pane::Both),
+            "list" => Some(Pane::List),
+            "detail" => Some(Pane::Detail),
+            _ => None,
+        }
+    }
+}
+
+/// Which open items the list shows (`f` toggles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    /// Waiting, decision, blocked and dispatch-question items: what asks for a reply.
+    #[default]
+    NeedsReply,
+    AllOpen,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::NeedsReply => "needs reply",
+            Filter::AllOpen => "all open",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Filter::NeedsReply => Filter::AllOpen,
+            Filter::AllOpen => Filter::NeedsReply,
+        }
+    }
+
+    fn shows(self, item: &Item) -> bool {
+        match self {
+            Filter::NeedsReply => item.kind.needs_reply(),
+            Filter::AllOpen => true,
+        }
+    }
+}
 
 /// What a key asked for, by item id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +137,13 @@ pub enum Action {
 
 #[derive(Clone, Debug, Default)]
 pub struct App {
-    /// The open items (snoozed last), in reading order.
+    /// Every open item (snoozed last), in reading order.
+    pub open_items: Vec<Item>,
+    /// What the list shows: `open_items` through `filter`; in a detail pane, the followed item.
     pub items: Vec<Item>,
+    pub filter: Filter,
+    /// The item a detail pane shows: the list pane's focus (`None`: the list shows nothing).
+    pub followed: Option<String>,
     pub selected: usize,
     pub now: f64,
     /// The reply being typed to the selected item.
@@ -71,20 +153,66 @@ pub struct App {
     pub show_help: bool,
     pub quit: bool,
     pub action: Option<Action>,
+    pub pane: Pane,
+    /// The list's share of the width in [`Pane::Both`], in percent.
+    pub split_percent: u16,
+    pub detail_scroll: u16,
+    /// Artifact id → its first lines, for the detail.
+    pub artifact_previews: BTreeMap<String, String>,
 }
 
 impl App {
-    pub fn new(inbox: &Inbox, now: f64) -> Self {
-        let mut app = Self::default();
+    pub fn new(inbox: &Inbox, now: f64, pane: Pane) -> Self {
+        let mut app = Self {
+            pane,
+            split_percent: SPLIT_DEFAULT,
+            ..Self::default()
+        };
         app.refresh(inbox, now);
         app
     }
 
+    /// Shows `item_id` (the list pane's focus; `None` when the list shows nothing) in a detail
+    /// pane; the detail scrolls back to the top when the item changes.
+    pub fn follow(&mut self, item_id: Option<&str>) {
+        if self.followed.as_deref() != item_id {
+            self.followed = item_id.map(str::to_owned);
+            self.detail_scroll = 0;
+        }
+        self.apply_filter();
+    }
+
+    /// The selected item's artifact when its preview is not loaded yet, and a detail shows it.
+    pub fn artifact_to_preview(&self) -> Option<String> {
+        if self.pane == Pane::List {
+            return None;
+        }
+        self.selected_item()?
+            .artifact
+            .clone()
+            .filter(|artifact| !self.artifact_previews.contains_key(artifact))
+    }
+
     /// New items; the selection stays on the same item when it is still there.
     pub fn refresh(&mut self, inbox: &Inbox, now: f64) {
-        let selected_id = self.selected_item().map(|item| item.id.clone());
-        self.items = inbox.sorted(false).into_iter().cloned().collect();
+        self.open_items = inbox.sorted(false).into_iter().cloned().collect();
         self.now = now;
+        self.apply_filter();
+    }
+
+    /// Rebuilds `items` from `open_items`; the selection stays on the same item when it is
+    /// still shown.
+    fn apply_filter(&mut self) {
+        let selected_id = self.selected_item().map(|item| item.id.clone());
+        self.items = self
+            .open_items
+            .iter()
+            .filter(|item| match self.pane {
+                Pane::Detail => self.followed.as_deref() == Some(item.id.as_str()),
+                Pane::Both | Pane::List => self.filter.shows(item),
+            })
+            .cloned()
+            .collect();
         self.selected = selected_id
             .and_then(|id| self.items.iter().position(|item| item.id == id))
             .unwrap_or(self.selected)
@@ -113,6 +241,22 @@ impl App {
             }
             return;
         }
+        if self.pane == Pane::Detail {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+                KeyCode::Char('?') => self.show_help = true,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(PAGE),
+                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(PAGE),
+                _ => {}
+            }
+            return;
+        }
         if let Some(input) = &mut self.input {
             match key.code {
                 KeyCode::Esc => self.input = None,
@@ -138,12 +282,32 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('f') => {
+                self.filter = self.filter.toggled();
+                self.detail_scroll = 0;
+                self.apply_filter();
+            }
+            KeyCode::Char('[') if self.pane == Pane::Both => {
+                self.split_percent = self
+                    .split_percent
+                    .saturating_sub(SPLIT_STEP)
+                    .max(SPLIT_MINIMUM);
+            }
+            KeyCode::Char(']') if self.pane == Pane::Both => {
+                self.split_percent = (self.split_percent + SPLIT_STEP).min(SPLIT_MAXIMUM);
+            }
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.selected + 1 < self.items.len() {
                     self.selected += 1;
+                    self.detail_scroll = 0;
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.detail_scroll = 0;
+                }
+            }
             _ => {
                 let Some(item) = self.selected_item() else {
                     return;
@@ -217,7 +381,8 @@ fn row(item: &Item) -> ListItem<'static> {
     ]))
 }
 
-fn detail(item: &Item, now: f64) -> Vec<Line<'static>> {
+fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
+    let now = app.now;
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let mut lines = vec![
         Line::from(vec![
@@ -244,6 +409,15 @@ fn detail(item: &Item, now: f64) -> Vec<Line<'static>> {
     }
     lines.push(Line::default());
     lines.push(Line::from(item.display_summary()));
+    if let Some(preview) = item
+        .artifact
+        .as_ref()
+        .and_then(|artifact| app.artifact_previews.get(artifact))
+    {
+        lines.push(Line::default());
+        lines.push(Line::styled("Artifact", bold));
+        lines.extend(preview.lines().map(|line| Line::from(format!("  {line}"))));
+    }
     if !item.history.is_empty() {
         lines.push(Line::default());
         lines.push(Line::styled("History", bold));
@@ -272,36 +446,48 @@ pub fn render(app: &App, frame: &mut Frame) {
     ])
     .areas(frame.area());
     let unread = app
-        .items
+        .open_items
         .iter()
         .filter(|item| item.status == Status::New)
         .count();
-    let active = app.items.iter().filter(|item| item.is_active()).count();
+    let open = app.open_items.len();
+    let header = match app.pane {
+        Pane::Detail => format!("  detail · {open} open · {unread} new"),
+        Pane::Both | Pane::List => format!(
+            "  {} · {} of {open} open · {unread} new  (f: {})",
+            app.filter.label(),
+            app.items.len(),
+            app.filter.toggled().label()
+        ),
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" Inbox", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("  {active} open · {unread} new")),
+            Span::raw(header),
         ])),
         title,
     );
-    if app.items.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Nothing needs you.").block(Block::default().borders(Borders::ALL)),
+    let empty = match (app.pane, app.filter) {
+        (Pane::Detail, _) => "No item selected in the list pane.",
+        (_, Filter::NeedsReply) if open > 0 => "Nothing needs your reply. f shows all open items.",
+        _ => "Nothing needs you.",
+    };
+    match app.pane {
+        _ if app.items.is_empty() => frame.render_widget(
+            Paragraph::new(empty).block(Block::default().borders(Borders::ALL)),
             body,
-        );
-    } else {
-        let [list_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(body);
-        render_list(app, frame, list_area);
-        if let Some(item) = app.selected_item() {
-            frame.render_widget(
-                Paragraph::new(detail(item, app.now))
-                    .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::ALL).title(" Detail ")),
-                detail_area,
-            );
+        ),
+        Pane::Both => {
+            let [list_area, detail_area] = Layout::horizontal([
+                Constraint::Percentage(app.split_percent),
+                Constraint::Percentage(100 - app.split_percent),
+            ])
+            .areas(body);
+            render_list(app, frame, list_area);
+            render_detail(app, frame, detail_area);
         }
+        Pane::List => render_list(app, frame, body),
+        Pane::Detail => render_detail(app, frame, body),
     }
     let footer_line = match (&app.input, &app.notice) {
         (Some(input), _) => {
@@ -312,7 +498,14 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
         (None, Some(notice)) => Line::from(format!(" {notice}")),
         (None, None) => Line::styled(
-            format!(" {KEYS_HELP}"),
+            format!(
+                " {}",
+                if app.pane == Pane::Detail {
+                    KEYS_DETAIL
+                } else {
+                    KEYS_HELP
+                }
+            ),
             Style::default().add_modifier(Modifier::DIM),
         ),
     };
@@ -320,6 +513,19 @@ pub fn render(app: &App, frame: &mut Frame) {
     if app.show_help {
         render_help(frame, frame.area());
     }
+}
+
+fn render_detail(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(item) = app.selected_item() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(detail(item, app))
+            .wrap(Wrap { trim: false })
+            .scroll((app.detail_scroll, 0))
+            .block(Block::default().borders(Borders::ALL).title(" Detail ")),
+        area,
+    );
 }
 
 /// The centered keyboard shortcuts overlay.
@@ -332,10 +538,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .max()
         .unwrap_or(0);
     let mut lines = Vec::new();
-    for (index, (group, bindings)) in SHORTCUTS.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-        }
+    // No blank lines between groups: the whole table fits the 27-row popup.
+    for (group, bindings) in SHORTCUTS.iter() {
         lines.push(Line::styled(
             *group,
             bold.add_modifier(Modifier::UNDERLINED),

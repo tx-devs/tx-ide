@@ -1,6 +1,6 @@
- Inbox  0 open · 0 new
+ Inbox  needs reply · 0 of 0 open · 0 new  (f: all open)
 ┌──────────────────────────────────────────────────────────┐
 │Nothing needs you.                                        │
 │                                                          │
 └──────────────────────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g go to
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g goto

@@ -5,8 +5,9 @@ use std::path::Path;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tx_inbox::focus::{self, Focus};
 use tx_inbox::store::{Inbox, Kind, Post, Priority, Source, Status};
-use tx_inbox::ui::{Action, App, render};
+use tx_inbox::ui::{Action, App, Filter, Pane, render};
 
 const NOW: f64 = 1_000_000.0;
 
@@ -82,19 +83,21 @@ fn key(code: KeyCode) -> KeyEvent {
 
 #[test]
 fn populated_snapshot() {
-    let app = App::new(&inbox(), NOW);
+    let app = App::new(&inbox(), NOW, Pane::Both);
     check_snapshot("ui-populated-100x16.txt", &draw(&app, 100, 16));
 }
 
 #[test]
 fn empty_snapshot() {
-    let app = App::new(&Inbox::default(), NOW);
+    let app = App::new(&Inbox::default(), NOW, Pane::Both);
     check_snapshot("ui-empty-60x6.txt", &draw(&app, 60, 6));
 }
 
 #[test]
 fn keys_become_actions() {
-    let mut app = App::new(&inbox(), NOW);
+    let mut app = App::new(&inbox(), NOW, Pane::Both);
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(app.filter, Filter::AllOpen);
     assert_eq!(app.selected_item().unwrap().agent, "alpha");
     let alpha = app.selected_item().unwrap().id.clone();
     app.handle_key(key(KeyCode::Enter));
@@ -145,7 +148,8 @@ fn keys_become_actions() {
 #[test]
 fn refresh_keeps_the_selection_on_its_item() {
     let mut inbox = inbox();
-    let mut app = App::new(&inbox, NOW);
+    let mut app = App::new(&inbox, NOW, Pane::Both);
+    app.handle_key(key(KeyCode::Char('f')));
     app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Char('j')));
     assert_eq!(app.selected_item().unwrap().agent, "beta");
@@ -159,7 +163,7 @@ fn refresh_keeps_the_selection_on_its_item() {
 
 #[test]
 fn help_overlay_toggles_and_lists_every_binding() {
-    let mut app = App::new(&inbox(), NOW);
+    let mut app = App::new(&inbox(), NOW, Pane::Both);
     assert!(draw(&app, 100, 28).contains("? help"));
     app.handle_key(key(KeyCode::Char('?')));
     assert!(app.show_help);
@@ -189,4 +193,129 @@ fn help_overlay_toggles_and_lists_every_binding() {
     app.handle_key(key(KeyCode::F(1)));
     assert!(!app.show_help);
     assert_eq!(app.input.as_deref(), Some("?"));
+}
+
+#[test]
+fn the_list_shows_what_needs_a_reply_until_f_shows_all_open() {
+    let mut app = App::new(&inbox(), NOW, Pane::Both);
+    assert_eq!(app.filter, Filter::NeedsReply);
+    let agents =
+        |app: &App| -> Vec<String> { app.items.iter().map(|item| item.agent.clone()).collect() };
+    assert_eq!(agents(&app), ["alpha"]);
+    let screen = draw(&app, 100, 16);
+    assert!(
+        screen.contains("needs reply · 1 of 3 open · 2 new  (f: all open)"),
+        "{screen}"
+    );
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(agents(&app), ["alpha", "gamma", "beta"]);
+    check_snapshot("ui-all-open-100x16.txt", &draw(&app, 100, 16));
+    // The selection stays on its item across the toggle; back to the default when it is hidden.
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(app.selected_item().unwrap().agent, "alpha");
+
+    let mut quiet = Inbox::default();
+    quiet.upsert(post("gamma", Kind::Fyi, "Docs rebuilt."), NOW);
+    let app = App::new(&quiet, NOW, Pane::Both);
+    assert!(app.items.is_empty());
+    let screen = draw(&app, 80, 8);
+    assert!(
+        screen.contains("Nothing needs your reply. f shows all open items."),
+        "{screen}"
+    );
+}
+
+#[test]
+fn list_and_detail_panes_draw_one_box_each_at_full_width() {
+    let inbox = inbox();
+    let list = App::new(&inbox, NOW, Pane::List);
+    let screen = draw(&list, 100, 16);
+    check_snapshot("ui-list-pane-100x16.txt", &screen);
+    assert!(!screen.contains(" Detail "), "{screen}");
+
+    let mut detail = App::new(&inbox, NOW, Pane::Detail);
+    let screen = draw(&detail, 100, 16);
+    assert!(
+        screen.contains("No item selected in the list pane."),
+        "{screen}"
+    );
+    let alpha = list.selected_item().unwrap().id.clone();
+    detail.follow(Some(&alpha));
+    let screen = draw(&detail, 100, 16);
+    check_snapshot("ui-detail-pane-100x16.txt", &screen);
+    assert!(!screen.contains(" Items "), "{screen}");
+    assert!(screen.contains("j/k scroll  PgUp/PgDn page"), "{screen}");
+    // j/k scroll the detail instead of moving; actions and the filter do nothing here.
+    for code in ['j', 'j', 'k', 'd', 'r', 'f'] {
+        detail.handle_key(key(KeyCode::Char(code)));
+    }
+    detail.handle_key(key(KeyCode::PageDown));
+    assert_eq!(detail.detail_scroll, 11);
+    assert_eq!((detail.action.take(), detail.input.clone()), (None, None));
+    detail.handle_key(key(KeyCode::PageUp));
+    detail.handle_key(key(KeyCode::PageUp));
+    assert_eq!(detail.detail_scroll, 0);
+    detail.follow(None);
+    assert!(detail.items.is_empty());
+}
+
+#[test]
+fn the_detail_pane_follows_the_list_panes_focus_file() {
+    let directory = std::env::temp_dir().join(format!("tx-inbox-follow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let inbox = inbox();
+    let mut list = App::new(&inbox, NOW, Pane::List);
+    list.handle_key(key(KeyCode::Char('f')));
+    let mut detail = App::new(&inbox, NOW, Pane::Detail);
+    for _ in 0..3 {
+        let selected = list.selected_item().map(|item| item.id.clone());
+        focus::write(
+            &directory,
+            &Focus {
+                item_id: selected.clone(),
+                updated_at: NOW,
+            },
+        )
+        .unwrap();
+        let focused = focus::read(&directory).unwrap().unwrap().item_id;
+        detail.follow(focused.as_deref());
+        assert_eq!(detail.selected_item().map(|item| item.id.clone()), selected);
+        detail.detail_scroll = 3;
+        list.handle_key(key(KeyCode::Char('j')));
+    }
+    // A new item keeps the scroll; a new focus scrolls back to the top.
+    let current = detail.followed.clone();
+    detail.follow(current.as_deref());
+    assert_eq!(detail.detail_scroll, 3);
+    detail.follow(None);
+    assert_eq!(detail.detail_scroll, 0);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn brackets_resize_the_split_in_steps_within_bounds() {
+    let mut app = App::new(&inbox(), NOW, Pane::Both);
+    assert_eq!(app.split_percent, 55);
+    app.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(app.split_percent, 60);
+    for _ in 0..10 {
+        app.handle_key(key(KeyCode::Char(']')));
+    }
+    assert_eq!(app.split_percent, 80);
+    for _ in 0..20 {
+        app.handle_key(key(KeyCode::Char('[')));
+    }
+    assert_eq!(app.split_percent, 20);
+    let screen = draw(&app, 100, 16);
+    let border = screen.lines().nth(1).unwrap();
+    assert_eq!(
+        border.chars().position(|character| character == '┐'),
+        Some(19),
+        "{screen}"
+    );
+    // Only the split view has a split.
+    let mut list = App::new(&inbox(), NOW, Pane::List);
+    list.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(list.split_percent, 55);
 }
