@@ -336,7 +336,7 @@ impl Ui {
             "display-message",
             "-p",
             "-t",
-            &format!("={session}"),
+            &exact_session_pane(session),
             "#{session_attached}",
         ]);
         ok && output.trim().parse::<u64>().unwrap_or(0) > 0
@@ -899,6 +899,38 @@ fn split_batch_output(stdout: &str, separator: &str, expected: usize) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_attached_sees_a_client_on_an_exact_session() {
+        let scratch =
+            std::env::temp_dir().join(format!("tx-client-attached-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let tmux = Ui::new(
+            scratch.join("tmux.sock"),
+            PathBuf::from("/dev/null"),
+            scratch.clone(),
+            scratch.join("init.lua"),
+        );
+        assert!(tmux.quiet(&["new-session", "-d", "-s", "alpha"]).0);
+        assert!(!tmux.session_attached("alpha"));
+        // A control-mode client counts as attached while its stdin stays open.
+        let mut client = tmux
+            .command(&["-C", "attach", "-t", "=alpha"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !tmux.session_attached("alpha") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let attached = tmux.session_attached("alpha");
+        client.kill().unwrap();
+        client.wait().unwrap();
+        tmux.quiet(&["kill-server"]);
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(attached);
+    }
 
     #[test]
     fn outer_client_walks_up_nested_attachments() {
