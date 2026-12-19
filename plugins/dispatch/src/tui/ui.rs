@@ -49,6 +49,8 @@ use super::client::sanitize_single_line;
 
 /// Rows of text inside the input box.
 pub const INPUT_ROWS: u16 = 5;
+/// Rows of the decision card that quote the line it is about.
+pub const QUOTE_ROWS: usize = 2;
 const PROMPT: &str = "> ";
 const CONTINUATION: &str = "  ";
 const NOTE_INDENT: &str = "    ";
@@ -69,7 +71,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "send the line"),
             ("Alt/Shift+Enter, Ctrl+J", "new line"),
             ("←/→ Home/End Ctrl+A/E/W", "move the cursor / delete a word"),
-            ("Esc", "to NORMAL (stops a reply to a thread)"),
+            (
+                "Esc",
+                "to NORMAL; a reply keeps its draft (empty: back to the card)",
+            ),
         ],
     ),
     (
@@ -81,6 +86,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("j/k", "move ▸ (no card: scroll the chat)"),
             ("Enter", "pick the ▸ option; Other replies to it in INSERT"),
+            ("i / a / o on Other", "reply to it, as Enter does"),
+            ("Esc (replying)", "stop replying, back to the card"),
             ("y / n", "approve (confirm and spawn cards) / cancel"),
             ("1-9", "pick that option"),
         ],
@@ -351,12 +358,16 @@ pub fn render(app: &App, frame: &mut Frame) {
         );
         return;
     }
-    let card = app
-        .pending()
-        .map(|thread| (card_question(thread), choices(thread)));
-    let card_rows = card
-        .as_ref()
-        .map_or(0, |(_, options)| options.len() as u16 + 3);
+    let card = app.pending().map(|thread| {
+        (
+            card_question(thread),
+            quote_lines(thread, usize::from(area.width.saturating_sub(2))),
+            choices(thread),
+        )
+    });
+    let card_rows = card.as_ref().map_or(0, |(_, quote, options)| {
+        (quote.len() + options.len()) as u16 + 3
+    });
     let [
         header_area,
         transcript_area,
@@ -374,8 +385,8 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     render_transcript(app, frame, transcript_area);
     render_header(app, frame, header_area);
-    if let Some((question, options)) = card {
-        render_card(app, frame, card_area, &question, &options);
+    if let Some((question, quote, options)) = card {
+        render_card(app, frame, card_area, &question, &quote, &options);
     }
     render_input(app, frame, input_area);
     render_footer(app, frame, footer_area);
@@ -429,24 +440,55 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 /// The pending thread's question, its numbered options with `▸` on the cursor, and a hint.
-fn render_card(app: &App, frame: &mut Frame, area: Rect, question: &str, options: &[Choice]) {
+/// The line a decision is about, quoted for its card: `> "<line>"`, at most [`QUOTE_ROWS`] rows
+/// at `width`, the last ending in `…` when it is cut.
+pub fn quote_lines(thread: &Thread, width: usize) -> Vec<String> {
+    let rows = wrap(
+        "> ",
+        &format!("\"{}\"", sanitize_single_line(&thread.text)),
+        width,
+    );
+    if rows.len() <= QUOTE_ROWS {
+        return rows;
+    }
+    let mut kept: Vec<String> = rows.into_iter().take(QUOTE_ROWS).collect();
+    let last = kept.last_mut().expect("QUOTE_ROWS is not zero");
+    let room = width.saturating_sub(1);
+    *last = last
+        .chars()
+        .take(room)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    last.push('…');
+    kept
+}
+
+fn render_card(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    question: &str,
+    quote: &[String],
+    options: &[Choice],
+) {
     let cursor = app.cursor();
-    let mut lines: Vec<Line> = options
+    let mut lines: Vec<Line> = quote
         .iter()
-        .enumerate()
-        .map(|(index, option)| {
-            let marker = if index == cursor { "▸" } else { " " };
-            let text = format!("{marker} {}. {}", index + 1, option.label);
-            if index == cursor {
-                Line::styled(text, paint(Role::Selection).add_modifier(Modifier::BOLD))
-            } else {
-                Line::styled(text, paint(Role::Text))
-            }
-        })
+        .map(|row| Line::styled(row.clone(), paint(Role::Text)))
         .collect();
+    lines.extend(options.iter().enumerate().map(|(index, option)| {
+        let marker = if index == cursor { "▸" } else { " " };
+        let text = format!("{marker} {}. {}", index + 1, option.label);
+        if index == cursor {
+            Line::styled(text, paint(Role::Selection).add_modifier(Modifier::BOLD))
+        } else {
+            Line::styled(text, paint(Role::Text))
+        }
+    }));
     let hint = match (app.other_for, app.pending(), app.decision_position()) {
         (Some(other), Some(thread), _) if other == thread.id => {
-            "Replying below: an agent name redirects it, anything else replaces it · Esc stops"
+            "Replying below: an agent name redirects it, anything else replaces it · Esc Esc back to the card"
                 .to_owned()
         }
         (_, _, Some((_, count))) if count > 1 => match app.mode {
@@ -480,7 +522,12 @@ fn render_card(app: &App, frame: &mut Frame, area: Rect, question: &str, options
 
 fn render_input(app: &App, frame: &mut Frame, area: Rect) {
     let title = match (app.other_for, app.mode, app.pending()) {
-        (Some(id), _, _) => format!(" Reply to #{id} (Esc cancels) "),
+        (Some(_), InputMode::Insert, _) => {
+            " an agent name redirects, anything else replaces it · Esc NORMAL ".to_owned()
+        }
+        (Some(_), InputMode::Normal, _) => {
+            " i edit · Enter sends · Esc back to the card ".to_owned()
+        }
         (None, InputMode::Normal, Some(_)) => " j/k Enter 1-9 y/n answer the card ".to_owned(),
         (None, InputMode::Normal, None) => " i to type · ? help ".to_owned(),
         (None, InputMode::Insert, _) => {
@@ -496,7 +543,11 @@ fn render_input(app: &App, frame: &mut Frame, area: Rect) {
         .border_style(paint(Role::Rule))
         .title(Line::from(vec![
             Span::styled(
-                format!(" {} ", app.mode.badge()),
+                format!(
+                    " {} ",
+                    app.reply_badge()
+                        .unwrap_or_else(|| app.mode.badge().to_owned())
+                ),
                 Style::default()
                     .fg(badge_color)
                     .add_modifier(Modifier::BOLD),
@@ -752,21 +803,25 @@ mod tests {
             .unwrap_or_else(|| panic!("{text}"));
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[card_top + 1].contains("▸ 1. Yes — spawn add-rate-limiting in /src/backend"),
-            "{text}"
-        );
-        assert!(lines[card_top + 2].contains("  2. No — cancel"), "{text}");
-        assert!(
-            lines[card_top + 3].contains("  3. Other — type a target agent or a message below"),
-            "{text}"
+            lines[card_top + 1].contains("│> \"start an agent for rate limiting\""),
+            "the quoted line under the border: {text}"
         );
         assert!(
-            lines[card_top + 4]
+            lines[card_top + 2].contains("▸ 1. Yes — spawn add-rate-limiting in /src/backend"),
+            "{text}"
+        );
+        assert!(lines[card_top + 3].contains("  2. No — cancel"), "{text}");
+        assert!(
+            lines[card_top + 4].contains("  3. Other — type a target agent or a message below"),
+            "{text}"
+        );
+        assert!(
+            lines[card_top + 5]
                 .contains("Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel"),
             "{text}"
         );
         assert!(
-            lines[card_top + 6].contains("[INSERT]"),
+            lines[card_top + 7].contains("[INSERT]"),
             "the card sits right above the input: {text}"
         );
         assert!(text.ends_with("F1 help\n"), "{text}");
@@ -809,7 +864,10 @@ mod tests {
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         let text = render_snapshot(&two, 110, 32);
-        assert!(text.contains("Reply to #5 (Esc cancels)"), "{text}");
+        assert!(
+            text.contains("[INSERT · Replying to #5: \"task 5\"]"),
+            "{text}"
+        );
         assert!(
             text.contains("Replying below: an agent name redirects it"),
             "{text}"
@@ -1020,5 +1078,58 @@ mod tests {
         let buffer = draw(&failed);
         let (x, y) = find(&buffer, "#9 · Failed: boom");
         assert_eq!(buffer[(x, y)].fg, palette::ROSE, "failed");
+    }
+
+    #[test]
+    fn a_long_line_is_quoted_in_two_rows_and_the_reply_shows_on_the_input_border() {
+        let mut app = App::new(1_000.0);
+        let mut long = sample_thread(7, ThreadStatus::Confirming, Some("alpha"));
+        long.text = "rewrite the whole retry module to use exponential backoff with full jitter, \
+                     keep the public API, add regression tests for every caller and update the docs"
+            .to_owned();
+        app.set_threads(vec![long.clone()]);
+        let rows = quote_lines(&long, 60);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("> \"rewrite the whole"), "{rows:?}");
+        assert!(
+            rows[1].ends_with('…') && rows[1].chars().count() <= 60,
+            "{rows:?}"
+        );
+        let text = render_snapshot(&app, 62, 30);
+        assert!(text.contains(&format!("│{}", rows[1])), "{text}");
+        app.mode = InputMode::Normal;
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('3'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = render_snapshot(&app, 110, 30);
+        assert!(
+            text.contains(
+                "[INSERT · Replying to #7: \"rewrite the whole retry module to use ex…\"]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_help_overlay_fits_the_popup() {
+        let mut app = App::new(1_000.0);
+        app.show_help = true;
+        let text = render_snapshot(&app, 122, 60);
+        let lines: Vec<&str> = text.lines().collect();
+        let top = lines
+            .iter()
+            .position(|line| line.contains("Keyboard Shortcuts"))
+            .unwrap();
+        let bottom = lines
+            .iter()
+            .skip(top)
+            .position(|line| line.contains('└') && line.contains('┘'))
+            .unwrap();
+        assert!(
+            bottom < 31,
+            "the overlay is {} rows; the popup has 31",
+            bottom + 1
+        );
     }
 }

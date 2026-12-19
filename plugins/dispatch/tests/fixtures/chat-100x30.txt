@@ -13,8 +13,8 @@
 
 
 
-
 ┌ Decision 1/1 · #2 · Start a new agent? ──────────────────────────────────────────────────────────┐
+│> "start an agent for rate limiting"                                                              │
 │▸ 1. Yes — spawn add-rate-limiting in /src/backend                                                │
 │  2. No — cancel                                                                                  │
 │  3. Other — type a target agent or a message below                                               │

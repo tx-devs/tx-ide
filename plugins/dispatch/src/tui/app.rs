@@ -43,6 +43,13 @@ pub enum InputMode {
 }
 
 impl InputMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            InputMode::Insert => "INSERT",
+            InputMode::Normal => "NORMAL",
+        }
+    }
+
     pub fn badge(self) -> &'static str {
         match self {
             InputMode::Insert => "[INSERT]",
@@ -50,6 +57,9 @@ impl InputMode {
         }
     }
 }
+
+/// How much of the original line the reply badge quotes, in characters.
+const REPLY_QUOTE_CHARACTERS: usize = 40;
 
 /// Side-effecting CLI action emitted by [`App::handle_key`], executed asynchronously by the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,6 +648,32 @@ impl App {
         Some(id)
     }
 
+    /// The input's badge while replying to a thread: `[INSERT · Replying to #N: "<line>"]`.
+    pub fn reply_badge(&self) -> Option<String> {
+        let id = self.other_for?;
+        let line = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| sanitize_single_line(&thread.text))
+            .unwrap_or_default();
+        let mut quoted: String = line.chars().take(REPLY_QUOTE_CHARACTERS).collect();
+        if line.chars().count() > REPLY_QUOTE_CHARACTERS {
+            quoted.push('…');
+        }
+        Some(format!(
+            "[{} · Replying to #{id}: \"{quoted}\"]",
+            self.mode.name()
+        ))
+    }
+
+    /// Stops replying to a thread: the draft goes, the card takes keys again.
+    fn stop_replying(&mut self) {
+        self.other_for = None;
+        self.input.clear();
+        self.last_ack = None;
+    }
+
     /// Where the choice card's `▸` is for the pending thread.
     pub fn cursor(&self) -> usize {
         match self.pending() {
@@ -735,10 +771,10 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            // A reply keeps its draft for NORMAL-mode edits; an empty one stops replying.
             KeyCode::Esc => {
-                if self.other_for.take().is_some() {
-                    self.input.clear();
-                    self.last_ack = None;
+                if self.other_for.is_some() && self.input.is_empty() {
+                    self.stop_replying();
                 }
                 self.mode = InputMode::Normal;
             }
@@ -784,10 +820,20 @@ impl App {
             }
             _ => {}
         }
+        // i / a / o with the ▸ on Other start the reply, as Enter on it does.
+        if let Some((thread, options)) = &card
+            && matches!(key.code, KeyCode::Char('i' | 'a' | 'o'))
+            && !control
+            && options[self.cursor()].action == ChoiceAction::Other
+        {
+            self.pick(thread, ChoiceAction::Other);
+            return;
+        }
         match key.code {
             KeyCode::Char('u') if control => self.scroll(i32::from(PAGE / 2)),
             KeyCode::Char('d') if control => self.scroll(-i32::from(PAGE / 2)),
             _ if control => {}
+            KeyCode::Esc if self.other_for.is_some() => self.stop_replying(),
             KeyCode::Char('h') => self.cycle_decision(-1),
             KeyCode::Char('l') => self.cycle_decision(1),
             KeyCode::Char('j') | KeyCode::Down => match &card {
@@ -1249,14 +1295,70 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(app.other_for, None);
-        // Esc stops replying: NORMAL, input cleared, nothing sent.
+        // Esc with a draft drops to NORMAL and keeps both the draft and the reply.
         normal(&mut app);
         press(&mut app, KeyCode::Char('3'));
         type_text(&mut app, "draft");
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(
+            (app.other_for, app.mode, app.quit, app.input.text.as_str()),
+            (Some(4), InputMode::Normal, false, "draft")
+        );
+        assert_eq!(
+            app.reply_badge().as_deref(),
+            Some("[NORMAL · Replying to #4: \"task 4\"]")
+        );
+        // i resumes the draft; Esc in NORMAL stops replying and returns to the card.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(
+            app.reply_badge().as_deref(),
+            Some("[INSERT · Replying to #4: \"task 4\"]")
+        );
+        assert_eq!(app.input.text, "draft");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(
             (app.other_for, app.mode, app.quit, app.input.is_empty()),
             (None, InputMode::Normal, false, true)
+        );
+        assert_eq!(app.reply_badge(), None);
+        // Esc in INSERT on an empty reply stops replying at once.
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!((app.other_for, app.mode), (Some(4), InputMode::Insert));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!((app.other_for, app.mode), (None, InputMode::Normal));
+    }
+
+    #[test]
+    fn i_a_o_on_other_start_the_reply_and_elsewhere_just_insert() {
+        let mut app = App::new(500.0);
+        let mut long = sample_thread(4, ThreadStatus::Confirming, Some("delta"));
+        long.text = "please rewrite the whole retry module to use exponential backoff with jitter"
+            .to_owned();
+        app.set_threads(vec![long]);
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(
+            (app.mode, app.other_for),
+            (InputMode::Insert, None),
+            "▸ on Yes: plain INSERT"
+        );
+        for code in ['i', 'a', 'o'] {
+            normal(&mut app);
+            app.other_for = None;
+            app.handle_key(key(KeyCode::Char('j')));
+            app.handle_key(key(KeyCode::Char('j')));
+            assert_eq!(app.cursor(), 2, "▸ on Other");
+            app.handle_key(key(KeyCode::Char(code)));
+            assert_eq!(
+                (app.mode, app.other_for),
+                (InputMode::Insert, Some(4)),
+                "{code} on Other replies"
+            );
+        }
+        assert_eq!(
+            app.reply_badge().as_deref(),
+            Some("[INSERT · Replying to #4: \"please rewrite the whole retry module to…\"]")
         );
     }
 
