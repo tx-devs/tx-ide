@@ -1,7 +1,6 @@
 //! Terminal setup and event loop for the dispatch TUI.
 //!
-//! Runs `tx dispatch watch --json` (and `tx inbox watch --json` when active) on background
-//! threads, executes every mutation asynchronously via `tx` CLI subprocesses so the input bar
+//! Runs `tx dispatch watch --json` on a background thread, executes every mutation asynchronously via `tx` CLI subprocesses so the input bar
 //! never blocks, and parks cleanly with zero active watchers while a resident popup is detached.
 
 use std::io;
@@ -15,7 +14,7 @@ use tx_client::tmux::Ui;
 use tx_core::TxCore;
 
 use super::app::{App, UiCommand};
-use super::client::{self, BackendMessage, InboxAvailability, TxInvocation, WatchHandle};
+use super::client::{self, BackendMessage, TxInvocation, WatchHandle};
 use super::{GOTO_OPTION, PANE_OPTION, ui};
 
 const EVENT_POLL: Duration = Duration::from_millis(50);
@@ -32,15 +31,10 @@ pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
 pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
     let tmux = Ui::from_core(core);
     let invocation = TxInvocation::from_core(core);
-    let initial_availability = if invocation.has_inbox {
-        InboxAvailability::Available
-    } else {
-        InboxAvailability::Unavailable
-    };
-    let mut app = App::new(initial_availability, tx_core::events::now());
+    let mut app = App::new(tx_core::events::now());
     let (sender, receiver) = mpsc::channel::<BackendMessage>();
 
-    let mut watchers = start_watchers(&invocation, &sender);
+    let mut watcher = client::spawn_dispatch_watch(&invocation, sender.clone());
     spawn_refresh(&invocation, &sender);
 
     let mut terminal = ratatui::try_init()?;
@@ -53,30 +47,15 @@ pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
         core,
         &tmux,
         resident,
-        &mut watchers,
+        &mut watcher,
     );
-    stop_watchers(&mut watchers);
+    stop_watcher(&mut watcher);
     ratatui::restore();
     result
 }
 
-struct Watchers {
-    dispatch: Option<WatchHandle>,
-    inbox: Option<WatchHandle>,
-}
-
-fn start_watchers(invocation: &TxInvocation, sender: &Sender<BackendMessage>) -> Watchers {
-    Watchers {
-        dispatch: client::spawn_dispatch_watch(invocation, sender.clone()),
-        inbox: client::spawn_inbox_watch(invocation, sender.clone()),
-    }
-}
-
-fn stop_watchers(watchers: &mut Watchers) {
-    if let Some(handle) = watchers.dispatch.take() {
-        handle.stop();
-    }
-    if let Some(handle) = watchers.inbox.take() {
+fn stop_watcher(watcher: &mut Option<WatchHandle>) {
+    if let Some(handle) = watcher.take() {
         handle.stop();
     }
 }
@@ -88,11 +67,6 @@ fn spawn_refresh(invocation: &TxInvocation, sender: &Sender<BackendMessage>) {
         if let Ok(threads) = client::fetch_threads(&invocation) {
             let _ = sender.send(BackendMessage::ThreadsSnapshot(threads));
         }
-        let (availability, items) = client::fetch_inbox(&invocation);
-        let _ = sender.send(BackendMessage::InboxSnapshot {
-            availability,
-            items,
-        });
     });
 }
 
@@ -110,23 +84,6 @@ fn spawn_explanation_fetch(
     });
 }
 
-fn spawn_artifact_fetch(
-    invocation: &TxInvocation,
-    sender: &Sender<BackendMessage>,
-    artifact_id: String,
-) {
-    let invocation = invocation.clone();
-    let sender = sender.clone();
-    thread::spawn(move || {
-        let preview = client::fetch_artifact_preview(&invocation, &artifact_id)
-            .unwrap_or_else(|| "(preview unavailable)".to_owned());
-        let _ = sender.send(BackendMessage::ArtifactPreview {
-            artifact_id,
-            preview,
-        });
-    });
-}
-
 #[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
@@ -137,7 +94,7 @@ fn event_loop(
     core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
-    watchers: &mut Watchers,
+    watcher: &mut Option<WatchHandle>,
 ) -> io::Result<()> {
     let mut next_refresh = Instant::now() + REFRESH_TICK;
     let mut pending_event: Option<Event> = None;
@@ -148,9 +105,6 @@ fn event_loop(
         }
         if let Some(id) = app.next_explanation_to_fetch() {
             spawn_explanation_fetch(invocation, sender, id);
-        }
-        if let Some(artifact_id) = app.next_artifact_to_fetch() {
-            spawn_artifact_fetch(invocation, sender, artifact_id);
         }
         app.now = tx_core::events::now();
         terminal.draw(|frame| ui::render(app, frame))?;
@@ -184,11 +138,11 @@ fn event_loop(
         if app.quit
             && let Some(session) = resident
         {
-            stop_watchers(watchers);
+            stop_watcher(watcher);
             detach_session(tmux, session)?;
             app.quit = false;
             pending_event = wait_while_detached(tmux, session)?;
-            *watchers = start_watchers(invocation, sender);
+            *watcher = client::spawn_dispatch_watch(invocation, sender.clone());
             spawn_refresh(invocation, sender);
             next_refresh = Instant::now() + REFRESH_TICK;
         }
@@ -217,7 +171,7 @@ fn execute_command(
         UiCommand::GotoAgent(agent) => {
             jump_to_agent(app, &agent, core, tmux, resident)?;
         }
-        UiCommand::SubmitLine { text, inbox_item } => {
+        UiCommand::SubmitLine(text) => {
             let pane = match resident {
                 Some(session) => tmux.session_option(session, PANE_OPTION),
                 None => tmux.current_pane_id(),
@@ -225,12 +179,7 @@ fn execute_command(
             let invocation = invocation.clone();
             let sender = sender.clone();
             thread::spawn(move || {
-                let result = client::submit_dispatch(
-                    &invocation,
-                    &text,
-                    inbox_item.as_deref(),
-                    pane.as_deref(),
-                );
+                let result = client::submit_dispatch(&invocation, &text, pane.as_deref());
                 let _ = sender.send(BackendMessage::Submitted { result });
             });
         }
@@ -248,21 +197,6 @@ fn execute_command(
         UiCommand::MergeFork(id) => {
             spawn_action(invocation, sender, format!("merge #{id}"), move |inv| {
                 client::merge_fork(inv, id)
-            });
-        }
-        UiCommand::DismissInbox(item_id) => {
-            spawn_action(invocation, sender, "dismiss".to_owned(), move |inv| {
-                client::dismiss_inbox(inv, &item_id)
-            });
-        }
-        UiCommand::SnoozeInbox(item_id) => {
-            spawn_action(invocation, sender, "snooze".to_owned(), move |inv| {
-                client::snooze_inbox(inv, &item_id)
-            });
-        }
-        UiCommand::MarkInboxSeen(item_id) => {
-            spawn_action(invocation, sender, "seen".to_owned(), move |inv| {
-                client::mark_inbox_seen(inv, &item_id)
             });
         }
     }

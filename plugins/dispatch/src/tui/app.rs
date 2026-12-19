@@ -1,47 +1,30 @@
-//! State machine for the dispatch front-door TUI: inbox list, live threads list, detail pane
-//! selection, always-open input bar, and key handling. Pure state transitions with no terminal or
-//! process I/O so every interaction is testable directly.
+//! State machine for the dispatch front-door TUI: live threads list, detail pane selection,
+//! always-open input bar, the keyboard shortcuts overlay, and key handling. Pure state
+//! transitions with no terminal or process I/O so every interaction is testable directly. The
+//! inbox is its own resident session (`tx-inbox`), not a pane here.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::types::{Action, DispatchId, LedgerEntry, Thread, ThreadStatus, WatchEvent};
 
-use super::client::{BackendMessage, InboxAvailability, InboxItem, InboxWatchEvent};
+use super::client::BackendMessage;
 
 /// Which pane currently owns keyboard input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Input,
-    Inbox,
     Threads,
 }
 
 impl Focus {
-    pub fn next(self) -> Self {
+    pub fn toggled(self) -> Self {
         match self {
-            Focus::Input => Focus::Inbox,
-            Focus::Inbox => Focus::Threads,
+            Focus::Input => Focus::Threads,
             Focus::Threads => Focus::Input,
         }
     }
-
-    pub fn previous(self) -> Self {
-        match self {
-            Focus::Input => Focus::Threads,
-            Focus::Inbox => Focus::Input,
-            Focus::Threads => Focus::Inbox,
-        }
-    }
-}
-
-/// Which list drives the right-hand detail pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetailSource {
-    Inbox,
-    Thread,
 }
 
 /// What pressing Enter in the always-open input bar will execute.
@@ -49,8 +32,6 @@ pub enum DetailSource {
 pub enum InputMode {
     /// Normal dispatch line: `tx dispatch -- <line>`.
     Dispatch,
-    /// Reply targeted at a specific inbox item: `tx dispatch --inbox-item <id> -- <line>`.
-    ReplyInbox { item_id: String, agent: String },
     /// Q&A fork question against an agent (input prefilled with `? @<agent> `).
     AskQa { agent: String },
     /// Redirect a dispatch thread to another agent: `tx dispatch redirect <id> <agent>`.
@@ -63,19 +44,10 @@ pub enum InputMode {
 /// Side-effecting CLI action emitted by [`App::handle_key`], executed asynchronously by the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCommand {
-    SubmitLine {
-        text: String,
-        inbox_item: Option<String>,
-    },
+    SubmitLine(String),
     ConfirmThread(DispatchId),
-    RedirectThread {
-        id: DispatchId,
-        agent: String,
-    },
+    RedirectThread { id: DispatchId, agent: String },
     MergeFork(DispatchId),
-    DismissInbox(String),
-    SnoozeInbox(String),
-    MarkInboxSeen(String),
     GotoAgent(String),
 }
 
@@ -241,19 +213,15 @@ impl TextInput {
 #[derive(Clone, Debug)]
 pub struct App {
     pub focus: Focus,
-    pub detail_source: DetailSource,
-    pub inbox_availability: InboxAvailability,
-    pub inbox: Vec<InboxItem>,
-    pub selected_inbox: usize,
     pub threads: Vec<Thread>,
     pub selected_thread: usize,
     pub explanations: BTreeMap<DispatchId, Vec<LedgerEntry>>,
     pub requested_explanations: BTreeSet<DispatchId>,
-    pub artifact_previews: BTreeMap<String, String>,
-    pub requested_artifacts: BTreeSet<String>,
     pub input: TextInput,
     pub input_mode: InputMode,
     pub detail_scroll: u16,
+    /// The centered keyboard shortcuts overlay (`?` outside the input bar, F1 anywhere).
+    pub show_help: bool,
     pub last_ack: Option<String>,
     pub notice: Option<String>,
     pub pending_commands: Vec<UiCommand>,
@@ -262,22 +230,17 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(inbox_availability: InboxAvailability, now: f64) -> Self {
+    pub fn new(now: f64) -> Self {
         Self {
             focus: Focus::Input,
-            detail_source: DetailSource::Thread,
-            inbox_availability,
-            inbox: Vec::new(),
-            selected_inbox: 0,
             threads: Vec::new(),
             selected_thread: 0,
             explanations: BTreeMap::new(),
             requested_explanations: BTreeSet::new(),
-            artifact_previews: BTreeMap::new(),
-            requested_artifacts: BTreeSet::new(),
             input: TextInput::default(),
             input_mode: InputMode::Dispatch,
             detail_scroll: 0,
+            show_help: false,
             last_ack: None,
             notice: None,
             pending_commands: Vec::new(),
@@ -286,85 +249,31 @@ impl App {
         }
     }
 
-    pub fn set_inbox(&mut self, availability: InboxAvailability, items: Vec<InboxItem>) {
-        let previous_id = self.selected_inbox_item().map(|item| item.id.clone());
-        self.inbox_availability = availability;
-        self.inbox = items.into_iter().filter(InboxItem::is_open).collect();
-        sort_inbox(&mut self.inbox);
-        self.selected_inbox = previous_id
-            .and_then(|id| self.inbox.iter().position(|item| item.id == id))
-            .unwrap_or(self.selected_inbox)
-            .min(self.inbox.len().saturating_sub(1));
-        if self.threads.is_empty() && !self.inbox.is_empty() {
-            self.detail_source = DetailSource::Inbox;
-        }
-    }
-
-    pub fn upsert_inbox_item(&mut self, item: InboxItem) {
-        let previous_id = self
-            .selected_inbox_item()
-            .map(|existing| existing.id.clone());
-        self.inbox_availability = InboxAvailability::Available;
-        if let Some(index) = self
-            .inbox
-            .iter()
-            .position(|existing| existing.id == item.id)
-        {
-            if item.is_open() {
-                self.inbox[index] = item;
-            } else {
-                self.inbox.remove(index);
-            }
-        } else if item.is_open() {
-            self.inbox.push(item);
-        }
-        sort_inbox(&mut self.inbox);
-        self.selected_inbox = previous_id
-            .and_then(|id| self.inbox.iter().position(|existing| existing.id == id))
-            .unwrap_or(self.selected_inbox)
-            .min(self.inbox.len().saturating_sub(1));
-    }
-
-    pub fn remove_inbox_item(&mut self, id: &str) {
-        let previous_id = self
-            .selected_inbox_item()
-            .map(|existing| existing.id.clone());
-        self.inbox.retain(|existing| existing.id != id);
-        self.selected_inbox = previous_id
-            .and_then(|previous| {
-                self.inbox
-                    .iter()
-                    .position(|existing| existing.id == previous)
-            })
-            .unwrap_or(self.selected_inbox)
-            .min(self.inbox.len().saturating_sub(1));
-    }
-
     pub fn set_threads(&mut self, threads: Vec<Thread>) {
         let previous_id = self.selected_thread().map(|thread| thread.id);
         self.threads = threads;
         sort_threads(&mut self.threads);
-        self.selected_thread = previous_id
-            .and_then(|id| self.threads.iter().position(|thread| thread.id == id))
-            .unwrap_or(self.selected_thread)
-            .min(self.threads.len().saturating_sub(1));
+        self.reselect(previous_id);
     }
 
     pub fn upsert_thread(&mut self, thread: Thread) {
         let previous_id = self.selected_thread().map(|existing| existing.id);
-        let thread_id = thread.id;
-        if let Some(existing) = self
+        match self
             .threads
             .iter_mut()
-            .find(|existing| existing.id == thread_id)
+            .find(|existing| existing.id == thread.id)
         {
-            *existing = thread;
-        } else {
-            self.threads.push(thread);
+            Some(existing) => *existing = thread,
+            None => self.threads.push(thread),
         }
         sort_threads(&mut self.threads);
+        self.reselect(previous_id);
+    }
+
+    /// Keeps the selection on the same thread after a re-sort, else clamps it.
+    fn reselect(&mut self, previous_id: Option<DispatchId>) {
         self.selected_thread = previous_id
-            .and_then(|id| self.threads.iter().position(|existing| existing.id == id))
+            .and_then(|id| self.threads.iter().position(|thread| thread.id == id))
             .unwrap_or(self.selected_thread)
             .min(self.threads.len().saturating_sub(1));
     }
@@ -386,24 +295,8 @@ impl App {
                 WatchEvent::Thread { thread } => self.upsert_thread(thread),
                 WatchEvent::Ledger { entry } => self.push_ledger_entry(entry),
             },
-            BackendMessage::InboxSnapshot {
-                availability,
-                items,
-            } => self.set_inbox(availability, items),
-            BackendMessage::InboxWatch(InboxWatchEvent::Upsert(item)) => {
-                self.upsert_inbox_item(*item);
-            }
-            BackendMessage::InboxWatch(InboxWatchEvent::Removed(id)) => {
-                self.remove_inbox_item(&id);
-            }
             BackendMessage::Explanation { id, entries } => {
                 self.explanations.insert(id, entries);
-            }
-            BackendMessage::ArtifactPreview {
-                artifact_id,
-                preview,
-            } => {
-                self.artifact_previews.insert(artifact_id, preview);
             }
             BackendMessage::Submitted { result } => match result {
                 Ok(id) => {
@@ -437,16 +330,8 @@ impl App {
         }
     }
 
-    pub fn selected_inbox_item(&self) -> Option<&InboxItem> {
-        self.inbox.get(self.selected_inbox)
-    }
-
     pub fn selected_thread(&self) -> Option<&Thread> {
         self.threads.get(self.selected_thread)
-    }
-
-    pub fn unread_inbox_count(&self) -> usize {
-        self.inbox.iter().filter(|item| item.is_unread()).count()
     }
 
     pub fn active_threads_count(&self) -> usize {
@@ -463,17 +348,6 @@ impl App {
             .count()
     }
 
-    /// Which detail pane content should be rendered right now.
-    pub fn effective_detail_source(&self) -> DetailSource {
-        match self.detail_source {
-            DetailSource::Inbox if !self.inbox.is_empty() => DetailSource::Inbox,
-            DetailSource::Thread if !self.threads.is_empty() => DetailSource::Thread,
-            _ if !self.threads.is_empty() => DetailSource::Thread,
-            _ if !self.inbox.is_empty() => DetailSource::Inbox,
-            other => other,
-        }
-    }
-
     /// Thread id needing a one-time `tx dispatch explain <id> --json` fetch, if any.
     pub fn next_explanation_to_fetch(&mut self) -> Option<DispatchId> {
         let thread = self.selected_thread()?;
@@ -487,17 +361,6 @@ impl App {
         Some(id)
     }
 
-    /// Artifact id needing a one-time read-only preview fetch, if any.
-    pub fn next_artifact_to_fetch(&mut self) -> Option<String> {
-        let artifact = self.selected_inbox_item()?.artifact.clone()?;
-        if self.artifact_previews.contains_key(&artifact)
-            || !self.requested_artifacts.insert(artifact.clone())
-        {
-            return None;
-        }
-        Some(artifact)
-    }
-
     pub fn drain_commands(&mut self) -> Vec<UiCommand> {
         std::mem::take(&mut self.pending_commands)
     }
@@ -507,35 +370,26 @@ impl App {
             self.quit = true;
             return;
         }
-        match key.code {
-            KeyCode::Tab => {
-                self.set_focus(self.focus.next());
-                return;
+        if key.code == KeyCode::F(1) {
+            self.show_help = !self.show_help;
+            return;
+        }
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.show_help = false;
             }
-            KeyCode::BackTab => {
-                self.set_focus(self.focus.previous());
-                return;
-            }
-            _ => {}
+            return;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.focus = self.focus.toggled();
+            return;
         }
         match self.focus {
             Focus::Input => self.handle_input_key(key),
-            Focus::Inbox | Focus::Threads => self.handle_list_key(key),
-        }
-    }
-
-    fn set_focus(&mut self, focus: Focus) {
-        self.focus = focus;
-        match focus {
-            Focus::Inbox => {
-                self.detail_source = DetailSource::Inbox;
-                self.detail_scroll = 0;
-            }
-            Focus::Threads => {
-                self.detail_source = DetailSource::Thread;
-                self.detail_scroll = 0;
-            }
-            Focus::Input => {}
+            Focus::Threads => self.handle_list_key(key),
         }
     }
 
@@ -548,12 +402,7 @@ impl App {
                     self.input_mode = InputMode::Dispatch;
                     self.notice = None;
                 } else {
-                    let target = if !self.inbox.is_empty() {
-                        Focus::Inbox
-                    } else {
-                        Focus::Threads
-                    };
-                    self.set_focus(target);
+                    self.focus = Focus::Threads;
                 }
             }
             KeyCode::Backspace => self.input.backspace(),
@@ -595,24 +444,11 @@ impl App {
         match mode {
             InputMode::Dispatch => {
                 self.last_ack = Some("submitting…".to_owned());
-                self.pending_commands.push(UiCommand::SubmitLine {
-                    text,
-                    inbox_item: None,
-                });
-            }
-            InputMode::ReplyInbox { item_id, agent } => {
-                self.last_ack = Some(format!("sending reply to {agent}…"));
-                self.pending_commands.push(UiCommand::SubmitLine {
-                    text,
-                    inbox_item: Some(item_id),
-                });
+                self.pending_commands.push(UiCommand::SubmitLine(text));
             }
             InputMode::AskQa { agent } => {
                 self.last_ack = Some(format!("opening Q&A on {agent}…"));
-                self.pending_commands.push(UiCommand::SubmitLine {
-                    text,
-                    inbox_item: None,
-                });
+                self.pending_commands.push(UiCommand::SubmitLine(text));
             }
             InputMode::Redirect { thread_id, .. } => {
                 self.last_ack = Some(format!("redirecting #{thread_id} → {text}…"));
@@ -627,9 +463,8 @@ impl App {
     fn handle_list_key(&mut self, key: KeyEvent) {
         self.notice = None;
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.quit = true;
-            }
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('i') | KeyCode::Char('/') => {
                 self.input_mode = InputMode::Dispatch;
                 self.focus = Focus::Input;
@@ -643,12 +478,9 @@ impl App {
                 self.detail_scroll = self.detail_scroll.saturating_sub(4);
             }
             KeyCode::Enter => self.handle_list_enter(),
-            KeyCode::Char('r') => self.start_reply_inbox(),
             KeyCode::Char('a') => self.start_ask_qa(),
             KeyCode::Char('M') => self.trigger_merge_fork(),
             KeyCode::Char('R') => self.start_redirect_thread(),
-            KeyCode::Char('d') => self.trigger_dismiss_inbox(),
-            KeyCode::Char('s') => self.trigger_snooze_inbox(),
             KeyCode::Char('g') => self.trigger_goto_agent(),
             _ => {}
         }
@@ -656,76 +488,30 @@ impl App {
 
     fn move_selection(&mut self, delta: isize) {
         self.detail_scroll = 0;
-        match self.focus {
-            Focus::Inbox => {
-                if self.inbox.is_empty() {
-                    return;
-                }
-                let next = (self.selected_inbox as isize + delta)
-                    .clamp(0, (self.inbox.len() - 1) as isize) as usize;
-                self.selected_inbox = next;
-                self.detail_source = DetailSource::Inbox;
-            }
-            Focus::Threads => {
-                if self.threads.is_empty() {
-                    return;
-                }
-                let next = (self.selected_thread as isize + delta)
-                    .clamp(0, (self.threads.len() - 1) as isize)
-                    as usize;
-                self.selected_thread = next;
-                self.detail_source = DetailSource::Thread;
-            }
-            Focus::Input => {}
+        if self.threads.is_empty() {
+            return;
         }
+        self.selected_thread = (self.selected_thread as isize + delta)
+            .clamp(0, (self.threads.len() - 1) as isize) as usize;
     }
 
     fn handle_list_enter(&mut self) {
-        match self.focus {
-            Focus::Threads => {
-                let Some(thread) = self.selected_thread() else {
-                    return;
-                };
-                match thread.status {
-                    ThreadStatus::Confirming | ThreadStatus::AwaitingApproval => {
-                        let id = thread.id;
-                        self.last_ack = Some(format!("confirming #{id}…"));
-                        self.pending_commands.push(UiCommand::ConfirmThread(id));
-                    }
-                    ThreadStatus::Asking => {
-                        self.start_redirect_thread();
-                    }
-                    _ => {}
-                }
+        let Some(thread) = self.selected_thread() else {
+            return;
+        };
+        match thread.status {
+            ThreadStatus::Confirming | ThreadStatus::AwaitingApproval => {
+                let id = thread.id;
+                self.last_ack = Some(format!("confirming #{id}…"));
+                self.pending_commands.push(UiCommand::ConfirmThread(id));
             }
-            Focus::Inbox => {
-                if let Some(item) = self.selected_inbox_item()
-                    && item.is_unread()
-                {
-                    let id = item.id.clone();
-                    self.pending_commands.push(UiCommand::MarkInboxSeen(id));
-                }
-            }
-            Focus::Input => {}
+            ThreadStatus::Asking => self.start_redirect_thread(),
+            _ => {}
         }
     }
 
-    fn start_reply_inbox(&mut self) {
-        let Some(item) = self.selected_inbox_item() else {
-            self.notice = Some("no inbox item selected".to_owned());
-            return;
-        };
-        self.input_mode = InputMode::ReplyInbox {
-            item_id: item.id.clone(),
-            agent: item.agent.clone(),
-        };
-        self.input.clear();
-        self.focus = Focus::Input;
-    }
-
     fn start_ask_qa(&mut self) {
-        let agent = self.context_agent();
-        let Some(agent) = agent else {
+        let Some(agent) = self.context_agent() else {
             self.notice = Some("no agent selected for Q&A".to_owned());
             return;
         };
@@ -735,8 +521,7 @@ impl App {
     }
 
     fn trigger_merge_fork(&mut self) {
-        let thread = self.target_thread_for_action();
-        let Some(thread) = thread else {
+        let Some(thread) = self.selected_thread() else {
             self.notice = Some("no thread selected to merge".to_owned());
             return;
         };
@@ -750,7 +535,7 @@ impl App {
     }
 
     fn start_redirect_thread(&mut self) {
-        let Some(thread) = self.target_thread_for_action().cloned() else {
+        let Some(thread) = self.selected_thread() else {
             self.notice = Some("no thread selected to redirect".to_owned());
             return;
         };
@@ -761,40 +546,12 @@ impl App {
                 .collect(),
             _ => Vec::new(),
         };
-        self.input.clear();
         self.input_mode = InputMode::Redirect {
             thread_id: thread.id,
             candidates,
         };
+        self.input.clear();
         self.focus = Focus::Input;
-    }
-
-    fn trigger_dismiss_inbox(&mut self) {
-        if self.focus != Focus::Inbox {
-            self.notice = Some("focus Inbox (Tab) to dismiss an item".to_owned());
-            return;
-        }
-        let Some(item) = self.selected_inbox_item() else {
-            self.notice = Some("no inbox item selected".to_owned());
-            return;
-        };
-        let id = item.id.clone();
-        self.last_ack = Some(format!("dismissing {}…", item.agent));
-        self.pending_commands.push(UiCommand::DismissInbox(id));
-    }
-
-    fn trigger_snooze_inbox(&mut self) {
-        if self.focus != Focus::Inbox {
-            self.notice = Some("focus Inbox (Tab) to snooze an item".to_owned());
-            return;
-        }
-        let Some(item) = self.selected_inbox_item() else {
-            self.notice = Some("no inbox item selected".to_owned());
-            return;
-        };
-        let id = item.id.clone();
-        self.last_ack = Some(format!("snoozing {}…", item.agent));
-        self.pending_commands.push(UiCommand::SnoozeInbox(id));
     }
 
     fn trigger_goto_agent(&mut self) {
@@ -805,80 +562,27 @@ impl App {
         self.pending_commands.push(UiCommand::GotoAgent(agent));
     }
 
-    fn target_thread_for_action(&self) -> Option<&Thread> {
-        if self.focus == Focus::Inbox
-            && let Some(dispatch_id) = self.selected_inbox_item().and_then(InboxItem::dispatch_id)
-            && let Some(thread) = self.threads.iter().find(|thread| thread.id == dispatch_id)
-        {
-            return Some(thread);
-        }
-        self.selected_thread()
-    }
-
     /// Agent name to ask Q&A about (prefers parent/target agent over a fork).
     fn context_agent(&self) -> Option<String> {
-        let from_inbox = || {
-            self.selected_inbox_item()
-                .map(|item| item.agent.clone())
-                .filter(|agent| !agent.is_empty() && agent != "dispatch")
-        };
-        let from_thread = || {
-            self.selected_thread().and_then(|thread| {
-                thread
-                    .fork
-                    .as_ref()
-                    .map(|fork| fork.parent_agent.clone())
-                    .or_else(|| thread.target.clone())
-                    .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
-            })
-        };
-        match self.focus {
-            Focus::Inbox => from_inbox().or_else(from_thread),
-            Focus::Threads | Focus::Input => from_thread().or_else(from_inbox),
-        }
+        let thread = self.selected_thread()?;
+        thread
+            .fork
+            .as_ref()
+            .map(|fork| fork.parent_agent.clone())
+            .or_else(|| thread.target.clone())
+            .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
     }
 
     /// Agent session name to jump to (`g`): prefers live fork agent on a thread, else target.
     fn goto_agent_name(&self) -> Option<String> {
-        let from_inbox = || {
-            self.selected_inbox_item()
-                .map(|item| item.agent.clone())
-                .filter(|agent| !agent.is_empty() && agent != "dispatch")
-        };
-        let from_thread = || {
-            self.selected_thread().and_then(|thread| {
-                thread
-                    .fork
-                    .as_ref()
-                    .map(|fork| fork.fork_agent.clone())
-                    .or_else(|| thread.target.clone())
-                    .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
-            })
-        };
-        match self.focus {
-            Focus::Inbox => from_inbox().or_else(from_thread),
-            Focus::Threads | Focus::Input => from_thread().or_else(from_inbox),
-        }
+        let thread = self.selected_thread()?;
+        thread
+            .fork
+            .as_ref()
+            .map(|fork| fork.fork_agent.clone())
+            .or_else(|| thread.target.clone())
+            .or_else(|| thread.job.as_ref().map(|job| job.agent.clone()))
     }
-}
-
-/// Waiting/question above done, priority urgent > normal > low, active above snoozed, newest first.
-pub fn sort_inbox(items: &mut [InboxItem]) {
-    items.sort_by(|left, right| {
-        let left_snoozed = u8::from(!left.is_active());
-        let right_snoozed = u8::from(!right.is_active());
-        left_snoozed
-            .cmp(&right_snoozed)
-            .then_with(|| left.kind_rank().cmp(&right.kind_rank()))
-            .then_with(|| left.priority_rank().cmp(&right.priority_rank()))
-            .then_with(|| {
-                right
-                    .updated_at
-                    .partial_cmp(&left.updated_at)
-                    .unwrap_or(Ordering::Equal)
-            })
-            .then_with(|| left.id.cmp(&right.id))
-    });
 }
 
 /// Active threads first (newest id first), then recent inactive threads (newest id first).
@@ -901,22 +605,9 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn sample_inbox(id: &str, agent: &str, kind: &str, priority: &str, status: &str) -> InboxItem {
-        InboxItem {
-            id: id.to_owned(),
-            key: format!("agent:{agent}"),
-            agent: agent.to_owned(),
-            agent_id: None,
-            kind: kind.to_owned(),
-            summary: format!("summary for {agent}"),
-            artifact: None,
-            priority: priority.to_owned(),
-            status: status.to_owned(),
-            snooze_until: None,
-            meta: None,
-            history: Vec::new(),
-            created_at: 100.0,
-            updated_at: 200.0,
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_key(key(KeyCode::Char(character)));
         }
     }
 
@@ -944,61 +635,71 @@ mod tests {
     }
 
     #[test]
-    fn inbox_sorts_waiting_and_urgent_above_done_and_snoozed() {
-        let mut items = vec![
-            sample_inbox("1", "gamma", "done", "urgent", "new"),
-            sample_inbox("2", "alpha", "waiting", "normal", "snoozed"),
-            sample_inbox("3", "beta", "waiting", "normal", "new"),
-            sample_inbox("4", "delta", "dispatch-question", "urgent", "new"),
-        ];
-        sort_inbox(&mut items);
-        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, vec!["4", "3", "1", "2"]);
-    }
-
-    #[test]
     fn input_submission_clears_immediately_and_emits_command() {
-        let mut app = App::new(InboxAvailability::Available, 500.0);
+        let mut app = App::new(500.0);
         assert_eq!(app.focus, Focus::Input);
-        for character in "fix retry".chars() {
-            app.handle_key(key(KeyCode::Char(character)));
-        }
+        type_text(&mut app, "fix retry");
         assert_eq!(app.input.text, "fix retry");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.input.is_empty());
         assert_eq!(
             app.drain_commands(),
-            vec![UiCommand::SubmitLine {
-                text: "fix retry".to_owned(),
-                inbox_item: None,
-            }]
+            vec![UiCommand::SubmitLine("fix retry".to_owned())]
         );
         app.apply_backend_message(BackendMessage::Submitted { result: Ok(42) });
         assert_eq!(app.last_ack.as_deref(), Some("#42 queued"));
     }
 
     #[test]
-    fn tab_cycles_focus_and_q_quits_only_outside_input() {
-        let mut app = App::new(InboxAvailability::Available, 500.0);
+    fn tab_toggles_input_and_threads_and_q_quits_only_outside_input() {
+        let mut app = App::new(500.0);
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.quit);
         assert_eq!(app.input.text, "q");
 
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Inbox);
+        assert_eq!(app.focus, Focus::Threads);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Input);
+        app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Focus::Threads);
         app.handle_key(key(KeyCode::Char('q')));
         assert!(app.quit);
     }
 
     #[test]
-    fn keybindings_reply_ask_confirm_redirect_merge_dismiss_snooze_goto() {
-        let mut app = App::new(InboxAvailability::Available, 500.0);
-        app.set_inbox(
-            InboxAvailability::Available,
-            vec![sample_inbox("in-1", "alpha", "waiting", "urgent", "new")],
-        );
+    fn help_opens_with_question_mark_outside_input_and_f1_anywhere() {
+        let mut app = App::new(500.0);
+        // In the input bar `?` is text; F1 opens the overlay.
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.input.text, "?");
+        assert!(!app.show_help);
+        app.handle_key(key(KeyCode::F(1)));
+        assert!(app.show_help);
+        // While open, keys are swallowed and q closes it without quitting.
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.input.text, "?");
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.show_help);
+        assert!(!app.quit);
+
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.show_help);
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(!app.show_help);
+        app.handle_key(key(KeyCode::Char('?')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_help);
+        assert!(!app.quit);
+        app.handle_key(key(KeyCode::F(1)));
+        app.handle_key(key(KeyCode::F(1)));
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn keybindings_ask_confirm_redirect_merge_goto() {
+        let mut app = App::new(500.0);
         let mut change_thread = sample_thread(5, ThreadStatus::ChangeFork, Some("alpha"));
         change_thread.fork = Some(ForkThread {
             dispatch_id: 5,
@@ -1020,62 +721,7 @@ mod tests {
         let confirm_thread = sample_thread(6, ThreadStatus::Confirming, Some("beta"));
         app.set_threads(vec![change_thread, confirm_thread]);
 
-        // Focus Inbox: r targets selected inbox item
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Inbox);
-        app.handle_key(key(KeyCode::Char('r')));
-        assert_eq!(app.focus, Focus::Input);
-        assert_eq!(
-            app.input_mode,
-            InputMode::ReplyInbox {
-                item_id: "in-1".to_owned(),
-                agent: "alpha".to_owned(),
-            }
-        );
-        for character in "yes proceed".chars() {
-            app.handle_key(key(KeyCode::Char(character)));
-        }
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(
-            app.drain_commands(),
-            vec![UiCommand::SubmitLine {
-                text: "yes proceed".to_owned(),
-                inbox_item: Some("in-1".to_owned()),
-            }]
-        );
-
-        // Focus Inbox: a prefills Q&A fork on alpha
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('a')));
-        assert_eq!(app.focus, Focus::Input);
-        assert_eq!(app.input.text, "? @alpha ");
-        for character in "why redis?".chars() {
-            app.handle_key(key(KeyCode::Char(character)));
-        }
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(
-            app.drain_commands(),
-            vec![UiCommand::SubmitLine {
-                text: "? @alpha why redis?".to_owned(),
-                inbox_item: None,
-            }]
-        );
-
-        // Focus Inbox: d dismisses, s snoozes, g jumps to alpha
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Char('d')));
-        app.handle_key(key(KeyCode::Char('s')));
-        app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(
-            app.drain_commands(),
-            vec![
-                UiCommand::DismissInbox("in-1".to_owned()),
-                UiCommand::SnoozeInbox("in-1".to_owned()),
-                UiCommand::GotoAgent("alpha".to_owned()),
-            ]
-        );
-
-        // Focus Threads: #6 is first (newest active), Enter confirms, R redirects
+        // Threads: #6 is first (newest active), Enter confirms, R redirects.
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Threads);
         assert_eq!(app.selected_thread().unwrap().id, 6);
@@ -1084,9 +730,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('R')));
         assert_eq!(app.focus, Focus::Input);
-        for character in "gamma".chars() {
-            app.handle_key(key(KeyCode::Char(character)));
-        }
+        type_text(&mut app, "gamma");
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(
             app.drain_commands(),
@@ -1096,9 +740,20 @@ mod tests {
             }]
         );
 
-        // Move to #5 (merge-ready change fork): M merges, g jumps to fork agent
-        app.handle_key(key(KeyCode::Tab)); // Inbox
-        app.handle_key(key(KeyCode::Tab)); // Threads
+        // a prefills a Q&A fork on the selected thread's target.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.input.text, "? @beta ");
+        type_text(&mut app, "why redis?");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.drain_commands(),
+            vec![UiCommand::SubmitLine("? @beta why redis?".to_owned())]
+        );
+
+        // #5 (merge-ready change fork): M merges, g jumps to the fork agent.
+        app.handle_key(key(KeyCode::Tab));
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected_thread().unwrap().id, 5);
         assert_eq!(
@@ -1114,5 +769,12 @@ mod tests {
                 UiCommand::GotoAgent("alpha-change-5".to_owned()),
             ]
         );
+
+        // Inbox-only keys do nothing here.
+        for code in ['d', 's', 'r'] {
+            app.handle_key(key(KeyCode::Char(code)));
+        }
+        assert!(app.drain_commands().is_empty());
+        assert_eq!(app.focus, Focus::Threads);
     }
 }

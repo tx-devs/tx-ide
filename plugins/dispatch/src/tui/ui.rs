@@ -1,13 +1,15 @@
 //! Ratatui 0.30 rendering for the dispatch front-door TUI, honoring tx's active theme palette.
 //!
 //! Layout:
-//! - Header bar (1 row): title, unread inbox count, active threads count, pending confirm count.
-//! - Body (left 46% / right 54%):
-//!   - Top-left: Inbox list (`waiting`/`dispatch-question` above `done`, priority & unread badges).
-//!   - Bottom-left: Live Threads (`#id`, status badge, target agent, `[parent updated]` badge).
-//!   - Right: Detail pane (confirm/approval/ask banner when applicable, routing explanation + Q&A
-//!     fork / merge state for threads, or summary + artifact preview + history for inbox items).
-//! - Bottom: Always-open input bar (3 rows) + keybind/status footer (1 row).
+//! - Header bar (1 row): title, active threads count, pending confirm count.
+//! - Body (left 42% / right 58%):
+//!   - Left: Live Threads (`#id`, status badge, target agent, `[parent updated]` badge).
+//!   - Right: Thread Detail (confirm/approval/ask banner when applicable, Q&A / change fork and
+//!     merge state, routing explanation).
+//! - Bottom: Always-open input bar (3 rows) + keybind/status footer (1 row) ending in `? help`.
+//! - `?` (outside the input bar) or F1: a centered keyboard shortcuts overlay.
+//!
+//! The inbox is its own resident session (`tx-inbox`, prefix+I), not a pane here.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +18,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use tx_client::render::reltime;
 use tx_client::theme::{Role, active};
 
@@ -24,11 +26,49 @@ use crate::types::{
     Action, ClassifierKind, Correction, ForkKind, LedgerEntry, Stage, Thread, ThreadStatus,
 };
 
-use super::app::{App, DetailSource, Focus, InputMode, ThreadBadge};
-use super::client::{InboxAvailability, InboxItem, sanitize_single_line};
+use super::app::{App, Focus, InputMode, ThreadBadge};
+use super::client::sanitize_single_line;
 
-const KEYS_LIST: &str = "Tab focus  j/k move  Enter act  r reply  a ask  M merge  R redirect  d dismiss  s snooze  g goto  q quit";
-const KEYS_INPUT: &str = "Enter send  Esc cancel/focus lists  Tab switch pane  Ctrl+C quit";
+const KEYS_LIST: &str =
+    "Tab input  j/k move  Enter confirm  a ask  M merge  R redirect  g goto  q quit  ? help";
+const KEYS_INPUT: &str = "Enter send  Esc cancel/threads  Tab threads  F1 help";
+
+/// Every binding, grouped, as shown in the `?` / F1 overlay.
+pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Anywhere",
+        &[
+            ("Tab / S-Tab", "switch between input bar and threads"),
+            ("F1", "toggle this help"),
+            ("Ctrl+C", "detach (resident) or quit"),
+        ],
+    ),
+    (
+        "Input bar",
+        &[
+            ("Enter", "send the line (or redirect / Q&A when prompted)"),
+            ("Esc", "cancel the prompt, else focus threads"),
+            ("←/→ Home/End", "move the cursor (also Ctrl+A / Ctrl+E)"),
+            ("Ctrl+U / Ctrl+W", "clear the line / delete a word"),
+        ],
+    ),
+    (
+        "Live Threads",
+        &[
+            ("j/k ↓/↑", "select a thread"),
+            ("J/K PgDn/PgUp", "scroll the detail"),
+            ("Enter", "confirm a write / approve a spawn"),
+            ("a", "ask a Q&A fork of the thread's agent"),
+            ("M", "merge a change fork back"),
+            ("R", "redirect the thread to another agent"),
+            ("g", "go to the target (or fork) agent"),
+            ("i or /", "focus the input bar"),
+            ("?", "toggle this help"),
+            ("q / Esc", "detach (resident) or quit"),
+        ],
+    ),
+    ("Help", &[("Esc / ? / q", "close this help")]),
+];
 
 fn border_style(focused: bool) -> Style {
     let theme = active();
@@ -95,23 +135,72 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     render_header(app, frame, header_area);
 
-    let [left_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)])
+    let [threads_area, detail_area] =
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
             .areas(body_area);
-    let [inbox_area, threads_area] =
-        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(left_area);
 
-    render_inbox(app, frame, inbox_area);
     render_threads(app, frame, threads_area);
-    render_detail(app, frame, right_area);
+    render_detail(app, frame, detail_area);
     render_input(app, frame, input_area);
     render_footer(app, frame, footer_area);
+    if app.show_help {
+        render_help(frame, area);
+    }
+}
+
+/// The centered keyboard shortcuts overlay.
+fn render_help(frame: &mut Frame, area: Rect) {
+    let theme = active();
+    let key_width = SHORTCUTS
+        .iter()
+        .flat_map(|(_, bindings)| bindings.iter())
+        .map(|(keys, _)| keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for (index, (group, bindings)) in SHORTCUTS.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(
+            *group,
+            theme.style(Role::Accent).add_modifier(Modifier::BOLD),
+        ));
+        for (keys, description) in bindings.iter() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {keys:<key_width$}  "),
+                    theme.style(Role::Text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*description, theme.style(Role::Muted)),
+            ]));
+        }
+    }
+    let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.style(Role::RuleActive))
+                .title(Span::styled(
+                    " Keyboard Shortcuts · Esc closes ",
+                    theme.style(Role::Accent).add_modifier(Modifier::BOLD),
+                )),
+        ),
+        popup,
+    );
 }
 
 fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     let theme = active();
-    let unread = app.unread_inbox_count();
-    let open_inbox = app.inbox.iter().filter(|item| item.is_active()).count();
     let active_threads = app.active_threads_count();
     let pending_confirm = app.pending_confirm_count();
 
@@ -122,23 +211,6 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Span::styled("  │  ", theme.style(Role::Rule)),
     ];
-    match app.inbox_availability {
-        InboxAvailability::Available => {
-            let unread_style = if unread > 0 {
-                theme.style(Role::Signal).add_modifier(Modifier::BOLD)
-            } else {
-                theme.style(Role::Muted)
-            };
-            spans.push(Span::styled(
-                format!("inbox {open_inbox} ({unread} new)"),
-                unread_style,
-            ));
-        }
-        InboxAvailability::Unavailable => {
-            spans.push(Span::styled("inbox: standalone", theme.style(Role::Muted)));
-        }
-    }
-    spans.push(Span::styled("  ·  ", theme.style(Role::Rule)));
     spans.push(Span::styled(
         format!("threads {active_threads} live"),
         if active_threads > 0 {
@@ -156,127 +228,6 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn inbox_status_glyph(status: &str) -> &'static str {
-    match status {
-        "new" => "●",
-        "seen" => "○",
-        "discussing" => "◆",
-        "snoozed" => "z",
-        "answered" => "✓",
-        "dismissed" => "×",
-        _ => "·",
-    }
-}
-
-fn inbox_priority_badge(priority: &str) -> (&'static str, Role) {
-    match priority {
-        "urgent" => ("!", Role::Failed),
-        "low" => ("·", Role::Muted),
-        _ => (" ", Role::Muted),
-    }
-}
-
-fn render_inbox(app: &App, frame: &mut Frame, area: Rect) {
-    let theme = active();
-    let focused = app.focus == Focus::Inbox;
-    let unread = app.unread_inbox_count();
-    let title = match app.inbox_availability {
-        InboxAvailability::Available if unread > 0 => format!(" Inbox ({unread} new) "),
-        InboxAvailability::Available => format!(" Inbox ({}) ", app.inbox.len()),
-        InboxAvailability::Unavailable => " Inbox (not installed) ".to_owned(),
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style(focused))
-        .title(Span::styled(title, title_style(focused)));
-
-    if app.inbox_availability == InboxAvailability::Unavailable {
-        frame.render_widget(
-            Paragraph::new("Inbox plugin not installed — running standalone.")
-                .style(theme.style(Role::Muted))
-                .wrap(Wrap { trim: true })
-                .block(block),
-            area,
-        );
-        return;
-    }
-
-    if app.inbox.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Inbox empty — nothing needs you.")
-                .style(theme.style(Role::Muted))
-                .wrap(Wrap { trim: true })
-                .block(block),
-            area,
-        );
-        return;
-    }
-
-    let inner_width = area.width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = app
-        .inbox
-        .iter()
-        .map(|item| inbox_row(item, inner_width))
-        .collect();
-    let mut state = ListState::default();
-    state.select(Some(app.selected_inbox));
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(highlight_style(focused))
-        .highlight_symbol("▸ ");
-    frame.render_stateful_widget(list, area, &mut state);
-}
-
-fn inbox_row(item: &InboxItem, max_width: usize) -> ListItem<'static> {
-    let theme = active();
-    let (priority_mark, priority_role) = inbox_priority_badge(&item.priority);
-    let glyph_style = match item.status.as_str() {
-        "new" => theme.style(Role::Signal).add_modifier(Modifier::BOLD),
-        "snoozed" => theme.style(Role::Muted),
-        _ => theme.style(Role::Info),
-    };
-    let kind_style = match item.kind.as_str() {
-        "waiting" | "dispatch-question" | "blocked" | "decision" => {
-            theme.style(Role::Signal).add_modifier(Modifier::BOLD)
-        }
-        _ => theme.style(Role::Muted),
-    };
-    let agent_style = if item.is_unread() {
-        theme.style(Role::Text).add_modifier(Modifier::BOLD)
-    } else if !item.is_active() {
-        theme.style(Role::Muted)
-    } else {
-        theme.style(Role::Text)
-    };
-    let artifact_badge = if item.artifact.is_some() { " ▣" } else { "" };
-    let kind_short = match item.kind.as_str() {
-        "dispatch-question" => "question",
-        "dispatch-ack" => "ack",
-        other => other,
-    };
-    let prefix_len = 2 + 2 + 9 + 11 + artifact_badge.chars().count();
-    let summary_width = max_width.saturating_sub(prefix_len);
-    let summary = truncate(&item.display_summary(), summary_width);
-
-    ListItem::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", inbox_status_glyph(&item.status)),
-            glyph_style,
-        ),
-        Span::styled(
-            format!("{priority_mark} "),
-            theme.style(priority_role).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("{:<8} ", truncate(kind_short, 8)), kind_style),
-        Span::styled(format!("{:<10} ", truncate(&item.agent, 10)), agent_style),
-        Span::styled(summary, theme.style(Role::Text)),
-        Span::styled(
-            artifact_badge.to_owned(),
-            theme.style(Role::Accent).add_modifier(Modifier::BOLD),
-        ),
-    ]))
 }
 
 fn badge_style(badge: ThreadBadge) -> Style {
@@ -375,33 +326,18 @@ fn thread_row(thread: &Thread, max_width: usize) -> ListItem<'static> {
 
 fn render_detail(app: &App, frame: &mut Frame, area: Rect) {
     let theme = active();
-    let (title, lines) = match app.effective_detail_source() {
-        DetailSource::Inbox => match app.selected_inbox_item() {
-            Some(item) => (
-                format!(" Detail · Inbox · {} ", item.agent),
-                inbox_detail_lines(item, app),
-            ),
-            None => (
-                " Detail ".to_owned(),
-                vec![Line::styled(
-                    "Select an inbox item or dispatch thread to inspect.",
-                    theme.style(Role::Muted),
-                )],
-            ),
-        },
-        DetailSource::Thread => match app.selected_thread() {
-            Some(thread) => (
-                format!(" Detail · Thread #{} ", thread.id),
-                thread_detail_lines(thread, app),
-            ),
-            None => (
-                " Detail ".to_owned(),
-                vec![Line::styled(
-                    "Type a line below to queue a dispatch, or press Tab to browse.",
-                    theme.style(Role::Muted),
-                )],
-            ),
-        },
+    let (title, lines) = match app.selected_thread() {
+        Some(thread) => (
+            format!(" Thread Detail · #{} ", thread.id),
+            thread_detail_lines(thread, app),
+        ),
+        None => (
+            " Thread Detail ".to_owned(),
+            vec![Line::styled(
+                "Type a line below to queue a dispatch, or press Tab to browse threads.",
+                theme.style(Role::Muted),
+            )],
+        ),
     };
 
     let block = Block::default()
@@ -416,87 +352,6 @@ fn render_detail(app: &App, frame: &mut Frame, area: Rect) {
             .block(block),
         area,
     );
-}
-
-fn inbox_detail_lines(item: &InboxItem, app: &App) -> Vec<Line<'static>> {
-    let theme = active();
-    let bold = theme.style(Role::Text).add_modifier(Modifier::BOLD);
-    let muted = theme.style(Role::Muted);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(item.agent.clone(), bold),
-            Span::styled(
-                format!("  {} · {} · {}", item.kind, item.status, item.priority),
-                muted,
-            ),
-        ]),
-        Line::styled(
-            format!(
-                "updated {} · created {} · id {}",
-                reltime(Some(item.updated_at), app.now),
-                reltime(Some(item.created_at), app.now),
-                truncate(&item.id, 12),
-            ),
-            muted,
-        ),
-    ];
-
-    if let Some(until) = item.snooze_until {
-        let minutes = ((until - app.now) / 60.0).ceil().max(0.0);
-        lines.push(Line::styled(
-            format!("snoozed, returns in {minutes}m"),
-            theme.style(Role::Signal),
-        ));
-    }
-
-    lines.push(Line::default());
-    for summary_line in item.summary.lines() {
-        lines.push(Line::styled(
-            sanitize_single_line(summary_line),
-            theme.style(Role::Text),
-        ));
-    }
-
-    if let Some(artifact_id) = &item.artifact {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled(
-                "Artifact ",
-                theme.style(Role::Accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(artifact_id.clone(), bold),
-        ]));
-        if let Some(preview) = app.artifact_previews.get(artifact_id) {
-            for preview_line in preview.lines() {
-                lines.push(Line::styled(format!("  {preview_line}"), muted));
-            }
-        } else {
-            lines.push(Line::styled("  (preview loading…)", muted));
-        }
-    }
-
-    if !item.history.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::styled(
-            "History",
-            theme.style(Role::Accent).add_modifier(Modifier::BOLD),
-        ));
-        for entry in item.history.iter().rev() {
-            let mut text = format!(
-                "{} {} {}: {}",
-                reltime(Some(entry.at), app.now),
-                entry.status,
-                entry.kind,
-                sanitize_single_line(&entry.summary)
-            );
-            if let Some(note) = &entry.note {
-                text.push_str(&format!(" — {}", sanitize_single_line(note)));
-            }
-            lines.push(Line::styled(text, muted));
-        }
-    }
-
-    lines
 }
 
 fn thread_detail_lines(thread: &Thread, app: &App) -> Vec<Line<'static>> {
@@ -823,10 +678,7 @@ fn render_input(app: &App, frame: &mut Frame, area: Rect) {
     let theme = active();
     let focused = app.focus == Focus::Input;
     let title = match &app.input_mode {
-        InputMode::Dispatch => " Dispatch Input (Enter sends · Tab lists) ".to_owned(),
-        InputMode::ReplyInbox { agent, .. } => {
-            format!(" Reply to {agent} (inbox item · Esc cancels) ")
-        }
+        InputMode::Dispatch => " Dispatch Input (Enter sends · Tab threads) ".to_owned(),
         InputMode::AskQa { agent } => format!(" Ask Q&A Fork on {agent} (Esc cancels) "),
         InputMode::Redirect {
             thread_id,
@@ -851,7 +703,6 @@ fn render_input(app: &App, frame: &mut Frame, area: Rect) {
 
     let prompt = match &app.input_mode {
         InputMode::Dispatch => "> ",
-        InputMode::ReplyInbox { .. } => "reply> ",
         InputMode::AskQa { .. } => "ask> ",
         InputMode::Redirect { .. } => "agent> ",
     };
@@ -957,38 +808,55 @@ mod tests {
     }
 
     #[test]
-    fn empty_state_standalone_renders_gracefully() {
-        let app = App::new(InboxAvailability::Unavailable, 1_000.0);
+    fn empty_state_renders_two_panes_input_and_help_hint_without_inbox() {
+        let app = App::new(1_000.0);
         let text = render_snapshot(&app, 110, 30);
         assert!(text.contains("tx dispatch"), "{text}");
-        assert!(text.contains("inbox: standalone"), "{text}");
-        assert!(text.contains("Inbox plugin not installed"), "{text}");
+        assert!(text.contains("Live Threads (0)"), "{text}");
         assert!(text.contains("No dispatch threads yet"), "{text}");
+        assert!(text.contains("Thread Detail"), "{text}");
         assert!(text.contains("Dispatch Input"), "{text}");
+        assert!(text.contains("F1 help"), "{text}");
+        assert!(!text.to_lowercase().contains("inbox"), "{text}");
     }
 
     #[test]
-    fn populated_inbox_threads_confirm_banner_and_staleness_render() {
-        let mut app = App::new(InboxAvailability::Available, 1_000.0);
-        app.set_inbox(
-            InboxAvailability::Available,
-            vec![InboxItem {
-                id: "item-1".to_owned(),
-                key: "agent:alpha".to_owned(),
-                agent: "alpha".to_owned(),
-                agent_id: None,
-                kind: "waiting".to_owned(),
-                summary: "Needs approval on retry backoff".to_owned(),
-                artifact: Some("art-42".to_owned()),
-                priority: "urgent".to_owned(),
-                status: "new".to_owned(),
-                snooze_until: None,
-                meta: None,
-                history: Vec::new(),
-                created_at: 900.0,
-                updated_at: 960.0,
-            }],
-        );
+    fn help_overlay_lists_every_binding_centered_over_the_panes() {
+        let mut app = App::new(1_000.0);
+        app.focus = Focus::Threads;
+        let text = render_snapshot(&app, 110, 34);
+        assert!(text.contains("? help"), "{text}");
+        assert!(!text.contains("Keyboard Shortcuts"), "{text}");
+        app.show_help = true;
+        let text = render_snapshot(&app, 110, 34);
+        assert!(text.contains("Keyboard Shortcuts · Esc closes"), "{text}");
+        for (_, bindings) in SHORTCUTS {
+            for (keys, description) in bindings.iter() {
+                assert!(text.contains(keys), "{keys}: {text}");
+                assert!(text.contains(description), "{description}: {text}");
+            }
+        }
+        let title_row = text
+            .lines()
+            .find(|line| line.contains("Keyboard Shortcuts"))
+            .unwrap();
+        let characters: Vec<char> = title_row.chars().collect();
+        let left = characters
+            .iter()
+            .position(|&character| character == '┌')
+            .unwrap();
+        let right = 110
+            - 1
+            - characters
+                .iter()
+                .position(|&character| character == '┐')
+                .unwrap();
+        assert!(left.abs_diff(right) <= 1, "not centered: {title_row:?}");
+    }
+
+    #[test]
+    fn populated_threads_confirm_banner_and_staleness_render() {
+        let mut app = App::new(1_000.0);
         let confirm_thread = Thread {
             id: 42,
             text: "make retry exponential".to_owned(),
@@ -1071,11 +939,9 @@ mod tests {
             },
             shadowed: true,
         });
-        app.detail_source = DetailSource::Thread;
         app.last_ack = Some("#42 queued".to_owned());
 
         let text = render_snapshot(&app, 120, 32);
-        assert!(text.contains("inbox 1 (1 new)"), "{text}");
         assert!(text.contains("1 awaiting confirm"), "{text}");
         assert!(text.contains("alpha"), "{text}");
         assert!(text.contains("[confirming]"), "{text}");
@@ -1084,60 +950,5 @@ mod tests {
         assert!(text.contains("Routing Explanation"), "{text}");
         assert!(text.contains("classifier: jev"), "{text}");
         assert!(text.contains("#42 queued"), "{text}");
-    }
-
-    #[test]
-    fn inbox_detail_with_artifact_history_and_reply_input_renders() {
-        let mut app = App::new(InboxAvailability::Available, 1_000.0);
-        app.set_inbox(
-            InboxAvailability::Available,
-            vec![InboxItem {
-                id: "item-9".to_owned(),
-                key: "agent:alpha".to_owned(),
-                agent: "alpha".to_owned(),
-                agent_id: None,
-                kind: "decision".to_owned(),
-                summary: "Choose exponential or linear retry".to_owned(),
-                artifact: Some("art-99".to_owned()),
-                priority: "urgent".to_owned(),
-                status: "new".to_owned(),
-                snooze_until: None,
-                meta: None,
-                history: vec![crate::tui::client::InboxHistoryEntry {
-                    at: 920.0,
-                    kind: "done".to_owned(),
-                    summary: "Initial tests passed".to_owned(),
-                    artifact: None,
-                    priority: "normal".to_owned(),
-                    status: "seen".to_owned(),
-                    note: Some("replied".to_owned()),
-                }],
-                created_at: 900.0,
-                updated_at: 960.0,
-            }],
-        );
-        app.artifact_previews.insert(
-            "art-99".to_owned(),
-            "# Backoff options\n1. Exponential".to_owned(),
-        );
-        app.detail_source = DetailSource::Inbox;
-        app.input_mode = InputMode::ReplyInbox {
-            item_id: "item-9".to_owned(),
-            agent: "alpha".to_owned(),
-        };
-        app.input.set("use exponential");
-
-        let text = render_snapshot(&app, 120, 32);
-        assert!(text.contains("Detail · Inbox · alpha"), "{text}");
-        assert!(
-            text.contains("Choose exponential or linear retry"),
-            "{text}"
-        );
-        assert!(text.contains("Artifact art-99"), "{text}");
-        assert!(text.contains("# Backoff options"), "{text}");
-        assert!(text.contains("History"), "{text}");
-        assert!(text.contains("Initial tests passed"), "{text}");
-        assert!(text.contains("Reply to alpha"), "{text}");
-        assert!(text.contains("reply> use exponential"), "{text}");
     }
 }
