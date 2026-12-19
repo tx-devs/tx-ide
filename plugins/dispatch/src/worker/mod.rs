@@ -9,14 +9,18 @@
 //!
 //! Every `tx` action here returns in well under a second (a fork in about 0.2 s), so execution
 //! runs in the loop; the slow part, the agents' turns, runs in their own sessions in parallel.
-//! The [`Dispatcher::tick`] follows those turns: Q&A answers, finished change forks, queued
-//! merges, finished jobs, parked writes, the Q&A idle TTL.
+//! The [`Dispatcher::tick`] follows those turns: answering agents, Q&A answers, finished change
+//! forks, queued merges, finished jobs, parked writes, the Q&A idle TTL. A turn's answer is the
+//! agent's real last reply, read from its transcript ([`Tx::last_reply`]); the transcript is
+//! flushed just after the state moves, so a finished turn waits up to [`REPLY_WAIT`] for it.
 //!
 //! Execution, by action:
 //! - `forward` to an `idle` agent: typed in as `[via dispatch #id] <verbatim line>` (D6). To a
 //!   `working` one: a `dispatch-change` fork (D1). To a `starting` or pending-spawn one, or behind
 //!   an earlier parked write to it: parked until it is idle (per-agent order).
-//! - `read`: a Tier 0 answer, then a Tier 1 Q&A fork when the router asked for one.
+//! - `read`: with no target, a temporary `dispatch-ask` agent answers (`reading`) and is stopped
+//!   once its reply is read; about a named agent, a Tier 1 Q&A fork when the router asked for one,
+//!   else a Tier 0 line from its card.
 //! - `spawn`: an approval item; `tx create` on `confirm` (D5).
 //! - `ide-chore`: a fresh TX-ASSISTANT job with the focus envelope (D7).
 //! - `ask`: an inbox question; `redirect <id> <agent>` answers it.
@@ -32,16 +36,27 @@ use crate::forking::{self, EARLY_IDLE_GRACE, Progress};
 use crate::route::classifier::{Classifier, HeuristicFallbackClassifier};
 use crate::route::{self, RouteInput, cards};
 use crate::store::Store;
-use crate::tx::{AgentInfo, InboxPost, Tx};
+use crate::tx::{AgentInfo, InboxItem, InboxPost, Tx};
 use crate::types::{
     Action, AgentCard, AgentTurn, Correction, Cursor, Decision, DispatchId, ForkKind, LedgerEntry,
     QueueItem, Stage, Sticky, Thread, ThreadStatus,
 };
 use crate::{Error, Result};
 use crate::{Settings, ask, fork_merge};
+use tx_inbox::last_reply::summarize;
 
 /// A finished job agent is stopped this long after its turn, so the inbox has read its reply.
 pub const JOB_STOP_GRACE: f64 = 60.0;
+/// How long a finished turn waits for its reply to reach the transcript before a fallback.
+pub const REPLY_WAIT: f64 = 5.0;
+
+/// How a followed agent turn came out.
+enum TurnOutcome {
+    /// Its real reply, or the fallback line when none reached the transcript in time.
+    Replied(String),
+    /// The agent ended (or vanished) before its turn was over.
+    Ended,
+}
 
 pub struct Dispatcher<'a> {
     pub store: &'a Store,
@@ -205,7 +220,7 @@ impl Dispatcher<'_> {
             self.store.write_threads(&threads)?;
             self.store.set_cursor(Cursor { decided: item.id })?;
         }
-        if let Err(error) = self.execute(item.id, &decision, shadowed, &cards, now) {
+        if let Err(error) = self.execute(item.id, &decision, shadowed, &cards, &inbox, now) {
             self.update(item.id, now, |thread| {
                 thread.status = ThreadStatus::Failed;
                 thread.error = Some(error.to_string());
@@ -220,12 +235,13 @@ impl Dispatcher<'_> {
         decision: &Decision,
         shadowed: bool,
         cards: &[AgentCard],
+        inbox: &[InboxItem],
         now: f64,
     ) -> Result<()> {
         let thread = self.store.thread(id)?;
         match &decision.action {
             Action::Read { target, tier1 } => {
-                self.read(&thread, target.as_deref(), *tier1, cards, now)
+                self.read(&thread, target.as_deref(), *tier1, cards, inbox, now)
             }
             Action::Forward { target } if shadowed => {
                 let probability = decision
@@ -314,21 +330,22 @@ impl Dispatcher<'_> {
         target: Option<&str>,
         tier1: bool,
         cards: &[AgentCard],
+        inbox: &[InboxItem],
         now: f64,
     ) -> Result<()> {
         let id = thread.id;
-        let answer = ask::tier0_answer(&thread.text, target, cards);
-        let parent = match (tier1, target) {
-            (true, Some(target)) => self.running(target)?,
-            _ => None,
+        let Some(target) = target else {
+            return self.ask(thread, cards, inbox, now);
         };
+        let parent = if tier1 { self.running(target)? } else { None };
         let Some(parent) = parent else {
+            let answer = ask::tier0_answer(target, cards);
             self.update(id, now, |thread| {
                 thread.status = ThreadStatus::Answered;
-                thread.target = target.map(str::to_owned);
+                thread.target = Some(target.to_owned());
                 thread.answer = Some(answer.clone());
             })?;
-            self.post(id, target, "answer", format!("#{id}: {answer}"));
+            self.post(id, Some(target), "answer", format!("#{id}: {answer}"));
             return Ok(());
         };
         let fork = ask::start_qa(self.tx, id, &parent, &thread.text, now)?;
@@ -336,7 +353,7 @@ impl Dispatcher<'_> {
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::QaFork;
             thread.target = Some(parent.name.clone());
-            thread.answer = Some(answer);
+            thread.answer = None;
             thread.fork = Some(fork);
         })?;
         self.post(
@@ -346,6 +363,49 @@ impl Dispatcher<'_> {
             format!("#{id} → Q&A fork {fork_agent} of {}", parent.name),
         );
         Ok(())
+    }
+
+    /// A global question: a temporary `dispatch-ask-<id>` agent answers it from the cards.
+    fn ask(
+        &self,
+        thread: &Thread,
+        cards: &[AgentCard],
+        inbox: &[InboxItem],
+        now: f64,
+    ) -> Result<()> {
+        let id = thread.id;
+        let prompt = ask::ask_prompt(id, &thread.text, cards, inbox);
+        let agent = self.tx.ask(&format!("dispatch-ask-{id}"), &prompt)?;
+        let name = agent.name.clone();
+        self.update(id, now, |thread| {
+            thread.status = ThreadStatus::Reading;
+            thread.answer = None;
+            thread.job = Some(AgentTurn {
+                agent: agent.name,
+                baseline: agent.created_at.max(now) + EARLY_IDLE_GRACE,
+                seen_working: false,
+                done_at: None,
+            });
+        })?;
+        self.post(
+            id,
+            None,
+            "dispatch-ack",
+            format!("#{id} → answering agent {name}"),
+        );
+        Ok(())
+    }
+
+    /// The answer of `agent`'s turn that ended at `done_at`: its real reply from the transcript,
+    /// waited for up to [`REPLY_WAIT`], then a fallback line. `None`: look again next tick.
+    fn settled_reply(&self, agent: &str, done_at: f64, now: f64) -> Option<String> {
+        match self.tx.last_reply(agent) {
+            Some(reply) => Some(reply),
+            None if now - done_at < REPLY_WAIT => None,
+            None => Some(format!(
+                "{agent} finished, but its reply could not be read from its transcript."
+            )),
+        }
     }
 
     /// A pending spawn named `name`: a confirmed-or-awaiting spawn with no agent yet.
@@ -618,6 +678,7 @@ impl Dispatcher<'_> {
                     }
                 }
                 ThreadStatus::Running => self.follow_job(thread, now)?,
+                ThreadStatus::Reading => self.follow_ask(thread, now)?,
                 ThreadStatus::Done => self.stop_finished_job(thread, now)?,
                 ThreadStatus::WaitingForAgent => {
                     let target = thread.target.clone().expect("a parked write has a target");
@@ -657,21 +718,45 @@ impl Dispatcher<'_> {
     fn follow_fork(&self, thread: &Thread, now: f64) -> Result<()> {
         let mut fork = thread.fork.clone().expect("a fork thread has a fork");
         let parent = self.tx.agent(&fork.parent_agent)?;
-        let parent_updated = parent
+        fork.parent_updated = parent
             .as_ref()
             .is_some_and(|parent| ask::parent_updated(&fork, parent));
         let agent = self.tx.agent(&fork.fork_agent)?;
         let progress = forking::observe(&mut fork.turn, agent.as_ref(), now);
-        if progress == Progress::Pending
-            && parent_updated == fork.parent_updated
-            && fork.turn == thread.fork.as_ref().expect("checked").turn
-        {
-            return Ok(());
-        }
-        fork.parent_updated = parent_updated;
         let kind = fork.kind;
         let fork_agent = fork.fork_agent.clone();
         let id = thread.id;
+        let unchanged = Some(&fork) == thread.fork.as_ref();
+        // A Q&A turn that is over: its answer is the fork's reply, once the transcript has it.
+        if kind == ForkKind::Qa
+            && progress != Progress::Ended
+            && let Some(done_at) = fork.turn.done_at
+        {
+            let Some(answer) = self.settled_reply(&fork_agent, done_at, now) else {
+                if !unchanged {
+                    self.update(id, now, |thread| thread.fork = Some(fork))?;
+                }
+                return Ok(());
+            };
+            self.update(id, now, |thread| {
+                thread.fork = Some(fork);
+                thread.status = ThreadStatus::Answered;
+                thread.answer = Some(answer.clone());
+            })?;
+            self.post(
+                id,
+                Some(&fork_agent),
+                "answer",
+                format!(
+                    "#{id}: {}; follow up: tx dispatch followup {id} -- <text>",
+                    summarize(&answer)
+                ),
+            );
+            return Ok(());
+        }
+        if progress == Progress::Pending && unchanged {
+            return Ok(());
+        }
         let ended_error = match kind {
             ForkKind::Qa => {
                 format!("Q&A fork {fork_agent} ended before answering; ask again to open a new one")
@@ -683,66 +768,96 @@ impl Dispatcher<'_> {
         };
         self.update(id, now, |thread| {
             thread.fork = Some(fork);
-            match (progress, kind) {
-                (Progress::Finished, ForkKind::Qa) => thread.status = ThreadStatus::Answered,
-                (Progress::Ended, _) => {
-                    thread.status = ThreadStatus::Failed;
-                    thread.error = Some(ended_error.clone());
-                }
-                _ => {}
+            if progress == Progress::Ended {
+                thread.status = ThreadStatus::Failed;
+                thread.error = Some(ended_error.clone());
             }
         })?;
         let summary = match (progress, kind) {
-            (Progress::Finished, ForkKind::Qa) => format!(
-                "#{id}: {fork_agent} answered; follow up: tx dispatch followup {id} -- <text>"
-            ),
             (Progress::Finished, ForkKind::Change) => format!(
                 "#{id}: change fork {fork_agent} finished its turn; merge: tx dispatch merge-fork {id}"
             ),
             (Progress::Ended, _) => format!("#{id}: {ended_error}"),
-            (Progress::Pending, _) => return Ok(()),
+            _ => return Ok(()),
         };
         self.post(id, Some(&fork_agent), "answer", summary);
         Ok(())
     }
 
-    fn follow_job(&self, thread: &Thread, now: f64) -> Result<()> {
-        let mut turn = thread.job.clone().expect("a running thread has a job");
+    /// Follows a turn on `thread.job` (an IDE job, or a global question's answering agent): how
+    /// it came out, or `None` while it is not settled (after saving the turn when it changed).
+    fn follow_turn(&self, thread: &Thread, now: f64) -> Result<Option<(AgentTurn, TurnOutcome)>> {
+        let mut turn = thread.job.clone().expect("a followed thread has its agent");
         let agent = self.tx.agent(&turn.agent)?;
-        let progress = forking::observe(&mut turn, agent.as_ref(), now);
-        if progress == Progress::Pending && Some(&turn) == thread.job.as_ref() {
-            return Ok(());
+        if forking::observe(&mut turn, agent.as_ref(), now) == Progress::Ended {
+            return Ok(Some((turn, TurnOutcome::Ended)));
         }
+        let settled = turn
+            .done_at
+            .and_then(|done_at| self.settled_reply(&turn.agent, done_at, now));
+        match settled {
+            Some(reply) => Ok(Some((turn, TurnOutcome::Replied(reply)))),
+            None => {
+                if Some(&turn) != thread.job.as_ref() {
+                    self.update(thread.id, now, |thread| thread.job = Some(turn))?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn follow_job(&self, thread: &Thread, now: f64) -> Result<()> {
+        let Some((turn, outcome)) = self.follow_turn(thread, now)? else {
+            return Ok(());
+        };
         let name = turn.agent.clone();
         let id = thread.id;
         self.update(id, now, |thread| {
             thread.job = Some(turn);
-            match progress {
-                Progress::Finished => {
+            match &outcome {
+                TurnOutcome::Replied(answer) => {
                     thread.status = ThreadStatus::Done;
-                    thread.answer = Some(format!("job {name} finished"));
+                    thread.answer = Some(answer.clone());
                 }
-                Progress::Ended => {
+                TurnOutcome::Ended => {
                     thread.status = ThreadStatus::Failed;
                     thread.error = Some(format!("IDE job {name} ended before finishing"));
                 }
-                Progress::Pending => {}
             }
         })?;
-        match progress {
-            Progress::Finished => self.post(
-                id,
-                Some(&name),
-                "answer",
-                format!("#{id}: IDE job {name} finished"),
-            ),
-            Progress::Ended => self.post(
-                id,
-                Some(&name),
-                "answer",
-                format!("#{id}: IDE job {name} ended before finishing"),
-            ),
-            Progress::Pending => {}
+        let summary = match &outcome {
+            TurnOutcome::Replied(answer) => format!("#{id}: IDE job {name}: {}", summarize(answer)),
+            TurnOutcome::Ended => format!("#{id}: IDE job {name} ended before finishing"),
+        };
+        self.post(id, Some(&name), "answer", summary);
+        Ok(())
+    }
+
+    /// A global question's answering agent: its reply becomes the answer, then it is stopped.
+    fn follow_ask(&self, thread: &Thread, now: f64) -> Result<()> {
+        let Some((turn, outcome)) = self.follow_turn(thread, now)? else {
+            return Ok(());
+        };
+        let name = turn.agent.clone();
+        let id = thread.id;
+        self.update(id, now, |thread| {
+            thread.job = Some(turn);
+            match &outcome {
+                TurnOutcome::Replied(answer) => {
+                    thread.status = ThreadStatus::Answered;
+                    thread.answer = Some(answer.clone());
+                }
+                TurnOutcome::Ended => {
+                    thread.status = ThreadStatus::Failed;
+                    thread.error = Some(format!("answering agent {name} ended before answering"));
+                }
+            }
+        })?;
+        if let TurnOutcome::Replied(answer) = &outcome {
+            self.post(id, None, "answer", format!("#{id}: {}", summarize(answer)));
+        }
+        if self.running(&name)?.is_some() {
+            self.tx.stop(&name)?;
         }
         Ok(())
     }
@@ -773,6 +888,7 @@ impl Dispatcher<'_> {
             .values()
             .any(|thread| match thread.status {
                 ThreadStatus::QaFork
+                | ThreadStatus::Reading
                 | ThreadStatus::MergeQueued
                 | ThreadStatus::Running
                 | ThreadStatus::WaitingForAgent => true,

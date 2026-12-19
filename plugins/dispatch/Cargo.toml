@@ -15,6 +15,8 @@ path = "src/main.rs"
 tx-core.workspace = true
 tx-client.workspace = true
 tx-assistant = { path = "../assistant" }
+# The W0-A transcript classifier behind `Tx::last_reply` (no runtime link to the inbox plugin).
+tx-inbox = { path = "../inbox" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

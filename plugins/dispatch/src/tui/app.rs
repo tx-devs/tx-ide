@@ -202,13 +202,11 @@ pub fn outcome(thread: &Thread) -> Vec<String> {
         ThreadStatus::Asking => one(format!("#{id} · Waiting for you: {}", proposal(thread))),
         ThreadStatus::WaitingForAgent => one(format!("#{id} · Waiting for {target} to start.")),
         ThreadStatus::Sent => one(format!("#{id} · Sent to {target}.")),
-        ThreadStatus::QaFork => match fork {
-            Some(fork) => one(format!(
-                "… #{id} · Asking {} in Q&A fork {}.",
-                fork.parent_agent, fork.fork_agent
-            )),
-            None => one(format!("… #{id} · Asking {target}.")),
-        },
+        ThreadStatus::Reading => one(format!("… thinking (#{id})")),
+        ThreadStatus::QaFork => one(format!(
+            "… asking {} (#{id})",
+            fork.map_or(target, |fork| fork.parent_agent.as_str())
+        )),
         ThreadStatus::ChangeFork => match fork {
             Some(fork) if fork.turn.done_at.is_some() => one(format!(
                 "#{id} · Forked {} → {} (busy); ready to merge: /merge {id}",
@@ -895,6 +893,14 @@ pub(crate) mod tests {
             (
                 sample_thread(1, ThreadStatus::Queued, None),
                 vec!["… routing (#1)"],
+            ),
+            (
+                sample_thread(8, ThreadStatus::Reading, None),
+                vec!["… thinking (#8)"],
+            ),
+            (
+                sample_thread(9, ThreadStatus::QaFork, Some("beta")),
+                vec!["… asking beta (#9)"],
             ),
             (
                 sample_thread(1, ThreadStatus::Sent, Some("alpha")),

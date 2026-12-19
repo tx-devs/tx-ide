@@ -1,5 +1,7 @@
-//! Reads. Tier 0 answers at once from what tx already knows (the Agent Cards: records, inbox
-//! summaries, recent dispatches). Tier 1 forks the owning agent with `tx fork --tag dispatch-qa`
+//! Reads. A global question (no target) goes to a temporary `dispatch-ask` agent given the live
+//! Agent Cards and open inbox summaries ([`ask_prompt`]); its real reply, read from its
+//! transcript, is the answer. A question about a named agent that needs no research gets a Tier 0
+//! line from its card. Tier 1 forks the owning agent with `tx fork --tag dispatch-qa`
 //! (its model inherited, its own worktree, so it may read files, run tests and spawn
 //! subagents without touching the live agent) and keeps the thread: follow-ups go to the fork,
 //! staleness compares the parent's activity with what it was at fork time, promotion re-tags the
@@ -7,14 +9,14 @@
 
 use crate::forking;
 use crate::store::Store;
-use crate::tx::{AgentInfo, Tx};
+use crate::tx::{AgentInfo, InboxItem, Tx};
 use crate::types::{
     AgentCard, Correction, DispatchId, ForkKind, ForkThread, LedgerEntry, Thread, ThreadStatus,
 };
 use crate::{Error, Result};
 use tx_core::state::LlmEngineState;
 
-/// Agents listed in a global Tier 0 answer.
+/// Agents listed in a global question's prompt.
 const GLOBAL_LIMIT: usize = 12;
 
 fn card_line(card: &AgentCard) -> String {
@@ -31,34 +33,49 @@ fn card_line(card: &AgentCard) -> String {
     line
 }
 
-/// The Tier 0 answer: about `target` when there is one, else across the agents (only the
-/// waiting ones when the question is about waiting).
-pub fn tier0_answer(text: &str, target: Option<&str>, cards: &[AgentCard]) -> String {
-    if let Some(target) = target {
-        let Some(card) = cards.iter().find(|card| card.name == target) else {
-            return format!("{target} is not running.");
-        };
-        let mut answer = card_line(card);
-        if card.latest_summary.is_none() {
-            answer.push_str(" — no inbox summary yet");
-        }
-        if !card.recent_dispatches.is_empty() {
-            answer.push_str(&format!("; recent: {}", card.recent_dispatches.join(" | ")));
-        }
-        return answer;
+/// The Tier 0 answer about the named agent `target`, from its card.
+pub fn tier0_answer(target: &str, cards: &[AgentCard]) -> String {
+    let Some(card) = cards.iter().find(|card| card.name == target) else {
+        return format!("{target} is not running.");
+    };
+    let mut answer = card_line(card);
+    if card.latest_summary.is_none() {
+        answer.push_str(" — no inbox summary yet");
     }
-    let waiting_only = text.to_lowercase().contains("waiting");
-    let listed: Vec<String> = cards
-        .iter()
-        .filter(|card| !waiting_only || card.state == "waiting")
-        .take(GLOBAL_LIMIT)
-        .map(card_line)
-        .collect();
-    match (listed.len(), waiting_only) {
-        (0, true) => "No agent is waiting on you.".to_owned(),
-        (0, false) => "No agents are running.".to_owned(),
-        _ => listed.join("\n"),
+    if !card.recent_dispatches.is_empty() {
+        answer.push_str(&format!("; recent: {}", card.recent_dispatches.join(" | ")));
     }
+    answer
+}
+
+/// The first message of a global question's answering agent: what tx knows now (the cards, the
+/// open inbox items) and the question, to answer briefly without changing anything.
+pub fn ask_prompt(id: DispatchId, text: &str, cards: &[AgentCard], inbox: &[InboxItem]) -> String {
+    let agents = if cards.is_empty() {
+        "(no agents running)".to_owned()
+    } else {
+        cards
+            .iter()
+            .take(GLOBAL_LIMIT)
+            .map(|card| format!("- {}", card_line(card)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let items = if inbox.is_empty() {
+        "(none)".to_owned()
+    } else {
+        inbox
+            .iter()
+            .map(|item| format!("- {} ({}): {}", item.agent, item.kind, item.summary))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "[dispatch #{id}] The operator asked a question about their tx agents. Answer it from the \
+         live state below, concisely and in plain text (a few lines at most). This is read-only: \
+         do not edit, create or delete any files, and do not start, message or stop agents.\n\n\
+         Agents (live Agent Cards):\n{agents}\n\nOpen inbox items:\n{items}\n\nQuestion: {text}"
+    )
 }
 
 /// The Q&A fork's first message: the question, framed as research on the fork's own copy.
@@ -233,26 +250,52 @@ mod tests {
     }
 
     #[test]
-    fn tier0_answers_about_one_agent_or_all() {
+    fn tier0_answers_about_one_named_agent() {
         let cards = [
             card("alpha", "idle", Some("6 regression tests passing")),
             card("beta", "waiting", None),
         ];
         assert_eq!(
-            tier0_answer("what's alpha doing", Some("alpha"), &cards),
+            tier0_answer("alpha", &cards),
             "alpha: idle on fix/rate-limiter (backend) — 6 regression tests passing; recent: add jitter"
         );
-        assert_eq!(
-            tier0_answer("?", Some("gamma"), &cards),
-            "gamma is not running."
+        assert_eq!(tier0_answer("gamma", &cards), "gamma is not running.");
+    }
+
+    #[test]
+    fn the_ask_prompt_carries_the_cards_the_inbox_and_the_question_read_only() {
+        let cards = [card("alpha", "idle", Some("6 regression tests passing"))];
+        let inbox = [InboxItem {
+            id: "i1".to_owned(),
+            key: "agent:beta".to_owned(),
+            agent: "beta".to_owned(),
+            kind: "waiting".to_owned(),
+            summary: "approve the migration?".to_owned(),
+        }];
+        let prompt = ask_prompt(7, "who is waiting on me?", &cards, &inbox);
+        assert!(prompt.starts_with("[dispatch #7] "), "{prompt}");
+        assert!(
+            prompt.contains(
+                "- alpha: idle on fix/rate-limiter (backend) — 6 regression tests passing"
+            ),
+            "{prompt}"
         );
-        let waiting = tier0_answer("which agents are waiting on me", None, &cards);
-        assert!(waiting.starts_with("beta: waiting"));
-        assert!(!waiting.contains("alpha"));
-        assert_eq!(tier0_answer("overview", None, &cards).lines().count(), 2);
-        assert_eq!(
-            tier0_answer("overview", None, &[]),
-            "No agents are running."
+        assert!(
+            prompt.contains("- beta (waiting): approve the migration?"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not edit, create or delete any files"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("Question: who is waiting on me?"),
+            "{prompt}"
+        );
+        let empty = ask_prompt(8, "status?", &[], &[]);
+        assert!(
+            empty.contains("(no agents running)") && empty.contains("Open inbox items:\n(none)"),
+            "{empty}"
         );
     }
 }

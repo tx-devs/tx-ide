@@ -71,9 +71,12 @@ pub enum ThreadStatus {
     WaitingForAgent,
     /// Typed into the agent (`tx send`).
     Sent,
+    /// A global question: a temporary `dispatch-ask` agent (`thread.job`) is answering it.
+    Reading,
     /// A Q&A fork is working on the question (or a follow-up).
     QaFork,
-    /// A read answered: Tier 0 on the thread, or the Q&A fork finished its turn.
+    /// A read answered: the answering agent's or the Q&A fork's real reply, or a Tier 0 line
+    /// about a named agent.
     Answered,
     /// A change fork is working (the target was busy, or a Q&A fork was promoted).
     ChangeFork,

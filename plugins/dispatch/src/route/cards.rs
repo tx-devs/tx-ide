@@ -5,15 +5,16 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::tx::{AgentInfo, InboxItem, JOB_TAG};
+use crate::tx::{ASK_TAG, AgentInfo, InboxItem, JOB_TAG};
 use crate::types::{Action, AgentCard, ForkKind, ThreadStatus, Threads};
 
-/// Agents never offered as targets: the dispatcher's own forks and jobs, and tx's system agents
-/// (the tx-assistant).
-pub const UNROUTABLE_TAGS: [&str; 4] = [
+/// Agents never offered as targets: the dispatcher's own forks, jobs and answering agents, and
+/// tx's system agents (the tx-assistant).
+pub const UNROUTABLE_TAGS: [&str; 5] = [
     ForkKind::Qa.tag(),
     ForkKind::Change.tag(),
     JOB_TAG,
+    ASK_TAG,
     "tx-system",
 ];
 /// Recent dispatches shown per card.
@@ -180,6 +181,12 @@ mod tests {
                 None,
             ),
             agent("tx-assistant", &["tx-system"], LlmEngineState::Idle, None),
+            agent(
+                "dispatch-ask-9",
+                &["dispatch-ask"],
+                LlmEngineState::Working,
+                None,
+            ),
         ];
         let inbox = [
             InboxItem {

@@ -2,7 +2,8 @@
 //! flows run in tests against a fake. [`CoreTx`] is the real one: records are read in-process
 //! from the core; agents are forked, typed into, tagged and stopped through the core as `tx`
 //! does; a spawn goes through `tx create` (so the `agent:` defaults of the config apply); the
-//! inbox is the `inbox` plugin's CLI, skipped when the plugin is not active.
+//! inbox is the `inbox` plugin's CLI, skipped when the plugin is not active. An agent's last reply
+//! is read from its transcript (`TxCore::conversation`) with the inbox's W0-A classifier.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +22,8 @@ use crate::{Error, Result};
 pub const VIA: &str = "dispatch";
 /// The tag of IDE-chore job agents.
 pub const JOB_TAG: &str = "dispatch-job";
+/// The tag of the temporary agents that answer global questions.
+pub const ASK_TAG: &str = "dispatch-ask";
 /// The `inbox` plugin's verb.
 const INBOX_VERB: &str = "inbox";
 
@@ -98,6 +101,12 @@ pub trait Tx {
     fn spawn(&self, name: &str, cwd: &Path, prompt: &str) -> Result<AgentInfo>;
     /// A fresh headless TX-ASSISTANT job (COMMON + TX-ASSISTANT, in the assistant's home).
     fn job(&self, name: &str, prompt: &str) -> Result<AgentInfo>;
+    /// `tx create <name> --cwd <assistant home> --tag dispatch-ask --prompt <prompt>`: a
+    /// temporary agent that answers one global question.
+    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo>;
+    /// The final reply of `agent`'s current turn, read from its transcript; `None` while there is
+    /// none (still working, not flushed yet, an unsupported engine, no transcript).
+    fn last_reply(&self, agent: &str) -> Option<String>;
     /// Replaces `agent`'s tags.
     fn set_tags(&self, agent: &str, tags: Vec<String>) -> Result<()>;
     fn stop(&self, agent: &str) -> Result<()>;
@@ -218,6 +227,31 @@ impl Tx for CoreTx<'_> {
             .core
             .create_agent(CreateOptions::new(name, home, launch).tags([JOB_TAG]))?;
         self.info(&id)
+    }
+
+    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo> {
+        let home = tx_assistant::ensure_home(self.core)?;
+        let home = home.to_string_lossy();
+        let id = self.run_tx(&[
+            "create", name, "--cwd", &home, "--tag", ASK_TAG, "--prompt", prompt,
+        ])?;
+        self.info(&self.id(id.trim())?)
+    }
+
+    fn last_reply(&self, agent: &str) -> Option<String> {
+        use tx_inbox::last_reply::{Engine, TAIL_BUDGET, read_tail, scan, select};
+        let id = self.core.resolve(agent).ok()?;
+        let record = self.core.refresh_agent(&id).ok()?.agent().clone();
+        let engine = Engine::of(&record.engine)?;
+        let conversation = self.core.conversation(&id).ok()??;
+        let (bytes, truncated) = read_tail(&conversation.transcript_path, TAIL_BUDGET).ok()?;
+        select(
+            &scan(engine, &bytes, truncated),
+            record.state,
+            record.idle_reason,
+        )
+        .ok()
+        .map(|candidate| candidate.text)
     }
 
     fn set_tags(&self, agent: &str, tags: Vec<String>) -> Result<()> {

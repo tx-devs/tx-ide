@@ -27,6 +27,10 @@ struct FakeTx {
     posts: RefCell<Vec<InboxPost>>,
     /// Dispatch ids whose inbox item was resolved.
     resolved: RefCell<Vec<u64>>,
+    /// Agent → the final reply its transcript holds (none: not flushed yet).
+    replies: RefCell<BTreeMap<String, String>>,
+    /// The answering agents started: name and prompt.
+    asked: RefCell<Vec<(String, String)>>,
     stopped: RefCell<Vec<String>>,
     spawned: RefCell<Vec<(String, PathBuf)>>,
     inbox: Vec<InboxItem>,
@@ -166,6 +170,22 @@ impl Tx for FakeTx {
             vec!["dispatch-job".to_owned()],
             None,
         ))
+    }
+
+    fn ask(&self, name: &str, prompt: &str) -> Result<AgentInfo> {
+        self.asked
+            .borrow_mut()
+            .push((name.to_owned(), prompt.to_owned()));
+        Ok(self.new_agent(
+            name,
+            PathBuf::from("/assistant-home"),
+            vec!["dispatch-ask".to_owned()],
+            None,
+        ))
+    }
+
+    fn last_reply(&self, agent: &str) -> Option<String> {
+        self.replies.borrow().get(agent).cloned()
     }
 
     fn set_tags(&self, agent: &str, tags: Vec<String>) -> Result<()> {
@@ -633,10 +653,7 @@ fn a_question_forks_the_agent_and_the_thread_follows_the_fork() {
     assert_eq!(fork.kind, ForkKind::Qa);
     assert_eq!(fork.fork_agent, format!("alpha-qa-{id}"));
     assert_eq!(fork.base_sha, git(&checkout, &["rev-parse", "HEAD"]));
-    assert!(
-        thread.answer.unwrap().starts_with("alpha: working"),
-        "Tier 0 first"
-    );
+    assert_eq!(thread.answer, None, "no status dump while the fork works");
     assert!(
         harness.tx.sent.borrow().is_empty(),
         "the parent is never typed into"
@@ -655,8 +672,26 @@ fn a_question_forks_the_agent_and_the_thread_follows_the_fork() {
         .tx
         .set(&fork.fork_agent, LlmEngineState::Idle, 104.0);
     harness.dispatcher().tick(31.0).unwrap();
-    assert_eq!(harness.status(id), ThreadStatus::Answered);
-    assert_eq!(harness.tx.posts.borrow().last().unwrap().kind, "answer");
+    assert_eq!(
+        harness.status(id),
+        ThreadStatus::QaFork,
+        "the turn is over, its reply not in the transcript yet"
+    );
+    assert!(harness.dispatcher().has_followups(31.5).unwrap());
+    harness.tx.replies.borrow_mut().insert(
+        fork.fork_agent.clone(),
+        "Linear because the upstream rate limit resets every second.".to_owned(),
+    );
+    harness.dispatcher().tick(32.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Answered);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some("Linear because the upstream rate limit resets every second.")
+    );
+    let post = harness.tx.posts.borrow().last().cloned().unwrap();
+    assert_eq!(post.kind, "answer");
+    assert!(post.summary.contains("Linear because"), "{}", post.summary);
 
     // A follow-up goes to the fork; promotion makes it a change fork.
     let thread = ask::followup(&harness.store, &harness.tx, id, "and for timeouts?", 40.0).unwrap();
@@ -960,6 +995,105 @@ fn writes_to_one_agent_keep_their_order_while_it_starts() {
 }
 
 #[test]
+fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    harness.script(
+        "what is everyone doing",
+        classification(0.95, "existing_agent", &[("NONE", 0.9), ("alpha", 0.1)]),
+    );
+    let id = harness.dispatch("what is everyone doing");
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Reading);
+    assert_eq!(thread.answer, None, "no status dump");
+    let asker = thread.job.unwrap().agent;
+    assert_eq!(asker, format!("dispatch-ask-{id}"));
+    let (name, prompt) = harness.tx.asked.borrow()[0].clone();
+    assert_eq!(name, asker);
+    assert!(prompt.contains("- alpha: idle"), "{prompt}");
+    assert!(
+        prompt.ends_with("Question: what is everyone doing"),
+        "{prompt}"
+    );
+    assert!(harness.dispatcher().has_followups(11.0).unwrap());
+
+    harness.tx.set(&asker, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness.tx.set(&asker, LlmEngineState::Idle, 104.0);
+    harness.dispatcher().tick(104.5).unwrap();
+    assert_eq!(
+        harness.status(id),
+        ThreadStatus::Reading,
+        "reply not flushed yet"
+    );
+    assert!(harness.tx.stopped.borrow().is_empty());
+    harness.tx.replies.borrow_mut().insert(
+        asker.clone(),
+        "alpha is idle on fix/x; nothing is waiting on you.".to_owned(),
+    );
+    harness.dispatcher().tick(105.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Answered);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some("alpha is idle on fix/x; nothing is waiting on you.")
+    );
+    assert_eq!(
+        harness.tx.stopped.borrow().as_slice(),
+        std::slice::from_ref(&asker),
+        "stopped once read"
+    );
+    assert!(
+        harness
+            .tx
+            .posts
+            .borrow()
+            .last()
+            .unwrap()
+            .summary
+            .contains("nothing is waiting on you")
+    );
+
+    // No reply ever reaches the transcript: a fallback after the wait, and the agent stops.
+    harness.script(
+        "anything blocked",
+        classification(0.95, "existing_agent", &[("NONE", 0.9), ("alpha", 0.1)]),
+    );
+    let second = harness.dispatch("anything blocked");
+    let silent = format!("dispatch-ask-{second}");
+    harness.tx.set(&silent, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness.tx.set(&silent, LlmEngineState::Idle, 104.0);
+    harness.dispatcher().tick(110.0).unwrap();
+    assert_eq!(harness.status(second), ThreadStatus::Reading);
+    harness
+        .dispatcher()
+        .tick(110.0 + worker::REPLY_WAIT)
+        .unwrap();
+    let thread = harness.store.thread(second).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Answered);
+    assert!(
+        thread.answer.unwrap().contains("could not be read"),
+        "a clear fallback"
+    );
+    assert_eq!(harness.tx.stopped.borrow().last(), Some(&silent));
+
+    // The answering agent ends first: the thread fails.
+    harness.script(
+        "who is idle",
+        classification(0.95, "existing_agent", &[("NONE", 0.9), ("alpha", 0.1)]),
+    );
+    let third = harness.dispatch("who is idle");
+    harness.tx.remove(&format!("dispatch-ask-{third}"));
+    harness.dispatcher().tick(120.0).unwrap();
+    let thread = harness.store.thread(third).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(thread.error.unwrap().contains("ended before answering"));
+}
+
+#[test]
 fn an_ide_chore_runs_as_a_job_behind_its_envelope() {
     let mut harness = Harness::new();
     harness.settings.confirm_first = false;
@@ -986,7 +1120,23 @@ fn an_ide_chore_runs_as_a_job_behind_its_envelope() {
     harness.dispatcher().tick(102.0).unwrap();
     harness.tx.set(&job, LlmEngineState::Idle, 104.0);
     harness.dispatcher().tick(104.5).unwrap();
-    assert_eq!(harness.status(item.id), ThreadStatus::Done);
+    assert_eq!(
+        harness.status(item.id),
+        ThreadStatus::Running,
+        "waits for the reply"
+    );
+    harness.tx.replies.borrow_mut().insert(
+        job.clone(),
+        "Opened the pair layout in session home.".to_owned(),
+    );
+    harness.dispatcher().tick(105.0).unwrap();
+    let thread = harness.store.thread(item.id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Done);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some("Opened the pair layout in session home."),
+        "what the job actually did"
+    );
     assert!(
         harness.dispatcher().has_followups(105.0).unwrap(),
         "the job is still to stop"

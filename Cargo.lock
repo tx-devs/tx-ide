@@ -1935,6 +1935,7 @@ dependencies = [
  "tx-assistant",
  "tx-client",
  "tx-core",
+ "tx-inbox",
 ]
 
 [[package]]
