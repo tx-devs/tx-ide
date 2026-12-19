@@ -66,6 +66,11 @@ impl FakeTx {
         agent.last_activity_at = Some(at);
     }
 
+    /// The record is gone altogether.
+    fn remove(&self, name: &str) {
+        self.agents.borrow_mut().retain(|agent| agent.name != name);
+    }
+
     fn sent_to(&self, name: &str) -> Vec<String> {
         self.sent
             .borrow()
@@ -977,4 +982,150 @@ fn an_ide_chore_runs_as_a_job_behind_its_envelope() {
         .tick(104.5 + worker::JOB_STOP_GRACE)
         .unwrap();
     assert_eq!(*harness.tx.stopped.borrow(), [job]);
+}
+
+// ----- agents that end before their turn ---------------------------------------------------------
+
+#[test]
+fn a_qa_fork_that_ends_before_answering_fails_the_thread_and_refuses_follow_ups() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
+    harness.script("why", classification(0.9, "existing_agent", &[]));
+    let id = harness.dispatch("? @alpha why");
+    let fork = harness.store.thread(id).unwrap().fork.unwrap().fork_agent;
+    // Died while starting: never seen working, no activity.
+    harness.tx.set(&fork, LlmEngineState::Ended, 100.5);
+    harness.dispatcher().tick(30.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(thread.error.unwrap().contains("ended before answering"));
+    let post = harness.tx.posts.borrow().last().cloned().unwrap();
+    assert_eq!((post.kind, post.dispatch_id), ("answer", id));
+    assert!(
+        post.summary.contains("ended before answering"),
+        "{}",
+        post.summary
+    );
+    assert!(
+        !harness.dispatcher().has_followups(31.0).unwrap(),
+        "nothing left to follow"
+    );
+    let refused = ask::followup(&harness.store, &harness.tx, id, "again?", 32.0).unwrap_err();
+    assert!(refused.to_string().contains("has ended"), "{refused}");
+    let refused = ask::promote(&harness.store, &harness.tx, id, 33.0).unwrap_err();
+    assert!(refused.to_string().contains("has ended"), "{refused}");
+    assert!(harness.tx.sent_to(&fork).is_empty());
+
+    // A fork whose record vanished altogether fails the same way.
+    let second = harness.dispatch("? @alpha why");
+    let fork = harness
+        .store
+        .thread(second)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    harness.tx.remove(&fork);
+    harness.dispatcher().tick(40.0).unwrap();
+    assert_eq!(harness.status(second), ThreadStatus::Failed);
+}
+
+#[test]
+fn a_change_fork_that_ends_early_fails_but_its_commits_still_merge() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script("add a file", classification(0.02, "existing_agent", &[]));
+    let id = harness.dispatch("@alpha add a file");
+    let fork = harness.store.thread(id).unwrap().fork.unwrap();
+    let fork_directory = harness
+        .tx
+        .agent(&fork.fork_agent)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    commit(&fork_directory, "added.txt", "added\n", "add a file");
+    harness
+        .tx
+        .set(&fork.fork_agent, LlmEngineState::Ended, 101.0);
+    harness.dispatcher().tick(30.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(
+        thread
+            .error
+            .unwrap()
+            .contains(&format!("tx dispatch merge-fork {id}"))
+    );
+    assert!(!harness.dispatcher().has_followups(31.0).unwrap());
+
+    harness.tx.set("alpha", LlmEngineState::Idle, 60.0);
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 61.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Merged, "{:?}", thread.merge);
+    assert!(checkout.join("added.txt").exists());
+    assert!(
+        harness.tx.stopped.borrow().is_empty(),
+        "an ended fork is not stopped again"
+    );
+}
+
+#[test]
+fn an_ide_job_that_ends_before_finishing_fails_the_thread() {
+    let mut harness = Harness::new();
+    harness.settings.confirm_first = false;
+    harness.script(
+        "rename alpha to retry-fix",
+        classification(0.05, "ide_chore", &[("NONE", 1.0)]),
+    );
+    let id = harness.dispatch("rename alpha to retry-fix");
+    assert_eq!(harness.status(id), ThreadStatus::Running);
+    let job = harness.store.thread(id).unwrap().job.unwrap().agent;
+    harness.tx.set(&job, LlmEngineState::Ended, 100.5);
+    harness.dispatcher().tick(30.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(thread.error.unwrap().contains("ended before finishing"));
+    assert!(!harness.dispatcher().has_followups(31.0).unwrap());
+    harness
+        .dispatcher()
+        .tick(30.0 + 2.0 * worker::JOB_STOP_GRACE)
+        .unwrap();
+    assert!(
+        harness.tx.stopped.borrow().is_empty(),
+        "an ended job is not stopped again"
+    );
+}
+
+#[test]
+fn a_parked_write_or_a_queued_merge_whose_agent_ended_does_not_wait_forever() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("starting", LlmEngineState::Starting, Path::new("/wt/s"));
+    harness.script("hello", classification(0.02, "existing_agent", &[]));
+    let parked = harness.dispatch("@starting hello");
+    assert_eq!(harness.status(parked), ThreadStatus::WaitingForAgent);
+    harness.tx.set("starting", LlmEngineState::Ended, 5.0);
+    harness.dispatcher().tick(20.0).unwrap();
+    let thread = harness.store.thread(parked).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Failed);
+    assert!(
+        thread
+            .error
+            .unwrap()
+            .contains("ended before this was delivered")
+    );
+
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Working, &checkout);
+    harness.script("change it", classification(0.02, "existing_agent", &[]));
+    let id = harness.dispatch("@alpha change it");
+    let thread = fork_merge::merge_fork(&harness.store, &harness.tx, id, 30.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeQueued);
+    harness.tx.set("alpha", LlmEngineState::Ended, 31.0);
+    harness.dispatcher().tick(32.0).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::MergeBlocked);
+    assert!(thread.merge.unwrap().note.unwrap().contains("not running"));
 }

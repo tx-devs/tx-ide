@@ -66,30 +66,48 @@ pub fn new_turn(agent: &str, now: f64) -> AgentTurn {
     }
 }
 
-/// Folds what `agent` shows now into `turn`; true when the turn just ended. Over: idle, and seen
-/// working or its state last moved after the baseline. An ended agent's turn is over too.
-pub fn observe(turn: &mut AgentTurn, agent: &AgentInfo, now: f64) -> bool {
+/// Where an awaited turn stands after one look at its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Not over yet, or already reported.
+    Pending,
+    /// Over: the agent is idle after its turn.
+    Finished,
+    /// The agent ended (or its record is gone) before the turn was seen over.
+    Ended,
+}
+
+/// Folds what `agent` shows now into `turn`. Finished: idle, and seen working or its state last
+/// moved after the baseline. Ended: the agent ended or vanished first. Either is reported once
+/// (`done_at` is set).
+pub fn observe(turn: &mut AgentTurn, agent: Option<&AgentInfo>, now: f64) -> Progress {
     if turn.done_at.is_some() {
-        return false;
+        return Progress::Pending;
     }
-    let over = match agent.state {
-        LlmEngineState::Working => {
-            turn.seen_working = true;
-            false
-        }
-        LlmEngineState::Starting => false,
-        LlmEngineState::Ended => true,
-        LlmEngineState::Idle => {
-            turn.seen_working
-                || agent
-                    .last_activity_at
-                    .is_some_and(|moved| moved > turn.baseline)
-        }
+    let progress = match agent {
+        None => Progress::Ended,
+        Some(agent) => match agent.state {
+            LlmEngineState::Working => {
+                turn.seen_working = true;
+                Progress::Pending
+            }
+            LlmEngineState::Starting => Progress::Pending,
+            LlmEngineState::Ended => Progress::Ended,
+            LlmEngineState::Idle
+                if turn.seen_working
+                    || agent
+                        .last_activity_at
+                        .is_some_and(|moved| moved > turn.baseline) =>
+            {
+                Progress::Finished
+            }
+            LlmEngineState::Idle => Progress::Pending,
+        },
     };
-    if over {
+    if progress != Progress::Pending {
         turn.done_at = Some(now);
     }
-    over
+    progress
 }
 
 #[cfg(test)]
@@ -114,45 +132,41 @@ mod tests {
     #[test]
     fn the_early_idle_is_not_the_end_of_the_turn() {
         let mut turn = new_turn("alpha-qa-1", 100.0 + EARLY_IDLE_GRACE);
-        // starting → idle at +0.25 s: not over.
-        assert!(!observe(
-            &mut turn,
-            &agent(LlmEngineState::Idle, Some(100.25)),
-            100.3
-        ));
-        // working: remembered.
-        assert!(!observe(
-            &mut turn,
-            &agent(LlmEngineState::Working, Some(100.5)),
-            100.6
-        ));
-        // idle again: over, once.
-        assert!(observe(
-            &mut turn,
-            &agent(LlmEngineState::Idle, Some(101.7)),
-            101.8
-        ));
+        let idle_early = agent(LlmEngineState::Idle, Some(100.25));
+        assert_eq!(
+            observe(&mut turn, Some(&idle_early), 100.3),
+            Progress::Pending
+        );
+        let working = agent(LlmEngineState::Working, Some(100.5));
+        assert_eq!(observe(&mut turn, Some(&working), 100.6), Progress::Pending);
+        let idle = agent(LlmEngineState::Idle, Some(101.7));
+        assert_eq!(observe(&mut turn, Some(&idle), 101.8), Progress::Finished);
         assert_eq!(turn.done_at, Some(101.8));
-        assert!(!observe(
-            &mut turn,
-            &agent(LlmEngineState::Idle, Some(101.7)),
-            102.0
-        ));
+        assert_eq!(
+            observe(&mut turn, Some(&idle), 102.0),
+            Progress::Pending,
+            "reported once"
+        );
     }
 
     #[test]
     fn a_working_phase_missed_between_polls_is_read_from_the_activity_stamp() {
         let mut turn = new_turn("alpha-qa-1", 101.0);
-        assert!(observe(
-            &mut turn,
-            &agent(LlmEngineState::Idle, Some(104.0)),
-            105.0
-        ));
-        let mut ended = new_turn("alpha-qa-1", 101.0);
-        assert!(observe(
-            &mut ended,
-            &agent(LlmEngineState::Ended, None),
-            105.0
-        ));
+        let idle = agent(LlmEngineState::Idle, Some(104.0));
+        assert_eq!(observe(&mut turn, Some(&idle), 105.0), Progress::Finished);
+    }
+
+    #[test]
+    fn an_agent_that_ends_or_vanishes_first_is_ended_not_finished() {
+        let mut turn = new_turn("alpha-qa-1", 101.0);
+        let ended = agent(LlmEngineState::Ended, None);
+        assert_eq!(observe(&mut turn, Some(&ended), 105.0), Progress::Ended);
+        assert_eq!(
+            observe(&mut turn, Some(&ended), 106.0),
+            Progress::Pending,
+            "reported once"
+        );
+        let mut gone = new_turn("alpha-qa-1", 101.0);
+        assert_eq!(observe(&mut gone, None, 105.0), Progress::Ended);
     }
 }

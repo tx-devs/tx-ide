@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use tx_core::state::{IdleReason, LlmEngineState};
 use tx_core::{
-    Agent, CoreError, CreateOptions, EngineKind, ForkOptions, LaunchOptions, ListFilter,
-    SendOptions, Sender, TxCore,
+    Agent, CoreError, CreateOptions, EngineKind, ForkOptions, LaunchOptions, SendOptions, Sender,
+    TxCore,
 };
 
 use crate::types::DispatchId;
@@ -83,9 +83,10 @@ pub struct InboxPost {
 }
 
 pub trait Tx {
-    /// The running agents.
+    /// The running agents, checked live.
     fn agents(&self) -> Result<Vec<AgentInfo>>;
-    /// The running agent called `name`, else its latest ended record; `None` when there is none.
+    /// The running agent called `name`, else its latest ended record, checked live; `None` when
+    /// there is none.
     fn agent(&self, name: &str) -> Result<Option<AgentInfo>>;
     /// Typed into `agent` as the operator, via dispatch.
     fn send(&self, agent: &str, text: &str) -> Result<()>;
@@ -152,18 +153,23 @@ impl<'a> CoreTx<'a> {
 }
 
 impl Tx for CoreTx<'_> {
+    /// Refreshed first: a record whose tmux session is gone (an agent that died while
+    /// `starting`) reads `ended`, not its stale state.
     fn agents(&self) -> Result<Vec<AgentInfo>> {
-        Ok(self
-            .core
-            .list_agents_full(&ListFilter::new().running())?
+        let (records, _skipped) = self.core.refresh_all_records()?;
+        Ok(records
             .iter()
+            .filter(|agent| agent.state != LlmEngineState::Ended)
             .map(AgentInfo::from_agent)
             .collect())
     }
 
+    /// Refreshed first, as [`Tx::agents`].
     fn agent(&self, name: &str) -> Result<Option<AgentInfo>> {
         match self.core.resolve(name) {
-            Ok(id) => Ok(Some(self.info(&id)?)),
+            Ok(id) => Ok(Some(AgentInfo::from_agent(
+                self.core.refresh_agent(&id)?.agent(),
+            ))),
             Err(CoreError::NotFound(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }

@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 use tx_core::state::LlmEngineState;
 
-use crate::forking::{self, EARLY_IDLE_GRACE};
+use crate::forking::{self, EARLY_IDLE_GRACE, Progress};
 use crate::route::classifier::{Classifier, HeuristicFallbackClassifier};
 use crate::route::{self, RouteInput, cards};
 use crate::store::Store;
@@ -607,9 +607,10 @@ impl Dispatcher<'_> {
                 ThreadStatus::QaFork | ThreadStatus::ChangeFork => self.follow_fork(thread, now)?,
                 ThreadStatus::MergeQueued => {
                     let fork = thread.fork.as_ref().expect("a queued merge has a fork");
+                    // Idle: merge. Gone: `merge_fork` settles it as blocked.
                     if self
                         .running(&fork.parent_agent)?
-                        .is_some_and(|parent| parent.state == LlmEngineState::Idle)
+                        .is_none_or(|parent| parent.state == LlmEngineState::Idle)
                     {
                         fork_merge::merge_fork(self.store, self.tx, thread.id, now)?;
                     }
@@ -621,14 +622,25 @@ impl Dispatcher<'_> {
                     if delivered.contains(&target) {
                         continue;
                     }
-                    let ready = self.running(&target)?.is_some_and(|agent| {
-                        agent.state == LlmEngineState::Idle
-                            && agent
-                                .last_activity_at
-                                .is_some_and(|moved| moved > agent.created_at + EARLY_IDLE_GRACE)
-                    });
-                    if ready {
-                        self.send(thread.id, &target, now)?;
+                    match self.running(&target)? {
+                        Some(agent)
+                            if agent.state == LlmEngineState::Idle
+                                && agent.last_activity_at.is_some_and(|moved| {
+                                    moved > agent.created_at + EARLY_IDLE_GRACE
+                                }) =>
+                        {
+                            self.send(thread.id, &target, now)?;
+                        }
+                        Some(_) => {}
+                        None if self.pending_spawn(&target)? => {}
+                        None => {
+                            self.update(thread.id, now, |thread| {
+                                thread.status = ThreadStatus::Failed;
+                                thread.error =
+                                    Some(format!("{target} ended before this was delivered"));
+                            })?;
+                            continue;
+                        }
                     }
                     // Later parked writes to it wait for the next tick: one per agent per tick.
                     delivered.push(target);
@@ -647,14 +659,8 @@ impl Dispatcher<'_> {
             .as_ref()
             .is_some_and(|parent| ask::parent_updated(&fork, parent));
         let agent = self.tx.agent(&fork.fork_agent)?;
-        let finished = match &agent {
-            Some(agent) => forking::observe(&mut fork.turn, agent, now),
-            None => {
-                fork.turn.done_at.get_or_insert(now);
-                true
-            }
-        };
-        if !finished
+        let progress = forking::observe(&mut fork.turn, agent.as_ref(), now);
+        if progress == Progress::Pending
             && parent_updated == fork.parent_updated
             && fork.turn == thread.fork.as_ref().expect("checked").turn
         {
@@ -663,55 +669,78 @@ impl Dispatcher<'_> {
         fork.parent_updated = parent_updated;
         let kind = fork.kind;
         let fork_agent = fork.fork_agent.clone();
-        self.update(thread.id, now, |thread| {
+        let id = thread.id;
+        let ended_error = match kind {
+            ForkKind::Qa => {
+                format!("Q&A fork {fork_agent} ended before answering; ask again to open a new one")
+            }
+            ForkKind::Change => format!(
+                "change fork {fork_agent} ended before finishing its turn; whatever it committed \
+                 can still be merged: tx dispatch merge-fork {id}"
+            ),
+        };
+        self.update(id, now, |thread| {
             thread.fork = Some(fork);
-            if finished && kind == ForkKind::Qa {
-                thread.status = ThreadStatus::Answered;
+            match (progress, kind) {
+                (Progress::Finished, ForkKind::Qa) => thread.status = ThreadStatus::Answered,
+                (Progress::Ended, _) => {
+                    thread.status = ThreadStatus::Failed;
+                    thread.error = Some(ended_error.clone());
+                }
+                _ => {}
             }
         })?;
-        if finished {
-            let id = thread.id;
-            let summary = match kind {
-                ForkKind::Qa => format!(
-                    "#{id}: {fork_agent} answered; follow up: tx dispatch followup {id} -- <text>"
-                ),
-                ForkKind::Change => format!(
-                    "#{id}: change fork {fork_agent} finished its turn; merge: tx dispatch merge-fork {id}"
-                ),
-            };
-            self.post(id, Some(&fork_agent), "answer", summary);
-        }
+        let summary = match (progress, kind) {
+            (Progress::Finished, ForkKind::Qa) => format!(
+                "#{id}: {fork_agent} answered; follow up: tx dispatch followup {id} -- <text>"
+            ),
+            (Progress::Finished, ForkKind::Change) => format!(
+                "#{id}: change fork {fork_agent} finished its turn; merge: tx dispatch merge-fork {id}"
+            ),
+            (Progress::Ended, _) => format!("#{id}: {ended_error}"),
+            (Progress::Pending, _) => return Ok(()),
+        };
+        self.post(id, Some(&fork_agent), "answer", summary);
         Ok(())
     }
 
     fn follow_job(&self, thread: &Thread, now: f64) -> Result<()> {
         let mut turn = thread.job.clone().expect("a running thread has a job");
         let agent = self.tx.agent(&turn.agent)?;
-        let finished = match &agent {
-            Some(agent) => forking::observe(&mut turn, agent, now),
-            None => {
-                turn.done_at.get_or_insert(now);
-                true
-            }
-        };
-        if !finished && Some(&turn) == thread.job.as_ref() {
+        let progress = forking::observe(&mut turn, agent.as_ref(), now);
+        if progress == Progress::Pending && Some(&turn) == thread.job.as_ref() {
             return Ok(());
         }
         let name = turn.agent.clone();
-        self.update(thread.id, now, |thread| {
+        let id = thread.id;
+        self.update(id, now, |thread| {
             thread.job = Some(turn);
-            if finished {
-                thread.status = ThreadStatus::Done;
-                thread.answer = Some(format!("job {name} finished"));
+            match progress {
+                Progress::Finished => {
+                    thread.status = ThreadStatus::Done;
+                    thread.answer = Some(format!("job {name} finished"));
+                }
+                Progress::Ended => {
+                    thread.status = ThreadStatus::Failed;
+                    thread.error = Some(format!("IDE job {name} ended before finishing"));
+                }
+                Progress::Pending => {}
             }
         })?;
-        if finished {
-            self.post(
-                thread.id,
+        match progress {
+            Progress::Finished => self.post(
+                id,
                 Some(&name),
                 "answer",
-                format!("#{}: IDE job {name} finished", thread.id),
-            );
+                format!("#{id}: IDE job {name} finished"),
+            ),
+            Progress::Ended => self.post(
+                id,
+                Some(&name),
+                "answer",
+                format!("#{id}: IDE job {name} ended before finishing"),
+            ),
+            Progress::Pending => {}
         }
         Ok(())
     }

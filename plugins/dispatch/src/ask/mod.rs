@@ -97,6 +97,18 @@ fn fork_of(thread: &Thread) -> Result<&ForkThread> {
         .ok_or_else(|| Error::failed(format!("#{} has no fork", thread.id)))
 }
 
+/// The thread's fork agent, refused when it has ended or is gone: a follow-up or a promotion
+/// needs a live conversation.
+fn running_fork(tx: &dyn Tx, thread: &Thread, fork: &ForkThread) -> Result<AgentInfo> {
+    match tx.agent(&fork.fork_agent)? {
+        Some(agent) if agent.state != LlmEngineState::Ended => Ok(agent),
+        _ => Err(Error::failed(format!(
+            "#{}: fork {} has ended; ask again to open a new one: tx dispatch '? @{} …'",
+            thread.id, fork.fork_agent, fork.parent_agent
+        ))),
+    }
+}
+
 /// `tx dispatch followup <id> -- <text>`: typed into the thread's fork; the thread waits for
 /// that turn again.
 pub fn followup(
@@ -108,6 +120,7 @@ pub fn followup(
 ) -> Result<Thread> {
     let thread = store.thread(id)?;
     let fork = fork_of(&thread)?;
+    running_fork(tx, &thread, fork)?;
     tx.send(&fork.fork_agent, &format!("[via dispatch #{id}] {text}"))?;
     store.update_thread(id, now, |thread| {
         let fork = thread.fork.as_mut().expect("checked above");
@@ -127,9 +140,7 @@ pub fn promote(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Result<T
     if fork.kind == ForkKind::Change {
         return Err(Error::failed(format!("#{id} is already a change fork")));
     }
-    let agent = tx
-        .agent(&fork.fork_agent)?
-        .ok_or_else(|| Error::failed(format!("#{id}: fork {} is gone", fork.fork_agent)))?;
+    let agent = running_fork(tx, &thread, fork)?;
     let tags: Vec<String> = agent
         .tags
         .into_iter()
