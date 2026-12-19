@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# keys: open
+# keys: open models
 # unset: @tx-model-stats
 # tx key plugin `tune`. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 #
 #   prefix+u          (`keys.open`) the tune screen (`tx tune ui`) in a popup for the agent in the
 #                     active pane (nested session first)
+#   prefix+M          (`keys.models`) the menu of the model server's models (`tx tune models`) in
+#                     a popup: load one, unload them all
 #   @tx-model-stats   how the model servers of the running agents are doing (`tx tune stats
 #                     --status`), shown by the ide's status-right
 #
@@ -21,9 +23,10 @@ ARGUMENTS=$(tmux show-option -gv @tx-arguments 2>/dev/null)
 [ -n "$TX_BIN" ] || exit 0
 TX="$TX_BIN $ARGUMENTS"
 
-# The key is the plugin's `keys.open` setting, which `tx update` writes into this option;
-# empty when the user unbound it. The status segment does not depend on the key.
+# A key is one of the plugin's `keys` settings, which `tx update` writes into these options;
+# empty when the user unbound it. The status segment does not depend on a key.
 KEY=$(tmux show-option -gqv @tx-key-tune-open)
+MODELS_KEY=$(tmux show-option -gqv @tx-key-tune-models)
 
 CONF=$(mktemp -t tx-tune-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
@@ -35,6 +38,12 @@ EOF2
 if [ -n "$KEY" ]; then
   cat >>"$CONF" <<EOF2
 bind -N "Tune this agent" '$KEY' run-shell -b "$TX tune ui --open '#{pane_id}' '#{client_name}' >/dev/null 2>&1 || true"
+EOF2
+fi
+
+if [ -n "$MODELS_KEY" ]; then
+  cat >>"$CONF" <<EOF2
+bind -N "Models of the model server" '$MODELS_KEY' run-shell -b "$TX tune models --open '#{client_name}' >/dev/null 2>&1 || true"
 EOF2
 fi
 
