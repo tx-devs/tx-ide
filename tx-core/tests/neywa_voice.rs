@@ -11,12 +11,6 @@ use std::thread;
 use common_cli::Cli;
 use serde_json::json;
 
-/// A recorder: writes its last argument, the file, and runs until it is interrupted.
-const RECORDER: &str = "for file; do :; done\n\
-    printf RIFF > \"$file\"\n\
-    trap 'exit 0' INT\n\
-    while :; do sleep 0.1; done";
-
 /// What a stand-in server got: each request line, and its body.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -239,26 +233,8 @@ fn a_file_is_sent_to_the_speech_model_the_server_holds_and_its_text_printed() {
     assert!(form.contains("name=\"language\"\r\n\r\nen\r\n"), "{form}");
 }
 
-#[test]
-fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() {
-    if !common_cli::tmux_available() {
-        return;
-    }
-    let cli = Cli::new();
-    let (base_url, seen) = serve_speech("spawn a developer");
-    configured(&cli, &base_url);
-    let path = cli.shim_path(&[("ffmpeg", RECORDER)]);
-    let talk = |arguments: &[&str]| {
-        let mut words = vec!["neywa", "talk"];
-        words.extend_from_slice(arguments);
-        let output = cli.run(&words, &[("PATH", path.as_str())], "");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
+/// Starts a private tmux session whose one pane echoes what is typed into it: the pane.
+fn echo_pane(cli: &Cli) -> String {
     assert!(
         cli.tmux(&[
             "-f",
@@ -276,44 +252,103 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         .status
         .success()
     );
-    let pane = cli.tmux_out(&["display-message", "-p", "-t", "=probe:", "#{pane_id}"]);
+    cli.tmux_out(&["display-message", "-p", "-t", "=probe:", "#{pane_id}"])
+}
+
+/// A press of a talk key, with `path` first on `PATH` for its recorder: not yet run.
+fn press(cli: &Cli, path: &str, arguments: &[&str]) -> std::process::Command {
+    let mut words = vec!["neywa", "talk"];
+    words.extend_from_slice(arguments);
+    let mut command = cli.command(&words, &[("PATH", path)]);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// What a press that went well said.
+fn said(output: std::process::Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Waits until the press that listens has taken its recorder's pace: from then on it hears.
+fn listening(cli: &Cli) {
+    let state = cli.state().join("neywa-talk.json");
+    assert!(cli.wait_for(20, || {
+        std::fs::read_to_string(&state).is_ok_and(|state| state.contains("\"listening\":true"))
+    }));
+}
+
+#[test]
+fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() {
+    if !common_cli::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let (base_url, seen) = serve_speech("spawn a\ndeveloper");
+    configured(&cli, &base_url);
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let pane = echo_pane(&cli);
     let state = cli.state().join("neywa-talk.json");
     let audio = cli.state().join("neywa-talk.wav");
 
-    // The first press records, and says how to end it.
-    assert_eq!(
-        talk(&[&pane, "nobody"]),
-        "● recording: the key again sends it, prefix+C-v drops it\n"
-    );
-    // The recorder writes when it gets to: a stand-in is a shell, and may take a moment.
-    assert!(state.is_file() && cli.wait_for(5, || audio.is_file()));
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "nothing is sent while recording"
-    );
+    // The press that starts stays, and records: nothing is sent, and nothing is on disk.
+    let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
+    listening(&cli);
+    assert!(seen.lock().unwrap().is_empty() && !audio.exists());
 
-    // The second ends it: the recording goes to the server and is deleted, and what was heard
-    // stands in the pane, typed and not sent.
-    assert_eq!(talk(&[&pane, "nobody"]), "heard: spawn a developer\n");
-    assert!(!state.exists() && !audio.exists());
+    // The press that ends it has nothing to say. The one that recorded sends the recording,
+    // whole and once, and what was heard stands in the pane, typed and not sent.
+    assert_eq!(
+        said(press(&cli, &path, &[&pane, "nobody"]).output().unwrap()),
+        ""
+    );
+    assert_eq!(
+        said(recording.wait_with_output().unwrap()),
+        "heard: spawn a developer\n"
+    );
     assert!(cli.wait_for(5, || {
         cli.tmux_out(&["capture-pane", "-p", "-t", &pane]) == "spawn a developer"
     }));
-    assert_eq!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .map(|(request, _)| request.as_str())
-            .collect::<Vec<_>>(),
-        ["GET /health", "POST /v1/audio/transcriptions"]
-    );
+    assert!(!state.exists() && !audio.exists());
+    assert!(!cli.state().join("neywa-talk.stop").exists());
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|(request, _)| request.as_str())
+                .collect::<Vec<_>>(),
+            ["GET /health", "POST /v1/audio/transcriptions"]
+        );
+        // A WAV file of what the recorder gave.
+        assert!(seen[1].1.contains("RIFF") && seen[1].1.contains("WAVEfmt "));
+        assert!(seen[1].1.contains("abcdefabcdef"), "{}", seen[1].1);
+    }
 
     // A recording that is dropped is sent nowhere.
-    talk(&[&pane, "nobody"]);
-    assert_eq!(talk(&["--cancel", "nobody"]), "recording dropped\n");
+    let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
+    listening(&cli);
+    assert_eq!(
+        said(
+            press(&cli, &path, &["--cancel", "nobody"])
+                .output()
+                .unwrap()
+        ),
+        ""
+    );
+    assert_eq!(
+        said(recording.wait_with_output().unwrap()),
+        "recording dropped\n"
+    );
     assert!(!state.exists() && !audio.exists());
     assert_eq!(
-        talk(&["--cancel", "nobody"]),
+        said(
+            press(&cli, &path, &["--cancel", "nobody"])
+                .output()
+                .unwrap()
+        ),
         "nothing was being recorded\n"
     );
     assert_eq!(seen.lock().unwrap().len(), 2);
@@ -322,54 +357,23 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
 }
 
 #[test]
-fn a_recorder_that_cannot_record_says_why_at_once_or_at_the_press_that_would_end_it() {
+fn a_recorder_that_cannot_record_says_why() {
     let cli = Cli::new();
     configured(&cli, "http://127.0.0.1:1");
-    let complaint = "tx: neywa: ffmpeg could not record: Input/output error: no such device\n";
-    let talk = |recorder: &str| {
+    // At once, or after a while: the press that listens is there to say it either way.
+    for recorder in [
+        "echo 'Input/output error: no such device' >&2; exit 1",
+        "sleep 1; echo 'Input/output error: no such device' >&2; exit 1",
+    ] {
         let path = cli.shim_path(&[("ffmpeg", recorder)]);
-        cli.run(
-            &["neywa", "talk", "%0", "nobody"],
-            &[("PATH", path.as_str())],
-            "",
-        )
-    };
-
-    // Waits until the recorder the state names has ended.
-    let recorder_gone = || {
-        let state = std::fs::read_to_string(cli.state().join("neywa-talk.json")).unwrap();
-        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
-        let pid = state["pid"].to_string();
-        assert!(cli.wait_for(20, || {
-            !std::process::Command::new("kill")
-                .args(["-0", &pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        }));
-    };
-
-    let fast = "echo 'Input/output error: no such device' >&2; exit 1";
-    let mut refused = talk(fast);
-    if refused.status.success() {
-        // A machine too busy for the recorder to have failed within the press: the next one
-        // finds it gone.
-        recorder_gone();
-        refused = talk(fast);
+        let refused = press(&cli, &path, &["%0", "nobody"]).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            "tx: neywa: ffmpeg could not record: Input/output error: no such device\n"
+        );
+        assert!(!cli.state().join("neywa-talk.json").exists());
     }
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(String::from_utf8_lossy(&refused.stderr), complaint);
-    assert!(!cli.state().join("neywa-talk.json").exists());
-
-    // One that gives up later: the first press took it for recording.
-    let slow = "sleep 1; echo 'Input/output error: no such device' >&2; exit 1";
-    assert!(talk(slow).status.success());
-    recorder_gone();
-    let found_gone = talk(slow);
-    assert_eq!(found_gone.status.code(), Some(1), "{found_gone:?}");
-    assert_eq!(String::from_utf8_lossy(&found_gone.stderr), complaint);
-    assert!(!cli.state().join("neywa-talk.json").exists());
 }
 
 /// A live recorder: samples on its output, a few at a time, until it is killed.

@@ -10,8 +10,8 @@
 #   prefix+C-v   (`keys.talk_cancel`) stop and throw the recording away
 #
 # The key that starts a recording says where the text goes; either one ends it. The microphone
-# is the one of the machine this tmux server runs on. A live recording's `tx neywa talk` stays
-# for as long as it listens, which is why these run in the background.
+# is the one of the machine this tmux server runs on. The `tx neywa talk` that starts a
+# recording stays for as long as it records, which is why these run in the background.
 #
 # Composes a tmux.conf fragment and source-file's it, so tmux's own parser handles the quoting.
 # The user's own <config>/tmux.conf is sourced after every fragment, so anything it re-binds wins.

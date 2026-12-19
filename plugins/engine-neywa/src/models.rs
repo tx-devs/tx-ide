@@ -271,13 +271,13 @@ impl Verb for Neywa {
                         speech::talk(
                             &self.adapter,
                             core,
-                            Listener::Pane((*pane).to_owned()),
+                            &Listener::Pane((*pane).to_owned()),
                             client,
                         ),
                         client,
                     ),
                     ["--assistant", client] => (
-                        speech::talk(&self.adapter, core, Listener::Assistant, client),
+                        speech::talk(&self.adapter, core, &Listener::Assistant, client),
                         client,
                     ),
                     ["--cancel", client] => (Ok(speech::cancel(core)), client),
@@ -291,7 +291,7 @@ impl Verb for Neywa {
                         speech::tell(core, client, &said);
                         written(io, format!("{said}\n"))?;
                     }
-                    // A live recording was asked to end: the call that listens says how.
+                    // The recording was asked to end: the call that listens says how.
                     Ok(None) => {}
                     Err(complaint) => {
                         speech::tell(core, client, &complaint);
