@@ -4,12 +4,14 @@
 # Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 #
 #   prefix+v     (`keys.talk`) start recording; again: stop, and what was heard is typed into
-#                the pane the key was pressed in, where it waits to be sent
+#                the pane the key was pressed in, where it waits to be sent. With a live speech
+#                model (`live_speech_model`) it is typed while it is said.
 #   prefix+V     (`keys.talk_assistant`) the same, and what was heard is asked of the tx-assistant
 #   prefix+C-v   (`keys.talk_cancel`) stop and throw the recording away
 #
-# Either key starts a recording; the one that ends it says where the text goes. The microphone
-# is the one of the machine this tmux server runs on.
+# The key that starts a recording says where the text goes; either one ends it. The microphone
+# is the one of the machine this tmux server runs on. A live recording's `tx neywa talk` stays
+# for as long as it listens, which is why these run in the background.
 #
 # Composes a tmux.conf fragment and source-file's it, so tmux's own parser handles the quoting.
 # The user's own <config>/tmux.conf is sourced after every fragment, so anything it re-binds wins.

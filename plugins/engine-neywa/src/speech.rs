@@ -14,17 +14,25 @@
 //! The recorder is `ffmpeg`, left running between the two calls; what it writes stays in the
 //! run directory until it has been transcribed, and is deleted then. Nothing listens until the
 //! key is pressed, and an agent only ever gets text.
+//!
+//! With a live speech model in the settings (`live_speech_model`, one that transcribes while
+//! it is fed: [`crate::live`]) the text is typed while it is said instead. The call that
+//! starts then stays, between the recorder and the server, until a later call asks it to end
+//! through a file in the run directory; nothing is recorded to disk.
 
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tx_core::{Tmux, TxCore, events};
 
+use crate::live::{self, Said};
 use crate::{NeywaAdapter, ServerHealth, Settings, curl, server_health};
 
 /// The program that records.
@@ -35,6 +43,14 @@ const TRANSCRIBE_TIMEOUT_SECONDS: &str = "120";
 const STATE_FILE: &str = "neywa-talk.json";
 const AUDIO_FILE: &str = "neywa-talk.wav";
 const LOG_FILE: &str = "neywa-talk.log";
+/// In the run directory: how the live recording under way is asked to end.
+const STOP_FILE: &str = "neywa-talk.stop";
+/// How often a live recording looks for that, and how long the one who asked waits for it:
+/// the server may have a last piece to transcribe.
+const STOP_POLL: Duration = Duration::from_millis(50);
+const LIVE_STOP_POLLS: u32 = 600;
+/// The sample rate of a recording that is transcribed whole.
+const FILE_SAMPLE_RATE: u32 = 16_000;
 /// How long a recorder that cannot record takes to say so.
 const RECORDER_SETTLE: Duration = Duration::from_millis(400);
 /// How long a recorder gets to finish its file once told to stop.
@@ -126,11 +142,36 @@ impl NeywaAdapter {
     }
 }
 
-/// A recording under way.
+/// Where what was heard goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Listener {
+    /// Typed into this tmux pane, and not sent.
+    Pane(String),
+    /// Asked of the tx-assistant.
+    Assistant,
+}
+
+/// A recording under way: the recorder's process, or with `live` the `talk` that listens.
 #[derive(Debug, Serialize, Deserialize)]
 struct Recording {
     pid: u32,
     started_at: f64,
+    listener: Listener,
+    live: bool,
+}
+
+fn under_way(run: &Path) -> Option<Recording> {
+    let bytes = std::fs::read(run.join(STATE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn note(run: &Path, recording: &Recording) -> Result<(), String> {
+    std::fs::write(
+        run.join(STATE_FILE),
+        serde_json::to_vec(recording).expect("a recording is JSON"),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// `kill -<signal> <pid>`: whether there was such a process to signal.
@@ -153,19 +194,29 @@ fn complaint(run: &Path) -> String {
     )
 }
 
-/// Starts the recorder on the audio input `microphone`, writing under `run`. It is left
-/// running, in a process group of its own, so that it outlives this call.
-fn start(run: &Path, microphone: &str) -> Result<(), String> {
+/// The recorder on the audio input `microphone`, one channel at `sample_rate`, saying what
+/// goes wrong into the log under `run`; where it writes is the caller's to add.
+fn recorder(run: &Path, microphone: &str, sample_rate: u32) -> Result<Command, String> {
     std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
     let log = File::create(run.join(LOG_FILE)).map_err(|error| error.to_string())?;
-    let mut recorder = Command::new(RECORDER_BIN)
+    let mut command = Command::new(RECORDER_BIN);
+    command
         .args(["-nostdin", "-loglevel", "error", "-f", "avfoundation", "-i"])
         .arg(microphone)
-        .args(["-ac", "1", "-ar", "16000", "-y"])
-        .arg(run.join(AUDIO_FILE))
+        .args(["-ac", "1", "-ar"])
+        .arg(sample_rate.to_string())
         .stdin(Stdio::null())
+        .stderr(log);
+    Ok(command)
+}
+
+/// Starts the recorder on the audio input `microphone`, writing a file under `run`. It is
+/// left running, in a process group of its own, so that it outlives this call.
+fn start(run: &Path, microphone: &str, listener: Listener) -> Result<(), String> {
+    let mut recorder = recorder(run, microphone, FILE_SAMPLE_RATE)?
+        .arg("-y")
+        .arg(run.join(AUDIO_FILE))
         .stdout(Stdio::null())
-        .stderr(log)
         .process_group(0)
         .spawn()
         .map_err(|error| format!("neywa: {RECORDER_BIN}: {error}"))?;
@@ -179,15 +230,31 @@ fn start(run: &Path, microphone: &str) -> Result<(), String> {
     {
         return Err(complaint(run));
     }
-    let recording = Recording {
-        pid: recorder.id(),
-        started_at: events::now(),
-    };
-    std::fs::write(
-        run.join(STATE_FILE),
-        serde_json::to_vec(&recording).expect("a recording is JSON"),
+    note(
+        run,
+        &Recording {
+            pid: recorder.id(),
+            started_at: events::now(),
+            listener,
+            live: false,
+        },
     )
-    .map_err(|error| error.to_string())
+}
+
+/// How a recording is ended: its text is wanted, or it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Commit,
+    Cancel,
+}
+
+impl Ending {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Cancel => "cancel",
+        }
+    }
 }
 
 /// What ending the recording under `run` found.
@@ -197,19 +264,33 @@ enum Stopped {
     Nothing,
     /// The recorder had ended by itself.
     Gone,
-    /// The file it wrote.
-    Recorded(PathBuf),
+    /// A file was recorded, for this listener.
+    Recorded(Listener),
+    /// It was live: the `talk` that listened has ended it as asked, and said so itself.
+    Live,
 }
 
-/// Ends the recording under `run`.
-fn stop(run: &Path) -> Stopped {
-    let state = run.join(STATE_FILE);
-    let Some(recording) = std::fs::read(&state)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Recording>(&bytes).ok())
-    else {
+/// Ends the recording under `run`. A live one is asked to end `ending`'s way, and waited for.
+fn stop(run: &Path, ending: Ending) -> Stopped {
+    let Some(recording) = under_way(run) else {
         return Stopped::Nothing;
     };
+    let state = run.join(STATE_FILE);
+    if recording.live {
+        let request = run.join(STOP_FILE);
+        let _ = std::fs::write(&request, ending.word());
+        let mut polls = 0;
+        // It removes its state when it is done.
+        while state.exists() && signal("0", recording.pid) && polls < LIVE_STOP_POLLS {
+            thread::sleep(STOP_POLL);
+            polls += 1;
+        }
+        let _ = std::fs::remove_file(&request);
+        if std::fs::remove_file(&state).is_ok() {
+            return Stopped::Gone;
+        }
+        return Stopped::Live;
+    }
     let _ = std::fs::remove_file(&state);
     // An interrupt is how the recorder is told to finish its file.
     if !signal("INT", recording.pid) {
@@ -222,76 +303,279 @@ fn stop(run: &Path) -> Stopped {
         thread::sleep(RECORDER_STOP_POLL);
     }
     signal("KILL", recording.pid);
-    Stopped::Recorded(run.join(AUDIO_FILE))
+    Stopped::Recorded(recording.listener)
 }
 
-/// Where what was heard goes.
-pub enum Listener<'a> {
-    /// Typed into this tmux pane, and not sent.
-    Pane(&'a str),
-    /// Asked of the tx-assistant.
-    Assistant,
+/// `text` as it is typed: a line break in a prompt would send it.
+fn unbroken(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
-/// One press of a talk key: starts a recording, or ends the one under way and gives what was
-/// heard to `listener`. What to tell the one who pressed.
+/// Asks `text` of the tx-assistant.
+fn ask(core: &TxCore, text: &str) -> Result<(), String> {
+    let asked = Command::new(tx_core::sdk::tx_bin())
+        .args(core.config().cli_arguments())
+        .args(["assistant", "ask"])
+        .arg(text)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !asked.status.success() {
+        return Err(String::from_utf8_lossy(&asked.stderr).trim().to_owned());
+    }
+    Ok(())
+}
+
+/// What to tell the one who spoke, once `text` was heard.
+fn heard(text: &str) -> String {
+    if text.is_empty() {
+        return "heard nothing".to_owned();
+    }
+    let mut repeated: String = text.chars().take(HEARD_CHARACTERS).collect();
+    if text.chars().count() > HEARD_CHARACTERS {
+        repeated.push('…');
+    }
+    format!("heard: {repeated}")
+}
+
+/// One press of a talk key by the tmux client `client`. With nothing under way it starts
+/// listening for `listener`; else it ends what is under way, whose text goes to the listener
+/// it was started for. What to tell the one who pressed, if this press has anything to say.
+///
+/// With a live speech model in the settings the press that starts stays for as long as it
+/// listens ([`listen`]), and says how it ended; the press that ends it only asks it to.
 pub fn talk(
     adapter: &NeywaAdapter,
     core: &TxCore,
-    listener: &Listener<'_>,
-) -> Result<String, String> {
+    listener: Listener,
+    client: &str,
+) -> Result<Option<String>, String> {
     let run = &core.config().directories.run;
-    let audio = match stop(run) {
+    let settings = &adapter.settings;
+    let listener = match stop(run, Ending::Commit) {
         Stopped::Nothing => {
-            start(run, &adapter.settings.microphone)?;
-            return Ok(format!(
-                "● recording: the key again sends it, {} drops it",
-                tx_core::keys::label(core, crate::PLUGIN_ID, "talk_cancel")
-            ));
+            let drops = tx_core::keys::label(core, crate::PLUGIN_ID, "talk_cancel");
+            return match &settings.live_speech_model {
+                Some(model) => {
+                    let started = format!("● listening: the key again ends it, {drops} drops it");
+                    let announce = || tell(core, client, &started);
+                    listen(adapter, core, model, &listener, &announce).map(Some)
+                }
+                None => {
+                    start(run, &settings.microphone, listener)?;
+                    Ok(Some(format!(
+                        "● recording: the key again sends it, {drops} drops it"
+                    )))
+                }
+            };
         }
         Stopped::Gone => {
             let _ = std::fs::remove_file(run.join(AUDIO_FILE));
             return Err(complaint(run));
         }
-        Stopped::Recorded(audio) => audio,
+        Stopped::Live => return Ok(None),
+        Stopped::Recorded(listener) => listener,
     };
-    let heard = adapter.hear(adapter.settings.base_url.trim_end_matches('/'), &audio);
+    let audio = run.join(AUDIO_FILE);
+    let text = adapter.hear(settings.base_url.trim_end_matches('/'), &audio);
     let _ = std::fs::remove_file(&audio);
-    let heard = heard?;
-    if heard.is_empty() {
-        return Ok("heard nothing".to_owned());
-    }
-    match listener {
-        Listener::Pane(pane) => tmux(core)
-            .send_keys_literal(pane, &heard)
-            .map_err(|error| error.to_string())?,
-        Listener::Assistant => {
-            let asked = Command::new(tx_core::sdk::tx_bin())
-                .args(core.config().cli_arguments())
-                .args(["assistant", "ask"])
-                .arg(&heard)
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !asked.status.success() {
-                return Err(String::from_utf8_lossy(&asked.stderr).trim().to_owned());
-            }
+    let text = text?;
+    if !text.is_empty() {
+        match &listener {
+            Listener::Pane(pane) => tmux(core)
+                .send_keys_literal(pane, &unbroken(&text))
+                .map_err(|error| error.to_string())?,
+            Listener::Assistant => ask(core, &text)?,
         }
     }
-    let mut repeated: String = heard.chars().take(HEARD_CHARACTERS).collect();
-    if heard.chars().count() > HEARD_CHARACTERS {
-        repeated.push('…');
-    }
-    Ok(format!("heard: {repeated}"))
+    Ok(Some(heard(&text)))
 }
 
-/// Ends the recording under way and throws it away. What to tell the one who pressed.
-pub fn cancel(core: &TxCore) -> String {
+/// What reaches the `talk` that listens.
+enum Heard {
+    /// The server said something.
+    Said(Said),
+    /// The recorder's audio has ended.
+    Silence,
+}
+
+/// Listens live, until a later press ends it: the microphone goes to the speech `model` of the
+/// server as it is recorded, and each piece of text that comes back is typed into the
+/// listener's pane as it comes (for the tx-assistant it is asked whole, at the end).
+/// `announce` is called once the server listens. What to tell the one who spoke.
+fn listen(
+    adapter: &NeywaAdapter,
+    core: &TxCore,
+    model: &str,
+    listener: &Listener,
+    announce: &dyn Fn(),
+) -> Result<String, String> {
     let run = &core.config().directories.run;
-    match stop(run) {
-        Stopped::Nothing => "nothing was being recorded".to_owned(),
+    std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
+    let request = run.join(STOP_FILE);
+    let _ = std::fs::remove_file(&request);
+    note(
+        run,
+        &Recording {
+            pid: std::process::id(),
+            started_at: events::now(),
+            listener: listener.clone(),
+            live: true,
+        },
+    )?;
+    let outcome = hear_live(adapter, core, model, listener, announce, &request);
+    let _ = std::fs::remove_file(run.join(STATE_FILE));
+    outcome
+}
+
+fn hear_live(
+    adapter: &NeywaAdapter,
+    core: &TxCore,
+    model: &str,
+    listener: &Listener,
+    announce: &dyn Fn(),
+    request: &Path,
+) -> Result<String, String> {
+    let run = &core.config().directories.run;
+    let settings = &adapter.settings;
+    let base_url = settings.base_url.trim_end_matches('/');
+    let live::Session {
+        sender,
+        mut receiver,
+        sample_rate,
+    } = live::open(base_url, &settings.api_key, model)
+        .map_err(|detail| format!("neywa: no live transcription by {model}: {detail}"))?;
+    // Raw samples on its output, each packet as it is recorded.
+    let mut recorder = recorder(run, &settings.microphone, sample_rate)?
+        .args(["-f", "s16le", "-flush_packets", "1", "-"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("neywa: {RECORDER_BIN}: {error}"))?;
+    announce();
+
+    let (reports, heard_events) = mpsc::channel();
+    let mut audio = recorder
+        .stdout
+        .take()
+        .expect("the recorder's output is piped");
+    let (microphone, audio_reports) = (sender.clone(), reports.clone());
+    thread::spawn(move || {
+        // A message carries whole samples, of two bytes: an odd one waits for its other half.
+        let mut pending = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(count @ 1..) = audio.read(&mut buffer) {
+            pending.extend(&buffer[..count]);
+            let whole = pending.len() & !1;
+            if whole == 0 {
+                continue;
+            }
+            // A server that takes no more has said why, or is about to: that is its to tell.
+            if microphone.send(&live::append(&pending[..whole])).is_err() {
+                return;
+            }
+            pending.drain(..whole);
+        }
+        let _ = audio_reports.send(Heard::Silence);
+    });
+    thread::spawn(move || {
+        loop {
+            let said = receiver.receive().map_or_else(
+                || Said::Failed("the server closed the session".to_owned()),
+                |message| live::said(&message),
+            );
+            let last = matches!(said, Said::Completed | Said::Failed(_));
+            if reports.send(Heard::Said(said)).is_err() || last {
+                break;
+            }
+        }
+    });
+
+    let tmux = tmux(core);
+    let mut text = String::new();
+    let mut ending = None;
+    let outcome = loop {
+        if ending.is_none() {
+            ending = match std::fs::read_to_string(request).as_deref() {
+                Ok("commit") => Some(Ending::Commit),
+                Ok("cancel") => Some(Ending::Cancel),
+                _ => None,
+            };
+            match ending {
+                // The audio ends with the recorder, and the utterance with the audio.
+                Some(Ending::Commit) => drop(recorder.kill()),
+                Some(Ending::Cancel) => break Ok(false),
+                None => {}
+            }
+        }
+        match heard_events.recv_timeout(STOP_POLL) {
+            Ok(Heard::Said(Said::Delta(delta))) => {
+                let delta = unbroken(&delta);
+                let piece = match text.is_empty() {
+                    true => delta.trim_start(),
+                    false => delta.as_str(),
+                };
+                if let Listener::Pane(pane) = listener
+                    && let Err(error) = tmux.send_keys_literal(pane, piece)
+                {
+                    break Err(error.to_string());
+                }
+                text.push_str(piece);
+            }
+            Ok(Heard::Said(Said::Completed)) => break Ok(true),
+            Ok(Heard::Said(Said::Failed(detail))) => {
+                break Err(format!("neywa: live transcription failed: {detail}"));
+            }
+            Ok(Heard::Said(Said::Other)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Heard::Silence) if ending.is_some() => {
+                if let Err(error) = sender.send(&live::commit()) {
+                    break Err(format!("neywa: live transcription failed: {error}"));
+                }
+            }
+            Ok(Heard::Silence) => break Err(complaint(run)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("neywa: live transcription ended without a word".to_owned());
+            }
+        }
+    };
+    let _ = recorder.kill();
+    let _ = recorder.wait();
+    if outcome != Ok(true) {
+        let _ = sender.send(&live::cancel());
+    }
+    sender.close();
+    let text = text.trim_end();
+    match outcome? {
+        true => {
+            if !text.is_empty() && *listener == Listener::Assistant {
+                ask(core, text)?;
+            }
+            Ok(heard(text))
+        }
+        // Dropped: what was typed is taken back.
+        false => {
+            let typed = text.chars().count();
+            if let Listener::Pane(pane) = listener
+                && typed > 0
+            {
+                tmux_command(
+                    core,
+                    &["send-keys", "-t", pane, "-N", &typed.to_string(), "BSpace"],
+                );
+            }
+            Ok("recording dropped".to_owned())
+        }
+    }
+}
+
+/// Ends the recording under way and throws it away. What to tell the one who pressed, if this
+/// press has anything to say.
+pub fn cancel(core: &TxCore) -> Option<String> {
+    let run = &core.config().directories.run;
+    match stop(run, Ending::Cancel) {
+        Stopped::Nothing => Some("nothing was being recorded".to_owned()),
+        Stopped::Live => None,
         Stopped::Gone | Stopped::Recorded(_) => {
             let _ = std::fs::remove_file(run.join(AUDIO_FILE));
-            "recording dropped".to_owned()
+            Some("recording dropped".to_owned())
         }
     }
 }
@@ -300,24 +584,31 @@ fn tmux(core: &TxCore) -> Tmux {
     Tmux::new("tmux", core.socket_path(), core.config().tmux_conf_path())
 }
 
-/// `text` on the message line of the tmux client `client`.
-pub fn tell(core: &TxCore, client: &str, text: &str) {
+/// Runs one tmux command on the IDE's server, for what it does.
+fn tmux_command(core: &TxCore, arguments: &[&str]) {
     let tmux = tmux(core);
-    let arguments = [
-        "display-message",
-        "-c",
-        client,
-        "-d",
-        MESSAGE_MILLISECONDS,
-        text,
-    ]
-    .map(std::ffi::OsString::from);
+    let arguments: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
     let _ = Command::new(tmux.binary())
         .args(tmux.argv(&arguments))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// `text` on the message line of the tmux client `client`.
+pub fn tell(core: &TxCore, client: &str, text: &str) {
+    tmux_command(
+        core,
+        &[
+            "display-message",
+            "-c",
+            client,
+            "-d",
+            MESSAGE_MILLISECONDS,
+            text,
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -345,22 +636,26 @@ mod tests {
     #[test]
     fn stopping_with_nothing_under_way_or_a_recorder_that_is_gone_gives_no_file() {
         let run = tempfile::tempdir().unwrap();
-        assert_eq!(stop(run.path()), Stopped::Nothing);
+        assert_eq!(stop(run.path(), Ending::Commit), Stopped::Nothing);
         // A recorder that died: its state is cleared, and there is nothing to transcribe.
-        let gone = Command::new("true").spawn().unwrap();
-        let pid = gone.id();
-        gone.wait_with_output().unwrap();
-        std::fs::write(
-            run.path().join(STATE_FILE),
-            serde_json::to_vec(&Recording {
-                pid,
-                started_at: 1.0,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stop(run.path()), Stopped::Gone);
-        assert!(!run.path().join(STATE_FILE).exists());
-        assert_eq!(stop(run.path()), Stopped::Nothing);
+        for live in [false, true] {
+            let gone = Command::new("true").spawn().unwrap();
+            let pid = gone.id();
+            gone.wait_with_output().unwrap();
+            std::fs::write(
+                run.path().join(STATE_FILE),
+                serde_json::to_vec(&Recording {
+                    pid,
+                    started_at: 1.0,
+                    listener: Listener::Assistant,
+                    live,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stop(run.path(), Ending::Commit), Stopped::Gone);
+            assert!(!run.path().join(STATE_FILE).exists());
+            assert_eq!(stop(run.path(), Ending::Cancel), Stopped::Nothing);
+        }
     }
 }

@@ -21,6 +21,7 @@
 //! - a status line under Claude Code's prompt ([`STATUS_LINE_COMMAND`]) that names the engine,
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
+pub mod live;
 pub mod models;
 pub mod speech;
 
@@ -134,6 +135,9 @@ pub struct Settings {
     pub speech_model: Option<String>,
     /// The language spoken, as the server takes it (`en`, `pl`); none: the model's own guess.
     pub speech_language: Option<String>,
+    /// A speech model that transcribes while it is fed (a streaming one): with it `talk` types
+    /// what is said while it is said. None: `talk` records first and transcribes then.
+    pub live_speech_model: Option<String>,
     /// The audio input `talk` records, as ffmpeg's `avfoundation` names it: `:default`, or
     /// `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`.
     pub microphone: String,
@@ -153,6 +157,7 @@ impl Default for Settings {
             preload: true,
             speech_model: None,
             speech_language: None,
+            live_speech_model: None,
             microphone: DEFAULT_MICROPHONE.to_owned(),
         }
     }

@@ -268,11 +268,16 @@ impl Verb for Neywa {
             Some((["talk", rest @ ..], None)) => {
                 let (said, client) = match rest {
                     [pane, client] if !pane.starts_with('-') => (
-                        speech::talk(&self.adapter, core, &Listener::Pane(pane)),
+                        speech::talk(
+                            &self.adapter,
+                            core,
+                            Listener::Pane((*pane).to_owned()),
+                            client,
+                        ),
                         client,
                     ),
                     ["--assistant", client] => (
-                        speech::talk(&self.adapter, core, &Listener::Assistant),
+                        speech::talk(&self.adapter, core, Listener::Assistant, client),
                         client,
                     ),
                     ["--cancel", client] => (Ok(speech::cancel(core)), client),
@@ -282,10 +287,12 @@ impl Verb for Neywa {
                     }
                 };
                 match said {
-                    Ok(said) => {
+                    Ok(Some(said)) => {
                         speech::tell(core, client, &said);
                         written(io, format!("{said}\n"))?;
                     }
+                    // A live recording was asked to end: the call that listens says how.
+                    Ok(None) => {}
                     Err(complaint) => {
                         speech::tell(core, client, &complaint);
                         return Err(VerbError::Failed(complaint));

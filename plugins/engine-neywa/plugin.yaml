@@ -9,6 +9,8 @@ settings:
   max_output_tokens: 16384
   preload: true
   microphone: ":default"         # what `tx neywa talk` records: ffmpeg's avfoundation audio input
+  # live_speech_model: mlx-community/nemotron-3.5-asr-streaming-0.6b
+  #                              # a streaming speech model: `talk` types while you speak
   keys:
     talk: v                      # prefix+v: record; again: what was heard is typed into the pane
     talk_assistant: V            # prefix+V: the same, asked of the tx-assistant

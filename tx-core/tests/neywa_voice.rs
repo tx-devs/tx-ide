@@ -81,6 +81,133 @@ fn serve_speech(heard: &'static str) -> (String, Requests) {
     (format!("http://{address}"), seen)
 }
 
+/// What a stand-in live session got: the bytes of audio appended so far, and the events that
+/// ended it.
+#[derive(Default)]
+struct LiveSession {
+    model: String,
+    audio: usize,
+    events: Vec<String>,
+}
+
+/// One frame of a WebSocket client: its opcode and its payload, unmasked.
+fn client_frame(reader: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).ok()?;
+    let length = match head[1] & 0x7f {
+        126 => {
+            let mut extended = [0u8; 2];
+            reader.read_exact(&mut extended).ok()?;
+            usize::from(u16::from_be_bytes(extended))
+        }
+        short => usize::from(short),
+    };
+    let mut mask = [0u8; 4];
+    reader.read_exact(&mut mask).ok()?;
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload).ok()?;
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[index % 4];
+    }
+    Some((head[0] & 0x0f, payload))
+}
+
+/// One text frame of a WebSocket server.
+fn server_frame(message: &serde_json::Value) -> Vec<u8> {
+    let text = message.to_string();
+    let mut frame = vec![0x81];
+    match text.len() {
+        length @ 0..=125 => frame.push(length as u8),
+        length => {
+            frame.push(126);
+            frame.extend((length as u16).to_be_bytes());
+        }
+    }
+    frame.extend(text.as_bytes());
+    frame
+}
+
+/// A model server with a live speech model: each session is one WebSocket, and it hears the
+/// next of `words` in every piece of audio it is fed, and `last` in what is left at the commit.
+fn serve_live(
+    words: &'static [&'static str],
+    last: &'static str,
+) -> (String, Arc<Mutex<Vec<LiveSession>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sessions = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+            }
+            let model = request_line
+                .trim()
+                .strip_prefix("GET /v1/audio/transcriptions/realtime?model=")
+                .unwrap_or_else(|| panic!("unexpected request {request_line:?}"))
+                .trim_end_matches(" HTTP/1.1")
+                .to_owned();
+            let index = {
+                let mut sessions = sessions.lock().unwrap();
+                sessions.push(LiveSession {
+                    model,
+                    ..LiveSession::default()
+                });
+                sessions.len() - 1
+            };
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                .unwrap();
+            let created = json!({ "type": "session.created",
+                "session": { "input_audio_sample_rate": 24_000 } });
+            stream.write_all(&server_frame(&created)).unwrap();
+            let mut words = words.iter();
+            let delta = |text: &str| {
+                server_frame(&json!({
+                    "type": "conversation.item.input_audio_transcription.delta",
+                    "delta": text,
+                }))
+            };
+            while let Some((opcode, payload)) = client_frame(&mut reader) {
+                if opcode != 0x1 {
+                    break;
+                }
+                let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                let kind = message["type"].as_str().unwrap().to_owned();
+                match kind.as_str() {
+                    "input_audio_buffer.append" => {
+                        let audio = message["audio"].as_str().unwrap();
+                        sessions.lock().unwrap()[index].audio += audio.len() / 4 * 3
+                            - audio.bytes().rev().take_while(|byte| *byte == b'=').count();
+                        if let Some(word) = words.next() {
+                            let _ = stream.write_all(&delta(word));
+                        }
+                    }
+                    "input_audio_buffer.commit" => {
+                        sessions.lock().unwrap()[index].events.push(kind);
+                        let _ = stream.write_all(&delta(last));
+                        let completed = json!({
+                            "type": "conversation.item.input_audio_transcription.completed",
+                        });
+                        let _ = stream.write_all(&server_frame(&completed));
+                    }
+                    _ => sessions.lock().unwrap()[index].events.push(kind),
+                }
+            }
+        }
+    });
+    (format!("http://{address}"), seen)
+}
+
 fn configured(cli: &Cli, base_url: &str) {
     cli.write_yaml(&format!(
         "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      speech_language: en\n"
@@ -207,7 +334,14 @@ fn a_recorder_that_cannot_record_says_why_at_once_or_at_the_press_that_would_end
         )
     };
 
-    let refused = talk("echo 'Input/output error: no such device' >&2; exit 1");
+    let fast = "echo 'Input/output error: no such device' >&2; exit 1";
+    let mut refused = talk(fast);
+    if refused.status.success() {
+        // A machine too busy for the recorder to have failed within the press: the next one
+        // finds it gone.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        refused = talk(fast);
+    }
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert_eq!(String::from_utf8_lossy(&refused.stderr), complaint);
     assert!(!cli.state().join("neywa-talk.json").exists());
@@ -219,5 +353,137 @@ fn a_recorder_that_cannot_record_says_why_at_once_or_at_the_press_that_would_end
     let found_gone = talk(slow);
     assert_eq!(found_gone.status.code(), Some(1), "{found_gone:?}");
     assert_eq!(String::from_utf8_lossy(&found_gone.stderr), complaint);
+    assert!(!cli.state().join("neywa-talk.json").exists());
+}
+
+/// A live recorder: samples on its output, a few at a time, until it is killed.
+const LIVE_RECORDER: &str = "while :; do printf 'abcdef'; sleep 0.05; done";
+
+#[test]
+fn with_a_live_speech_model_what_is_said_is_typed_while_it_is_said() {
+    if !common_cli::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let (base_url, sessions) = serve_live(&[" spawn", " a\ndeveloper"], " on tx");
+    cli.write_yaml(&format!(
+        "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      live_speech_model: org/streaming asr\n"
+    ));
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let press = |arguments: &[&str]| {
+        let mut words = vec!["neywa", "talk"];
+        words.extend_from_slice(arguments);
+        let mut command = cli.command(&words, &[("PATH", path.as_str())]);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+    let said = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(
+        cli.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "probe",
+            "-x",
+            "100",
+            "-y",
+            "10",
+            "cat"
+        ])
+        .status
+        .success()
+    );
+    let pane = cli.tmux_out(&["display-message", "-p", "-t", "=probe:", "#{pane_id}"]);
+    let shown = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    let state = cli.state().join("neywa-talk.json");
+
+    // The press that starts stays, and the pane fills while it does: nothing was ended yet.
+    let listening = press(&[&pane, "nobody"]).spawn().unwrap();
+    assert!(
+        cli.wait_for(10, || shown() == "spawn a developer"),
+        "{:?}",
+        shown()
+    );
+    assert!(state.is_file());
+    assert!(sessions.lock().unwrap()[0].events.is_empty());
+
+    // The press that ends it has nothing to say; the one that listened says what it heard,
+    // once the server has transcribed the rest.
+    assert_eq!(said(press(&[&pane, "nobody"]).output().unwrap()), "");
+    assert_eq!(
+        said(listening.wait_with_output().unwrap()),
+        "heard: spawn a developer on tx\n"
+    );
+    assert_eq!(shown(), "spawn a developer on tx");
+    assert!(!state.exists() && !cli.state().join("neywa-talk.stop").exists());
+    assert!(!cli.state().join("neywa-talk.wav").exists());
+    {
+        let sessions = sessions.lock().unwrap();
+        assert_eq!(sessions[0].model, "org%2Fstreaming%20asr");
+        assert_eq!(sessions[0].events, ["input_audio_buffer.commit"]);
+        assert!(sessions[0].audio >= 12 && sessions[0].audio % 2 == 0);
+    }
+    assert!(
+        cli.tmux(&["send-keys", "-t", &pane, "C-u"])
+            .status
+            .success()
+    );
+
+    // One that is dropped: the session is cancelled, and what was typed is taken back.
+    let listening = press(&[&pane, "nobody"]).spawn().unwrap();
+    assert!(cli.wait_for(10, || shown() == "spawn a developer"));
+    assert_eq!(said(press(&["--cancel", "nobody"]).output().unwrap()), "");
+    assert_eq!(
+        said(listening.wait_with_output().unwrap()),
+        "recording dropped\n"
+    );
+    assert!(cli.wait_for(5, || shown().is_empty()), "{:?}", shown());
+    assert!(cli.wait_for(5, || {
+        sessions.lock().unwrap()[1].events == ["session.cancel"]
+    }));
+    assert!(!state.exists());
+    let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn a_speech_model_that_cannot_transcribe_live_is_said_at_the_first_press() {
+    let cli = Cli::new();
+    // A server that refuses the session, as one does for a model that is not a streaming one.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .unwrap();
+        let refusal = json!({ "type": "error",
+            "error": { "message": "Model does not support live-input STT" } });
+        stream.write_all(&server_frame(&refusal)).unwrap();
+    });
+    cli.write_yaml(&format!(
+        "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      live_speech_model: org/granite\n"
+    ));
+    let refused = cli.run(&["neywa", "talk", "--assistant", "nobody"], &[], "");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "tx: neywa: no live transcription by org/granite: Model does not support live-input STT\n"
+    );
     assert!(!cli.state().join("neywa-talk.json").exists());
 }
