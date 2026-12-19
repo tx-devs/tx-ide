@@ -11,8 +11,8 @@
 //!    ask); otherwise a spawn proposal, which always waits for approval (D5).
 //! 5. Anything else: ask. Never guess.
 //!
-//! Confirm-first shadow mode is not here: it holds the worker's execution of a `forward` or
-//! `ide-chore` that this table picked.
+//! Confirm-first is not here: the worker holds every `forward` (typed in, or a fork of a busy
+//! agent) and `ide-chore`, whichever stage picked it, while `confirm_first` is on.
 
 use std::collections::BTreeMap;
 

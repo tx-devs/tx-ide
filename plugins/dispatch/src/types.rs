@@ -61,7 +61,7 @@ pub enum ThreadStatus {
     /// Decided; its action is being carried out. A thread left here by a worker that died is
     /// marked `failed` on the next start: the action may or may not have happened.
     Executing,
-    /// Confirm-first shadow mode: the proposed write waits for `tx dispatch confirm <id>`.
+    /// Confirm-first: the proposed write (or IDE job) waits for `tx dispatch confirm <id>`.
     Confirming,
     /// A new agent waits for `tx dispatch confirm <id>` (spawns always ask first).
     AwaitingApproval,
@@ -124,6 +124,10 @@ pub struct Thread {
     /// The agent the dispatch went (or is proposed) to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// A write held for confirmation: whether its target was working when it was held, so
+    /// confirming it forks the target instead of typing into it. `None`: not a held write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_working: Option<bool>,
     /// One line on why: the rule that fired, with its probabilities.
     #[serde(default)]
     pub reason: String,
@@ -157,6 +161,7 @@ impl Thread {
             status: ThreadStatus::Queued,
             action: None,
             target: None,
+            target_working: None,
             reason: String::new(),
             answer: None,
             fork: None,
@@ -338,7 +343,8 @@ pub struct Classification {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
-    /// Deterministic: redirect, inbox item, `@agent`, shortcuts. Never shadowed.
+    /// Deterministic: redirect, inbox item, `@agent`, shortcuts. Its writes are held by
+    /// confirm-first like the classifier's.
     Prerouter,
     Classifier,
 }

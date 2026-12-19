@@ -22,6 +22,8 @@ pub const STORE_LOCK: &str = "store.lock";
 pub const WORKER_LOCK: &str = "worker.lock";
 pub const WORKER_LOG: &str = "worker.log";
 pub const CONFLICTS_DIR: &str = "conflicts";
+/// Where a global question's context file goes (`ask-<id>.md`).
+pub const ASKS_DIR: &str = "asks";
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -44,6 +46,15 @@ impl Store {
 
     pub fn path(&self, name: &str) -> PathBuf {
         self.directory.join(name)
+    }
+
+    /// Writes a global question's context to `asks/ask-<id>.md`; its path.
+    pub fn write_ask_context(&self, id: DispatchId, context: &str) -> Result<PathBuf> {
+        let directory = self.path(ASKS_DIR);
+        std::fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
+        let path = directory.join(format!("ask-{id}.md"));
+        std::fs::write(&path, context).map_err(|error| Error::io(&path, error))?;
+        Ok(path)
     }
 
     fn ensure_directory(&self) -> Result<()> {

@@ -419,15 +419,58 @@ fn confirm_first_holds_a_classified_write_until_confirmed() {
 }
 
 #[test]
-fn explicit_addresses_bypass_shadow_mode_and_auto_routes_when_it_is_off() {
+fn confirm_first_holds_explicit_writes_and_busy_forks_and_says_which() {
     let mut harness = Harness::new();
-    harness
-        .tx
-        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
+    harness.tx.add("beta", LlmEngineState::Working, &checkout);
     harness.script("add jitter", classification(0.02, "existing_agent", &[]));
     let id = harness.dispatch("@alpha add jitter");
-    assert_eq!(harness.status(id), ThreadStatus::Sent);
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(
+        thread.status,
+        ThreadStatus::Confirming,
+        "an @agent write is held too"
+    );
+    assert_eq!(thread.target_working, Some(false));
+    assert!(harness.tx.sent.borrow().is_empty());
+    let question = harness.tx.posts.borrow().last().cloned().unwrap();
+    assert!(
+        question.summary.contains("send to alpha (addressed)"),
+        "{}",
+        question.summary
+    );
+    let thread = harness.dispatcher().confirm(id, None, 20.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Sent);
 
+    harness.script("add retries", classification(0.02, "existing_agent", &[]));
+    let busy = harness.dispatch("@beta add retries");
+    let thread = harness.store.thread(busy).unwrap();
+    assert_eq!(
+        thread.status,
+        ThreadStatus::Confirming,
+        "a busy agent's fork is held too"
+    );
+    assert_eq!(thread.target_working, Some(true));
+    assert!(thread.fork.is_none(), "nothing forked before confirm");
+    let question = harness.tx.posts.borrow().last().cloned().unwrap();
+    assert!(
+        question.summary.contains("fork beta (it is working)"),
+        "{}",
+        question.summary
+    );
+    let thread = harness.dispatcher().confirm(busy, None, 21.0).unwrap();
+    assert_eq!(thread.status, ThreadStatus::ChangeFork);
+    assert_eq!(
+        thread.fork.unwrap().fork_agent,
+        format!("beta-change-{busy}")
+    );
+    assert!(
+        harness.tx.sent_to("beta").is_empty(),
+        "the busy agent is never typed into"
+    );
+
+    // Off: writes go straight through, explicit or classified.
     harness.settings.confirm_first = false;
     harness.script(
         "bump the timeout",
@@ -477,6 +520,8 @@ fn the_fallback_classifier_runs_without_a_key_and_is_logged() {
 #[test]
 fn a_spawn_waits_for_approval_and_a_follow_up_waits_for_the_new_agent() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     let checkout = repository(&harness.root.join("backend"));
     harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
     harness.script(
@@ -600,6 +645,8 @@ fn the_duplicate_guard_and_ambiguity_ask_and_redirect_answers() {
 #[test]
 fn no_beta_redirects_a_sent_line_and_tells_the_first_agent_to_ignore_it() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     harness
         .tx
         .add("alpha", LlmEngineState::Idle, Path::new("/wt/a"));
@@ -759,6 +806,8 @@ fn an_idle_qa_fork_is_reaped_after_its_ttl_and_close_stops_it() {
 #[test]
 fn a_write_to_a_busy_agent_forks_and_merges_back_by_cherry_pick() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     let checkout = repository(&harness.root.join("backend"));
     harness.tx.add("alpha", LlmEngineState::Working, &checkout);
     harness.script(
@@ -833,6 +882,8 @@ fn a_write_to_a_busy_agent_forks_and_merges_back_by_cherry_pick() {
 #[test]
 fn a_conflicting_merge_is_aborted_with_a_note_and_a_dirty_parent_blocks() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     let checkout = repository(&harness.root.join("backend"));
     harness.tx.add("alpha", LlmEngineState::Working, &checkout);
     harness.script(
@@ -899,6 +950,8 @@ fn a_conflicting_merge_is_aborted_with_a_note_and_a_dirty_parent_blocks() {
 #[test]
 fn a_fork_with_nothing_committed_does_not_merge() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     let checkout = repository(&harness.root.join("backend"));
     harness.tx.add("alpha", LlmEngineState::Working, &checkout);
     harness.script("x", classification(0.02, "existing_agent", &[]));
@@ -930,6 +983,8 @@ fn a_fork_with_nothing_committed_does_not_merge() {
 #[test]
 fn the_queue_is_decided_once_even_across_a_crash() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     harness
         .tx
         .add("alpha", LlmEngineState::Idle, Path::new("/wt/a"));
@@ -971,6 +1026,8 @@ fn the_queue_is_decided_once_even_across_a_crash() {
 #[test]
 fn writes_to_one_agent_keep_their_order_while_it_starts() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     harness
         .tx
         .add("alpha", LlmEngineState::Starting, Path::new("/wt/a"));
@@ -1012,11 +1069,22 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
     assert_eq!(asker, format!("dispatch-ask-{id}"));
     let (name, prompt) = harness.tx.asked.borrow()[0].clone();
     assert_eq!(name, asker);
-    assert!(prompt.contains("- alpha: idle"), "{prompt}");
+    let context_path = harness.store.path(&format!("asks/ask-{id}.md"));
     assert!(
-        prompt.ends_with("Question: what is everyone doing"),
+        prompt.contains(&context_path.display().to_string()),
         "{prompt}"
     );
+    assert!(
+        prompt.contains(&harness.store.path("threads.json").display().to_string()),
+        "a pointer to the full history: {prompt}"
+    );
+    assert!(
+        prompt.len() < 512,
+        "the prompt stays far under the tmux limit"
+    );
+    let context = std::fs::read_to_string(&context_path).unwrap();
+    assert!(context.contains("what is everyone doing"), "{context}");
+    assert!(context.contains("- alpha: idle"), "{context}");
     assert!(harness.dispatcher().has_followups(11.0).unwrap());
 
     harness.tx.set(&asker, LlmEngineState::Working, 101.5);
@@ -1063,6 +1131,14 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
     );
     let second = harness.dispatch("anything blocked");
     let silent = format!("dispatch-ask-{second}");
+    let follow_up_prompt =
+        std::fs::read_to_string(harness.store.path(&format!("asks/ask-{second}.md"))).unwrap();
+    assert!(
+        follow_up_prompt.contains(&format!(
+            "- #{id} operator: what is everyone doing → alpha is idle on fix/x; nothing is waiting on you."
+        )),
+        "the follow-up recalls the chat: {follow_up_prompt}"
+    );
     harness.tx.set(&silent, LlmEngineState::Working, 101.5);
     harness.dispatcher().tick(102.0).unwrap();
     harness.tx.set(&silent, LlmEngineState::Idle, 104.0);
@@ -1198,6 +1274,8 @@ fn a_qa_fork_that_ends_before_answering_fails_the_thread_and_refuses_follow_ups(
 #[test]
 fn a_change_fork_that_ends_early_fails_but_its_commits_still_merge() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     let checkout = repository(&harness.root.join("backend"));
     harness.tx.add("alpha", LlmEngineState::Working, &checkout);
     harness.script("add a file", classification(0.02, "existing_agent", &[]));
@@ -1264,6 +1342,8 @@ fn an_ide_job_that_ends_before_finishing_fails_the_thread() {
 #[test]
 fn a_parked_write_or_a_queued_merge_whose_agent_ended_does_not_wait_forever() {
     let mut harness = Harness::new();
+    // Not about confirm-first: writes go straight through.
+    harness.settings.confirm_first = false;
     harness
         .tx
         .add("starting", LlmEngineState::Starting, Path::new("/wt/s"));

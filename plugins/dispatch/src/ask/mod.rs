@@ -7,6 +7,8 @@
 //! staleness compares the parent's activity with what it was at fork time, promotion re-tags the
 //! fork `dispatch-change` so it can be merged back, and closing or the idle TTL stops it.
 
+use std::path::Path;
+
 use crate::forking;
 use crate::store::Store;
 use crate::tx::{AgentInfo, InboxItem, Tx};
@@ -15,8 +17,13 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use tx_core::state::LlmEngineState;
+use tx_inbox::last_reply::summarize;
 
-/// Agents listed in a global question's prompt.
+/// Recent dispatch turns a global question's context recalls.
+pub const MEMORY_TURNS: usize = 60;
+/// The longest outcome a recalled turn shows, in characters.
+const MEMORY_CHARACTERS: usize = 200;
+/// Agents listed in a global question's context.
 const GLOBAL_LIMIT: usize = 12;
 
 fn card_line(card: &AgentCard) -> String {
@@ -50,31 +57,86 @@ pub fn tier0_answer(target: &str, cards: &[AgentCard]) -> String {
 
 /// The first message of a global question's answering agent: what tx knows now (the cards, the
 /// open inbox items) and the question, to answer briefly without changing anything.
-pub fn ask_prompt(id: DispatchId, text: &str, cards: &[AgentCard], inbox: &[InboxItem]) -> String {
-    let agents = if cards.is_empty() {
-        "(no agents running)".to_owned()
-    } else {
+/// One recalled dispatch turn: what the operator wrote, and what came of it in brief.
+fn memory_line(thread: &Thread) -> String {
+    let outcome = match (&thread.answer, &thread.error) {
+        (Some(answer), _) => summarize(answer),
+        (None, Some(error)) => format!("failed: {}", summarize(error)),
+        (None, None) => {
+            let status = serde_json::to_value(thread.status).expect("a status serializes");
+            let status = status.as_str().unwrap_or_default().to_owned();
+            match &thread.target {
+                Some(target) => format!("{status} ({target})"),
+                None => status,
+            }
+        }
+    };
+    let outcome: String = outcome.chars().take(MEMORY_CHARACTERS).collect();
+    format!(
+        "- #{} operator: {} → {outcome}",
+        thread.id,
+        summarize(&thread.text)
+    )
+}
+
+/// The context file of a global question (`asks/ask-<id>.md`): the live Agent Cards, the open
+/// inbox items, the last [`MEMORY_TURNS`] of `recent` (the dispatch chat so far, oldest first, so
+/// a follow-up knows what was just asked) and the question. A file, not the prompt: the prompt
+/// reaches the agent through `tmux new-session`, whose whole command must stay under ~16 KiB.
+pub fn ask_context(
+    id: DispatchId,
+    text: &str,
+    cards: &[AgentCard],
+    inbox: &[InboxItem],
+    recent: &[Thread],
+) -> String {
+    let list = |lines: Vec<String>, empty: &str| {
+        if lines.is_empty() {
+            empty.to_owned()
+        } else {
+            lines.join("\n")
+        }
+    };
+    let agents = list(
         cards
             .iter()
             .take(GLOBAL_LIMIT)
             .map(|card| format!("- {}", card_line(card)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let items = if inbox.is_empty() {
-        "(none)".to_owned()
-    } else {
+            .collect(),
+        "(no agents running)",
+    );
+    let items = list(
         inbox
             .iter()
             .map(|item| format!("- {} ({}): {}", item.agent, item.kind, item.summary))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+            .collect(),
+        "(none)",
+    );
+    let memory = list(
+        recent[recent.len().saturating_sub(MEMORY_TURNS)..]
+            .iter()
+            .map(memory_line)
+            .collect(),
+        "(none)",
+    );
     format!(
-        "[dispatch #{id}] The operator asked a question about their tx agents. Answer it from the \
-         live state below, concisely and in plain text (a few lines at most). This is read-only: \
-         do not edit, create or delete any files, and do not start, message or stop agents.\n\n\
-         Agents (live Agent Cards):\n{agents}\n\nOpen inbox items:\n{items}\n\nQuestion: {text}"
+        "# Dispatch #{id}: the operator's question\n\n{text}\n\n\
+         ## Agents (live Agent Cards)\n\n{agents}\n\n\
+         ## Open inbox items\n\n{items}\n\n\
+         ## Recent dispatch chat (oldest first, for follow-ups)\n\n{memory}\n"
+    )
+}
+
+/// The one-line first message of a global question's answering agent: where its context is, where
+/// older history is, and to answer briefly without changing anything.
+pub fn ask_prompt(id: DispatchId, context: &Path, threads: &Path) -> String {
+    format!(
+        "[dispatch #{id}] Read {} (the operator's question, the live agents, the open inbox and the \
+         recent dispatch chat; older dispatch history is in {}) and answer the question concisely \
+         in plain text. Read-only: do not edit, create or delete any files, and do not start, \
+         message or stop agents.",
+        context.display(),
+        threads.display()
     )
 }
 
@@ -263,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ask_prompt_carries_the_cards_the_inbox_and_the_question_read_only() {
+    fn the_ask_context_carries_the_cards_the_inbox_the_chat_and_the_question() {
         let cards = [card("alpha", "idle", Some("6 regression tests passing"))];
         let inbox = [InboxItem {
             id: "i1".to_owned(),
@@ -272,16 +334,87 @@ mod tests {
             kind: "waiting".to_owned(),
             summary: "approve the migration?".to_owned(),
         }];
-        let prompt = ask_prompt(7, "who is waiting on me?", &cards, &inbox);
-        assert!(prompt.starts_with("[dispatch #7] "), "{prompt}");
+        let mut earlier = Thread::queued(&crate::types::QueueItem {
+            id: 5,
+            text: "what is alpha doing?".to_owned(),
+            inbox_item: None,
+            pane: None,
+            focus_envelope: None,
+            cwd: None,
+            mock: false,
+            created_at: 1.0,
+        });
+        earlier.status = ThreadStatus::Answered;
+        earlier.answer = Some("alpha is running the\nregression suite.".to_owned());
+        let mut sent = earlier.clone();
+        sent.id = 6;
+        sent.text = "@alpha add jitter".to_owned();
+        sent.status = ThreadStatus::Sent;
+        sent.answer = None;
+        sent.target = Some("alpha".to_owned());
+        let context = ask_context(7, "who is waiting on me?", &cards, &inbox, &[earlier, sent]);
         assert!(
-            prompt.contains(
-                "- alpha: idle on fix/rate-limiter (backend) — 6 regression tests passing"
-            ),
+            context
+                .starts_with("# Dispatch #7: the operator's question\n\nwho is waiting on me?\n"),
+            "{context}"
+        );
+        for expected in [
+            "- #5 operator: what is alpha doing? → alpha is running the regression suite.",
+            "- #6 operator: @alpha add jitter → sent (alpha)",
+            "- alpha: idle on fix/rate-limiter (backend) — 6 regression tests passing",
+            "- beta (waiting): approve the migration?",
+        ] {
+            assert!(context.contains(expected), "{expected}: {context}");
+        }
+        let empty = ask_context(8, "status?", &[], &[], &[]);
+        assert!(
+            empty.contains("## Agents (live Agent Cards)\n\n(no agents running)")
+                && empty.contains("## Open inbox items\n\n(none)")
+                && empty
+                    .contains("## Recent dispatch chat (oldest first, for follow-ups)\n\n(none)"),
+            "{empty}"
+        );
+        let many: Vec<Thread> = (1..=70)
+            .map(|id| {
+                let mut thread = Thread::queued(&crate::types::QueueItem {
+                    id,
+                    text: format!("question {id}"),
+                    inbox_item: None,
+                    pane: None,
+                    focus_envelope: None,
+                    cwd: None,
+                    mock: false,
+                    created_at: 1.0,
+                });
+                thread.status = ThreadStatus::Closed;
+                thread
+            })
+            .collect();
+        let recalled = ask_context(71, "and?", &[], &[], &many);
+        assert!(!recalled.contains("question 10 →"), "only the last sixty");
+        assert!(
+            recalled.contains("- #11 operator: question 11 → closed"),
+            "{recalled}"
+        );
+        assert!(
+            recalled.contains("- #70 operator: question 70 → closed"),
+            "{recalled}"
+        );
+    }
+
+    #[test]
+    fn the_ask_prompt_is_one_short_read_only_line_pointing_at_the_files() {
+        let prompt = ask_prompt(
+            7,
+            Path::new("/data/plugins/dispatch/asks/ask-7.md"),
+            Path::new("/data/plugins/dispatch/threads.json"),
+        );
+        assert!(
+            prompt.starts_with("[dispatch #7] Read /data/plugins/dispatch/asks/ask-7.md "),
             "{prompt}"
         );
         assert!(
-            prompt.contains("- beta (waiting): approve the migration?"),
+            prompt.contains("older dispatch history is in /data/plugins/dispatch/threads.json"),
             "{prompt}"
         );
         assert!(
@@ -289,13 +422,8 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.ends_with("Question: who is waiting on me?"),
-            "{prompt}"
-        );
-        let empty = ask_prompt(8, "status?", &[], &[]);
-        assert!(
-            empty.contains("(no agents running)") && empty.contains("Open inbox items:\n(none)"),
-            "{empty}"
+            !prompt.contains('\n') && prompt.len() < 512,
+            "safe for tmux: {prompt}"
         );
     }
 }

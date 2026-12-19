@@ -24,7 +24,10 @@
 //! - `spawn`: an approval item; `tx create` on `confirm` (D5).
 //! - `ide-chore`: a fresh TX-ASSISTANT job with the focus envelope (D7).
 //! - `ask`: an inbox question; `redirect <id> <agent>` answers it.
-//! - Confirm-first shadow mode holds a classifier's `forward` or `ide-chore` as `confirming`.
+//! - Confirm-first holds every `forward` and `ide-chore` as `confirming` — an explicit `@agent`
+//!   write and a busy agent's fork too — recording whether the target is working, so the operator
+//!   knows whether confirming types it in or forks.
+//! - Spawns always wait for approval (D5), confirm-first or not.
 
 pub mod daemon;
 
@@ -35,7 +38,7 @@ use tx_core::state::LlmEngineState;
 use crate::forking::{self, EARLY_IDLE_GRACE, Progress};
 use crate::route::classifier::{Classifier, HeuristicFallbackClassifier};
 use crate::route::{self, RouteInput, cards};
-use crate::store::Store;
+use crate::store::{Store, THREADS_FILE};
 use crate::tx::{AgentInfo, InboxItem, InboxPost, Tx};
 use crate::types::{
     Action, AgentCard, AgentTurn, Correction, Cursor, Decision, DispatchId, ForkKind, LedgerEntry,
@@ -196,7 +199,6 @@ impl Dispatcher<'_> {
             self.classifier_for(item),
         );
         let shadowed = self.settings.confirm_first
-            && decision.stage == Stage::Classifier
             && matches!(decision.action, Action::Forward { .. } | Action::IdeChore);
         {
             let _lock = self.store.lock()?;
@@ -249,17 +251,29 @@ impl Dispatcher<'_> {
                     .as_ref()
                     .and_then(|classification| classification.target.get(target).copied())
                     .unwrap_or(0.0);
+                let working = self
+                    .running(target)?
+                    .is_some_and(|agent| agent.state == LlmEngineState::Working);
                 self.update(id, now, |thread| {
                     thread.status = ThreadStatus::Confirming;
                     thread.target = Some(target.clone());
+                    thread.target_working = Some(working);
                 })?;
+                let how = if working {
+                    format!("fork {target} (it is working)")
+                } else {
+                    format!("send to {target}")
+                };
+                let certainty = match decision.stage {
+                    Stage::Prerouter => "addressed".to_owned(),
+                    Stage::Classifier => format!("{:.0}%", probability * 100.0),
+                };
                 self.post(
                     id,
                     Some(target),
                     "dispatch-question",
                     format!(
-                        "#{id} → {target} ({:.0}%)? confirm: tx dispatch confirm {id} · redirect: tx dispatch redirect {id} <agent>",
-                        probability * 100.0
+                        "#{id} → {how} ({certainty})? confirm: tx dispatch confirm {id} · redirect: tx dispatch redirect {id} <agent>"
                     ),
                 );
                 Ok(())
@@ -374,7 +388,15 @@ impl Dispatcher<'_> {
         now: f64,
     ) -> Result<()> {
         let id = thread.id;
-        let prompt = ask::ask_prompt(id, &thread.text, cards, inbox);
+        let recent: Vec<Thread> = self
+            .store
+            .threads()?
+            .into_values()
+            .filter(|earlier| earlier.id < id)
+            .collect();
+        let context = ask::ask_context(id, &thread.text, cards, inbox, &recent);
+        let context_path = self.store.write_ask_context(id, &context)?;
+        let prompt = ask::ask_prompt(id, &context_path, &self.store.path(THREADS_FILE));
         let agent = self.tx.ask(&format!("dispatch-ask-{id}"), &prompt)?;
         let name = agent.name.clone();
         self.update(id, now, |thread| {
@@ -647,6 +669,7 @@ impl Dispatcher<'_> {
                 target: target.to_owned(),
             });
             thread.target = Some(target.to_owned());
+            thread.target_working = None;
             thread.reason = format!("redirected by the operator to {target}");
             thread.status = ThreadStatus::Executing;
         })?;

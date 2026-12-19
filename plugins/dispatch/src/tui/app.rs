@@ -635,6 +635,7 @@ pub(crate) mod tests {
                 target: agent.to_owned(),
             }),
             target: target.map(str::to_owned),
+            target_working: None,
             reason: "rule matched".to_owned(),
             answer: None,
             fork: None,
