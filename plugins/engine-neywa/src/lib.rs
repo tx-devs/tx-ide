@@ -17,7 +17,9 @@
 //!   auto-starts Nativ or preloads the model via `POST /v1/models/load`, and ensures a tool parser
 //!   and sufficient context window are active before launching;
 //! - `check` and `warnings` delegate Claude Code harness validation and add local server health
-//!   and APC diagnostics.
+//!   and APC diagnostics;
+//! - a status line under Claude Code's prompt ([`STATUS_LINE_COMMAND`]) that names the engine,
+//!   the model and the server's figures, so an agent on a local model looks like one.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -185,8 +187,26 @@ pub struct NeywaAdapter {
     pub settings: Settings,
 }
 
+/// The `statusLine` of every launch's `--settings`: Claude Code draws what the command prints
+/// under its prompt, so the pane itself says that the agent is on a local model, which one, and
+/// how its server is doing, in any terminal that shows the pane. The command is a shell's, in
+/// the session's environment, which names tx and the agent; with the `tune` plugin off it
+/// prints nothing and there is no line. Claude Code runs it again after each message, and every
+/// [`STATUS_LINE_SECONDS`], which is what shows a model loading or a server gone.
+pub const STATUS_LINE_COMMAND: &str =
+    r#""${TX_BIN:-tx}" tune stats --line "$TX_SESSION_ID" 2>/dev/null"#;
+pub const STATUS_LINE_SECONDS: u64 = 5;
+
 impl NeywaAdapter {
-    pub fn new(claude: ClaudeAdapter, settings: Settings) -> Self {
+    pub fn new(mut claude: ClaudeAdapter, settings: Settings) -> Self {
+        claude.claude_settings.insert(
+            "statusLine".to_owned(),
+            serde_json::json!({
+                "type": "command",
+                "command": STATUS_LINE_COMMAND,
+                "refreshInterval": STATUS_LINE_SECONDS,
+            }),
+        );
         Self { claude, settings }
     }
 
@@ -941,6 +961,22 @@ mod tests {
                 .any(|argument| argument == EXCLUDE_DYNAMIC_PROMPT_FLAG)
         );
         assert_eq!(plan.args.last().map(String::as_str), Some("hello"));
+        // The status line is among the settings of the launch, where Claude Code reads it with
+        // every other source of settings off.
+        let flag = plan
+            .args
+            .iter()
+            .position(|argument| argument == "--settings")
+            .unwrap();
+        let launch_settings: Value = serde_json::from_str(&plan.args[flag + 1]).unwrap();
+        assert_eq!(
+            launch_settings["statusLine"],
+            json!({
+                "type": "command",
+                "command": r#""${TX_BIN:-tx}" tune stats --line "$TX_SESSION_ID" 2>/dev/null"#,
+                "refreshInterval": 5,
+            })
+        );
         assert_eq!(env_of(&plan, ATTRIBUTION_HEADER_VARIABLE), Some("0"));
         assert_eq!(
             env_of(&plan, DISABLE_NONESSENTIAL_TRAFFIC_VARIABLE),
