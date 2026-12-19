@@ -3,7 +3,7 @@
   #1 · Sent to alpha.
 
 > start an agent for rate limiting
-  #2 · Waiting for confirmation: start agent add-rate-limiting in /src/backend
+  #2 · Waiting for confirmation: start a new session via the assistant
 
 > what is the timeout?
   #3 · Timeout defaults to 30s (config.rs).
@@ -15,7 +15,7 @@
 
 ┌ Decision 1/1 · #2 · Start a new agent? ──────────────────────────────────────────────────────────┐
 │> "start an agent for rate limiting"                                                              │
-│▸ 1. Yes — spawn add-rate-limiting in /src/backend                                                │
+│▸ 1. Yes — spawn new session (via assistant)                                                      │
 │  2. No — cancel                                                                                  │
 │  3. Other — type a target agent or a message below                                               │
 │Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel                                   │

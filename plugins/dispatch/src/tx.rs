@@ -1,11 +1,11 @@
 //! [`Tx`]: every side effect the dispatcher has on agents and the inbox, behind one trait so the
 //! flows run in tests against a fake. [`CoreTx`] is the real one: records are read in-process
 //! from the core; agents are forked, typed into, tagged and stopped through the core as `tx`
-//! does; a spawn goes through `tx create` (so the `agent:` defaults of the config apply); the
-//! inbox is the `inbox` plugin's CLI, skipped when the plugin is not active. An agent's last reply
+//! does; an answering agent goes through `tx create` (so the `agent:` defaults of the config
+//! apply), and a confirmed spawn is a TX-ASSISTANT job that runs `tx create` itself; the inbox is the `inbox` plugin's CLI, skipped when the plugin is not active. An agent's last reply
 //! is read from its transcript (`TxCore::conversation`) with the inbox's W0-A classifier.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -97,8 +97,6 @@ pub trait Tx {
     fn send(&self, agent: &str, text: &str) -> Result<()>;
     /// `tx fork <source> --name <name> --tag <tag> --prompt <prompt>`.
     fn fork(&self, source: &str, name: &str, tag: &str, prompt: &str) -> Result<AgentInfo>;
-    /// `tx create <name> --cwd <cwd> --prompt <prompt>`.
-    fn spawn(&self, name: &str, cwd: &Path, prompt: &str) -> Result<AgentInfo>;
     /// A fresh headless TX-ASSISTANT job (COMMON + TX-ASSISTANT, in the assistant's home).
     fn job(&self, name: &str, prompt: &str) -> Result<AgentInfo>;
     /// `tx create <name> --cwd <assistant home> --tag dispatch-ask --prompt <prompt>`: a
@@ -208,12 +206,6 @@ impl Tx for CoreTx<'_> {
         let options = ForkOptions::new(prompt).name(name).tags([tag]);
         let id = self.core.fork_agent(&self.id(source)?, options)?;
         self.info(&id)
-    }
-
-    fn spawn(&self, name: &str, cwd: &Path, prompt: &str) -> Result<AgentInfo> {
-        let cwd = cwd.to_string_lossy();
-        let id = self.run_tx(&["create", name, "--cwd", &cwd, "--prompt", prompt])?;
-        self.info(&self.id(id.trim())?)
     }
 
     fn job(&self, name: &str, prompt: &str) -> Result<AgentInfo> {

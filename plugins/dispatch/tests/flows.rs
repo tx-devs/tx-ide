@@ -32,7 +32,8 @@ struct FakeTx {
     /// The answering agents started: name and prompt.
     asked: RefCell<Vec<(String, String)>>,
     stopped: RefCell<Vec<String>>,
-    spawned: RefCell<Vec<(String, PathBuf)>>,
+    /// The TX-ASSISTANT jobs started: name and prompt.
+    jobs: RefCell<Vec<(String, String)>>,
     inbox: Vec<InboxItem>,
     /// Where fork worktrees go.
     worktrees: PathBuf,
@@ -156,14 +157,10 @@ impl Tx for FakeTx {
         Ok(self.new_agent(name, directory, vec![tag.to_owned()], Some(parent.id)))
     }
 
-    fn spawn(&self, name: &str, cwd: &Path, _prompt: &str) -> Result<AgentInfo> {
-        self.spawned
+    fn job(&self, name: &str, prompt: &str) -> Result<AgentInfo> {
+        self.jobs
             .borrow_mut()
-            .push((name.to_owned(), cwd.to_owned()));
-        Ok(self.new_agent(name, cwd.to_owned(), vec![], None))
-    }
-
-    fn job(&self, name: &str, _prompt: &str) -> Result<AgentInfo> {
+            .push((name.to_owned(), prompt.to_owned()));
         Ok(self.new_agent(
             name,
             PathBuf::from("/assistant-home"),
@@ -518,7 +515,7 @@ fn the_fallback_classifier_runs_without_a_key_and_is_logged() {
 }
 
 #[test]
-fn a_spawn_waits_for_approval_and_a_follow_up_waits_for_the_new_agent() {
+fn a_spawn_waits_for_approval_then_an_assistant_job_starts_it_and_parked_writes_follow() {
     let mut harness = Harness::new();
     // Not about confirm-first: writes go straight through.
     harness.settings.confirm_first = false;
@@ -536,11 +533,11 @@ fn a_spawn_waits_for_approval_and_a_follow_up_waits_for_the_new_agent() {
     };
     assert_eq!(name, "fix-flaky-login");
     assert!(
-        harness.tx.spawned.borrow().is_empty(),
+        harness.tx.jobs.borrow().is_empty(),
         "never without approval"
     );
 
-    // The pending card takes a follow-up at once; it parks until the agent exists and is idle.
+    // The pending card takes a follow-up at once; it parks until the session exists and is idle.
     harness.script(
         "also test expired tokens",
         classification(0.02, "existing_agent", &[]),
@@ -548,44 +545,137 @@ fn a_spawn_waits_for_approval_and_a_follow_up_waits_for_the_new_agent() {
     let follow_up = harness.dispatch("@fix-flaky-login also test expired tokens");
     assert_eq!(harness.status(follow_up), ThreadStatus::WaitingForAgent);
 
-    // No project known: confirm needs a directory.
-    assert!(
-        harness
-            .dispatcher()
-            .confirm(spawn, None, 20.0)
-            .unwrap_err()
-            .to_string()
-            .contains("--cwd")
-    );
+    // Confirmed (with the operator's --cwd): a TX-ASSISTANT job starts the session.
     let thread = harness
         .dispatcher()
         .confirm(spawn, Some(checkout.clone()), 20.0)
         .unwrap();
-    assert_eq!(thread.status, ThreadStatus::Done);
-    assert_eq!(
-        harness.tx.spawned.borrow()[0],
-        ("fix-flaky-login".to_owned(), checkout)
+    assert_eq!(thread.status, ThreadStatus::Running);
+    let job = thread.job.unwrap().agent;
+    assert_eq!(job, format!("dispatch-spawn-{spawn}"));
+    let context_path = harness.store.path(&format!("asks/ask-{spawn}.md"));
+    let (name, prompt) = harness.tx.jobs.borrow()[0].clone();
+    assert_eq!(name, job);
+    assert!(
+        prompt.contains(&context_path.display().to_string()),
+        "{prompt}"
+    );
+    let context = std::fs::read_to_string(&context_path).unwrap();
+    assert!(context.contains("> /new fix flaky login"), "{context}");
+    assert!(
+        context.contains(&format!(
+            "`--cwd {}` (the operator chose it)",
+            checkout.display()
+        )),
+        "{context}"
     );
     assert_eq!(harness.corrections(), [(spawn, Correction::Confirm)]);
-
-    // Starting, then the early idle: still parked.
     harness.dispatcher().tick(21.0).unwrap();
+    assert_eq!(
+        harness.status(follow_up),
+        ThreadStatus::WaitingForAgent,
+        "still waiting while the job works"
+    );
+
+    // The job starts `login-flake-fixer` and says so.
+    harness.tx.set(&job, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
     harness
         .tx
-        .set("fix-flaky-login", LlmEngineState::Idle, 100.25);
-    harness.dispatcher().tick(22.0).unwrap();
-    assert_eq!(harness.status(follow_up), ThreadStatus::WaitingForAgent);
+        .add("login-flake-fixer", LlmEngineState::Starting, &checkout);
+    harness.tx.set(&job, LlmEngineState::Idle, 104.0);
+    let reply = format!(
+        "Spawned login-flake-fixer on claude/opus, tag backend, group backend, in {}.",
+        checkout.display()
+    );
+    harness
+        .tx
+        .replies
+        .borrow_mut()
+        .insert(job.clone(), reply.clone());
+    harness.dispatcher().tick(105.0).unwrap();
+    let thread = harness.store.thread(spawn).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Done);
+    assert_eq!(thread.answer.as_deref(), Some(reply.as_str()));
+    assert_eq!(thread.target.as_deref(), Some("login-flake-fixer"));
+    assert_eq!(
+        harness.tx.stopped.borrow().as_slice(),
+        std::slice::from_ref(&job)
+    );
+    assert_eq!(
+        harness.store.thread(follow_up).unwrap().target.as_deref(),
+        Some("login-flake-fixer"),
+        "the parked write follows the real name"
+    );
+    assert_eq!(
+        harness.store.sticky().unwrap().unwrap().agent,
+        "login-flake-fixer"
+    );
+
     // Its first turn done: delivered.
     harness
         .tx
-        .set("fix-flaky-login", LlmEngineState::Idle, 130.0);
-    harness.dispatcher().tick(23.0).unwrap();
+        .set("login-flake-fixer", LlmEngineState::Idle, 130.0);
+    harness.dispatcher().tick(131.0).unwrap();
     assert_eq!(harness.status(follow_up), ThreadStatus::Sent);
     assert_eq!(
-        harness.tx.sent_to("fix-flaky-login"),
+        harness.tx.sent_to("login-flake-fixer"),
         [format!(
             "[via dispatch #{follow_up}] @fix-flaky-login also test expired tokens"
         )]
+    );
+}
+
+#[test]
+fn a_question_whose_fork_fails_goes_to_an_answering_agent() {
+    let mut harness = Harness::new();
+    // Not a repository: the fork cannot start (as a fresh agent with no conversation cannot).
+    harness.tx.add(
+        "alpha",
+        LlmEngineState::Working,
+        Path::new("/not-a-repo/alpha"),
+    );
+    harness.script(
+        "why linear backoff",
+        classification(0.9, "existing_agent", &[]),
+    );
+    let id = harness.dispatch("? @alpha why linear backoff");
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(
+        thread.status,
+        ThreadStatus::Reading,
+        "not failed: {thread:?}"
+    );
+    assert_eq!(thread.target.as_deref(), Some("alpha"));
+    assert!(thread.fork.is_none());
+    let asker = thread.job.unwrap().agent;
+    assert_eq!(asker, format!("dispatch-ask-{id}"));
+    let context =
+        std::fs::read_to_string(harness.store.path(&format!("asks/ask-{id}.md"))).unwrap();
+    assert!(
+        context.contains(
+            "Note: alpha could not be forked yet (most likely it has no conversation recorded)"
+        ),
+        "{context}"
+    );
+
+    harness.tx.set(&asker, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness.tx.set(&asker, LlmEngineState::Idle, 104.0);
+    harness.tx.replies.borrow_mut().insert(
+        asker.clone(),
+        "alpha uses linear backoff because the upstream limit resets each second.".to_owned(),
+    );
+    harness.dispatcher().tick(104.5).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Answered);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some("alpha uses linear backoff because the upstream limit resets each second.")
+    );
+    assert_eq!(
+        harness.tx.stopped.borrow().as_slice(),
+        std::slice::from_ref(&asker)
     );
 }
 

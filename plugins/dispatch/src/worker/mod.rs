@@ -21,7 +21,9 @@
 //! - `read`: with no target, a temporary `dispatch-ask` agent answers (`reading`) and is stopped
 //!   once its reply is read; about a named agent, a Tier 1 Q&A fork when the router asked for one,
 //!   else a Tier 0 line from its card.
-//! - `spawn`: an approval item; `tx create` on `confirm` (D5).
+//! - `spawn`: an approval item; on `confirm` (D5), a TX-ASSISTANT job `dispatch-spawn-<id>`
+//!   starts the session (clean name, asked engine, cwd, tag, group) and reports it; the session
+//!   it names takes the writes parked for the proposal.
 //! - `ide-chore`: a fresh TX-ASSISTANT job with the focus envelope (D7).
 //! - `ask`: an inbox question; `redirect <id> <agent>` answers it.
 //! - Confirm-first holds every `forward` and `ide-chore` as `confirming` — an explicit `@agent`
@@ -349,7 +351,7 @@ impl Dispatcher<'_> {
     ) -> Result<()> {
         let id = thread.id;
         let Some(target) = target else {
-            return self.ask(thread, cards, inbox, now);
+            return self.ask(thread, None, cards, inbox, now);
         };
         let parent = if tier1 { self.running(target)? } else { None };
         let Some(parent) = parent else {
@@ -362,7 +364,20 @@ impl Dispatcher<'_> {
             self.post(id, Some(target), "answer", format!("#{id}: {answer}"));
             return Ok(());
         };
-        let fork = ask::start_qa(self.tx, id, &parent, &thread.text, now)?;
+        let fork = match ask::start_qa(self.tx, id, &parent, &thread.text, now) {
+            Ok(fork) => fork,
+            // A fork can fail (a fresh agent with no conversation recorded yet): the answering
+            // agent takes the question instead of the thread failing.
+            Err(error) => {
+                let note = format!(
+                    "{target} could not be forked yet (most likely it has no conversation \
+                     recorded): {error}. Answer from what tx knows about it."
+                );
+                self.ask(thread, Some(&note), cards, inbox, now)?;
+                self.update(id, now, |thread| thread.target = Some(target.to_owned()))?;
+                return Ok(());
+            }
+        };
         let fork_agent = fork.fork_agent.clone();
         self.update(id, now, |thread| {
             thread.status = ThreadStatus::QaFork;
@@ -383,6 +398,7 @@ impl Dispatcher<'_> {
     fn ask(
         &self,
         thread: &Thread,
+        note: Option<&str>,
         cards: &[AgentCard],
         inbox: &[InboxItem],
         now: f64,
@@ -394,7 +410,7 @@ impl Dispatcher<'_> {
             .into_values()
             .filter(|earlier| earlier.id < id)
             .collect();
-        let context = ask::ask_context(id, &thread.text, cards, inbox, &recent);
+        let context = ask::ask_context(id, &thread.text, note, cards, inbox, &recent);
         let context_path = self.store.write_ask_context(id, &context)?;
         let prompt = ask::ask_prompt(id, &context_path, &self.store.path(THREADS_FILE));
         let agent = self.tx.ask(&format!("dispatch-ask-{id}"), &prompt)?;
@@ -433,8 +449,10 @@ impl Dispatcher<'_> {
     /// A pending spawn named `name`: a confirmed-or-awaiting spawn with no agent yet.
     fn pending_spawn(&self, name: &str) -> Result<bool> {
         Ok(self.store.threads()?.values().any(|thread| {
-            thread.status == ThreadStatus::AwaitingApproval
-                && matches!(&thread.action, Some(Action::Spawn { name: spawn, .. }) if spawn == name)
+            matches!(
+                thread.status,
+                ThreadStatus::AwaitingApproval | ThreadStatus::Running
+            ) && matches!(&thread.action, Some(Action::Spawn { name: spawn, .. }) if spawn == name)
         }))
     }
 
@@ -566,20 +584,9 @@ impl Dispatcher<'_> {
                 self.correct(id, Correction::Confirm, now)?;
                 self.job(&thread, now)?;
             }
-            (
-                ThreadStatus::AwaitingApproval,
-                Action::Spawn {
-                    name, cwd: planned, ..
-                },
-            ) => {
-                let directory = cwd.or(planned).ok_or_else(|| {
-                    Error::failed(format!(
-                        "#{id}: no project known; confirm with: tx dispatch confirm {id} --cwd DIR"
-                    ))
-                })?;
+            (ThreadStatus::AwaitingApproval, Action::Spawn { cwd: planned, .. }) => {
                 self.correct(id, Correction::Confirm, now)?;
-                let agent = self.tx.spawn(&name, &directory, &thread.text)?;
-                self.started(id, &name, &agent, now)?;
+                self.spawn_via_assistant(&thread, cwd.or(planned), now)?;
             }
             (status, _) => {
                 return Err(Error::failed(format!(
@@ -592,47 +599,73 @@ impl Dispatcher<'_> {
         self.store.thread(id)
     }
 
-    /// A confirmed spawn started as `agent` (maybe `<name>-2`): parked writes follow it.
-    fn started(&self, id: DispatchId, planned: &str, agent: &AgentInfo, now: f64) -> Result<()> {
+    /// A confirmed spawn: a TX-ASSISTANT job `dispatch-spawn-<id>` starts the session from
+    /// `asks/ask-<id>.md` (a clean name, the asked engine, a working directory — `cwd` when the
+    /// operator gave one —, a tag and a group) and reports what it started.
+    fn spawn_via_assistant(&self, thread: &Thread, cwd: Option<PathBuf>, now: f64) -> Result<()> {
+        let id = thread.id;
+        let threads = self.store.threads()?;
+        let agents = self.tx.agents()?;
+        let inbox = self.tx.inbox_items();
+        let cards = cards::build(&agents, &inbox, &threads, cards::git_info);
+        let recent: Vec<Thread> = threads
+            .into_values()
+            .filter(|earlier| earlier.id < id)
+            .collect();
+        let context = ask::spawn_context(thread, &cards, &recent, cwd.as_deref());
+        let context_path = self.store.write_ask_context(id, &context)?;
+        let agent = self.tx.job(
+            &format!("dispatch-spawn-{id}"),
+            &ask::spawn_prompt(id, &context_path),
+        )?;
+        let name = agent.name.clone();
         self.update(id, now, |thread| {
-            thread.status = ThreadStatus::Done;
-            thread.target = Some(agent.name.clone());
-            thread.answer = Some(format!("started {}", agent.name));
+            thread.status = ThreadStatus::Running;
             thread.job = Some(AgentTurn {
-                agent: agent.name.clone(),
-                baseline: agent.created_at + EARLY_IDLE_GRACE,
+                agent: agent.name,
+                baseline: agent.created_at.max(now) + EARLY_IDLE_GRACE,
                 seen_working: false,
                 done_at: None,
             });
         })?;
-        if agent.name != planned {
-            let parked: Vec<DispatchId> = self
-                .store
-                .threads()?
-                .values()
-                .filter(|thread| {
-                    thread.status == ThreadStatus::WaitingForAgent
-                        && thread.target.as_deref() == Some(planned)
-                })
-                .map(|thread| thread.id)
-                .collect();
-            for parked_id in parked {
-                self.update(parked_id, now, |thread| {
-                    thread.target = Some(agent.name.clone())
-                })?;
-            }
+        self.post(
+            id,
+            None,
+            "dispatch-ack",
+            format!("#{id} → assistant job {name} is starting the new session"),
+        );
+        Ok(())
+    }
+
+    /// The session a spawn job started is `agent`: the thread and the writes parked for the
+    /// proposed name `planned` follow it, and it becomes the sticky target.
+    fn adopt_spawned(
+        &self,
+        id: DispatchId,
+        planned: &str,
+        agent: &AgentInfo,
+        now: f64,
+    ) -> Result<()> {
+        self.update(id, now, |thread| thread.target = Some(agent.name.clone()))?;
+        let parked: Vec<DispatchId> = self
+            .store
+            .threads()?
+            .values()
+            .filter(|thread| {
+                thread.status == ThreadStatus::WaitingForAgent
+                    && thread.target.as_deref() == Some(planned)
+            })
+            .map(|thread| thread.id)
+            .collect();
+        for parked_id in parked {
+            self.update(parked_id, now, |thread| {
+                thread.target = Some(agent.name.clone())
+            })?;
         }
         self.store.set_sticky(&Sticky {
             agent: agent.name.clone(),
             at: now,
-        })?;
-        self.post(
-            id,
-            Some(&agent.name),
-            "dispatch-ack",
-            format!("#{id} → started {}", agent.name),
-        );
-        Ok(())
+        })
     }
 
     fn correct(&self, id: DispatchId, correction: Correction, now: f64) -> Result<()> {
@@ -704,6 +737,11 @@ impl Dispatcher<'_> {
                 ThreadStatus::Reading => self.follow_ask(thread, now)?,
                 ThreadStatus::Done => self.stop_finished_job(thread, now)?,
                 ThreadStatus::WaitingForAgent => {
+                    // Read again: a spawn adopted earlier in this tick may have retargeted it.
+                    let thread = self.store.thread(thread.id)?;
+                    if thread.status != ThreadStatus::WaitingForAgent {
+                        continue;
+                    }
                     let target = thread.target.clone().expect("a parked write has a target");
                     if delivered.contains(&target) {
                         continue;
@@ -853,6 +891,19 @@ impl Dispatcher<'_> {
             TurnOutcome::Ended => format!("#{id}: IDE job {name} ended before finishing"),
         };
         self.post(id, Some(&name), "answer", summary);
+        // A spawn job: the session it reports starting takes the thread and its parked writes;
+        // the job is stopped at once, its work done.
+        if let Some(Action::Spawn { name: planned, .. }) = &thread.action {
+            if let TurnOutcome::Replied(answer) = &outcome
+                && let Some(spawned) = ask::spawned_name(answer)
+                && let Some(agent) = self.running(&spawned)?
+            {
+                self.adopt_spawned(id, planned, &agent, now)?;
+            }
+            if self.running(&name)?.is_some() {
+                self.tx.stop(&name)?;
+            }
+        }
         Ok(())
     }
 

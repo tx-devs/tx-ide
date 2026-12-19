@@ -262,16 +262,8 @@ pub fn proposal(thread: &Thread) -> String {
     match &thread.action {
         Some(Action::Forward { target }) => format!("send to {target}"),
         Some(Action::IdeChore) => "run an IDE job".to_owned(),
-        Some(Action::Spawn { name, cwd, project }) => {
-            let place = cwd
-                .as_ref()
-                .map(|directory| directory.display().to_string())
-                .or_else(|| project.clone());
-            match place {
-                Some(place) => format!("start agent {name} in {place}"),
-                None => format!("start agent {name} (no project known)"),
-            }
-        }
+        // The assistant names and places the session; the router's guessed name is not shown.
+        Some(Action::Spawn { .. }) => "start a new session via the assistant".to_owned(),
         Some(Action::Ask { candidates, .. }) => {
             let list = candidates
                 .iter()
@@ -358,17 +350,8 @@ pub fn outcome(thread: &Thread) -> Vec<String> {
             "… #{id} · IDE job {} running.",
             thread.job.as_ref().map_or(target, |job| job.agent.as_str())
         )),
-        ThreadStatus::Answered | ThreadStatus::Done => match (&thread.answer, &thread.action) {
-            (Some(answer), Some(Action::Spawn { cwd: Some(cwd), .. }))
-                if answer.starts_with("started ") =>
-            {
-                one(format!(
-                    "#{id} · Started agent {} in {}.",
-                    answer.trim_start_matches("started "),
-                    cwd.display()
-                ))
-            }
-            (Some(answer), _) => {
+        ThreadStatus::Answered | ThreadStatus::Done => match &thread.answer {
+            Some(answer) => {
                 let mut lines = first_lines(answer, 2);
                 match lines.first_mut() {
                     Some(first) => *first = format!("#{id} · {first}"),
@@ -376,7 +359,7 @@ pub fn outcome(thread: &Thread) -> Vec<String> {
                 }
                 lines
             }
-            (None, _) => one(format!("#{id} · Done.")),
+            None => one(format!("#{id} · Done.")),
         },
         ThreadStatus::Closed => one(format!("#{id} · Closed.")),
         ThreadStatus::Failed => one(format!(
@@ -444,16 +427,7 @@ pub fn choices(thread: &Thread) -> Vec<Choice> {
         return options;
     }
     let approve = match &thread.action {
-        Some(Action::Spawn { name, cwd, project }) => {
-            match cwd
-                .as_ref()
-                .map(|directory| directory.display().to_string())
-                .or_else(|| project.clone())
-            {
-                Some(place) => format!("Yes — spawn {name} in {place}"),
-                None => format!("Yes — spawn {name} (no project known)"),
-            }
-        }
+        Some(Action::Spawn { .. }) => "Yes — spawn new session (via assistant)".to_owned(),
         Some(Action::Forward { target }) if thread.target_working == Some(true) => {
             format!("Yes — fork {target} (currently working)")
         }
@@ -1181,10 +1155,7 @@ pub(crate) mod tests {
             project: Some("backend".to_owned()),
             cwd: Some("/src/backend".into()),
         });
-        assert_eq!(
-            labels(&spawn)[0],
-            "Yes — spawn add-rate-limiting in /src/backend"
-        );
+        assert_eq!(labels(&spawn)[0], "Yes — spawn new session (via assistant)");
         assert_eq!(card_question(&spawn), "#3 · Start a new agent?");
         assert_eq!(
             labels(&asking(4)),
@@ -1611,7 +1582,10 @@ pub(crate) mod tests {
             project: Some("backend".to_owned()),
             cwd: Some("/src/backend".into()),
         });
-        spawn.answer = Some("started rate-limits".to_owned());
+        spawn.answer = Some(
+            "Spawned backend-rate-limits on codex/gpt-5, tag backend, group backend, in /src/backend."
+                .to_owned(),
+        );
         let mut answered = sample_thread(3, ThreadStatus::Answered, Some("beta"));
         answered.answer = Some("Timeout is 30s.\nSet in config.rs.\nAnd more.".to_owned());
         let mut failed = sample_thread(4, ThreadStatus::Failed, Some("gamma"));
@@ -1637,7 +1611,9 @@ pub(crate) mod tests {
             ),
             (
                 spawn,
-                vec!["#2 · Started agent rate-limits in /src/backend."],
+                vec![
+                    "#2 · Spawned backend-rate-limits on codex/gpt-5, tag backend, group backend, in /src/backend.",
+                ],
             ),
             (
                 answered,
@@ -1654,7 +1630,7 @@ pub(crate) mod tests {
             ),
             (
                 approval.clone(),
-                vec!["#5 · Waiting for confirmation: start agent rate-limits in /src/backend"],
+                vec!["#5 · Waiting for confirmation: start a new session via the assistant"],
             ),
         ];
         for (thread, expected) in cases {
@@ -1662,7 +1638,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             choices(&approval)[0].label,
-            "Yes — spawn rate-limits in /src/backend"
+            "Yes — spawn new session (via assistant)"
         );
     }
 }

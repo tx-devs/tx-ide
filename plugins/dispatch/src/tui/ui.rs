@@ -807,8 +807,12 @@ mod tests {
             "the quoted line under the border: {text}"
         );
         assert!(
-            lines[card_top + 2].contains("▸ 1. Yes — spawn add-rate-limiting in /src/backend"),
+            lines[card_top + 2].contains("▸ 1. Yes — spawn new session (via assistant)"),
             "{text}"
+        );
+        assert!(
+            !text.contains("add-rate-limiting"),
+            "the router's guessed name is never shown: {text}"
         );
         assert!(lines[card_top + 3].contains("  2. No — cancel"), "{text}");
         assert!(
@@ -844,7 +848,7 @@ mod tests {
         );
         assert!(text.contains("j/k choose · Enter pick"), "{text}");
         assert!(text.ends_with("? help\n"), "{text}");
-        assert!(text.contains("│  1. Yes — spawn"), "{text}");
+        assert!(text.contains("│  1. Yes — spawn new session"), "{text}");
 
         // Two decisions: K/N in the title, Tab in the hint; Other turns the input into a reply.
         let mut two = conversation();

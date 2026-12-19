@@ -79,52 +79,147 @@ fn memory_line(thread: &Thread) -> String {
     )
 }
 
-/// The context file of a global question (`asks/ask-<id>.md`): the live Agent Cards, the open
-/// inbox items, the last [`MEMORY_TURNS`] of `recent` (the dispatch chat so far, oldest first, so
-/// a follow-up knows what was just asked) and the question. A file, not the prompt: the prompt
-/// reaches the agent through `tmux new-session`, whose whole command must stay under ~16 KiB.
-pub fn ask_context(
-    id: DispatchId,
-    text: &str,
-    cards: &[AgentCard],
-    inbox: &[InboxItem],
-    recent: &[Thread],
-) -> String {
-    let list = |lines: Vec<String>, empty: &str| {
-        if lines.is_empty() {
-            empty.to_owned()
-        } else {
-            lines.join("\n")
-        }
-    };
-    let agents = list(
+/// `lines` one per row, or `empty` when there are none.
+fn section(lines: Vec<String>, empty: &str) -> String {
+    if lines.is_empty() {
+        empty.to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn agents_section(cards: &[AgentCard]) -> String {
+    section(
         cards
             .iter()
             .take(GLOBAL_LIMIT)
             .map(|card| format!("- {}", card_line(card)))
             .collect(),
         "(no agents running)",
-    );
-    let items = list(
+    )
+}
+
+fn memory_section(recent: &[Thread]) -> String {
+    section(
+        recent[recent.len().saturating_sub(MEMORY_TURNS)..]
+            .iter()
+            .map(memory_line)
+            .collect(),
+        "(none)",
+    )
+}
+
+/// The context file of a global question (`asks/ask-<id>.md`): the question (and `note`, when
+/// dispatch has something to say about it), the live Agent Cards, the open inbox items, and the
+/// last [`MEMORY_TURNS`] of `recent` (the dispatch chat so far, oldest first, so a follow-up
+/// knows what was just asked). A file, not the prompt: the prompt reaches the agent through
+/// `tmux new-session`, whose whole command must stay under ~16 KiB.
+pub fn ask_context(
+    id: DispatchId,
+    text: &str,
+    note: Option<&str>,
+    cards: &[AgentCard],
+    inbox: &[InboxItem],
+    recent: &[Thread],
+) -> String {
+    let note = note
+        .map(|note| format!("Note: {note}\n\n"))
+        .unwrap_or_default();
+    let items = section(
         inbox
             .iter()
             .map(|item| format!("- {} ({}): {}", item.agent, item.kind, item.summary))
             .collect(),
         "(none)",
     );
-    let memory = list(
-        recent[recent.len().saturating_sub(MEMORY_TURNS)..]
-            .iter()
-            .map(memory_line)
-            .collect(),
-        "(none)",
-    );
     format!(
-        "# Dispatch #{id}: the operator's question\n\n{text}\n\n\
-         ## Agents (live Agent Cards)\n\n{agents}\n\n\
+        "# Dispatch #{id}: the operator's question\n\n{text}\n\n{note}\
+         ## Agents (live Agent Cards)\n\n{}\n\n\
          ## Open inbox items\n\n{items}\n\n\
-         ## Recent dispatch chat (oldest first, for follow-ups)\n\n{memory}\n"
+         ## Recent dispatch chat (oldest first, for follow-ups)\n\n{}\n",
+        agents_section(cards),
+        memory_section(recent)
     )
+}
+
+/// The context file of a confirmed spawn (`asks/ask-<id>.md`) for its TX-ASSISTANT job: the
+/// operator's request, what to run (`tx create` with a clean name, the asked engine/model/effort,
+/// a working directory, a tag, then `tx group`), how to reply, and what it may need to choose:
+/// the focus envelope, the known checkouts, the live agents and the recent chat.
+pub fn spawn_context(
+    thread: &Thread,
+    cards: &[AgentCard],
+    recent: &[Thread],
+    cwd: Option<&Path>,
+) -> String {
+    let id = thread.id;
+    let directory = match cwd {
+        Some(cwd) => format!("`--cwd {}` (the operator chose it)", cwd.display()),
+        None => "`--cwd`: the known checkout below that the request is about; choose the best \
+                 match yourself"
+            .to_owned(),
+    };
+    let mut checkouts: Vec<String> = cards
+        .iter()
+        .filter_map(|card| {
+            card.checkout
+                .as_ref()
+                .map(|checkout| format!("- {} ({})", checkout.display(), card.project))
+        })
+        .collect();
+    checkouts.sort();
+    checkouts.dedup();
+    let focus = thread.focus_envelope.as_deref().unwrap_or("(none)");
+    format!(
+        "# Dispatch #{id}: start a new agent session\n\n\
+         The operator asked:\n\n> {}\n\n\
+         ## What to do\n\n\
+         Start exactly one new tx agent session for this request with `tx create` (see `tx help`, \
+         `tx engines` and the tx-sessions skill):\n\
+         - a clean, descriptive kebab-case name of 2-4 words saying what it works on;\n\
+         - the engine, model and effort the request asks for (`--engine`, `--model`, `--effort`), \
+           else the defaults;\n\
+         - {directory};\n\
+         - a meaningful `--tag` (the project or the topic) and `--prompt` carrying the operator's \
+           request;\n\
+         - then group it: `tx group <name> <group>`.\n\n\
+         Start nothing else and edit no files. Reply in 1-2 sentences that begin exactly with \
+         `Spawned <name>`, then give its engine/model, tag/group and working directory.\n\n\
+         ## Focus envelope\n\n{focus}\n\n\
+         ## Known checkouts\n\n{}\n\n\
+         ## Agents (live Agent Cards)\n\n{}\n\n\
+         ## Recent dispatch chat (oldest first)\n\n{}\n",
+        sanitize_quote(&thread.text),
+        section(checkouts, "(none known)"),
+        agents_section(cards),
+        memory_section(recent)
+    )
+}
+
+/// The request as one quoted paragraph.
+fn sanitize_quote(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join("\n> ")
+}
+
+/// The one-line first message of a confirmed spawn's TX-ASSISTANT job.
+pub fn spawn_prompt(id: DispatchId, context: &Path) -> String {
+    format!(
+        "[dispatch #{id}] Read {} and do what it says: start the new agent session the operator \
+         asked for, then reply as it asks.",
+        context.display()
+    )
+}
+
+/// The agent a spawn job reports starting: the word after `Spawned` in its reply, without quotes
+/// or punctuation around it.
+pub fn spawned_name(reply: &str) -> Option<String> {
+    let at = reply.find("Spawned ")?;
+    let word = reply[at + "Spawned ".len()..].split_whitespace().next()?;
+    let name = word.trim_matches(|character: char| {
+        !(character.is_alphanumeric() || character == '-' || character == '_' || character == '.')
+    });
+    let name = name.trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// The one-line first message of a global question's answering agent: where its context is, where
@@ -352,7 +447,14 @@ mod tests {
         sent.status = ThreadStatus::Sent;
         sent.answer = None;
         sent.target = Some("alpha".to_owned());
-        let context = ask_context(7, "who is waiting on me?", &cards, &inbox, &[earlier, sent]);
+        let context = ask_context(
+            7,
+            "who is waiting on me?",
+            None,
+            &cards,
+            &inbox,
+            &[earlier, sent],
+        );
         assert!(
             context
                 .starts_with("# Dispatch #7: the operator's question\n\nwho is waiting on me?\n"),
@@ -366,7 +468,18 @@ mod tests {
         ] {
             assert!(context.contains(expected), "{expected}: {context}");
         }
-        let empty = ask_context(8, "status?", &[], &[], &[]);
+        let empty = ask_context(
+            8,
+            "status?",
+            Some("alpha could not be forked yet."),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(
+            empty.starts_with("# Dispatch #8: the operator's question\n\nstatus?\n\nNote: alpha could not be forked yet.\n\n"),
+            "{empty}"
+        );
         assert!(
             empty.contains("## Agents (live Agent Cards)\n\n(no agents running)")
                 && empty.contains("## Open inbox items\n\n(none)")
@@ -390,7 +503,7 @@ mod tests {
                 thread
             })
             .collect();
-        let recalled = ask_context(71, "and?", &[], &[], &many);
+        let recalled = ask_context(71, "and?", None, &[], &[], &many);
         assert!(!recalled.contains("question 10 →"), "only the last sixty");
         assert!(
             recalled.contains("- #11 operator: question 11 → closed"),
@@ -424,6 +537,67 @@ mod tests {
         assert!(
             !prompt.contains('\n') && prompt.len() < 512,
             "safe for tmux: {prompt}"
+        );
+    }
+
+    #[test]
+    fn the_spawn_context_asks_for_a_clean_named_grouped_session_and_a_parsable_reply() {
+        let mut thread = Thread::queued(&crate::types::QueueItem {
+            id: 9,
+            text: "start an agent on codex to add rate limiting".to_owned(),
+            inbox_item: None,
+            pane: None,
+            focus_envelope: Some("<tx-command-prompt session-name='home'/>".to_owned()),
+            cwd: None,
+            mock: false,
+            created_at: 1.0,
+        });
+        thread.status = ThreadStatus::AwaitingApproval;
+        let mut alpha = card("alpha", "idle", None);
+        alpha.checkout = Some("/src/backend".into());
+        let context = spawn_context(&thread, &[alpha.clone(), alpha], &[], None);
+        for expected in [
+            "# Dispatch #9: start a new agent session",
+            "> start an agent on codex to add rate limiting",
+            "clean, descriptive kebab-case name",
+            "`--engine`, `--model`, `--effort`",
+            "choose the best match yourself",
+            "`tx group <name> <group>`",
+            "begin exactly with `Spawned <name>`",
+            "<tx-command-prompt session-name='home'/>",
+            "## Known checkouts\n\n- /src/backend (backend)\n\n",
+        ] {
+            assert!(context.contains(expected), "{expected}: {context}");
+        }
+        let chosen = spawn_context(&thread, &[], &[], Some(Path::new("/src/web")));
+        assert!(
+            chosen.contains("`--cwd /src/web` (the operator chose it)"),
+            "{chosen}"
+        );
+        assert!(
+            chosen.contains("## Known checkouts\n\n(none known)"),
+            "{chosen}"
+        );
+        let prompt = spawn_prompt(9, Path::new("/data/plugins/dispatch/asks/ask-9.md"));
+        assert!(prompt.starts_with("[dispatch #9] Read /data/plugins/dispatch/asks/ask-9.md "));
+        assert!(!prompt.contains('\n') && prompt.len() < 512);
+    }
+
+    #[test]
+    fn the_spawned_name_is_read_from_the_jobs_reply() {
+        assert_eq!(
+            spawned_name(
+                "Spawned `backend-rate-limiting` on codex/gpt-5, tag backend, in /src/backend."
+            ),
+            Some("backend-rate-limiting".to_owned())
+        );
+        assert_eq!(
+            spawned_name("Done. Spawned web-docs."),
+            Some("web-docs".to_owned())
+        );
+        assert_eq!(
+            spawned_name("I could not start it: no checkout matched."),
+            None
         );
     }
 }
