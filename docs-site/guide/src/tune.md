@@ -166,8 +166,14 @@ Qwen4-35B-A3B-MLX-6bit · 49 tok/s · cache 99% · 52 GB
 
 A server that is not ready, and an agent on another model (`helper wants Qwen3.6-27B-8bit`),
 are in the signal colour. With no running agent on a model server the segment is empty. tmux
-runs it once per `status-interval` (3 s) whatever the number of terminals, so a server in use is
-asked once every 3 s, and not at all otherwise.
+runs its job once per `status-interval` (3 s) whatever the number of terminals, so a server in
+use is asked once every 3 s, and not at all otherwise.
+
+The status line runs that job only while the tmux option `@tx-model-servers` is set, so that
+an IDE with no local model runs nothing for the segment. A `neywa` agent sets it by its own
+status line (below), within seconds of starting, and `tx tune stats` by hand does; once no
+running agent is on a server, `--status` unsets it. An agent of another engine that you
+pointed at a model server yourself shows in the segment from the first `tx tune stats`.
 
 Only a home view draws tmux's status line (`tx ui attach`); an agent's session and every other
 view have none, and neither has a terminal that shows an agent some other way. So the segment
