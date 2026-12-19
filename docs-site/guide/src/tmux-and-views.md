@@ -193,6 +193,10 @@ tx shipped before are in the repository's `config/tx-ide/tmux.conf`. These are t
 | prefix+g | the resident agent graph in a popup | `graph` · `open` |
 | prefix+U | each engine's usage limits in a popup | `usage` · `open` |
 | prefix+u | the tune screen for the agent in the pane | `tune` · `open` |
+| prefix+M | the menu of the model server's models: load one, unload them all | `tune` · `models` |
+| prefix+v | push to talk: record, and again to type what was heard into the pane | `engine-neywa` · `talk` |
+| prefix+V | the same, and what was heard is asked of the tx-assistant | `engine-neywa` · `talk_assistant` |
+| prefix+C-v | drop the recording | `engine-neywa` · `talk_cancel` |
 | prefix+Q | `tx nuke`: stop every agent, restart the server, a new assistant, after a confirmation | `nuke` · `nuke` |
 | prefix+b | the resident GitHub issue board of the pane's checkout in a popup | `board` · `open` |
 | prefix+P | the plugins, to switch on and off, in a popup | `switch` · `open` |

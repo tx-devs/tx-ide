@@ -147,7 +147,7 @@ fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
     let cli = Cli::with_the_stand_in();
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nfake\n"
+        "antigravity\nclaude\ncodex\ncursor\nfake\nneywa\n"
     );
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
     let fake = plugins
@@ -166,7 +166,7 @@ fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
     cli.write_yaml("plugins:\n  engine-fake: { enabled: false }\n");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
 }
 
@@ -349,7 +349,7 @@ fn a_kind_no_active_engine_provides_fails_at_launch_and_leaves_nothing() {
     assert_eq!(refused.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
-        "tx: engine nope is not enabled (enabled: antigravity, claude, codex, cursor, fake)\n"
+        "tx: engine nope is not enabled (enabled: antigravity, claude, codex, cursor, fake, neywa)\n"
     );
     let misuse = create("Bad Kind");
     assert_eq!(misuse.status.code(), Some(2));
@@ -382,11 +382,11 @@ fn a_disabled_engine_plugin_keeps_its_records_and_launches_none() {
     assert_eq!(cli.show("a")["engine"], "fake");
     assert_eq!(
         cli.fails(&["respawn", "a"], 1),
-        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor, neywa)\n"
     );
     assert_eq!(
         cli.fails(&["fork", "c", "--prompt", "branch"], 1),
-        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor, neywa)\n"
     );
     // A hook of its running agent finds no engine: that is not a failure, and nothing moves.
     let hook = cli.hook("Stop", &running);
@@ -623,7 +623,7 @@ fn of_two_plugins_with_one_kind_or_one_ext_key_the_first_keeps_it() {
     engine("engine-twin", "  kind: fake\n  ext_key: twin\n");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nfake\n"
+        "antigravity\nclaude\ncodex\ncursor\nfake\nneywa\n"
     );
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
     let row = |id: &str| {
