@@ -335,12 +335,27 @@ fn a_recorder_that_cannot_record_says_why_at_once_or_at_the_press_that_would_end
         )
     };
 
+    // Waits until the recorder the state names has ended.
+    let recorder_gone = || {
+        let state = std::fs::read_to_string(cli.state().join("neywa-talk.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let pid = state["pid"].to_string();
+        assert!(cli.wait_for(20, || {
+            !std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        }));
+    };
+
     let fast = "echo 'Input/output error: no such device' >&2; exit 1";
     let mut refused = talk(fast);
     if refused.status.success() {
         // A machine too busy for the recorder to have failed within the press: the next one
         // finds it gone.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        recorder_gone();
         refused = talk(fast);
     }
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
@@ -350,7 +365,7 @@ fn a_recorder_that_cannot_record_says_why_at_once_or_at_the_press_that_would_end
     // One that gives up later: the first press took it for recording.
     let slow = "sleep 1; echo 'Input/output error: no such device' >&2; exit 1";
     assert!(talk(slow).status.success());
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    recorder_gone();
     let found_gone = talk(slow);
     assert_eq!(found_gone.status.code(), Some(1), "{found_gone:?}");
     assert_eq!(String::from_utf8_lossy(&found_gone.stderr), complaint);
@@ -487,4 +502,89 @@ fn a_speech_model_that_cannot_transcribe_live_is_said_at_the_first_press() {
         "tx: neywa: no live transcription by org/granite: Model does not support live-input STT\n"
     );
     assert!(!cli.state().join("neywa-talk.json").exists());
+}
+
+#[test]
+fn a_live_recorder_out_of_pace_is_opened_again_and_what_it_garbled_is_not_sent() {
+    if !common_cli::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let (base_url, sessions) = serve_live(&[" run", " the tests"], "");
+    cli.write_yaml(&format!(
+        "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      live_speech_model: org/streaming\n"
+    ));
+    // A recorder that hands on many times the bytes its sample rate makes, the first `$GARBLED`
+    // times it is started; after that, one that keeps pace.
+    let opened = cli.dir.path().join("opened");
+    let recorder = format!(
+        "opened=$(cat '{0}' 2>/dev/null || echo 0)\n\
+         echo $((opened + 1)) > '{0}'\n\
+         if [ \"$opened\" -lt \"$GARBLED\" ]; then\n\
+         while :; do head -c 20000 /dev/zero; sleep 0.05; done\n\
+         fi\n\
+         {LIVE_RECORDER}",
+        opened.display()
+    );
+    let path = cli.shim_path(&[("ffmpeg", &recorder)]);
+    assert!(
+        cli.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "probe",
+            "-x",
+            "100",
+            "-y",
+            "10",
+            "cat"
+        ])
+        .status
+        .success()
+    );
+    let pane = cli.tmux_out(&["display-message", "-p", "-t", "=probe:", "#{pane_id}"]);
+    let press = |garbled: &str| {
+        let mut command = cli.command(
+            &["neywa", "talk", &pane, "nobody"],
+            &[("PATH", path.as_str()), ("GARBLED", garbled)],
+        );
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+
+    // Twice out of pace, then in it: the third is the one that is heard.
+    let listening = press("2").spawn().unwrap();
+    assert!(cli.wait_for(20, || {
+        cli.tmux_out(&["capture-pane", "-p", "-t", &pane]) == "run the tests"
+    }));
+    assert!(press("2").output().unwrap().status.success());
+    let heard = listening.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&heard.stdout),
+        "heard: run the tests\n"
+    );
+    assert_eq!(std::fs::read_to_string(&opened).unwrap().trim(), "3");
+    assert!(
+        sessions.lock().unwrap()[0].audio < 10_000,
+        "the garbled recorders' bytes stayed here: {}",
+        sessions.lock().unwrap()[0].audio
+    );
+
+    // One that never keeps pace is given up on, and said.
+    std::fs::remove_file(&opened).unwrap();
+    let refused = press("99").output().unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "tx: neywa: ffmpeg garbled what it recorded from \":default\", 4 times of 4\n"
+    );
+    assert_eq!(std::fs::read_to_string(&opened).unwrap().trim(), "4");
+    assert!(!cli.state().join("neywa-talk.json").exists());
+    assert_eq!(sessions.lock().unwrap()[1].audio, 0);
+    let _ = cli.tmux(&["kill-server"]);
 }
