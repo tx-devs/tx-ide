@@ -12,7 +12,7 @@ tx tune diagnose <agent> [--json]
 tx tune ls <agent> | --definition <name> [--measure] [--json]
 tx tune set <agent> | --definition <name> <toggle> on|off [--json]
 tx tune apply | discard <agent> | --definition <name> [--json]
-tx tune stats [--json | --status]
+tx tune stats [--json | --status | --line <agent>]
 tx tune ui <agent>
 ```
 
@@ -167,6 +167,27 @@ A server that is not ready, and an agent on another model (`helper wants Qwen3.6
 are in the signal colour. With no running agent on a model server the segment is empty. tmux
 runs it once per `status-interval` (3 s) whatever the number of terminals, so a server in use is
 asked once every 3 s, and not at all otherwise.
+
+Only a home view draws tmux's status line (`tx ui attach`); an agent's session and every other
+view have none, and neither has a terminal that shows an agent some other way. So the segment
+is not what tells you, inside an agent, that it runs on a local model. This is:
+
+**In the agent's pane.** `--line <agent>` prints one agent's server as plain text, the engine's
+kind first:
+
+```text
+neywa · Qwen4-35B-A3B-MLX-6bit · 49 tok/s · cache 99% · 52 GB
+neywa · Qwen3.6-27B-8bit is not loaded · the server holds Qwen4-35B-A3B-MLX-6bit
+neywa · loading Qwen4-35B-A3B-MLX-6bit 42%
+neywa · model server down
+```
+
+The `neywa` engine gives every agent it launches a Claude Code status line that runs it
+(`statusLine` in the launch's `--settings`, which Claude Code reads with every other source of
+settings off), so the line stands under the prompt of the agent itself, in any terminal. Claude
+Code runs it after each message and every 5 s. The figures are the server's last request, which
+on a shared server may be another agent's. An agent that is on no model server prints nothing,
+and with the `tune` plugin off there is no line.
 
 ## Toggles
 
