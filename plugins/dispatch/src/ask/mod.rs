@@ -181,7 +181,9 @@ pub fn close_thread(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Res
             correction: Correction::Close,
         })?;
     }
-    store.update_thread(id, now, |thread| thread.status = ThreadStatus::Closed)
+    let closed = store.update_thread(id, now, |thread| thread.status = ThreadStatus::Closed)?;
+    tx.inbox_resolve(id);
+    Ok(closed)
 }
 
 /// Stops unpromoted Q&A forks idle for `ttl_mins` (their answer read or not) and closes their

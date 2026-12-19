@@ -66,6 +66,8 @@ impl AgentInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct InboxItem {
     pub id: String,
+    /// `agent:<name>`, or `dispatch:<id>` for a dispatch item.
+    pub key: String,
     pub agent: String,
     pub kind: String,
     pub summary: String,
@@ -103,6 +105,16 @@ pub trait Tx {
     fn inbox_items(&self) -> Vec<InboxItem>;
     /// Best effort: nothing happens when the inbox plugin is not there.
     fn inbox_post(&self, post: &InboxPost);
+    /// Best effort: dismisses the open `dispatch:<id>` item, so a thread the operator resolved
+    /// (confirm, redirect, close-thread) no longer asks for a reply. Nothing happens when there
+    /// is none or the inbox plugin is not there.
+    fn inbox_resolve(&self, dispatch_id: DispatchId);
+}
+
+/// The open inbox item of dispatch thread `dispatch_id`, if any.
+pub fn dispatch_item(items: &[InboxItem], dispatch_id: DispatchId) -> Option<&InboxItem> {
+    let key = format!("dispatch:{dispatch_id}");
+    items.iter().find(|item| item.key == key)
 }
 
 /// `tx <cli arguments> <arguments>`: how a plugin program runs tx again.
@@ -261,6 +273,22 @@ impl Tx for CoreTx<'_> {
             );
         }
     }
+
+    fn inbox_resolve(&self, dispatch_id: DispatchId) {
+        let items = self.inbox_items();
+        let Some(item) = dispatch_item(&items, dispatch_id) else {
+            return;
+        };
+        if let Err(error) = self.run_tx(&["inbox", "dismiss", &item.id]) {
+            let first_line = error
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            eprintln!("tx dispatch: inbox dismiss #{dispatch_id}: {first_line}");
+        }
+    }
 }
 
 /// `tx inbox ls --json`: another plugin's output, read leniently. An item missing a field is
@@ -279,6 +307,7 @@ pub fn parse_inbox_items(text: &str) -> Vec<InboxItem> {
         .filter_map(|item| {
             Some(InboxItem {
                 id: field(item, "id")?,
+                key: field(item, "key").unwrap_or_default(),
                 agent: field(item, "agent")?,
                 kind: field(item, "kind").unwrap_or_default(),
                 summary: field(item, "summary").unwrap_or_default(),
@@ -295,11 +324,16 @@ mod tests {
     fn inbox_items_are_read_leniently() {
         let items = parse_inbox_items(
             r#"[{"id": 17, "agent": "alpha", "kind": "waiting", "summary": "needs a decision"},
-                {"id": "b", "agent": "beta"},
+                {"id": "b", "key": "dispatch:4", "agent": "beta"},
                 {"agent": "no-id"}]"#,
         );
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "17");
+        assert_eq!(
+            dispatch_item(&items, 4).map(|item| item.id.as_str()),
+            Some("b")
+        );
+        assert_eq!(dispatch_item(&items, 17), None);
         assert_eq!(items[0].summary, "needs a decision");
         assert_eq!(items[1].kind, "");
         assert!(parse_inbox_items("tx: not a verb").is_empty());

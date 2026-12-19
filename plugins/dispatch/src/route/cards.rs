@@ -184,12 +184,14 @@ mod tests {
         let inbox = [
             InboxItem {
                 id: "1".into(),
+                key: "dispatch:2".into(),
                 agent: "alpha".into(),
                 kind: "dispatch-ack".into(),
                 summary: "#2 → alpha".into(),
             },
             InboxItem {
                 id: "2".into(),
+                key: "agent:alpha".into(),
                 agent: "alpha".into(),
                 kind: "waiting".into(),
                 summary: "needs retry decision".into(),

@@ -25,6 +25,8 @@ struct FakeTx {
     agents: RefCell<Vec<AgentInfo>>,
     sent: RefCell<Vec<(String, String)>>,
     posts: RefCell<Vec<InboxPost>>,
+    /// Dispatch ids whose inbox item was resolved.
+    resolved: RefCell<Vec<u64>>,
     stopped: RefCell<Vec<String>>,
     spawned: RefCell<Vec<(String, PathBuf)>>,
     inbox: Vec<InboxItem>,
@@ -189,6 +191,10 @@ impl Tx for FakeTx {
 
     fn inbox_post(&self, post: &InboxPost) {
         self.posts.borrow_mut().push(post.clone());
+    }
+
+    fn inbox_resolve(&self, dispatch_id: u64) {
+        self.resolved.borrow_mut().push(dispatch_id);
     }
 }
 
@@ -372,8 +378,14 @@ fn confirm_first_holds_a_classified_write_until_confirmed() {
         ClassifierKind::Jev
     );
 
+    assert!(harness.tx.resolved.borrow().is_empty());
     let thread = harness.dispatcher().confirm(id, None, 20.0).unwrap();
     assert_eq!(thread.status, ThreadStatus::Sent);
+    assert_eq!(
+        *harness.tx.resolved.borrow(),
+        [id],
+        "the question leaves the inbox"
+    );
     assert_eq!(
         harness.tx.sent_to("alpha"),
         [format!("[via dispatch #{id}] add jitter to retries")]
@@ -557,6 +569,7 @@ fn the_duplicate_guard_and_ambiguity_ask_and_redirect_answers() {
         .redirect(ambiguous, "login-tests", 30.0)
         .unwrap();
     assert_eq!(thread.status, ThreadStatus::Sent);
+    assert_eq!(harness.tx.resolved.borrow().last(), Some(&ambiguous));
     assert_eq!(
         harness.tx.sent_to("login-tests"),
         [format!("[via dispatch #{ambiguous}] fix the login bug")]
@@ -704,6 +717,7 @@ fn an_idle_qa_fork_is_reaped_after_its_ttl_and_close_stops_it() {
         .fork_agent;
     ask::close_thread(&harness.store, &harness.tx, second, 300.0).unwrap();
     assert_eq!(harness.status(second), ThreadStatus::Closed);
+    assert_eq!(harness.tx.resolved.borrow().last(), Some(&second));
     assert!(harness.tx.stopped.borrow().contains(&fork));
 }
 

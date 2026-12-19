@@ -506,6 +506,7 @@ impl Dispatcher<'_> {
                 )));
             }
         }
+        self.tx.inbox_resolve(id);
         self.store.thread(id)
     }
 
@@ -595,6 +596,7 @@ impl Dispatcher<'_> {
                 thread.error = Some(error.to_string());
             })?;
         }
+        self.tx.inbox_resolve(id);
         self.store.thread(id)
     }
 

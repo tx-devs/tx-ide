@@ -151,6 +151,7 @@ mod tests {
     fn inbox() -> Vec<InboxItem> {
         vec![InboxItem {
             id: "item-17".to_owned(),
+            key: "agent:beta".to_owned(),
             agent: "beta".to_owned(),
             kind: "waiting".to_owned(),
             summary: "retry policy?".to_owned(),
