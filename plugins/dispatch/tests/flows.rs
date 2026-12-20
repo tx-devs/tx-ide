@@ -1373,6 +1373,55 @@ fn a_global_question_is_answered_by_a_temporary_agent_from_its_transcript() {
 }
 
 #[test]
+fn startup_idle_at_2_5s_does_not_kill_answering_agent_early() {
+    let mut harness = Harness::new();
+    harness
+        .tx
+        .add("alpha", LlmEngineState::Idle, Path::new("/wt/alpha"));
+    harness.script(
+        "what is alpha working on",
+        classification(0.95, "existing_agent", &[("NONE", 0.9), ("alpha", 0.1)]),
+    );
+    let id = harness.dispatch("what is alpha working on");
+    let asker = format!("dispatch-ask-{id}");
+    // Startup starting -> idle fires at created_at + 2.5s (102.5) before working starts.
+    harness.tx.set(&asker, LlmEngineState::Idle, 102.5);
+    for at in [103.0, 105.0, 109.0] {
+        harness.dispatcher().tick(at).unwrap();
+        let thread = harness.store.thread(id).unwrap();
+        assert_eq!(
+            thread.status,
+            ThreadStatus::Reading,
+            "must not terminate early on startup idle at tick {at}"
+        );
+        assert_eq!(thread.answer, None);
+        assert!(
+            harness.tx.stopped.borrow().is_empty(),
+            "must not kill {asker} before it answers"
+        );
+    }
+    // The real turn runs and writes its answer.
+    harness.tx.set(&asker, LlmEngineState::Working, 110.0);
+    harness.dispatcher().tick(110.5).unwrap();
+    harness.tx.set(&asker, LlmEngineState::Idle, 112.0);
+    harness.tx.replies.borrow_mut().insert(
+        asker.clone(),
+        "alpha is idle on the repo checkout.".to_owned(),
+    );
+    harness.dispatcher().tick(112.5).unwrap();
+    let thread = harness.store.thread(id).unwrap();
+    assert_eq!(thread.status, ThreadStatus::Answered);
+    assert_eq!(
+        thread.answer.as_deref(),
+        Some("alpha is idle on the repo checkout.")
+    );
+    assert_eq!(
+        harness.tx.stopped.borrow().as_slice(),
+        std::slice::from_ref(&asker)
+    );
+}
+
+#[test]
 fn an_ide_chore_runs_as_a_job_behind_its_envelope() {
     let mut harness = Harness::new();
     harness.settings.confirm_first = false;

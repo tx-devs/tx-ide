@@ -774,7 +774,7 @@ impl Dispatcher<'_> {
             .as_ref()
             .is_some_and(|parent| ask::parent_updated(&fork, parent));
         let agent = self.tx.agent(&fork.fork_agent)?;
-        let progress = forking::observe(&mut fork.turn, agent.as_ref(), now);
+        let progress = forking::observe(&mut fork.turn, agent.as_ref(), false, now);
         let kind = fork.kind;
         let fork_agent = fork.fork_agent.clone();
         let id = thread.id;
@@ -824,7 +824,19 @@ impl Dispatcher<'_> {
     fn follow_turn(&self, thread: &Thread, now: f64) -> Result<Option<(AgentTurn, TurnOutcome)>> {
         let mut turn = thread.job.clone().expect("a followed thread has its agent");
         let agent = self.tx.agent(&turn.agent)?;
-        if forking::observe(&mut turn, agent.as_ref(), now) == Progress::Ended {
+        let has_reply = agent.as_ref().is_some_and(|agent| {
+            agent.state == LlmEngineState::Idle
+                && !turn.seen_working
+                && turn.done_at.is_none()
+                && agent
+                    .last_activity_at
+                    .is_some_and(|moved| moved > turn.baseline)
+                && self
+                    .tx
+                    .last_reply(&turn.agent)
+                    .is_some_and(|reply| !reply.trim().is_empty())
+        });
+        if forking::observe(&mut turn, agent.as_ref(), has_reply, now) == Progress::Ended {
             return Ok(Some((turn, TurnOutcome::Ended)));
         }
         let settled = turn

@@ -262,7 +262,8 @@ pub struct ForkThread {
 
 /// An agent turn the dispatcher waits on. After a fork or create the state goes `starting` →
 /// `idle` (early, before the turn) → `working` → `idle`: the turn is over when the agent is idle
-/// and it was seen working, or its state last moved after `baseline`.
+/// after `seen_working`, or (if a fast working phase was missed between polls) its state moved
+/// past `baseline` with a non-empty transcript reply or past `baseline + FALLBACK_IDLE_GRACE`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentTurn {
     pub agent: String,
