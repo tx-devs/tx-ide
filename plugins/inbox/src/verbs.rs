@@ -37,11 +37,12 @@ const POPUP_INSIDE_ROWS: &str = "27";
 /// How often `watch` looks at the store.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
-const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post --summary T | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox";
+const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post [--title T] --summary T [--artifact ID]… | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox";
 const USAGE: &str = "\
 usage: tx inbox [ls] [--all] [--json]
        tx inbox show <item> [--json]
-       tx inbox post --summary <text> [--agent <name>] [--kind <kind>] [--artifact <id>]
+       tx inbox post [--title <text>] --summary <text> [--agent <name>] [--kind <kind>]
+                     [--artifact <id>]...
                      [--priority urgent|normal|low] [--meta <json>] [--dispatch-id <id>] [--json]
        tx inbox reply <item> -- <text>
        tx inbox dismiss <item>
@@ -98,8 +99,9 @@ pub fn item_line(item: &Item) -> String {
 
 fn item_detail(item: &Item, now: f64) -> String {
     let mut text = format!(
-        "{}\nagent: {}\nkind: {}  status: {}  priority: {}\nupdated {}, created {}\n",
+        "{}\n{}\nagent: {}\nkind: {}  status: {}  priority: {}\nupdated {}, created {}\n",
         item.id,
+        item.display_title(),
         item.agent,
         item.kind.as_str(),
         item.status.as_str(),
@@ -107,7 +109,7 @@ fn item_detail(item: &Item, now: f64) -> String {
         reltime(Some(item.updated_at), now),
         reltime(Some(item.created_at), now),
     );
-    if let Some(artifact) = &item.artifact {
+    for artifact in item.attachments() {
         text.push_str(&format!("artifact: {artifact}\n"));
     }
     text.push_str(&format!(
@@ -158,7 +160,9 @@ pub struct PostArguments {
     pub summary: Option<String>,
     pub agent: Option<String>,
     pub kind: Option<Kind>,
-    pub artifact: Option<String>,
+    pub title: Option<String>,
+    /// `--artifact`, repeatable.
+    pub artifacts: Vec<String>,
     pub priority: Option<Priority>,
     pub meta: Option<Value>,
     pub dispatch_id: Option<String>,
@@ -185,7 +189,8 @@ pub fn parse_post(argv: &[String]) -> Result<PostArguments, String> {
                     Kind::parse(&value).ok_or_else(|| format!("--kind: unknown kind '{value}'"))?,
                 )
             }
-            "--artifact" => arguments.artifact = Some(value),
+            "--title" => arguments.title = Some(value),
+            "--artifact" => arguments.artifacts.push(value),
             "--priority" => {
                 arguments.priority = Some(Priority::parse(&value).ok_or_else(|| {
                     format!("--priority: expected urgent, normal or low, got '{value}'")
@@ -330,8 +335,9 @@ impl InboxVerb {
             agent,
             agent_id,
             kind: arguments.kind.unwrap_or(Kind::Fyi),
+            title: arguments.title,
             summary,
-            artifact: arguments.artifact,
+            artifacts: arguments.artifacts,
             priority: arguments.priority.unwrap_or_default(),
             meta,
             source: Source::Post,

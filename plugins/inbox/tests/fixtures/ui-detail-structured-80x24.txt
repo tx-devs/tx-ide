@@ -1,0 +1,24 @@
+ Inbox  detail · 1 open · 1 new
+┌ Detail ──────────────────────────────────────────────────────────────────────┐
+│Implemented token-bucket rate limiting for the public API with per-key quotas.│
+│rate-limiter [backend, api] · done · just now · new                           │
+│                                                                              │
+│Attachments (o opens the first in nvim)                                       │
+│📎  artifact 0036d582 (PR 3 plan)                                              │
+│📎  artifact 5f58ae68                                                          │
+│                                                                              │
+│Implemented token-bucket rate limiting for the public API with per-key quotas.│
+│                                                                              │
+│All 42 tests pass; the plan is in artifact 0036d582 and the diff is ready for │
+│review.                                                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ j/k scroll  PgUp/PgDn page  q quit  ? help

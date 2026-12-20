@@ -209,12 +209,27 @@ impl App {
         self.artifacts.get(&item.id).map_or(&[], Vec::as_slice)
     }
 
-    /// What `o` opens: the item's first artifact (its own before the ones it mentions).
+    /// Every attachment of `item`, once: the artifacts found in the store (its own, then the ones
+    /// it mentions), then any of its own the store does not know (shown by id alone).
+    pub fn attachment_list(&self, item: &Item) -> Vec<ArtifactRef> {
+        let mut list = self.artifacts_of(item).to_vec();
+        for attached in item.attachments() {
+            if !list.iter().any(|known| known.id.starts_with(attached)) {
+                list.push(ArtifactRef {
+                    id: attached.to_owned(),
+                    title: None,
+                });
+            }
+        }
+        list
+    }
+
+    /// What `o` opens: the item's first attachment (its own before the ones it mentions).
     pub fn first_artifact(&self, item: &Item) -> Option<String> {
-        self.artifacts_of(item)
-            .first()
-            .map(|artifact| artifact.id.clone())
-            .or_else(|| item.artifact.clone())
+        self.attachment_list(item)
+            .into_iter()
+            .next()
+            .map(|artifact| artifact.id)
     }
 
     /// New items; the selection stays on the same item when it is still there.
@@ -409,9 +424,12 @@ fn age(at: f64, now: f64) -> String {
     }
 }
 
-/// One item as a card `width` columns wide: age, sender, its tags and the kind (plus urgent or
-/// snoozed) on the first row; the whole summary word-wrapped below; a badge per artifact it
-/// points at; a blank row after.
+/// Title rows a card shows at most.
+const TITLE_ROWS: usize = 2;
+
+/// One item as a two-line card `width` columns wide: age, sender, its tags, the kind (plus urgent
+/// or snoozed) and `📎 N` attachments on the first row; the title, wrapped to at most
+/// [`TITLE_ROWS`], below; a blank row after. The full message is the detail's.
 fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
     let snoozed = item.status == Status::Snoozed;
     let new = item.status == Status::New;
@@ -448,19 +466,27 @@ fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
     if snoozed {
         header.push(Span::styled(" snoozed", muted));
     }
-    let body = if snoozed { muted } else { Style::default() };
-    let mut lines = vec![Line::from(header)];
-    lines.extend(
-        wrap_words(&item.summary, width)
-            .into_iter()
-            .map(|row| Line::styled(row, body)),
-    );
-    lines.extend(app.artifacts_of(item).iter().map(|artifact| {
-        Line::styled(
-            artifact.badge().chars().take(width).collect::<String>(),
+    let attachments = app.attachment_list(item).len();
+    if attachments > 0 {
+        header.push(Span::styled(
+            format!("  📎 {attachments}"),
             foreground(calm::ACCENT),
-        )
-    }));
+        ));
+    }
+    let body = if snoozed { muted } else { Style::default() };
+    let mut title = wrap_words(&item.display_title(), width);
+    if title.len() > TITLE_ROWS {
+        title.truncate(TITLE_ROWS);
+        let last = title.last_mut().expect("TITLE_ROWS is not zero");
+        *last = format!(
+            "{}…",
+            last.chars()
+                .take(width.saturating_sub(1))
+                .collect::<String>()
+        );
+    }
+    let mut lines = vec![Line::from(header)];
+    lines.extend(title.into_iter().map(|row| Line::styled(row, body)));
     lines.push(Line::default());
     ListItem::new(lines)
 }
@@ -477,57 +503,53 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
     let now = app.now;
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let muted = foreground(calm::MUTED);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                item.agent.clone(),
-                foreground(calm::SKY).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {}", item.kind.as_str()),
-                foreground(kind_color(item)),
-            ),
-            Span::styled(
-                format!(" · {} · {}", item.status.as_str(), item.priority.as_str()),
-                if item.priority == Priority::Urgent {
-                    foreground(calm::ROSE)
-                } else {
-                    muted
-                },
-            ),
-        ]),
-        Line::styled(
-            format!(
-                "updated {} · created {}",
-                reltime(Some(item.updated_at), now),
-                reltime(Some(item.created_at), now)
-            ),
-            muted,
-        ),
-    ];
-    if let Some(until) = item.snooze_until {
-        let minutes = ((until - now) / 60.0).ceil().max(0.0);
-        lines.push(Line::styled(format!("snoozed, back in {minutes}m"), muted));
-    }
+    let mut meta = vec![Span::styled(
+        item.agent.clone(),
+        foreground(calm::SKY).add_modifier(Modifier::BOLD),
+    )];
     if let Some(tags) = app
         .agent_tags
         .get(&item.agent)
         .filter(|tags| !tags.is_empty())
     {
-        lines.push(Line::styled(format!("tags: {}", tags.join(", ")), muted));
+        meta.push(Span::styled(format!(" [{}]", tags.join(", ")), muted));
     }
-    lines.push(Line::default());
-    lines.extend(item.summary.lines().map(|line| Line::from(line.to_owned())));
-    let artifacts = app.artifacts_of(item);
-    if !artifacts.is_empty() {
+    meta.push(Span::styled(" · ", muted));
+    meta.push(Span::styled(
+        item.kind.as_str().to_owned(),
+        foreground(kind_color(item)),
+    ));
+    meta.push(Span::styled(
+        format!(
+            " · {} · {}",
+            age(item.updated_at, now),
+            item.status.as_str()
+        ),
+        muted,
+    ));
+    if item.priority == Priority::Urgent {
+        meta.push(Span::styled(" · urgent", foreground(calm::ROSE)));
+    }
+    let mut lines = vec![Line::styled(item.display_title(), bold), Line::from(meta)];
+    if let Some(until) = item.snooze_until {
+        let minutes = ((until - now) / 60.0).ceil().max(0.0);
+        lines.push(Line::styled(format!("snoozed, back in {minutes}m"), muted));
+    }
+    let attachments = app.attachment_list(item);
+    if !attachments.is_empty() {
         lines.push(Line::default());
+        lines.push(Line::styled(
+            "Attachments (o opens the first in nvim)",
+            bold,
+        ));
         lines.extend(
-            artifacts
+            attachments
                 .iter()
                 .map(|artifact| Line::styled(artifact.badge(), foreground(calm::ACCENT))),
         );
-        lines.push(Line::styled("o opens the first", muted));
     }
+    lines.push(Line::default());
+    lines.extend(item.summary.lines().map(|line| Line::from(line.to_owned())));
     if let Some(preview) = app
         .first_artifact(item)
         .and_then(|artifact| app.artifact_previews.get(&artifact))
@@ -712,6 +734,7 @@ fn render_list(app: &App, frame: &mut Frame, area: Rect) {
             .collect::<Vec<_>>(),
     )
     .block(calm_block(" Items "))
+    .highlight_style(Style::default().add_modifier(Modifier::BOLD))
     .highlight_symbol(Line::styled("▸ ", foreground(calm::ACCENT)));
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);

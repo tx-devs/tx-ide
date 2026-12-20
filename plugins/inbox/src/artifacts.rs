@@ -114,7 +114,7 @@ impl ArtifactIndex {
         item: &Item,
         titles: &mut BTreeMap<String, Option<String>>,
     ) -> Vec<ArtifactRef> {
-        let tokens = item.artifact.iter().map(String::as_str).chain(
+        let tokens = item.attachments().into_iter().chain(
             item.summary
                 .split(|character: char| !(character.is_ascii_hexdigit() || character == '-'))
                 .filter(|token| !token.is_empty()),
@@ -175,7 +175,9 @@ mod tests {
                 agent_id: None,
                 kind: Kind::Done,
                 summary: summary.to_owned(),
-                artifact: artifact.map(str::to_owned),
+                title: None,
+
+                artifacts: artifact.map(str::to_owned).into_iter().collect(),
                 priority: Priority::Normal,
                 meta: None,
                 source: Source::Post,

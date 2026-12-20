@@ -193,9 +193,17 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub kind: Kind,
+    /// The crisp headline the list shows; none: derived from the summary ([`derive_title`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The full message.
     pub summary: String,
+    /// The first attachment, kept for readers of the single-artifact field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// Every attachment, in the order given (`--artifact`, repeated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
     #[serde(default)]
     pub priority: Priority,
     pub status: Status,
@@ -223,6 +231,25 @@ impl Item {
         });
     }
 
+    /// The headline: the given title, else one derived from the summary.
+    pub fn display_title(&self) -> String {
+        match self.title.as_deref().map(str::trim) {
+            Some(title) if !title.is_empty() => bounded_title(title),
+            _ => derive_title(&self.summary),
+        }
+    }
+
+    /// Every attachment once: `artifact`, then `artifacts`.
+    pub fn attachments(&self) -> Vec<&str> {
+        let mut attached: Vec<&str> = Vec::new();
+        for id in self.artifact.iter().chain(&self.artifacts) {
+            if !attached.contains(&id.as_str()) {
+                attached.push(id);
+            }
+        }
+        attached
+    }
+
     /// The item is open and not snoozed: what the operator has in front of them.
     pub fn is_active(&self) -> bool {
         self.status.is_open() && self.status != Status::Snoozed
@@ -241,11 +268,60 @@ pub struct Post {
     pub agent: String,
     pub agent_id: Option<String>,
     pub kind: Kind,
+    pub title: Option<String>,
     pub summary: String,
-    pub artifact: Option<String>,
+    /// The attachments; the first is also the item's `artifact`.
+    pub artifacts: Vec<String>,
     pub priority: Priority,
     pub meta: Option<Value>,
     pub source: Source,
+}
+
+/// The longest title, in characters, before an ellipsis.
+pub const TITLE_CHARACTERS: usize = 80;
+
+fn bounded_title(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut characters = collapsed.chars();
+    let kept: String = characters.by_ref().take(TITLE_CHARACTERS).collect();
+    if characters.next().is_some() {
+        format!("{}…", kept.trim_end())
+    } else {
+        kept
+    }
+}
+
+/// A headline from a summary: its first heading, else its first sentence, markdown markers
+/// (`#`, `*`, `>`, `-`) stripped, whitespace collapsed, at most [`TITLE_CHARACTERS`] characters.
+pub fn derive_title(summary: &str) -> String {
+    let strip = |line: &str| -> String {
+        let plain = line.replace("**", "").replace("__", "").replace('`', "");
+        plain
+            .trim_start_matches(|character: char| {
+                matches!(character, '#' | '*' | '>' | '-' | '_') || character.is_whitespace()
+            })
+            .to_owned()
+    };
+    let lines: Vec<&str> = summary
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(heading) = lines.iter().find(|line| line.starts_with('#')) {
+        return bounded_title(&strip(heading));
+    }
+    let first = lines.first().map(|line| strip(line)).unwrap_or_default();
+    let end = first
+        .char_indices()
+        .find(|(index, character)| {
+            matches!(character, '.' | '?' | '!')
+                && first[index + character.len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        })
+        .map(|(index, character)| index + character.len_utf8());
+    bounded_title(&first[..end.unwrap_or(first.len())])
 }
 
 /// `meta.dispatch_id` as text: a number or a string.
@@ -324,8 +400,10 @@ impl Inbox {
                 item.agent = post.agent;
                 item.agent_id = post.agent_id.or(item.agent_id.take());
                 item.kind = post.kind;
+                item.title = post.title;
                 item.summary = post.summary;
-                item.artifact = post.artifact;
+                item.artifact = post.artifacts.first().cloned();
+                item.artifacts = post.artifacts;
                 item.priority = post.priority;
                 item.status = Status::New;
                 item.snooze_until = None;
@@ -342,8 +420,10 @@ impl Inbox {
                     agent: post.agent,
                     agent_id: post.agent_id,
                     kind: post.kind,
+                    title: post.title,
                     summary: post.summary,
-                    artifact: post.artifact,
+                    artifact: post.artifacts.first().cloned(),
+                    artifacts: post.artifacts,
                     priority: post.priority,
                     status: Status::New,
                     snooze_until: None,
@@ -540,13 +620,41 @@ impl Store {
 mod tests {
     use super::*;
 
+    #[test]
+    fn titles_come_from_the_first_heading_else_the_first_sentence() {
+        assert_eq!(
+            derive_title("## Retry policy decided\n\nExponential with jitter; tests pass."),
+            "Retry policy decided"
+        );
+        assert_eq!(
+            derive_title("Exponential with jitter.  All 42 tests pass. Merged."),
+            "Exponential with jitter."
+        );
+        assert_eq!(
+            derive_title("> **Approve the prod migration?** It drops a column."),
+            "Approve the prod migration?"
+        );
+        assert_eq!(
+            derive_title("Use v1.2.3 for the client"),
+            "Use v1.2.3 for the client"
+        );
+        let long = derive_title(&"word ".repeat(40));
+        assert!(
+            long.chars().count() <= TITLE_CHARACTERS + 1 && long.ends_with('…'),
+            "{long}"
+        );
+        assert_eq!(derive_title(""), "");
+    }
+
     fn post(agent: &str, kind: Kind, summary: &str) -> Post {
         Post {
             agent: agent.to_owned(),
             agent_id: None,
             kind,
             summary: summary.to_owned(),
-            artifact: None,
+            title: None,
+
+            artifacts: Vec::new(),
             priority: Priority::Normal,
             meta: None,
             source: Source::Post,

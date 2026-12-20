@@ -1,7 +1,7 @@
  Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
 ┌ Items ───────────┌ Keyboard Shortcuts · Esc closes ──────────────────────────┐───────────────────┐
-│▸ 1m alpha  waitin│Items                                                      │rgent              │
-│  Run the migratio│  j/k ↓/↑      select an item                              │                   │
+│▸ 1m alpha  waitin│Items                                                      │d?                 │
+│  Run the migratio│  j/k ↓/↑      select an item                              │ew · urgent        │
 │                  │  Enter        mark the item seen                          │                   │
 │  10m beta  done  │  r            reply to the item's agent                   │d? Approve or deny.│
 │  Migrated the sch│  d            dismiss the item                            │                   │

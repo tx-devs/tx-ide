@@ -1,9 +1,9 @@
  Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
 ┌ Items ───────────────────────────────────────────────────────────────────────────────────────────┐
 │▸ 1m alpha  waiting urgent                                                                        │
-│  Run the migration on prod? Approve or deny.                                                     │
+│  Run the migration on prod?                                                                      │
 │                                                                                                  │
-│  10m beta  done                                                                                  │
+│  10m beta  done  📎  1                                                                            │
 │  Migrated the schema; all tests pass.                                                            │
 │                                                                                                  │
 │                                                                                                  │

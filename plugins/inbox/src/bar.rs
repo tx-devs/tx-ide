@@ -43,7 +43,9 @@ mod tests {
             agent_id: None,
             kind: Kind::Done,
             summary: String::new(),
-            artifact: None,
+            title: None,
+
+            artifacts: Vec::new(),
             priority: Priority::Normal,
             meta: None,
             source: Source::Post,

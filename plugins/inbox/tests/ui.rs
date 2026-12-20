@@ -17,7 +17,9 @@ fn post(agent: &str, kind: Kind, summary: &str) -> Post {
         agent_id: None,
         kind,
         summary: summary.to_owned(),
-        artifact: None,
+        title: None,
+
+        artifacts: Vec::new(),
         priority: Priority::Normal,
         meta: None,
         source: Source::Post,
@@ -27,7 +29,7 @@ fn post(agent: &str, kind: Kind, summary: &str) -> Post {
 fn inbox() -> Inbox {
     let mut inbox = Inbox::default();
     let mut done = post("beta", Kind::Done, "Migrated the schema; all tests pass.");
-    done.artifact = Some("5f58ae68".to_owned());
+    done.artifacts = vec!["5f58ae68".to_owned()];
     inbox.upsert(done, NOW - 600.0);
     let first = inbox.upsert(
         post("alpha", Kind::Waiting, "Looking at the retry module."),
@@ -375,7 +377,7 @@ fn the_calm_palette_no_solid_blocks_accent_selection_sky_agents_rose_urgent() {
 }
 
 #[test]
-fn cards_show_tags_the_whole_summary_wrapped_and_artifact_badges() {
+fn the_list_shows_title_and_attachment_count_and_the_detail_the_whole_message() {
     use tx_inbox::artifacts::ArtifactRef;
     let mut inbox = Inbox::default();
     let mut long = post(
@@ -384,13 +386,14 @@ fn cards_show_tags_the_whole_summary_wrapped_and_artifact_badges() {
         "Implemented token-bucket rate limiting for the public API with per-key quotas.\n\nAll 42 \
          tests pass; the plan is in artifact 0036d582 and the diff is ready for review.",
     );
-    long.agent_id = None;
+    long.artifacts = vec!["5f58ae68".to_owned()];
     let id = inbox.upsert(long, NOW - 5.0);
     let mut app = App::new(&inbox, NOW, Pane::List);
     app.agent_tags.insert(
         "rate-limiter".to_owned(),
         vec!["backend".to_owned(), "api".to_owned()],
     );
+    // The store knows the mentioned plan, not the attached diff: both count, once each.
     app.artifacts.insert(
         id.clone(),
         vec![ArtifactRef {
@@ -400,23 +403,24 @@ fn cards_show_tags_the_whole_summary_wrapped_and_artifact_badges() {
     );
     let screen = draw(&app, 60, 16);
     check_snapshot("ui-card-60x16.txt", &screen);
-    assert!(
-        screen.contains("▸ just now rate-limiter [backend, api]  done"),
-        "{screen}"
-    );
-    for words in ["per-key quotas.", "All 42 tests pass;", "ready for review."] {
-        assert!(
-            screen.contains(words),
-            "the whole summary, wrapped: {words}: {screen}"
-        );
-    }
-    assert!(!screen.contains('…'), "nothing truncated: {screen}");
     // 📎 is two columns wide: the buffer keeps a blank cell after it.
     assert!(
-        screen.contains("📎  artifact 0036d582 (PR 3 plan)"),
+        screen.contains("▸ just now rate-limiter [backend, api]  done  📎  2"),
         "{screen}"
     );
-    // `o` opens the mentioned artifact; the detail lists it too.
+    assert!(
+        screen.contains("Implemented token-bucket rate limiting"),
+        "the title: {screen}"
+    );
+    assert!(
+        !screen.contains("All 42 tests pass"),
+        "the body is the detail's: {screen}"
+    );
+    assert!(
+        !screen.contains("PR 3 plan"),
+        "attachment details are the detail's: {screen}"
+    );
+    // `o` opens the first attachment: the store-known one first.
     app.handle_key(key(KeyCode::Char('o')));
     assert_eq!(
         app.action.take(),
@@ -426,11 +430,25 @@ fn cards_show_tags_the_whole_summary_wrapped_and_artifact_badges() {
     );
     app.pane = Pane::Detail;
     app.follow(Some(&id));
-    let detail = draw(&app, 80, 20);
-    assert!(detail.contains("tags: backend, api"), "{detail}");
+    let detail = draw(&app, 80, 24);
+    check_snapshot("ui-detail-structured-80x24.txt", &detail);
+    let rows: Vec<&str> = detail.lines().collect();
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {detail}"))
+    };
     assert!(
-        detail.contains("📎  artifact 0036d582 (PR 3 plan)"),
-        "{detail}"
+        at("│Implemented token-bucket rate limiting for the public API")
+            < at("rate-limiter [backend, api] · done")
     );
-    assert!(detail.contains("o opens the first"), "{detail}");
+    assert!(
+        at("rate-limiter [backend, api] · done") < at("Attachments (o opens the first in nvim)")
+    );
+    assert!(at("Attachments (o opens") < at("artifact 0036d582 (PR 3 plan)"));
+    assert!(at("artifact 0036d582 (PR 3 plan)") < at("artifact 5f58ae68"));
+    assert!(
+        at("artifact 5f58ae68") < at("All 42 tests pass"),
+        "then the full message"
+    );
 }

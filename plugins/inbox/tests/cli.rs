@@ -364,3 +364,56 @@ fn ui_refuses_an_unknown_pane() {
         "{stderr}"
     );
 }
+
+#[test]
+fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
+    let world = world();
+    let posted = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "done",
+            "--title",
+            "Retry policy shipped",
+            "--summary",
+            "Exponential with jitter.\n\nAll 42 tests pass.",
+            "--artifact",
+            "5f58ae68",
+            "--artifact",
+            "0036d582",
+            "--artifact",
+            "5f58ae68",
+            "--json",
+        ],
+    );
+    assert_eq!(posted["title"], "Retry policy shipped");
+    assert_eq!(
+        posted["artifact"], "5f58ae68",
+        "the first, for single-artifact readers"
+    );
+    assert_eq!(
+        posted["artifacts"],
+        serde_json::json!(["5f58ae68", "0036d582", "5f58ae68"])
+    );
+    let (code, shown, _) = inbox(&world, &["show", "alpha"]);
+    assert_eq!(code, 0);
+    assert!(shown.contains("\nRetry policy shipped\n"), "{shown}");
+    assert_eq!(shown.matches("artifact: ").count(), 2, "each once: {shown}");
+    assert!(
+        shown.contains("All 42 tests pass."),
+        "the full message: {shown}"
+    );
+
+    // An item stored before titles and lists existed reads, its title derived.
+    let item: tx_inbox::store::Item = serde_json::from_value(serde_json::json!({
+        "id": "old", "key": "agent:beta", "agent": "beta", "kind": "done",
+        "summary": "## Schema migrated\n\nAll good.", "artifact": "abc12345",
+        "status": "new", "source": "post", "created_at": 1.0, "updated_at": 1.0
+    }))
+    .unwrap();
+    assert_eq!(item.display_title(), "Schema migrated");
+    assert_eq!(item.attachments(), ["abc12345"]);
+}

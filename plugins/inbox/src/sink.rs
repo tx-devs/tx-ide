@@ -83,7 +83,9 @@ impl Sink {
                                 agent_id: Some(agent.id.to_string()),
                                 kind,
                                 summary: reply.summary.clone(),
-                                artifact: None,
+                                title: None,
+
+                                artifacts: Vec::new(),
                                 priority: Priority::Normal,
                                 meta: Some(state_meta(reply.is_fallback())),
                                 source: Source::State,

@@ -1,7 +1,7 @@
  Inbox  detail · 3 open · 2 new
 ┌ Detail ──────────────────────────────────────────────────────────────────────────────────────────┐
-│alpha  waiting · new · urgent                                                                     │
-│updated 1m · created 5m                                                                           │
+│Run the migration on prod?                                                                        │
+│alpha · waiting · 1m · new · urgent                                                               │
 │                                                                                                  │
 │Run the migration on prod? Approve or deny.                                                       │
 │                                                                                                  │
