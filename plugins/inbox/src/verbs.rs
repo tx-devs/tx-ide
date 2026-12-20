@@ -17,7 +17,7 @@ use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{LlmEngineState, TxCore, Verb, VerbError, VerbIo};
 
-use crate::run::{self, GOTO_ARTIFACT, GOTO_OPTION};
+use crate::run::{self, GOTO_ARTIFACT, GOTO_ARTIFACTS, GOTO_OPTION};
 use crate::service::{self, DEFAULT_SNOOZE_MINUTES, agent_of};
 use crate::store::{self, Inbox, Item, Kind, Post, Priority, Source, Status};
 use crate::ui::Pane;
@@ -729,8 +729,8 @@ impl Verb for InboxOpen {
     }
 }
 
-/// The popup is a client of the persistent resident inbox. A pick in it (g, o) is carried out
-/// once the attach returns, on the outer client: `<pane> <client>` are where prefix+I was
+/// The popup is a client of the persistent resident inbox. A pick in it (f, a, p, A, o) is carried
+/// out once the attach returns, on the outer client: `<pane> <client>` are where prefix+I was
 /// pressed; without them, the caller's client.
 struct InboxAttach;
 
@@ -784,6 +784,13 @@ impl Verb for InboxAttach {
             let client = attached_client.ok_or_else(|| failed("not inside tmux"))?;
             let outcome = if what == GOTO_ARTIFACT {
                 run::open_artifact_now(core, target)
+            } else if what == GOTO_ARTIFACTS {
+                let command = run::agent_artifacts_argv(core, target, &client, pane)
+                    .iter()
+                    .map(|word| shell_quote(word))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ui.run_after_popup(&client, &command)
             } else {
                 let show =
                     Show::parse(what).ok_or_else(|| failed(format!("{GOTO_OPTION}: {pick:?}")))?;

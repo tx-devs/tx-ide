@@ -5,6 +5,7 @@ use std::path::Path;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tx_client::show::Show;
 use tx_inbox::focus::{self, Focus};
 use tx_inbox::store::{Inbox, Kind, Post, Priority, Source, Status};
 use tx_inbox::ui::{Action, App, Filter, Pane, render};
@@ -99,7 +100,7 @@ fn empty_snapshot() {
 #[test]
 fn keys_become_actions() {
     let mut app = App::new(&inbox(), NOW, Pane::Both);
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     assert_eq!(app.filter, Filter::AllOpen);
     assert_eq!(app.selected_item().unwrap().agent, "alpha");
     let alpha = app.selected_item().unwrap().id.clone();
@@ -124,10 +125,38 @@ fn keys_become_actions() {
     for (code, expected) in [
         ('d', Action::Dismiss(beta.clone())),
         ('s', Action::Snooze(beta.clone())),
-        ('g', Action::Goto(beta.clone())),
+        (
+            'f',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::Focus,
+            },
+        ),
+        (
+            'g',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::Focus,
+            },
+        ),
+        (
+            'a',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::AttachTo,
+            },
+        ),
+        (
+            'p',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::Popup,
+            },
+        ),
+        ('A', Action::Artifacts(beta.clone())),
     ] {
         app.handle_key(key(KeyCode::Char(code)));
-        assert_eq!(app.action.take(), Some(expected));
+        assert_eq!(app.action.take(), Some(expected), "key {code}");
     }
     // r: a reply prompt; q inside it is text, Enter sends
     app.handle_key(key(KeyCode::Char('r')));
@@ -156,7 +185,7 @@ fn keys_become_actions() {
 fn refresh_keeps_the_selection_on_its_item() {
     let mut inbox = inbox();
     let mut app = App::new(&inbox, NOW, Pane::Both);
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Char('j')));
     assert_eq!(app.selected_item().unwrap().agent, "beta");
@@ -203,7 +232,7 @@ fn help_overlay_toggles_and_lists_every_binding() {
 }
 
 #[test]
-fn the_list_shows_what_needs_you_and_finished_work_until_f_shows_all_open() {
+fn the_list_shows_what_needs_you_and_finished_work_until_shift_f_shows_all_open() {
     let mut app = App::new(&inbox(), NOW, Pane::Both);
     assert_eq!(app.filter, Filter::NeedsYou);
     let agents =
@@ -211,30 +240,30 @@ fn the_list_shows_what_needs_you_and_finished_work_until_f_shows_all_open() {
     assert_eq!(
         agents(&app),
         ["alpha", "beta"],
-        "waiting and done; the fyi waits behind f"
+        "waiting and done; the fyi waits behind F"
     );
     let screen = draw(&app, 100, 16);
     assert!(
-        screen.contains("needs you · 2 of 3 open · 2 new  (f: all open)"),
+        screen.contains("needs you · 2 of 3 open · 2 new  (F: all open)"),
         "{screen}"
     );
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     assert_eq!(agents(&app), ["alpha", "gamma", "beta"]);
     check_snapshot("ui-all-open-100x16.txt", &draw(&app, 100, 16));
     // The selection stays on its item across the toggle.
     app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Char('j')));
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     assert_eq!(app.selected_item().unwrap().agent, "beta");
 
     let mut quiet = Inbox::default();
     quiet.upsert(post("gamma", Kind::Fyi, "Docs rebuilt."), NOW);
     quiet.upsert(post("delta", Kind::Answer, "#3: 30s."), NOW);
     let app = App::new(&quiet, NOW, Pane::Both);
-    assert!(app.items.is_empty(), "fyi and answers wait behind f");
+    assert!(app.items.is_empty(), "fyi and answers wait behind F");
     let screen = draw(&app, 80, 8);
     assert!(
-        screen.contains("Nothing needs you. f shows all open items."),
+        screen.contains("Nothing needs you. F shows all open items."),
         "{screen}"
     );
 }
@@ -259,13 +288,44 @@ fn list_and_detail_panes_draw_one_box_each_at_full_width() {
     check_snapshot("ui-detail-pane-100x16.txt", &screen);
     assert!(!screen.contains(" Items "), "{screen}");
     assert!(screen.contains("j/k scroll  PgUp/PgDn page"), "{screen}");
-    // j/k scroll the detail instead of moving; actions and the filter do nothing here.
-    for code in ['j', 'j', 'k', 'd', 'r', 'f'] {
+    // j/k scroll the detail instead of moving; list-only actions and the filter do nothing here.
+    for code in ['j', 'j', 'k', 'd', 'r', 'F'] {
         detail.handle_key(key(KeyCode::Char(code)));
     }
     detail.handle_key(key(KeyCode::PageDown));
     assert_eq!(detail.detail_scroll, 11);
     assert_eq!((detail.action.take(), detail.input.clone()), (None, None));
+    // Navigation keys f/a/p/A/o work in detail mode on the followed item.
+    for (code, expected) in [
+        (
+            'f',
+            Action::ShowAgent {
+                id: alpha.clone(),
+                show: Show::Focus,
+            },
+        ),
+        (
+            'a',
+            Action::ShowAgent {
+                id: alpha.clone(),
+                show: Show::AttachTo,
+            },
+        ),
+        (
+            'p',
+            Action::ShowAgent {
+                id: alpha.clone(),
+                show: Show::Popup,
+            },
+        ),
+        ('A', Action::Artifacts(alpha.clone())),
+    ] {
+        detail.handle_key(key(KeyCode::Char(code)));
+        assert_eq!(detail.action.take(), Some(expected), "detail key {code}");
+    }
+    detail.handle_key(key(KeyCode::Char('o')));
+    assert_eq!(detail.action.take(), None);
+    assert_eq!(detail.notice.as_deref(), Some("no artifact on this item"));
     detail.handle_key(key(KeyCode::PageUp));
     detail.handle_key(key(KeyCode::PageUp));
     assert_eq!(detail.detail_scroll, 0);
@@ -274,12 +334,49 @@ fn list_and_detail_panes_draw_one_box_each_at_full_width() {
 }
 
 #[test]
+fn navigation_keys_work_in_list_pane() {
+    let inbox = inbox();
+    let mut list = App::new(&inbox, NOW, Pane::List);
+    list.handle_key(key(KeyCode::Char('j')));
+    let beta = list.selected_item().unwrap().id.clone();
+    assert_eq!(list.selected_item().unwrap().agent, "beta");
+    for (code, expected) in [
+        (
+            'f',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::Focus,
+            },
+        ),
+        (
+            'a',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::AttachTo,
+            },
+        ),
+        (
+            'p',
+            Action::ShowAgent {
+                id: beta.clone(),
+                show: Show::Popup,
+            },
+        ),
+        ('A', Action::Artifacts(beta.clone())),
+        ('o', Action::OpenArtifact("5f58ae68".to_owned())),
+    ] {
+        list.handle_key(key(KeyCode::Char(code)));
+        assert_eq!(list.action.take(), Some(expected), "list key {code}");
+    }
+}
+
+#[test]
 fn the_detail_pane_follows_the_list_panes_focus_file() {
     let directory = std::env::temp_dir().join(format!("tx-inbox-follow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     let inbox = inbox();
     let mut list = App::new(&inbox, NOW, Pane::List);
-    list.handle_key(key(KeyCode::Char('f')));
+    list.handle_key(key(KeyCode::Char('F')));
     let mut detail = App::new(&inbox, NOW, Pane::Detail);
     for _ in 0..3 {
         let selected = list.selected_item().map(|item| item.id.clone());
@@ -338,7 +435,7 @@ fn the_calm_palette_no_solid_blocks_accent_selection_sky_agents_rose_urgent() {
     use ratatui::style::Color;
     use tx_client::palette::calm;
     let mut app = App::new(&inbox(), NOW, Pane::Both);
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     terminal.draw(|frame| render(&app, frame)).unwrap();
     let buffer = terminal.backend().buffer().clone();
@@ -483,7 +580,7 @@ fn list_shows_kind_badges_only_for_actionable_kinds() {
     inbox.upsert(post("e-done", Kind::Done, "Done."), NOW - 50.0);
     inbox.upsert(post("f-fyi", Kind::Fyi, "Fyi."), NOW - 60.0);
     let mut app = App::new(&inbox, NOW, Pane::List);
-    app.handle_key(key(KeyCode::Char('f')));
+    app.handle_key(key(KeyCode::Char('F')));
     let screen = draw(&app, 80, 24);
     assert!(screen.contains("a-wait  just now  waiting"), "{screen}");
     assert!(screen.contains("b-block  just now  blocked"), "{screen}");

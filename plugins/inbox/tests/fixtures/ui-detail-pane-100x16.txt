@@ -13,4 +13,4 @@
 │                                                                                                  │
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- j/k scroll  PgUp/PgDn page  q quit  ? help
+ j/k scroll  PgUp/PgDn page  f focus  a attach  p popup  A artifacts  o open  q quit  ? help

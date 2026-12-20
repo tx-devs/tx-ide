@@ -1,4 +1,4 @@
- Inbox  needs you · 1 of 1 open · 1 new  (f: all open)
+ Inbox  needs you · 1 of 1 open · 1 new  (F: all open)
 ┌ Items ───────────────────────────────────────────────────┐
 │▸ rate-limiter [backend, api]  just now  [2 artifacts]    │
 │  Implemented token-bucket rate limiting for the public   │
@@ -13,4 +13,4 @@
 │                                                          │
 │                                                          │
 └──────────────────────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g goto
+ j/k move  Enter seen  r reply  d dismiss  s snooze  f/a/p a

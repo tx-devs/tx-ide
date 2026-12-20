@@ -1,6 +1,6 @@
 //! The terminal and the event loop of the message viewer: keys multiplexed with a refresh tick
 //! (the store, reconciled with the agents). Run in a pane (`tx inbox ui`, a layout's
-//! `command: tx inbox ui`), `g` and `o` act on this terminal and `q` quits. As the resident
+//! `command: tx inbox ui`), `f`/`a`/`p`/`A`/`o` act on this terminal and `q` quits. As the resident
 //! behind the popup (`_inbox-resident`), the viewer cannot reach the outer client: it leaves
 //! `<what> <target>` in [`GOTO_OPTION`] on its own session and detaches, and `_inbox-attach`,
 //! running on the outer client, does it; `q` detaches and the process waits to be attached again.
@@ -32,9 +32,10 @@ pub const TICK: Duration = Duration::from_secs(2);
 pub const DETAIL_TICK: Duration = Duration::from_millis(100);
 /// How much of an artifact the detail previews.
 const PREVIEW_LINES: usize = 12;
-/// Session option on the resident's session: `focus <agent>` or `artifact <id>`.
+/// Session option on the resident's session: `<show> <agent>`, `artifacts <agent>` or `artifact <id>`.
 pub const GOTO_OPTION: &str = "@tx_inbox_goto";
 pub const GOTO_ARTIFACT: &str = "artifact";
+pub const GOTO_ARTIFACTS: &str = "artifacts";
 
 pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> {
     let ui = Ui::from_core(core);
@@ -293,7 +294,10 @@ fn perform(
         }
         Action::Reply { id, text } => service::reply(core, store, &id, &text, now)
             .map(|item| app.notice = Some(format!("→ {}: {}", item.agent, item.status.as_str()))),
-        Action::Goto(id) => goto(app, &id, core, ui, store, resident, now),
+        Action::ShowAgent { id, show } => {
+            show_agent(app, &id, show, core, ui, store, resident, now)
+        }
+        Action::Artifacts(id) => open_agent_artifacts(app, &id, core, ui, resident),
         Action::OpenArtifact(artifact) => open_artifact(&artifact, core, ui, resident),
     };
     if let Err(reason) = outcome {
@@ -309,10 +313,11 @@ fn hand_over(ui: &Ui, session: &str, pick: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Shows the item's agent: the pane already showing it, else from this pane. Marks it seen.
-fn goto(
+/// Shows the item's agent (`Show::Focus`, `Show::AttachTo`, `Show::Popup`) and marks it seen.
+fn show_agent(
     app: &App,
     id: &str,
+    show: Show,
     core: &TxCore,
     ui: &Ui,
     store: &Store,
@@ -328,21 +333,103 @@ fn goto(
         .agent_id
         .as_deref()
         .and_then(|agent_id| agent_of(core, agent_id))
+        .or_else(|| agent_of(core, &item.agent))
         .filter(|agent| agent.state != LlmEngineState::Ended)
         .ok_or_else(|| format!("{}: not a running agent", item.agent))?;
     service::set_status(core, store, id, Status::Seen, None, now)?;
     match resident {
-        Some(session) => hand_over(
-            ui,
-            session,
-            &format!("{} {}", Show::Focus.name(), agent.name),
-        ),
+        Some(session) => hand_over(ui, session, &format!("{} {}", show.name(), agent.name)),
         None => {
             let client = ui
                 .display_message("#{client_name}", None)
                 .ok_or_else(|| "not inside tmux".to_owned())?;
             let pane = ui.current_pane_id();
-            ui.show_session(&client, Show::Focus, &agent.name, pane.as_deref())
+            ui.show_session(&client, show, &agent.name, pane.as_deref())
+        }
+    }
+}
+
+/// `tx ui artifacts <agent> --client <client> [--pane <pane>]`, as argv words.
+pub fn agent_artifacts_argv(
+    core: &TxCore,
+    agent: &str,
+    client: &str,
+    pane: Option<&str>,
+) -> Vec<String> {
+    let mut words = vec![tx_core::sdk::tx_bin().to_string_lossy().into_owned()];
+    words.extend(core.config().cli_arguments().iter().cloned());
+    words.extend([
+        "ui".to_owned(),
+        "artifacts".to_owned(),
+        agent.to_owned(),
+        "--client".to_owned(),
+        client.to_owned(),
+    ]);
+    if let Some(pane) = pane {
+        words.extend(["--pane".to_owned(), pane.to_owned()]);
+    }
+    words
+}
+
+/// Opens the artifacts menu for `agent` on `client` via `tx ui artifacts`.
+pub fn open_agent_artifacts_now(
+    core: &TxCore,
+    agent: &str,
+    client: &str,
+    pane: Option<&str>,
+) -> Result<(), String> {
+    let words = agent_artifacts_argv(core, agent, client, pane);
+    let output = Command::new(&words[0])
+        .args(&words[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap_or("failed")
+            .to_owned())
+    }
+}
+
+/// Opens the item's agent's artifacts menu (`A`), falling back to the item's first attached or
+/// mentioned artifact when the item is not backed by a tx agent.
+fn open_agent_artifacts(
+    app: &App,
+    id: &str,
+    core: &TxCore,
+    ui: &Ui,
+    resident: Option<&str>,
+) -> Result<(), String> {
+    let item = app
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| "item gone".to_owned())?;
+    let agent = item
+        .agent_id
+        .as_deref()
+        .and_then(|agent_id| agent_of(core, agent_id))
+        .or_else(|| agent_of(core, &item.agent));
+    let Some(agent) = agent else {
+        if let Some(artifact) = app.first_artifact(item) {
+            return open_artifact(&artifact, core, ui, resident);
+        }
+        return Err(format!("{}: not a tx agent", item.agent));
+    };
+    match resident {
+        Some(session) => hand_over(ui, session, &format!("{GOTO_ARTIFACTS} {}", agent.id)),
+        None => {
+            let client = ui
+                .display_message("#{client_name}", None)
+                .ok_or_else(|| "not inside tmux".to_owned())?;
+            let pane = ui.current_pane_id();
+            open_agent_artifacts_now(core, agent.id.as_str(), &client, pane.as_deref())
         }
     }
 }

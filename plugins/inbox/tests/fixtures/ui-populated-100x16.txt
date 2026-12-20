@@ -1,4 +1,4 @@
- Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
+ Inbox  needs you · 2 of 3 open · 2 new  (F: all open)
 ┌ Items ──────────────────────────────────────────────┐┌ Detail ───────────────────────────────────┐
 │▸ alpha  1m  waiting urgent                          ││Run the migration on prod?                 │
 │  Run the migration on prod?                         ││alpha · waiting · 1m · new · urgent        │
@@ -13,4 +13,4 @@
 │                                                     ││                                           │
 │                                                     ││                                           │
 └─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help
+ j/k move  Enter seen  r reply  d dismiss  s snooze  f/a/p agent  A/o art  F filter  q quit  ? help

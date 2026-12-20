@@ -1,28 +1,28 @@
- Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
-┌ Items ───────────┌ Keyboard Shortcuts · Esc closes ──────────────────────────┐───────────────────┐
-│▸ alpha  1m  waiti│Items                                                      │d?                 │
-│  Run the migratio│  j/k ↓/↑      select an item                              │ew · urgent        │
-│                  │  Enter        mark the item seen                          │                   │
-│  beta  10m  [1 ar│  r            reply to the item's agent                   │d? Approve or deny.│
-│  Migrated the sch│  d            dismiss the item                            │                   │
-│                  │  s            snooze the item                             │                   │
-│                  │  g            go to the item's agent                      │at the retry       │
-│                  │  o            open the item's artifact                    │                   │
-│                  │  f            filter: needs you (default) / all open      │                   │
-│                  │  ?            toggle this help                            │                   │
-│                  │  q / Esc      detach (resident) or quit                   │                   │
-│                  │Split view (--pane both)                                   │                   │
-│                  │  [ / ]        narrow / widen the list (5% steps, 20–80%)  │                   │
-│                  │Detail pane (--pane detail)                                │                   │
-│                  │  j/k ↓/↑      scroll the detail                           │                   │
-│                  │  PgUp/PgDn    scroll a page                               │                   │
-│                  │Reply prompt                                               │                   │
-│                  │  Enter        send the reply                              │                   │
-│                  │  Esc          cancel the reply                            │                   │
-│                  │Anywhere                                                   │                   │
-│                  │  F1           toggle this help                            │                   │
-│                  │  Esc / ? / q  close this help                             │                   │
-│                  │  Ctrl+C       detach (resident) or quit                   │                   │
-│                  └───────────────────────────────────────────────────────────┘                   │
-└─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
- j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help
+ Inbox  needs you · ┌ Keyboard Shortcuts · Esc closes ────────────────────────┐
+┌ Items ────────────│Items                                                    │────────────────────┐
+│▸ alpha  1m  waitin│  j/k ↓/↑        select an item                          │od?                 │
+│  Run the migration│  Enter          mark the item seen                      │new · urgent        │
+│                   │  r              reply to the item's agent               │                    │
+│  beta  10m  [1 art│  d              dismiss the item                        │od? Approve or deny.│
+│  Migrated the sche│  s              snooze the item                         │                    │
+│                   │  F              filter: needs you (default) / all open  │                    │
+│                   │  ?              toggle this help                        │ at the retry       │
+│                   │  q / Esc        detach (resident) or quit               │                    │
+│                   │Navigation (list, detail, both)                          │                    │
+│                   │  f / g          focus the item's agent                  │                    │
+│                   │  a              attach the item's agent into a pane     │                    │
+│                   │  p              open the item's agent in a popup        │                    │
+│                   │  A              open the item's agent's artifacts menu  │                    │
+│                   │  o              open the item's first artifact          │                    │
+│                   │Split & detail                                           │                    │
+│                   │  [ / ]          narrow / widen the list (--pane both)   │                    │
+│                   │  j/k PgUp/PgDn  scroll the detail (--pane detail)       │                    │
+│                   │Reply prompt                                             │                    │
+│                   │  Enter          send the reply                          │                    │
+│                   │  Esc            cancel the reply                        │                    │
+│                   │Anywhere                                                 │                    │
+│                   │  F1             toggle this help                        │                    │
+│                   │  Esc / ? / q    close this help                         │                    │
+│                   │  Ctrl+C         detach (resident) or quit               │                    │
+└───────────────────└─────────────────────────────────────────────────────────┘────────────────────┘
+ j/k move  Enter seen  r reply  d dismiss  s snooze  f/a/p agent  A/o art  F filter  q quit  ? help

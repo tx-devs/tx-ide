@@ -20,12 +20,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use tx_client::palette::calm;
 use tx_client::render::reltime;
+use tx_client::show::Show;
 
 use crate::artifacts::ArtifactRef;
 use crate::store::{Inbox, Item, Kind, Priority, Status};
 
-pub const KEYS_HELP: &str = "j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help";
-pub const KEYS_DETAIL: &str = "j/k scroll  PgUp/PgDn page  q quit  ? help";
+pub const KEYS_HELP: &str = "j/k move  Enter seen  r reply  d dismiss  s snooze  f/a/p agent  A/o art  F filter  q quit  ? help";
+pub const KEYS_DETAIL: &str =
+    "j/k scroll  PgUp/PgDn page  f focus  a attach  p popup  A artifacts  o open  q quit  ? help";
 
 /// The list's share of the width in the split view, and its bounds and step for `[` / `]`.
 pub const SPLIT_DEFAULT: u16 = 55;
@@ -44,22 +46,26 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("r", "reply to the item's agent"),
             ("d", "dismiss the item"),
             ("s", "snooze the item"),
-            ("g", "go to the item's agent"),
-            ("o", "open the item's artifact"),
-            ("f", "filter: needs you (default) / all open"),
+            ("F", "filter: needs you (default) / all open"),
             ("?", "toggle this help"),
             ("q / Esc", "detach (resident) or quit"),
         ],
     ),
     (
-        "Split view (--pane both)",
-        &[("[ / ]", "narrow / widen the list (5% steps, 20–80%)")],
+        "Navigation (list, detail, both)",
+        &[
+            ("f / g", "focus the item's agent"),
+            ("a", "attach the item's agent into a pane"),
+            ("p", "open the item's agent in a popup"),
+            ("A", "open the item's agent's artifacts menu"),
+            ("o", "open the item's first artifact"),
+        ],
     ),
     (
-        "Detail pane (--pane detail)",
+        "Split & detail",
         &[
-            ("j/k ↓/↑", "scroll the detail"),
-            ("PgUp/PgDn", "scroll a page"),
+            ("[ / ]", "narrow / widen the list (--pane both)"),
+            ("j/k PgUp/PgDn", "scroll the detail (--pane detail)"),
         ],
     ),
     (
@@ -96,11 +102,11 @@ impl Pane {
     }
 }
 
-/// Which open items the list shows (`f` toggles).
+/// Which open items the list shows (`F` toggles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
     /// What needs the operator: waiting, decision, blocked and dispatch-question items, and
-    /// finished work (`done`); fyi, answers and dispatch acks wait behind `f`.
+    /// finished work (`done`); fyi, answers and dispatch acks wait behind `F`.
     #[default]
     NeedsYou,
     AllOpen,
@@ -139,8 +145,14 @@ pub enum Action {
     },
     Dismiss(String),
     Snooze(String),
-    Goto(String),
-    /// By artifact id: the item's own, else the first it mentions.
+    /// Show the item's agent (`f`/`g` focus, `a` attach-to, `p` popup).
+    ShowAgent {
+        id: String,
+        show: Show,
+    },
+    /// Open the item's agent's artifacts menu (`A`).
+    Artifacts(String),
+    /// By artifact id: the item's own, else the first it mentions (`o`).
     OpenArtifact(String),
 }
 
@@ -262,6 +274,33 @@ impl App {
         self.items.get(self.selected)
     }
 
+    fn handle_navigation(&mut self, code: KeyCode) -> bool {
+        let show = match code {
+            KeyCode::Char('f') | KeyCode::Char('g') => Some(Show::Focus),
+            KeyCode::Char('a') => Some(Show::AttachTo),
+            KeyCode::Char('p') => Some(Show::Popup),
+            KeyCode::Char('A') | KeyCode::Char('o') => None,
+            _ => return false,
+        };
+        let Some(item) = self.selected_item() else {
+            return true;
+        };
+        let id = item.id.clone();
+        self.action = match (code, show) {
+            (_, Some(show)) => Some(Action::ShowAgent { id, show }),
+            (KeyCode::Char('A'), None) => Some(Action::Artifacts(id)),
+            (KeyCode::Char('o'), None) => match self.first_artifact(item) {
+                Some(artifact) => Some(Action::OpenArtifact(artifact)),
+                None => {
+                    self.notice = Some("no artifact on this item".to_owned());
+                    None
+                }
+            },
+            _ => unreachable!(),
+        };
+        true
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit = true;
@@ -281,6 +320,10 @@ impl App {
             return;
         }
         if self.pane == Pane::Detail {
+            self.notice = None;
+            if self.handle_navigation(key.code) {
+                return;
+            }
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
                 KeyCode::Char('?') => self.show_help = true,
@@ -318,10 +361,13 @@ impl App {
             return;
         }
         self.notice = None;
+        if self.handle_navigation(key.code) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char('f') => {
+            KeyCode::Char('F') => {
                 self.filter = self.filter.toggled();
                 self.detail_scroll = 0;
                 self.apply_filter();
@@ -360,14 +406,6 @@ impl App {
                     }
                     KeyCode::Char('d') => Some(Action::Dismiss(id)),
                     KeyCode::Char('s') => Some(Action::Snooze(id)),
-                    KeyCode::Char('g') => Some(Action::Goto(id)),
-                    KeyCode::Char('o') => match self.first_artifact(item) {
-                        Some(artifact) => Some(Action::OpenArtifact(artifact)),
-                        None => {
-                            self.notice = Some("no artifact on this item".to_owned());
-                            None
-                        }
-                    },
                     _ => None,
                 };
             }
@@ -648,7 +686,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     let header = match app.pane {
         Pane::Detail => format!("  detail · {open} open · {unread} new"),
         Pane::Both | Pane::List => format!(
-            "  {} · {} of {open} open · {unread} new  (f: {})",
+            "  {} · {} of {open} open · {unread} new  (F: {})",
             app.filter.label(),
             app.items.len(),
             app.filter.toggled().label()
@@ -663,7 +701,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     );
     let empty = match (app.pane, app.filter) {
         (Pane::Detail, _) => "No item selected in the list pane.",
-        (_, Filter::NeedsYou) if open > 0 => "Nothing needs you. f shows all open items.",
+        (_, Filter::NeedsYou) if open > 0 => "Nothing needs you. F shows all open items.",
         _ => "Nothing open.",
     };
     match app.pane {
