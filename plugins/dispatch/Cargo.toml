@@ -20,6 +20,7 @@ tx-inbox = { path = "../inbox" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+libc.workspace = true
 ratatui = "0.30"
 
 [dev-dependencies]

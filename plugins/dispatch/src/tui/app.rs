@@ -17,8 +17,9 @@
 //! dispatches the reply with the original as context (`<reply> (re #N: "<line>")`).
 //!
 //! What Enter does with typed input — never blocked by a card:
-//! - `/explain [N]`: toggles thread N's routing note (the latest thread without N); `/merge N`:
-//!   merges its change fork back; `/help`: the shortcuts overlay;
+//! - `/explain [N]`: toggles thread N's routing note (the latest thread without N); `/trace [N|all]`:
+//!   toggles the step timeline (`t` in NORMAL toggles the latest); `/merge N`: merges its change
+//!   fork back; `/help`: the shortcuts overlay;
 //! - anything else: `tx dispatch -- <text>`.
 
 use std::cell::Cell;
@@ -450,6 +451,10 @@ pub struct App {
     pub requested_explanations: BTreeSet<DispatchId>,
     /// Threads whose routing note is shown in the transcript (`/explain N`).
     pub explained: BTreeSet<DispatchId>,
+    /// Threads whose event step timeline is expanded (`/trace N`, `t`).
+    pub traced: BTreeSet<DispatchId>,
+    /// Expand the event step timeline on every thread (`/trace all`).
+    pub trace_all: bool,
     pub input: TextInput,
     /// Transcript lines scrolled up from the bottom; 0 follows the newest.
     pub scroll_from_bottom: u16,
@@ -483,6 +488,8 @@ impl App {
             explanations: BTreeMap::new(),
             requested_explanations: BTreeSet::new(),
             explained: BTreeSet::new(),
+            traced: BTreeSet::new(),
+            trace_all: false,
             input: TextInput::default(),
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
@@ -610,6 +617,23 @@ impl App {
             .iter()
             .filter(|thread| is_pending(thread))
             .count()
+    }
+
+    pub fn is_traced(&self, id: DispatchId) -> bool {
+        self.trace_all || self.traced.contains(&id)
+    }
+
+    fn toggle_trace_latest(&mut self) -> bool {
+        let Some(id) = self.threads.last().map(|thread| thread.id) else {
+            return false;
+        };
+        if self.trace_all {
+            self.trace_all = false;
+            self.traced.clear();
+        } else if !self.traced.remove(&id) {
+            self.traced.insert(id);
+        }
+        true
     }
 
     /// Thread id needing a one-time `tx dispatch explain <id> --json` fetch, if any: an
@@ -847,6 +871,9 @@ impl App {
             }
             KeyCode::Char('g') => self.operator = Some('g'),
             KeyCode::Char('G') => self.scroll_from_bottom = 0,
+            KeyCode::Char('t') => {
+                self.toggle_trace_latest();
+            }
             KeyCode::Char('d') => self.operator = Some('d'),
             KeyCode::Char('i') => self.mode = InputMode::Insert,
             KeyCode::Char('a') => {
@@ -927,11 +954,50 @@ impl App {
             .push(UiCommand::RedirectThread { id, agent });
     }
 
-    /// `/explain [N]`, `/merge N`, `/help`.
+    /// `/explain [N]`, `/trace [N|all]`, `/merge N`, `/help`.
     fn slash_command(&mut self, command: &str) {
         let mut words = command.split_whitespace();
         let name = words.next().unwrap_or_default();
-        let thread_id = match words.next().map(|word| word.trim_start_matches('#')) {
+        let argument = words.next();
+        if name == "trace" {
+            match argument {
+                Some("all") => {
+                    self.trace_all = !self.trace_all;
+                    if !self.trace_all {
+                        self.traced.clear();
+                    }
+                }
+                Some(text) => {
+                    let trimmed = text.trim_start_matches('#');
+                    match trimmed.parse::<DispatchId>() {
+                        Ok(id) => {
+                            if self.trace_all {
+                                self.trace_all = false;
+                                self.traced = self
+                                    .threads
+                                    .iter()
+                                    .map(|thread| thread.id)
+                                    .filter(|thread_id| *thread_id != id)
+                                    .collect();
+                            } else if !self.traced.remove(&id) {
+                                self.traced.insert(id);
+                            }
+                        }
+                        Err(_) => {
+                            self.notice =
+                                Some(format!("/trace: {trimmed:?} is not a thread number or all"));
+                        }
+                    }
+                }
+                None => {
+                    if !self.toggle_trace_latest() {
+                        self.notice = Some("/trace: no thread yet".to_owned());
+                    }
+                }
+            }
+            return;
+        }
+        let thread_id = match argument.map(|word| word.trim_start_matches('#')) {
             Some(text) => match text.parse::<DispatchId>() {
                 Ok(id) => Some(id),
                 Err(_) => {
@@ -975,7 +1041,7 @@ impl App {
             }
             other => {
                 self.notice = Some(format!(
-                    "unknown command /{other} (try /explain N, /merge N, /help)"
+                    "unknown command /{other} (try /explain N, /trace [N|all], /merge N, /help)"
                 ));
             }
         }
@@ -1022,6 +1088,7 @@ pub(crate) mod tests {
             focus_envelope: None,
             cwd: None,
             error: None,
+            events: Vec::new(),
             created_at: 100.0,
             updated_at: 150.0,
         }
@@ -1517,6 +1584,37 @@ pub(crate) mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("unknown command /nope")
+        );
+
+        // /trace [N|all] and NORMAL t toggle thread event traces.
+        assert!(send(&mut app, "/trace 5").is_empty());
+        assert!(app.is_traced(5) && !app.is_traced(6));
+        assert!(send(&mut app, "/trace #5").is_empty());
+        assert!(!app.is_traced(5));
+        assert!(send(&mut app, "/trace").is_empty());
+        assert!(app.is_traced(6), "defaults to latest thread");
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(!app.is_traced(6), "NORMAL t toggles latest off");
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.is_traced(6), "NORMAL t toggles latest on");
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(send(&mut app, "/trace all").is_empty());
+        assert!(app.trace_all && app.is_traced(5) && app.is_traced(6));
+        assert!(send(&mut app, "/trace 5").is_empty());
+        assert!(!app.trace_all && !app.is_traced(5) && app.is_traced(6));
+        assert!(send(&mut app, "/trace all").is_empty());
+        assert!(app.trace_all);
+        normal(&mut app);
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(!app.trace_all && !app.is_traced(5) && !app.is_traced(6));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(send(&mut app, "/trace nope").is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("not a thread number or all")
         );
 
         send(&mut app, "/help");

@@ -386,14 +386,15 @@ impl DispatchVerb {
     fn watch(&self, core: &TxCore, io: &mut VerbIo<'_>, arguments: Arguments) -> Result<i32> {
         let store = store(core);
         let json = arguments.has("--json");
-        let mut seen: BTreeMap<DispatchId, f64> = BTreeMap::new();
+        let mut seen: BTreeMap<DispatchId, (f64, usize)> = BTreeMap::new();
         let mut ledger_lines = store.ledger()?.len();
         loop {
             let mut events = Vec::new();
             if store.path(THREADS_FILE).exists() {
                 for thread in store.threads()?.into_values() {
-                    if seen.get(&thread.id) != Some(&thread.updated_at) {
-                        seen.insert(thread.id, thread.updated_at);
+                    let version = (thread.updated_at, thread.events.len());
+                    if seen.get(&thread.id) != Some(&version) {
+                        seen.insert(thread.id, version);
                         events.push(WatchEvent::Thread { thread });
                     }
                 }

@@ -1,14 +1,18 @@
  tx dispatch  │  2 live  ·  1 awaiting you
 > make retry exponential
+  #1  [50.0s] sent → alpha
   #1 · Sent to alpha.
 
 > start an agent for rate limiting
+  #2  [15m00s…] awaiting-approval
   #2 · Waiting for confirmation: start a new session via the assistant
 
 > what is the timeout?
+  #3  [50.0s] answered → beta
   #3 · Timeout defaults to 30s (config.rs).
 
 > add jitter while alpha is busy
+  #4  [15m00s…] change-fork → alpha-change-4
   #4 · Forked alpha → alpha-change-4 (busy).
 
 

@@ -14,7 +14,8 @@ use tx_dispatch::settings::AskLaunch;
 use tx_dispatch::store::Store;
 use tx_dispatch::tx::{AgentInfo, InboxItem, InboxPost, Tx};
 use tx_dispatch::types::{
-    Action, Classification, ClassifierKind, Correction, Cursor, ForkKind, LedgerEntry, ThreadStatus,
+    Action, Classification, ClassifierKind, Correction, Cursor, ForkKind, LedgerEntry,
+    ThreadEventKind, ThreadStatus,
 };
 use tx_dispatch::worker::{self, Dispatcher, Line};
 use tx_dispatch::{Error, Result, Settings, ask, fork_merge};
@@ -1601,4 +1602,226 @@ fn a_parked_write_or_a_queued_merge_whose_agent_ended_does_not_wait_forever() {
     let thread = harness.store.thread(id).unwrap();
     assert_eq!(thread.status, ThreadStatus::MergeBlocked);
     assert!(thread.merge.unwrap().note.unwrap().contains("not running"));
+}
+
+#[test]
+fn thread_events_record_read_fork_fallback_spawn_confirm_cancel_and_merge() {
+    let mut harness = Harness::new();
+    let checkout = repository(&harness.root.join("backend"));
+    harness.tx.add("alpha", LlmEngineState::Idle, &checkout);
+    harness.tx.add(
+        "nofork",
+        LlmEngineState::Working,
+        Path::new("/not-a-repo/nofork"),
+    );
+    {
+        let mut agents = harness.tx.agents.borrow_mut();
+        agents[0].model = Some("claude-opus-5-5".to_owned());
+    }
+
+    // 1. Global read: Queued -> Routed -> Started(ask) -> Answered -> Stopped.
+    harness.script(
+        "who is idle?",
+        classification(0.99, "existing_agent", &[("NONE", 1.0)]),
+    );
+    let read_id = harness.dispatch("who is idle?");
+    let asker = format!("dispatch-ask-{read_id}");
+    harness.tx.set(&asker, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness.tx.set(&asker, LlmEngineState::Idle, 104.0);
+    harness
+        .tx
+        .replies
+        .borrow_mut()
+        .insert(asker.clone(), "alpha is idle.".to_owned());
+    harness.dispatcher().tick(104.5).unwrap();
+    let read_events: Vec<ThreadEventKind> = harness
+        .store
+        .thread(read_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        read_events,
+        vec![
+            ThreadEventKind::Queued,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(0.99),
+            },
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: asker.clone(),
+                parent: None,
+                model: None,
+                fallback: None,
+            },
+            ThreadEventKind::Answered {
+                agent: asker.clone(),
+                model: None,
+            },
+            ThreadEventKind::Stopped { agent: asker },
+        ]
+    );
+
+    // 2. Fork fallback to ask: Started(ask) carries parent + fallback reason.
+    harness.script(
+        "why linear backoff?",
+        classification(0.9, "existing_agent", &[]),
+    );
+    let fallback_id = harness.dispatch("? @nofork why linear backoff?");
+    let fallback_thread = harness.store.thread(fallback_id).unwrap();
+    assert!(fallback_thread.events.iter().any(|event| matches!(
+        &event.kind,
+        ThreadEventKind::Started {
+            kind,
+            parent: Some(parent),
+            fallback: Some(reason),
+            ..
+        } if kind == "ask" && parent == "nofork" && reason.contains("fork nofork failed")
+    )));
+
+    // 3. Confirm-first write: AwaitingDecision(confirm) -> DecisionResolved(confirmed) -> Started(send).
+    harness.script(
+        "add jitter",
+        classification(0.02, "existing_agent", &[("alpha", 0.96), ("NONE", 0.04)]),
+    );
+    let confirm_id = harness.dispatch("add jitter");
+    harness
+        .dispatcher()
+        .confirm(confirm_id, None, 20.0)
+        .unwrap();
+    let confirm_events: Vec<ThreadEventKind> = harness
+        .store
+        .thread(confirm_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        confirm_events,
+        vec![
+            ThreadEventKind::Queued,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "forward".to_owned(),
+                target: Some("alpha".to_owned()),
+                confidence: Some(0.96),
+            },
+            ThreadEventKind::AwaitingDecision {
+                kind: "confirm".to_owned(),
+            },
+            ThreadEventKind::DecisionResolved {
+                choice: "confirmed".to_owned(),
+                target: Some("alpha".to_owned()),
+            },
+            ThreadEventKind::Started {
+                kind: "send".to_owned(),
+                agent: "alpha".to_owned(),
+                parent: None,
+                model: Some("claude-opus-5-5".to_owned()),
+                fallback: None,
+            },
+        ]
+    );
+
+    // 4. Cancelled proposal: AwaitingDecision(confirm) -> DecisionResolved(cancelled).
+    harness.script(
+        "drop cache",
+        classification(0.02, "existing_agent", &[("alpha", 0.95), ("NONE", 0.05)]),
+    );
+    let cancel_id = harness.dispatch("drop cache");
+    ask::close_thread(&harness.store, &harness.tx, cancel_id, 25.0).unwrap();
+    let cancel_events: Vec<ThreadEventKind> = harness
+        .store
+        .thread(cancel_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(cancel_events.contains(&ThreadEventKind::AwaitingDecision {
+        kind: "confirm".to_owned(),
+    }));
+    assert!(cancel_events.contains(&ThreadEventKind::DecisionResolved {
+        choice: "cancelled".to_owned(),
+        target: None,
+    }));
+
+    // 5. Spawn flow: AwaitingDecision(spawn) -> confirmed -> spawn-job -> Spawned -> Stopped.
+    harness.script(
+        "audit readme",
+        classification(0.0, "new_agent", &[("NONE", 1.0)]),
+    );
+    let spawn_id = harness.dispatch("/new audit readme");
+    harness
+        .dispatcher()
+        .confirm(spawn_id, Some(checkout.clone()), 30.0)
+        .unwrap();
+    let spawn_job = format!("dispatch-spawn-{spawn_id}");
+    harness.tx.set(&spawn_job, LlmEngineState::Working, 101.5);
+    harness.dispatcher().tick(102.0).unwrap();
+    harness
+        .tx
+        .add("readme-audit-summary", LlmEngineState::Starting, &checkout);
+    {
+        let mut agents = harness.tx.agents.borrow_mut();
+        let spawned = agents
+            .iter_mut()
+            .find(|agent| agent.name == "readme-audit-summary")
+            .unwrap();
+        spawned.tags = vec!["project".to_owned()];
+        spawned.model = Some("gemini-4-neon".to_owned());
+    }
+    harness.tx.set(&spawn_job, LlmEngineState::Idle, 104.0);
+    harness.tx.replies.borrow_mut().insert(
+        spawn_job.clone(),
+        "Spawned readme-audit-summary on antigravity/gemini-4-neon.".to_owned(),
+    );
+    harness.dispatcher().tick(105.0).unwrap();
+    let spawn_events: Vec<ThreadEventKind> = harness
+        .store
+        .thread(spawn_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        spawn_events,
+        vec![
+            ThreadEventKind::Queued,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "spawn".to_owned(),
+                target: None,
+                confidence: Some(0.97),
+            },
+            ThreadEventKind::AwaitingDecision {
+                kind: "spawn".to_owned(),
+            },
+            ThreadEventKind::DecisionResolved {
+                choice: "confirmed".to_owned(),
+                target: None,
+            },
+            ThreadEventKind::Started {
+                kind: "spawn-job".to_owned(),
+                agent: spawn_job.clone(),
+                parent: None,
+                model: None,
+                fallback: None,
+            },
+            ThreadEventKind::Spawned {
+                agent: "readme-audit-summary".to_owned(),
+                model: Some("gemini-4-neon".to_owned()),
+                tags: vec!["project".to_owned()],
+            },
+            ThreadEventKind::Stopped { agent: spawn_job },
+        ]
+    );
 }

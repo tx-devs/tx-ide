@@ -13,7 +13,8 @@ use crate::forking;
 use crate::store::Store;
 use crate::tx::{AgentInfo, InboxItem, Tx};
 use crate::types::{
-    AgentCard, Correction, DispatchId, ForkKind, ForkThread, LedgerEntry, Thread, ThreadStatus,
+    AgentCard, Correction, DispatchId, ForkKind, ForkThread, LedgerEntry, Thread, ThreadEventKind,
+    ThreadStatus,
 };
 use crate::{Error, Result};
 use tx_core::state::LlmEngineState;
@@ -139,6 +140,11 @@ pub fn ask_context(
     format!(
         "# Dispatch #{id}: the operator's question\n\n{text}\n\n{note}\
          ## How to answer\n\n{ANSWER_STYLE}\n\n\
+         ## How tx-dispatch works\n\n\
+         - Routing: pre-router (`@agent`, `?`, `!`, `/new`, redirects) → Jev (`jev-1.16.0` via TypeSafe AI, or heuristic fallback when `TYPESAFE_API_KEY` is unset) → calibrated policy table.\n\
+         - Reads: global questions spawn a lightweight read-only `dispatch-ask-*` agent (stopped after answering); targeted questions `tx fork` the owning agent as `dispatch-qa-*` (falling back to `dispatch-ask-*` if fork fails).\n\
+         - Writes & spawns: idle writes use `tx send`, busy writes fork `dispatch-change-*` (merged back with `/merge`), and spawns run a `TX-ASSISTANT` `dispatch-spawn-*` job; `confirm_first` holds writes/IDE chores and all spawns in a Decision Card.\n\
+         - Observability: every thread records a typed event trace (`events`) shown as a live-timed breadcrumb and expandable via `/trace [N|all]` or `t` in NORMAL mode.\n\n\
          ## Agents (live Agent Cards)\n\n{}\n\n\
          ## Open inbox items\n\n{items}\n\n\
          ## Recent dispatch chat (oldest first, for follow-ups)\n\n{}\n",
@@ -299,15 +305,33 @@ pub fn followup(
 ) -> Result<Thread> {
     let thread = store.thread(id)?;
     let fork = fork_of(&thread)?;
-    running_fork(tx, &thread, fork)?;
+    let agent = running_fork(tx, &thread, fork)?;
     tx.send(&fork.fork_agent, &format!("[via dispatch #{id}] {text}"))?;
     store.update_thread(id, now, |thread| {
         let fork = thread.fork.as_mut().expect("checked above");
         fork.turn = forking::new_turn(&fork.fork_agent, now);
-        thread.status = match fork.kind {
-            ForkKind::Qa => ThreadStatus::QaFork,
-            ForkKind::Change => ThreadStatus::ChangeFork,
+        let kind = match fork.kind {
+            ForkKind::Qa => {
+                thread.status = ThreadStatus::QaFork;
+                "qa-fork"
+            }
+            ForkKind::Change => {
+                thread.status = ThreadStatus::ChangeFork;
+                "change-fork"
+            }
         };
+        let fork_agent = fork.fork_agent.clone();
+        let parent_agent = fork.parent_agent.clone();
+        thread.push_event(
+            now,
+            ThreadEventKind::Started {
+                kind: kind.to_owned(),
+                agent: fork_agent,
+                parent: Some(parent_agent),
+                model: agent.model,
+                fallback: None,
+            },
+        );
     })
 }
 
@@ -344,23 +368,40 @@ pub fn close_thread(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Res
         (None, Some(job), ThreadStatus::Running) => Some(job.agent.clone()),
         _ => None,
     };
+    let mut stopped_agent = None;
     if let Some(agent) = agent
         && let Some(info) = tx.agent(&agent)?
         && info.state != LlmEngineState::Ended
     {
         tx.stop(&agent)?;
+        stopped_agent = Some(agent);
     }
-    if matches!(
+    let was_pending = matches!(
         thread.status,
         ThreadStatus::Confirming | ThreadStatus::AwaitingApproval | ThreadStatus::Asking
-    ) {
+    );
+    if was_pending {
         store.append_ledger(&LedgerEntry::Correction {
             id,
             at: now,
             correction: Correction::Close,
         })?;
     }
-    let closed = store.update_thread(id, now, |thread| thread.status = ThreadStatus::Closed)?;
+    let closed = store.update_thread(id, now, |thread| {
+        thread.status = ThreadStatus::Closed;
+        if was_pending {
+            thread.push_event(
+                now,
+                ThreadEventKind::DecisionResolved {
+                    choice: "cancelled".to_owned(),
+                    target: None,
+                },
+            );
+        }
+        if let Some(agent) = stopped_agent {
+            thread.push_event(now, ThreadEventKind::Stopped { agent });
+        }
+    })?;
     tx.inbox_resolve(id);
     Ok(closed)
 }
@@ -382,11 +423,13 @@ pub fn reap_idle(store: &Store, tx: &dyn Tx, ttl_mins: u64, now: f64) -> Result<
         let idle_since = agent.last_activity_at.unwrap_or(agent.created_at);
         if agent.state == LlmEngineState::Idle && now - idle_since >= (ttl_mins * 60) as f64 {
             tx.stop(&fork.fork_agent)?;
+            let fork_agent = fork.fork_agent.clone();
             store.update_thread(thread.id, now, |thread| {
                 thread.status = ThreadStatus::Closed;
                 thread
                     .answer
                     .get_or_insert_with(|| "closed after its idle TTL".to_owned());
+                thread.push_event(now, ThreadEventKind::Stopped { agent: fork_agent });
             })?;
             reaped.push(thread.id);
         }
@@ -485,6 +528,18 @@ mod tests {
             empty.contains(&format!("## How to answer\n\n{ANSWER_STYLE}")),
             "{empty}"
         );
+        for expected in [
+            "## How tx-dispatch works",
+            "jev-1.16.0",
+            "dispatch-ask-*",
+            "dispatch-qa-*",
+            "dispatch-spawn-*",
+            "dispatch-change-*",
+            "confirm_first",
+            "/trace [N|all]",
+        ] {
+            assert!(empty.contains(expected), "{expected}: {empty}");
+        }
         assert!(
             empty.starts_with("# Dispatch #8: the operator's question\n\nstatus?\n\nNote: alpha could not be forked yet.\n\n"),
             "{empty}"

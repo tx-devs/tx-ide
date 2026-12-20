@@ -149,8 +149,80 @@ pub struct Thread {
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Ordered lifecycle events recorded for this thread; empty on pre-event records.
+    #[serde(default)]
+    pub events: Vec<ThreadEvent>,
     pub created_at: f64,
     pub updated_at: f64,
+}
+
+/// One timestamped step in a dispatch thread's lifecycle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThreadEvent {
+    pub at: f64,
+    pub kind: ThreadEventKind,
+}
+
+/// Compact tagged lifecycle event recorded on [`Thread::events`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ThreadEventKind {
+    Queued,
+    Routed {
+        classifier: String,
+        intent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+    },
+    AwaitingDecision {
+        kind: String,
+    },
+    DecisionResolved {
+        choice: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    Started {
+        kind: String,
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
+    },
+    Spawned {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    Answered {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    MergeQueued {
+        fork: String,
+        parent: String,
+    },
+    Merged {
+        fork: String,
+        parent: String,
+    },
+    MergeBlocked {
+        reason: String,
+    },
+    Stopped {
+        agent: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl Thread {
@@ -171,9 +243,17 @@ impl Thread {
             focus_envelope: item.focus_envelope.clone(),
             cwd: item.cwd.clone(),
             error: None,
+            events: vec![ThreadEvent {
+                at: item.created_at,
+                kind: ThreadEventKind::Queued,
+            }],
             created_at: item.created_at,
             updated_at: item.created_at,
         }
+    }
+
+    pub fn push_event(&mut self, at: f64, kind: ThreadEventKind) {
+        self.events.push(ThreadEvent { at, kind });
     }
 }
 
@@ -406,4 +486,48 @@ pub enum WatchEvent {
     Thread { thread: Thread },
     /// A line appended to `decisions.jsonl`.
     Ledger { entry: LedgerEntry },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_without_events_deserializes_with_empty_events_and_events_round_trip() {
+        let legacy = serde_json::json!({
+            "id": 7,
+            "text": "check status",
+            "status": "answered",
+            "reason": "read",
+            "created_at": 10.0,
+            "updated_at": 14.5
+        });
+        let thread: Thread = serde_json::from_value(legacy).unwrap();
+        assert!(thread.events.is_empty());
+
+        let mut thread = Thread::queued(&QueueItem {
+            id: 8,
+            text: "hi".to_owned(),
+            inbox_item: None,
+            pane: None,
+            focus_envelope: None,
+            cwd: None,
+            mock: false,
+            created_at: 100.0,
+        });
+        assert_eq!(thread.events.len(), 1);
+        assert_eq!(thread.events[0].kind, ThreadEventKind::Queued);
+        thread.push_event(
+            100.4,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(1.0),
+            },
+        );
+        let serialized = serde_json::to_string(&thread).unwrap();
+        let restored: Thread = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.events, thread.events);
+    }
 }

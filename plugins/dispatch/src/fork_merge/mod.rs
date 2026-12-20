@@ -18,7 +18,9 @@ use crate::forking;
 use crate::git;
 use crate::store::{CONFLICTS_DIR, Store};
 use crate::tx::{AgentInfo, Tx};
-use crate::types::{DispatchId, ForkKind, ForkThread, MergeState, Thread, ThreadStatus};
+use crate::types::{
+    DispatchId, ForkKind, ForkThread, MergeState, Thread, ThreadEventKind, ThreadStatus,
+};
 use crate::{Error, Result};
 use tx_core::state::LlmEngineState;
 
@@ -73,10 +75,22 @@ fn settle(
     now: f64,
     status: ThreadStatus,
     merge: MergeState,
+    events: Vec<ThreadEventKind>,
 ) -> Result<Thread> {
     store.update_thread(id, now, |thread| {
         thread.status = status;
         thread.merge = Some(merge);
+        for event in events {
+            if matches!(event, ThreadEventKind::MergeQueued { .. })
+                && thread
+                    .events
+                    .last()
+                    .is_some_and(|last| matches!(last.kind, ThreadEventKind::MergeQueued { .. }))
+            {
+                continue;
+            }
+            thread.push_event(now, event);
+        }
     })
 }
 
@@ -109,12 +123,14 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
         .agent(&fork.parent_agent)?
         .filter(|parent| parent.state != LlmEngineState::Ended)
     else {
+        let reason = format!("parent {} is not running", fork.parent_agent);
         return settle(
             store,
             id,
             now,
             ThreadStatus::MergeBlocked,
-            stopped(format!("parent {} is not running", fork.parent_agent), now),
+            stopped(reason.clone(), now),
+            vec![ThreadEventKind::MergeBlocked { reason }],
         );
     };
     if matches!(
@@ -134,23 +150,26 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
                 ),
                 now,
             ),
+            vec![ThreadEventKind::MergeQueued {
+                fork: fork.fork_agent.clone(),
+                parent: fork.parent_agent.clone(),
+            }],
         );
     }
     let dirty = git::tracked_changes(&parent.working_directory)?;
     if !dirty.is_empty() {
+        let reason = format!(
+            "{} has uncommitted changes: {}",
+            parent.name,
+            dirty.join(", ")
+        );
         return settle(
             store,
             id,
             now,
             ThreadStatus::MergeBlocked,
-            stopped(
-                format!(
-                    "{} has uncommitted changes: {}",
-                    parent.name,
-                    dirty.join(", ")
-                ),
-                now,
-            ),
+            stopped(reason.clone(), now),
+            vec![ThreadEventKind::MergeBlocked { reason }],
         );
     }
     let fork_agent = tx
@@ -159,37 +178,35 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
     let fork_directory = &fork_agent.working_directory;
     let unsaved = git::tracked_changes(fork_directory)?;
     if !unsaved.is_empty() {
+        let reason = format!(
+            "{} has uncommitted changes ({}); ask it to commit: tx dispatch followup {id} -- commit your work",
+            fork.fork_agent,
+            unsaved.join(", ")
+        );
         return settle(
             store,
             id,
             now,
             ThreadStatus::MergeBlocked,
-            stopped(
-                format!(
-                    "{} has uncommitted changes ({}); ask it to commit: tx dispatch followup {id} -- commit your work",
-                    fork.fork_agent,
-                    unsaved.join(", ")
-                ),
-                now,
-            ),
+            stopped(reason.clone(), now),
+            vec![ThreadEventKind::MergeBlocked { reason }],
         );
     }
     let fork_head = git::head(fork_directory)?;
     let commits = git::commits_between(fork_directory, &fork.base_sha, &fork_head)?;
     if commits.is_empty() {
+        let reason = format!(
+            "{} has no commits since {}",
+            fork.fork_agent,
+            short(&fork.base_sha)
+        );
         return settle(
             store,
             id,
             now,
             ThreadStatus::MergeBlocked,
-            stopped(
-                format!(
-                    "{} has no commits since {}",
-                    fork.fork_agent,
-                    short(&fork.base_sha)
-                ),
-                now,
-            ),
+            stopped(reason.clone(), now),
+            vec![ThreadEventKind::MergeBlocked { reason }],
         );
     }
     let files = git::files_between(fork_directory, &fork.base_sha, &fork_head)?;
@@ -206,6 +223,10 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
             &error,
             aborted.err(),
         )?;
+        let reason = format!(
+            "cherry-pick conflicted and was aborted; see {}",
+            note_path.display()
+        );
         return settle(
             store,
             id,
@@ -214,13 +235,11 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
             MergeState {
                 commits,
                 files,
-                note: Some(format!(
-                    "cherry-pick conflicted and was aborted; see {}",
-                    note_path.display()
-                )),
+                note: Some(reason.clone()),
                 note_path: Some(note_path),
                 at: now,
             },
+            vec![ThreadEventKind::MergeBlocked { reason }],
         );
     }
     let subjects = git::subjects(fork_directory, &commits)?;
@@ -228,8 +247,15 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
         &parent.name,
         &merge_summary(&thread, &fork, &subjects, &files),
     )?;
+    let mut events = vec![ThreadEventKind::Merged {
+        fork: fork.fork_agent.clone(),
+        parent: fork.parent_agent.clone(),
+    }];
     if fork_agent.state != LlmEngineState::Ended {
         tx.stop(&fork.fork_agent)?;
+        events.push(ThreadEventKind::Stopped {
+            agent: fork.fork_agent.clone(),
+        });
     }
     settle(
         store,
@@ -243,6 +269,7 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
             note_path: None,
             at: now,
         },
+        events,
     )
 }
 

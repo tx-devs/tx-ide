@@ -42,7 +42,9 @@ fn paint(role: Role) -> Style {
     Style::default().fg(foreground).bg(Color::Reset)
 }
 
-use crate::types::{ClassifierKind, Correction, LedgerEntry, Stage, Thread, ThreadStatus};
+use crate::types::{
+    ClassifierKind, Correction, LedgerEntry, Stage, Thread, ThreadEventKind, ThreadStatus,
+};
 
 use super::app::{App, Choice, InputMode, card_question, choices, is_pending, outcome};
 use super::client::sanitize_single_line;
@@ -58,7 +60,7 @@ const NOTE_INDENT: &str = "    ";
 const KEYS_INSERT: &str =
     "Enter send · Alt+Enter newline · Esc NORMAL · PgUp/PgDn scroll · Tab decision · F1 help";
 const KEYS_NORMAL: &str =
-    "j/k move · Enter pick · y/n 1-9 · h/l decision · i insert · gg/G · q quit · ? help";
+    "j/k move · Enter pick · y/n 1-9 · h/l decision · t trace · i insert · gg/G · q quit · ? help";
 const CARD_HINT_INSERT: &str = "Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel";
 const CARD_HINT_NORMAL: &str =
     "j/k choose · Enter pick · 1-9 pick · y approve · n cancel · i type a new line";
@@ -96,8 +98,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "[NORMAL] chat",
         &[
             ("Ctrl-u / Ctrl-d", "scroll half a page up / down"),
-            ("gg / G", "oldest / newest"),
-            ("PgUp/PgDn, wheel", "scroll (either mode)"),
+            (
+                "gg / G, PgUp/PgDn",
+                "oldest / newest, scroll (either mode, wheel)",
+            ),
+            ("t", "toggle event trace on the latest thread"),
         ],
     ),
     (
@@ -115,6 +120,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "Commands (type, then Enter)",
         &[
             ("/explain [N]", "show / hide thread N's routing note"),
+            ("/trace [N|all]", "show / hide thread step timeline"),
             ("/merge N", "merge thread N's change fork back"),
             ("/help", "toggle this help"),
         ],
@@ -262,6 +268,323 @@ fn top_probabilities(map: &BTreeMap<String, f64>) -> String {
         .join(", ")
 }
 
+/// Formats a non-negative duration in seconds (`4.5s` under a minute, `1m05s` above).
+pub fn format_duration(seconds: f64) -> String {
+    let seconds = seconds.max(0.0);
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let total = seconds.floor() as u64;
+        let minutes = total / 60;
+        let remainder = total % 60;
+        format!("{minutes}m{remainder:02}s")
+    }
+}
+
+/// Local wall-clock `HH:MM:SS` for an epoch-seconds timestamp.
+pub fn format_clock(timestamp: f64) -> String {
+    let seconds = timestamp.floor() as libc::time_t;
+    // SAFETY: `tm` is plain data; `localtime_r` fills it from `seconds`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    unsafe { libc::localtime_r(&seconds, &mut tm) };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+fn format_routed(
+    classifier: &str,
+    intent: &str,
+    target: Option<&str>,
+    confidence: Option<f64>,
+) -> String {
+    match (target, confidence) {
+        (Some(target), Some(confidence)) => {
+            format!("{classifier}: {intent} → {target} ({confidence:.2})")
+        }
+        (Some(target), None) => format!("{classifier}: {intent} → {target}"),
+        (None, Some(confidence)) => format!("{classifier}: {intent} ({confidence:.2})"),
+        (None, None) => format!("{classifier}: {intent}"),
+    }
+}
+
+/// Compact 1-line flow breadcrumb shown under `> <user text>`, with live ticking timer while
+/// active and final duration once completed.
+pub fn breadcrumb(thread: &Thread, now: f64) -> String {
+    let elapsed = if thread.status.is_active() {
+        format!("{}…", format_duration(now - thread.created_at))
+    } else {
+        let end = thread
+            .events
+            .last()
+            .map_or(thread.updated_at, |event| event.at);
+        format_duration(end - thread.created_at)
+    };
+    if thread.events.is_empty() {
+        let status = serde_json::to_value(thread.status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let summary = match (&thread.fork, &thread.target) {
+            (Some(fork), _) => format!("{status} → {}", fork.fork_agent),
+            (None, Some(target)) => format!("{status} → {target}"),
+            (None, None) => status,
+        };
+        return format!("#{}  [{elapsed}] {summary}", thread.id);
+    }
+    let has_routed = thread
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ThreadEventKind::Routed { .. }));
+    let has_resolved = thread
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ThreadEventKind::DecisionResolved { .. }));
+    let has_spawned = thread
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ThreadEventKind::Spawned { .. }));
+    let has_merged = thread
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ThreadEventKind::Merged { .. }));
+    let has_terminal = thread.events.iter().any(|event| {
+        matches!(
+            event.kind,
+            ThreadEventKind::Answered { .. }
+                | ThreadEventKind::Spawned { .. }
+                | ThreadEventKind::Merged { .. }
+                | ThreadEventKind::MergeBlocked { .. }
+                | ThreadEventKind::Failed { .. }
+                | ThreadEventKind::DecisionResolved { .. }
+        )
+    });
+    let mut segments: Vec<String> = Vec::new();
+    for event in &thread.events {
+        match &event.kind {
+            ThreadEventKind::Queued => {
+                if !has_routed {
+                    segments.push("queued".to_owned());
+                }
+            }
+            ThreadEventKind::Routed {
+                classifier,
+                intent,
+                target,
+                confidence,
+            } => segments.push(format_routed(
+                classifier,
+                intent,
+                target.as_deref(),
+                *confidence,
+            )),
+            ThreadEventKind::AwaitingDecision { kind } => {
+                if !has_resolved {
+                    segments.push(format!("awaiting {kind}"));
+                }
+            }
+            ThreadEventKind::DecisionResolved { choice, target } => {
+                match (choice.as_str(), target.as_deref()) {
+                    ("redirected", Some(agent)) => segments.push(format!("redirected → {agent}")),
+                    _ => segments.push(choice.clone()),
+                }
+            }
+            ThreadEventKind::Started {
+                kind,
+                agent,
+                model,
+                fallback,
+                ..
+            } => {
+                let model_suffix = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                let segment = match kind.as_str() {
+                    "qa-fork" | "change-fork" => format!("fork {agent}{model_suffix}"),
+                    "ask" if fallback.is_some() => {
+                        format!("fork fallback → ask {agent}{model_suffix}")
+                    }
+                    "ask" => format!("ask {agent}{model_suffix}"),
+                    "spawn-job" if has_spawned => "spawn-job".to_owned(),
+                    "spawn-job" => format!("spawn-job {agent}{model_suffix}"),
+                    "ide-job" => format!("ide-job {agent}{model_suffix}"),
+                    "send" => format!("send {agent}{model_suffix}"),
+                    other => format!("{other} {agent}{model_suffix}"),
+                };
+                segments.push(segment);
+            }
+            ThreadEventKind::Spawned { agent, model, tags } => {
+                let tags_suffix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                let model_suffix = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                segments.push(format!("{agent}{tags_suffix}{model_suffix}"));
+            }
+            ThreadEventKind::Answered { .. } => segments.push("answered".to_owned()),
+            ThreadEventKind::MergeQueued { parent, .. } => {
+                if !has_merged {
+                    segments.push(format!("merge queued → {parent}"));
+                }
+            }
+            ThreadEventKind::Merged { parent, .. } => segments.push(format!("merged → {parent}")),
+            ThreadEventKind::MergeBlocked { .. } => segments.push("merge blocked".to_owned()),
+            ThreadEventKind::Stopped { .. } => {
+                if !has_terminal {
+                    segments.push("stopped".to_owned());
+                }
+            }
+            ThreadEventKind::Failed { .. } => segments.push("failed".to_owned()),
+        }
+    }
+    format!("#{}  [{elapsed}] {}", thread.id, segments.join(" → "))
+}
+
+/// Expanded step-by-step timeline for `/trace [N|all]` and NORMAL `t`, with wall-clock time,
+/// relative offset, and per-step / live running durations.
+pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
+    if thread.events.is_empty() {
+        return vec!["no events recorded for this thread".to_owned()];
+    }
+    let mut started_at: BTreeMap<String, f64> = BTreeMap::new();
+    let mut last_spawn_job_start: Option<f64> = None;
+    let mut rows = Vec::with_capacity(thread.events.len());
+    for (index, event) in thread.events.iter().enumerate() {
+        let clock = format_clock(event.at);
+        let offset = format!("+{}", format_duration(event.at - thread.created_at));
+        let later_events = &thread.events[index + 1..];
+        let detail = match &event.kind {
+            ThreadEventKind::Queued => "queued".to_owned(),
+            ThreadEventKind::Routed {
+                classifier,
+                intent,
+                target,
+                confidence,
+            } => format!(
+                "routed  {}",
+                format_routed(classifier, intent, target.as_deref(), *confidence)
+            ),
+            ThreadEventKind::AwaitingDecision { kind } => {
+                let waiting = thread.status.is_active()
+                    && !later_events.iter().any(|later| {
+                        matches!(
+                            later.kind,
+                            ThreadEventKind::DecisionResolved { .. }
+                                | ThreadEventKind::Failed { .. }
+                        )
+                    });
+                if waiting {
+                    format!(
+                        "awaiting {kind}  [{} running]",
+                        format_duration(now - event.at)
+                    )
+                } else {
+                    format!("awaiting {kind}")
+                }
+            }
+            ThreadEventKind::DecisionResolved { choice, target } => match target.as_deref() {
+                Some(agent) => format!("decision  {choice} → {agent}"),
+                None => format!("decision  {choice}"),
+            },
+            ThreadEventKind::Started {
+                kind,
+                agent,
+                parent,
+                model,
+                fallback,
+            } => {
+                started_at.insert(agent.clone(), event.at);
+                if kind == "spawn-job" {
+                    last_spawn_job_start = Some(event.at);
+                }
+                let parent_part = parent
+                    .as_deref()
+                    .map(|parent| format!(" (of {parent})"))
+                    .unwrap_or_default();
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                let fallback_part = fallback
+                    .as_deref()
+                    .map(|fallback| format!(" · fallback: {}", sanitize_single_line(fallback)))
+                    .unwrap_or_default();
+                let ended_later = later_events.iter().any(|later| match &later.kind {
+                    ThreadEventKind::Answered { agent: other, .. }
+                    | ThreadEventKind::Stopped { agent: other } => other == agent,
+                    ThreadEventKind::Spawned { .. } if kind == "spawn-job" => true,
+                    ThreadEventKind::Merged { fork, .. } if fork == agent => true,
+                    ThreadEventKind::Failed { .. } => true,
+                    _ => false,
+                });
+                let running_part = if kind != "send" && !ended_later && thread.status.is_active() {
+                    format!("  [{} running]", format_duration(now - event.at))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "started  {kind} {agent}{parent_part}{model_part}{fallback_part}{running_part}"
+                )
+            }
+            ThreadEventKind::Spawned { agent, model, tags } => {
+                let tags_part = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                let duration_part = last_spawn_job_start
+                    .map(|start| format!("  [{}]", format_duration(event.at - start)))
+                    .unwrap_or_default();
+                format!("spawned  {agent}{tags_part}{model_part}{duration_part}")
+            }
+            ThreadEventKind::Answered { agent, model } => {
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                let duration_part = started_at
+                    .get(agent)
+                    .map(|start| format!("  [{}]", format_duration(event.at - start)))
+                    .unwrap_or_default();
+                format!("answered  {agent}{model_part}{duration_part}")
+            }
+            ThreadEventKind::MergeQueued { fork, parent } => {
+                format!("merge-queued  {fork} → {parent}")
+            }
+            ThreadEventKind::Merged { fork, parent } => {
+                let duration_part = started_at
+                    .get(fork)
+                    .map(|start| format!("  [{}]", format_duration(event.at - start)))
+                    .unwrap_or_default();
+                format!("merged  {fork} → {parent}{duration_part}")
+            }
+            ThreadEventKind::MergeBlocked { reason } => {
+                format!("merge-blocked  {}", sanitize_single_line(reason))
+            }
+            ThreadEventKind::Stopped { agent } => {
+                let duration_part = started_at
+                    .get(agent)
+                    .map(|start| format!("  [{}]", format_duration(event.at - start)))
+                    .unwrap_or_default();
+                format!("stopped  {agent}{duration_part}")
+            }
+            ThreadEventKind::Failed { reason } => {
+                format!("failed  {}", sanitize_single_line(reason))
+            }
+        };
+        rows.push(format!("{clock}  {offset:>6}  {detail}"));
+    }
+    rows
+}
+
 /// Every transcript row at `width` columns, oldest thread first.
 pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -296,9 +619,21 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 });
             }
         }
+        push_wrapped(
+            &mut lines,
+            CONTINUATION,
+            &breadcrumb(thread, app.now),
+            width,
+            note,
+        );
         let style = outcome_style(thread);
         for text in outcome(thread) {
             push_wrapped(&mut lines, CONTINUATION, &text, width, style);
+        }
+        if app.is_traced(thread.id) {
+            for text in trace_lines(thread, app.now) {
+                push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
+            }
         }
         if app.explained.contains(&thread.id) {
             for text in explanation_lines(thread, app) {
@@ -779,8 +1114,8 @@ mod tests {
     #[test]
     fn the_transcript_reads_oldest_first_with_the_choice_card_over_the_input() {
         let app = conversation();
-        let text = render_snapshot(&app, 100, 30);
-        check_snapshot("chat-100x30.txt", &text);
+        let text = render_snapshot(&app, 100, 34);
+        check_snapshot("chat-100x34.txt", &text);
         let position = |needle: &str| {
             text.find(needle)
                 .unwrap_or_else(|| panic!("{needle}: {text}"))
@@ -943,7 +1278,7 @@ mod tests {
     fn explain_adds_a_compact_routing_note_under_its_thread() {
         let mut app = conversation();
         app.explained.insert(1);
-        let text = render_snapshot(&app, 110, 30);
+        let text = render_snapshot(&app, 110, 38);
         assert!(text.contains("    why: rule matched"), "{text}");
         assert!(text.contains("loading the routing explanation…"), "{text}");
         app.push_ledger_entry(LedgerEntry::Decision {
@@ -969,7 +1304,7 @@ mod tests {
             },
             shadowed: true,
         });
-        let text = render_snapshot(&app, 110, 30);
+        let text = render_snapshot(&app, 110, 38);
         assert!(
             text.contains("stage: classifier · rule: forward p=0.96"),
             "{text}"
@@ -1028,7 +1363,7 @@ mod tests {
     #[test]
     fn the_palette_is_calm_no_solid_blocks_accent_prompt_and_mode_badges() {
         let draw = |app: &App| {
-            let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+            let mut terminal = Terminal::new(TestBackend::new(100, 34)).expect("test backend");
             terminal
                 .draw(|frame| render(app, frame))
                 .expect("draw frame");
@@ -1134,6 +1469,237 @@ mod tests {
             bottom < 31,
             "the overlay is {} rows; the popup has 31",
             bottom + 1
+        );
+    }
+
+    #[test]
+    fn breadcrumbs_render_live_timers_and_completed_flow_summaries() {
+        let mut ask_thread = sample_thread(64, ThreadStatus::Reading, None);
+        ask_thread.text = "who is idle?".to_owned();
+        ask_thread.created_at = 1_000.0;
+        ask_thread.updated_at = 1_000.5;
+        ask_thread.push_event(1_000.0, ThreadEventKind::Queued);
+        ask_thread.push_event(
+            1_000.4,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(1.0),
+            },
+        );
+        ask_thread.push_event(
+            1_000.5,
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: "dispatch-ask-64".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+
+        let mut app = App::new(1_003.2);
+        app.set_threads(vec![ask_thread.clone()]);
+        let live_text = render_snapshot(&app, 110, 24);
+        assert!(
+            live_text.contains(
+                "#64  [3.2s…] jev: read (1.00) → ask dispatch-ask-64 (claude-sonnet-5-5)"
+            ),
+            "{live_text}"
+        );
+        app.now = 1_005.7;
+        let ticked_text = render_snapshot(&app, 110, 24);
+        assert!(ticked_text.contains("#64  [5.7s…]"), "{ticked_text}");
+
+        // Once answered and stopped, the breadcrumb freezes at the final duration.
+        ask_thread.status = ThreadStatus::Answered;
+        ask_thread.answer = Some("alpha is idle.".to_owned());
+        ask_thread.push_event(
+            1_004.5,
+            ThreadEventKind::Answered {
+                agent: "dispatch-ask-64".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            },
+        );
+        ask_thread.push_event(
+            1_004.5,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-ask-64".to_owned(),
+            },
+        );
+        assert_eq!(
+            breadcrumb(&ask_thread, 1_050.0),
+            "#64  [4.5s] jev: read (1.00) → ask dispatch-ask-64 (claude-sonnet-5-5) → answered"
+        );
+
+        // Targeted Q&A fork breadcrumb.
+        let mut qa_thread = sample_thread(16, ThreadStatus::Answered, Some("add-rate-limiting"));
+        qa_thread.created_at = 2_000.0;
+        qa_thread.push_event(2_000.0, ThreadEventKind::Queued);
+        qa_thread.push_event(
+            2_000.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: Some("add-rate-limiting".to_owned()),
+                confidence: Some(0.79),
+            },
+        );
+        qa_thread.push_event(
+            2_000.6,
+            ThreadEventKind::Started {
+                kind: "qa-fork".to_owned(),
+                agent: "add-rate-limiting-qa-16".to_owned(),
+                parent: Some("add-rate-limiting".to_owned()),
+                model: Some("claude-opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        qa_thread.push_event(
+            2_006.5,
+            ThreadEventKind::Answered {
+                agent: "add-rate-limiting-qa-16".to_owned(),
+                model: Some("claude-opus-5-5".to_owned()),
+            },
+        );
+        assert_eq!(
+            breadcrumb(&qa_thread, 2_100.0),
+            "#16  [6.5s] jev: read → add-rate-limiting (0.79) → fork add-rate-limiting-qa-16 (claude-opus-5-5) → answered"
+        );
+
+        // Spawn breadcrumb.
+        let mut spawn_thread = sample_thread(61, ThreadStatus::Done, Some("readme-audit-summary"));
+        spawn_thread.created_at = 3_000.0;
+        spawn_thread.push_event(3_000.0, ThreadEventKind::Queued);
+        spawn_thread.push_event(
+            3_000.5,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "spawn".to_owned(),
+                target: None,
+                confidence: Some(1.0),
+            },
+        );
+        spawn_thread.push_event(
+            3_000.5,
+            ThreadEventKind::AwaitingDecision {
+                kind: "spawn".to_owned(),
+            },
+        );
+        spawn_thread.push_event(
+            3_004.0,
+            ThreadEventKind::DecisionResolved {
+                choice: "confirmed".to_owned(),
+                target: None,
+            },
+        );
+        spawn_thread.push_event(
+            3_004.2,
+            ThreadEventKind::Started {
+                kind: "spawn-job".to_owned(),
+                agent: "dispatch-spawn-61".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        spawn_thread.push_event(
+            3_018.2,
+            ThreadEventKind::Spawned {
+                agent: "readme-audit-summary".to_owned(),
+                model: Some("gemini-4-neon".to_owned()),
+                tags: vec!["project".to_owned()],
+            },
+        );
+        spawn_thread.push_event(
+            3_018.2,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-spawn-61".to_owned(),
+            },
+        );
+        assert_eq!(
+            breadcrumb(&spawn_thread, 3_100.0),
+            "#61  [18.2s] jev: spawn (1.00) → confirmed → spawn-job → readme-audit-summary [project] (gemini-4-neon)"
+        );
+    }
+
+    #[test]
+    fn trace_renders_wall_clock_offsets_step_durations_and_live_running_steps() {
+        let mut active = sample_thread(10, ThreadStatus::Reading, None);
+        active.text = "status across agents?".to_owned();
+        active.created_at = 1_700_000_000.0;
+        active.updated_at = 1_700_000_000.5;
+        active.push_event(1_700_000_000.0, ThreadEventKind::Queued);
+        active.push_event(
+            1_700_000_000.4,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(0.98),
+            },
+        );
+        active.push_event(
+            1_700_000_000.5,
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: "dispatch-ask-10".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+
+        let clock = format_clock(1_700_000_000.0);
+        assert_eq!(clock.len(), 8);
+        assert_eq!(&clock[2..3], ":");
+        assert_eq!(&clock[5..6], ":");
+
+        let mut app = App::new(1_700_000_003.7);
+        app.set_threads(vec![active.clone()]);
+        app.traced.insert(10);
+        let running_text = render_snapshot(&app, 110, 24);
+        assert!(
+            running_text.contains(&format!("{clock}   +0.0s  queued")),
+            "{running_text}"
+        );
+        assert!(
+            running_text.contains("+0.4s  routed  jev: read (0.98)"),
+            "{running_text}"
+        );
+        assert!(
+            running_text
+                .contains("started  ask dispatch-ask-10 (claude-sonnet-5-5)  [3.2s running]"),
+            "{running_text}"
+        );
+
+        // Once answered and stopped, the running marker disappears and durations show on end events.
+        active.status = ThreadStatus::Answered;
+        active.answer = Some("all idle.".to_owned());
+        active.push_event(
+            1_700_000_004.5,
+            ThreadEventKind::Answered {
+                agent: "dispatch-ask-10".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            },
+        );
+        active.push_event(
+            1_700_000_004.6,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-ask-10".to_owned(),
+            },
+        );
+        app.upsert_thread(active);
+        let done_text = render_snapshot(&app, 110, 24);
+        assert!(!done_text.contains("running]"), "{done_text}");
+        assert!(
+            done_text.contains("+4.5s  answered  dispatch-ask-10 (claude-sonnet-5-5)  [4.0s]"),
+            "{done_text}"
+        );
+        assert!(
+            done_text.contains("+4.6s  stopped  dispatch-ask-10  [4.1s]"),
+            "{done_text}"
         );
     }
 }
