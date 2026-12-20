@@ -47,8 +47,9 @@ tx inbox post --kind blocked --priority urgent --title "No AWS credentials: depl
   --summary "This worktree has no AWS credentials, so the deploy stopped before touching anything."
 ```
 
-- `--title`: a crisp headline of a few words, the answer or the ask first. It is what the list
-  shows; without one, the inbox derives it from the summary's first heading or sentence.
+- `--title`: a crisp headline of at most 80 characters, the answer or the ask first (longer
+  titles are rejected by `tx inbox post`). It is what the list shows in full, wrapped cleanly;
+  without one, the inbox derives it cleanly from the summary's first heading or sentence.
 - `--summary`: the message itself, as long as it needs to be (paragraphs are kept), the answer
   first. Longer material goes into a `tx artifact` (follow the `tx-artifacts` skill).
 - `--artifact <id>`: attach an artifact; repeat it for several. Artifact ids mentioned in the

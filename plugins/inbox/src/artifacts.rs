@@ -176,6 +176,7 @@ mod tests {
                 kind: Kind::Done,
                 summary: summary.to_owned(),
                 title: None,
+                prompt: None,
 
                 artifacts: artifact.map(str::to_owned).into_iter().collect(),
                 priority: Priority::Normal,

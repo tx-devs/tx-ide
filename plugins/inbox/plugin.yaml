@@ -10,7 +10,7 @@ settings:
 
 verbs:
   - name: inbox
-    usage: "inbox [ls [--all] [--json] | show <item> | post [--title T] --summary T [--artifact ID]… | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox"
+    usage: "inbox [ls [--all] [--json] | show <item> | post [--title T] --summary T [--prompt T] [--artifact ID]… | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox"
     bin: tx-inbox
     args: [inbox]
   - name: _inbox-resident

@@ -1,6 +1,6 @@
  Inbox  needs you · 1 of 1 open · 1 new  (f: all open)
 ┌ Items ───────────────────────────────────────────────────┐
-│▸ just now rate-limiter [backend, api]  done  📎  2        │
+│▸ rate-limiter [backend, api]  just now  [2 artifacts]    │
 │  Implemented token-bucket rate limiting for the public   │
 │  API with per-key quotas.                                │
 │                                                          │

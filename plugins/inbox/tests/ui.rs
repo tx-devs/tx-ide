@@ -18,6 +18,7 @@ fn post(agent: &str, kind: Kind, summary: &str) -> Post {
         kind,
         summary: summary.to_owned(),
         title: None,
+        prompt: None,
 
         artifacts: Vec::new(),
         priority: Priority::Normal,
@@ -360,17 +361,22 @@ fn the_calm_palette_no_solid_blocks_accent_selection_sky_agents_rose_urgent() {
     );
     let (x, y) = find("▸");
     assert_eq!(buffer[(x, y)].fg, calm::ACCENT, "the selection");
+    let (x, y) = find("alpha  1m");
+    assert_eq!(buffer[(x, y)].fg, calm::SKY, "sender first in sky blue");
+    assert_eq!(buffer[(x + 7, y)].fg, calm::MUTED, "the age");
     let (x, y) = find("waiting urgent");
     assert_eq!(buffer[(x, y)].fg, calm::AMBER, "needs a reply");
     assert_eq!(buffer[(x + 8, y)].fg, calm::ROSE, "urgent");
-    let (x, y) = find("1m alpha");
-    assert_eq!(buffer[(x, y)].fg, calm::MUTED, "the age");
-    assert_eq!(buffer[(x + 3, y)].fg, calm::SKY, "agent names");
-    let (x, y) = find("beta  done");
+    let (x, y) = find("beta  10m  [1 artifact]");
+    assert_eq!(buffer[(x, y)].fg, calm::SKY, "beta sender");
     assert_eq!(
-        buffer[(x + 6, y)].fg,
-        calm::MUTED,
-        "done is calm, not green"
+        buffer[(x + 11, y)].fg,
+        calm::ACCENT,
+        "artifact badge in terracotta accent"
+    );
+    assert!(
+        !text.contains("beta  10m  done"),
+        "done label removed from list rows: {text}"
     );
     let (x, y) = find("┌ Items");
     assert_eq!(buffer[(x, y)].fg, calm::RULE, "muted rules");
@@ -385,6 +391,10 @@ fn the_list_shows_title_and_attachment_count_and_the_detail_the_whole_message() 
         Kind::Done,
         "Implemented token-bucket rate limiting for the public API with per-key quotas.\n\nAll 42 \
          tests pass; the plan is in artifact 0036d582 and the diff is ready for review.",
+    );
+    long.prompt = Some(
+        "Add per-key token-bucket rate limiting for the public API and run the full test suite."
+            .to_owned(),
     );
     long.artifacts = vec!["5f58ae68".to_owned()];
     let id = inbox.upsert(long, NOW - 5.0);
@@ -403,10 +413,17 @@ fn the_list_shows_title_and_attachment_count_and_the_detail_the_whole_message() 
     );
     let screen = draw(&app, 60, 16);
     check_snapshot("ui-card-60x16.txt", &screen);
-    // 📎 is two columns wide: the buffer keeps a blank cell after it.
     assert!(
-        screen.contains("▸ just now rate-limiter [backend, api]  done  📎  2"),
+        screen.contains("▸ rate-limiter [backend, api]  just now  [2 artifacts]"),
         "{screen}"
+    );
+    assert!(
+        !screen.contains("  done"),
+        "done badge is not shown in the list: {screen}"
+    );
+    assert!(
+        !screen.contains("You >"),
+        "prompt is not shown in the list: {screen}"
     );
     assert!(
         screen.contains("Implemented token-bucket rate limiting"),
@@ -442,13 +459,77 @@ fn the_list_shows_title_and_attachment_count_and_the_detail_the_whole_message() 
         at("│Implemented token-bucket rate limiting for the public API")
             < at("rate-limiter [backend, api] · done")
     );
+    assert!(at("rate-limiter [backend, api] · done") < at("Artifacts (2):"));
+    assert!(at("Artifacts (2):") < at("  • 0036d582  PR 3 plan  [o to open]"));
+    assert!(at("  • 0036d582  PR 3 plan  [o to open]") < at("  • 5f58ae68  [o to open]"));
     assert!(
-        at("rate-limiter [backend, api] · done") < at("Attachments (o opens the first in nvim)")
+        at("  • 5f58ae68  [o to open]")
+            < at("You > Add per-key token-bucket rate limiting for the public API")
     );
-    assert!(at("Attachments (o opens") < at("artifact 0036d582 (PR 3 plan)"));
-    assert!(at("artifact 0036d582 (PR 3 plan)") < at("artifact 5f58ae68"));
     assert!(
-        at("artifact 5f58ae68") < at("All 42 tests pass"),
-        "then the full message"
+        at("You > Add per-key token-bucket rate limiting for the public API")
+            < at("All 42 tests pass"),
+        "prompt appears right above the full reply"
     );
+}
+
+#[test]
+fn list_shows_kind_badges_only_for_actionable_kinds() {
+    let mut inbox = Inbox::default();
+    inbox.upsert(post("a-wait", Kind::Waiting, "Wait."), NOW - 10.0);
+    inbox.upsert(post("b-block", Kind::Blocked, "Block."), NOW - 20.0);
+    inbox.upsert(post("c-decide", Kind::Decision, "Decide."), NOW - 30.0);
+    inbox.upsert(post("d-ask", Kind::DispatchQuestion, "Ask."), NOW - 40.0);
+    inbox.upsert(post("e-done", Kind::Done, "Done."), NOW - 50.0);
+    inbox.upsert(post("f-fyi", Kind::Fyi, "Fyi."), NOW - 60.0);
+    let mut app = App::new(&inbox, NOW, Pane::List);
+    app.handle_key(key(KeyCode::Char('f')));
+    let screen = draw(&app, 80, 24);
+    assert!(screen.contains("a-wait  just now  waiting"), "{screen}");
+    assert!(screen.contains("b-block  just now  blocked"), "{screen}");
+    assert!(screen.contains("c-decide  just now  decision"), "{screen}");
+    assert!(screen.contains("d-ask  just now  question"), "{screen}");
+    assert!(screen.contains("e-done  just now "), "{screen}");
+    assert!(screen.contains("f-fyi  1m "), "{screen}");
+    assert!(!screen.contains("  done"), "{screen}");
+    assert!(!screen.contains("  fyi"), "{screen}");
+}
+
+#[test]
+fn titles_wrap_in_full_without_ellipsis_in_list_and_detail() {
+    let mut inbox = Inbox::default();
+    let mut item = post("worker", Kind::Done, "Full details in the body.");
+    item.title = Some(
+        "Implemented per-key token-bucket rate limiting across all public endpoints".to_owned(),
+    );
+    let id = inbox.upsert(item, NOW - 5.0);
+
+    // Narrow list pane: title wraps across 3+ lines without clipping or '…'.
+    let mut app = App::new(&inbox, NOW, Pane::List);
+    let list_screen = draw(&app, 32, 12);
+    assert!(!list_screen.contains('…'), "{list_screen}");
+    for word in [
+        "Implemented",
+        "token-bucket",
+        "limiting",
+        "public",
+        "endpoints",
+    ] {
+        assert!(list_screen.contains(word), "{word}: {list_screen}");
+    }
+
+    // Narrow detail pane: title wraps cleanly in full without '…'.
+    app.pane = Pane::Detail;
+    app.follow(Some(&id));
+    let detail_screen = draw(&app, 32, 12);
+    assert!(!detail_screen.contains('…'), "{detail_screen}");
+    for word in [
+        "Implemented",
+        "token-bucket",
+        "limiting",
+        "public",
+        "endpoints",
+    ] {
+        assert!(detail_screen.contains(word), "{word}: {detail_screen}");
+    }
 }

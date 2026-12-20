@@ -71,10 +71,14 @@ impl Sink {
                 match change {
                     Change::Upsert(kind) => {
                         let reply = summary.expect("read for an upsert");
-                        let posted_open = inbox
-                            .open_index(&format!("agent:{}", agent.name))
-                            .is_some_and(|index| inbox.items[index].source == Source::Post);
-                        if kind == Kind::Done && posted_open {
+                        let open = inbox.open_index(&format!("agent:{}", agent.name));
+                        if kind == Kind::Done
+                            && let Some(index) = open
+                            && inbox.items[index].source == Source::Post
+                        {
+                            if inbox.items[index].prompt.is_none() {
+                                inbox.items[index].prompt = reply.prompt;
+                            }
                             return inbox.clone();
                         }
                         inbox.upsert(
@@ -84,6 +88,7 @@ impl Sink {
                                 kind,
                                 summary: reply.summary.clone(),
                                 title: None,
+                                prompt: reply.prompt.clone(),
 
                                 artifacts: Vec::new(),
                                 priority: Priority::Normal,

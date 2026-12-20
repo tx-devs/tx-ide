@@ -59,10 +59,18 @@ pub struct Candidate {
 }
 
 fn blocks(content: &Value, expected: &str) -> Option<String> {
+    blocks_any(content, &[expected])
+}
+
+fn blocks_any(content: &Value, expected: &[&str]) -> Option<String> {
     let text = content
         .as_array()?
         .iter()
-        .filter(|block| block["type"] == expected)
+        .filter(|block| {
+            block["type"]
+                .as_str()
+                .is_some_and(|kind| expected.contains(&kind))
+        })
         .filter_map(|block| block["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
@@ -209,12 +217,102 @@ pub fn summarize_line(text: &str) -> String {
     bounded(&collapse(text), LINE_CHARACTERS)
 }
 
+/// Strips an outer `<tag ...>…</tag>` (or `<tag>…</tag>`) wrapper.
+fn strip_tag_pair<'text>(text: &'text str, tag: &str) -> Option<&'text str> {
+    let rest = text.strip_prefix('<')?.strip_prefix(tag)?;
+    let open_end = match rest.as_bytes().first() {
+        Some(b'>') => 0,
+        Some(byte) if byte.is_ascii_whitespace() => rest.find('>')?,
+        _ => return None,
+    };
+    let after_open = &rest[open_end + 1..];
+    let closing = format!("</{tag}>");
+    after_open.strip_suffix(&closing)
+}
+
+/// Strips a leading self-closing `<tx-command-prompt …/>` focus envelope.
+fn strip_command_prompt(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<tx-command-prompt")?;
+    let next = rest.chars().next()?;
+    if next.is_alphanumeric() || next == '_' || next == '-' {
+        return None;
+    }
+    let close = rest.find('>')?;
+    if !rest[..close].ends_with('/') {
+        return None;
+    }
+    Some(&rest[close + 1..])
+}
+
+/// Cleans an operator prompt: strips `<from-user ...>…</from-user>`, `<from-agent ...>…</from-agent>`
+/// and `<tx-command-prompt .../>` XML envelopes plus control characters, keeps line breaks, and
+/// caps at [`SUMMARY_CHARACTERS`] characters.
+pub fn clean_prompt(text: &str) -> Option<String> {
+    fn trim_outer(value: &str) -> &str {
+        value.trim_matches(|character: char| character.is_whitespace() || character.is_control())
+    }
+    let mut current = trim_outer(text);
+    while let Some(inner) = strip_tag_pair(current, "from-user")
+        .or_else(|| strip_tag_pair(current, "from-agent"))
+        .or_else(|| strip_command_prompt(current))
+    {
+        current = trim_outer(inner);
+    }
+    let cleaned = summarize(current);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// The cleaned operator prompt carried by a user turn boundary record, if any.
+pub fn user_prompt(engine: Engine, record: &Value) -> Option<String> {
+    let raw = match engine {
+        Engine::Claude => {
+            if record["type"] != "user" || record["isSidechain"] == true || record["isMeta"] == true
+            {
+                return None;
+            }
+            match &record["message"]["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(content) => {
+                    if content.iter().any(|block| block["type"] == "tool_result") {
+                        return None;
+                    }
+                    blocks_any(&record["message"]["content"], &["text"])?
+                }
+                _ => return None,
+            }
+        }
+        Engine::Codex => {
+            let payload = &record["payload"];
+            if record["type"] != "response_item"
+                || payload["type"] != "message"
+                || payload["role"] != "user"
+            {
+                return None;
+            }
+            match &payload["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(_) => blocks_any(&payload["content"], &["input_text", "text"])?,
+                _ => return None,
+            }
+        }
+        Engine::Antigravity => {
+            if record["type"] != "USER_INPUT" {
+                return None;
+            }
+            record["content"].as_str()?.to_owned()
+        }
+    };
+    clean_prompt(&raw)
+}
+
 /// What a bounded read of one transcript found in its current turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scan {
     pub latest_final: Option<String>,
     /// The latest public candidate of either kind.
     pub latest: Option<Candidate>,
+    /// The current turn's cleaned operator prompt, if the boundary carried one.
+    pub prompt: Option<String>,
     pub boundary_seen: bool,
     /// The read began after the file's start.
     pub truncated: bool,
@@ -267,6 +365,7 @@ pub fn scan(engine: Engine, bytes: &[u8], truncated: bool) -> Scan {
             result.boundary_seen = true;
             result.latest_final = None;
             result.latest = None;
+            result.prompt = user_prompt(engine, &record);
             current_message = None;
             continue;
         }
@@ -318,6 +417,7 @@ pub enum ReplySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastReply {
     pub summary: String,
+    pub prompt: Option<String>,
     pub source: ReplySource,
 }
 
@@ -361,38 +461,54 @@ pub fn fallback_text(agent: &Agent) -> String {
     }
 }
 
-fn transcript_reply(core: &TxCore, agent: &Agent) -> Result<Candidate, FallbackReason> {
-    let engine = Engine::of(&agent.engine).ok_or(FallbackReason::EngineUnsupported)?;
+fn transcript_reply(
+    core: &TxCore,
+    agent: &Agent,
+) -> Result<(Candidate, Option<String>), (FallbackReason, Option<String>)> {
+    let engine = Engine::of(&agent.engine).ok_or((FallbackReason::EngineUnsupported, None))?;
     let conversation = core
         .conversation(&agent.id)
-        .map_err(|error| FallbackReason::ConversationUnavailable(error.to_string()))?
-        .ok_or(FallbackReason::ConversationUnknown)?;
+        .map_err(|error| {
+            (
+                FallbackReason::ConversationUnavailable(error.to_string()),
+                None,
+            )
+        })?
+        .ok_or((FallbackReason::ConversationUnknown, None))?;
     let (bytes, truncated) =
         read_tail(&conversation.transcript_path, TAIL_BUDGET).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
+            let reason = if error.kind() == io::ErrorKind::NotFound {
                 FallbackReason::TranscriptMissing
             } else {
                 FallbackReason::TranscriptUnreadable(error.to_string())
-            }
+            };
+            (reason, None)
         })?;
-    select(
-        &scan(engine, &bytes, truncated),
-        agent.state,
-        agent.idle_reason,
-    )
+    let scanned = scan(engine, &bytes, truncated);
+    match select(&scanned, agent.state, agent.idle_reason) {
+        Ok(candidate) => Ok((candidate, scanned.prompt)),
+        Err(reason) => {
+            let prompt = (reason == FallbackReason::NoCurrentPublicReply)
+                .then_some(scanned.prompt)
+                .flatten();
+            Err((reason, prompt))
+        }
+    }
 }
 
 /// `agent`'s last reply by its fresh record: a transcript summary, else a state fallback.
 pub fn last_reply(core: &TxCore, agent: &Agent) -> LastReply {
     match transcript_reply(core, agent) {
-        Ok(candidate) => LastReply {
+        Ok((candidate, prompt)) => LastReply {
             summary: summarize(&candidate.text),
+            prompt,
             source: ReplySource::Transcript {
                 kind: candidate.kind,
             },
         },
-        Err(reason) => LastReply {
+        Err((reason, prompt)) => LastReply {
             summary: fallback_text(agent),
+            prompt,
             source: ReplySource::StateFallback(reason),
         },
     }
@@ -421,6 +537,7 @@ mod tests {
     fn claude_final_joins_blocks_and_skips_thinking_sidechains_and_errors() {
         let scan = scan(Engine::Claude, &fixture("claude.jsonl"), false);
         assert_eq!(scan.malformed_lines, 0);
+        assert_eq!(scan.prompt.as_deref(), Some("Migrate the schema."));
         assert_eq!(
             finished(&scan).unwrap().text,
             "Finished the migration.\nAll tests pass."
@@ -430,6 +547,7 @@ mod tests {
     #[test]
     fn claude_waiting_shows_commentary_of_the_current_turn() {
         let scan = scan(Engine::Claude, &fixture("claude-waiting.jsonl"), false);
+        assert_eq!(scan.prompt.as_deref(), Some("Now run the migration."));
         let candidate = waiting(&scan).unwrap();
         assert_eq!(
             candidate,
@@ -445,6 +563,7 @@ mod tests {
     #[test]
     fn codex_final_answer_only_from_response_items() {
         let scan = scan(Engine::Codex, &fixture("codex.jsonl"), false);
+        assert_eq!(scan.prompt.as_deref(), Some("Make retries exponential."));
         assert_eq!(
             finished(&scan).unwrap().text,
             "Retry policy is now exponential."
@@ -455,6 +574,7 @@ mod tests {
     #[test]
     fn antigravity_planner_content_and_tool_only_steps() {
         let scan = scan(Engine::Antigravity, &fixture("antigravity.jsonl"), false);
+        assert_eq!(scan.prompt.as_deref(), Some("Review PR 2449."));
         assert_eq!(finished(&scan).unwrap().text, "Review posted on PR 2449.");
     }
 
@@ -466,8 +586,79 @@ mod tests {
 "#;
         let scan = scan(Engine::Antigravity, bytes, false);
         assert!(scan.boundary_seen);
+        assert_eq!(scan.prompt.as_deref(), Some("next question"));
         assert_eq!(finished(&scan), Err(FallbackReason::NoCurrentPublicReply));
         assert_eq!(waiting(&scan).unwrap().kind, ReplyKind::Commentary);
+    }
+
+    #[test]
+    fn prompt_extraction_handles_blocks_and_strips_xml_envelopes() {
+        assert_eq!(
+            clean_prompt("<from-user>hi</from-user>").as_deref(),
+            Some("hi")
+        );
+        assert_eq!(
+            clean_prompt("<from-user session=\"dispatch\">Fix the retry bug.</from-user>")
+                .as_deref(),
+            Some("Fix the retry bug.")
+        );
+        assert_eq!(
+            clean_prompt("<from-agent session=\"frontdoor-orch\">Implement UX-NEON</from-agent>")
+                .as_deref(),
+            Some("Implement UX-NEON")
+        );
+        assert_eq!(
+            clean_prompt("<tx-command-prompt session-name='home' pane-id='%5'/> status?")
+                .as_deref(),
+            Some("status?")
+        );
+        assert_eq!(
+            clean_prompt(
+                "\u{1c}<from-user session=\"prefix+/\"><tx-command-prompt pane-id='%5'/>\nCheck line 1\n\nCheck line 2\u{0007}</from-user>\u{1f}"
+            )
+            .as_deref(),
+            Some("Check line 1\n\nCheck line 2")
+        );
+        assert_eq!(clean_prompt("<from-user>   </from-user>"), None);
+        assert_eq!(
+            clean_prompt("<from-userx>keep</from-userx>").as_deref(),
+            Some("<from-userx>keep</from-userx>")
+        );
+
+        let long = "a".repeat(SUMMARY_CHARACTERS + 50);
+        let capped = clean_prompt(&format!("<from-user>{long}</from-user>")).unwrap();
+        assert_eq!(capped.chars().count(), SUMMARY_CHARACTERS + 1);
+        assert!(capped.ends_with('…'));
+
+        // Claude text-block user turn with XML envelope.
+        let claude = br#"{"type":"user","uuid":"u1","isSidechain":false,"message":{"role":"user","content":[{"type":"text","text":"<from-user session=\"notes\">First line\nSecond line</from-user>"}]}}
+{"type":"assistant","uuid":"a1","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}
+"#;
+        let claude_scan = scan(Engine::Claude, claude, false);
+        assert_eq!(
+            claude_scan.prompt.as_deref(),
+            Some("First line\nSecond line")
+        );
+
+        // Codex text block user turn with envelope; new task_started clears old prompt.
+        let codex = br#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"text","text":"<from-agent session=\"lead\">Run tests</from-agent>"}]}}
+{"type":"response_item","payload":{"type":"message","id":"r1","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"All green."}]}}
+"#;
+        let codex_scan = scan(Engine::Codex, codex, false);
+        assert_eq!(codex_scan.prompt.as_deref(), Some("Run tests"));
+
+        let codex_next = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Old prompt"}]}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+"#;
+        assert_eq!(scan(Engine::Codex, codex_next, false).prompt, None);
+
+        // Antigravity USER_INPUT with focus envelope.
+        let agy = br#"{"type":"USER_INPUT","content":"<from-user session=\"home\"><tx-command-prompt session-name='home'/> Summarize PR</from-user>"}
+{"type":"PLANNER_RESPONSE","status":"DONE","content":"Summary ready."}
+"#;
+        let agy_scan = scan(Engine::Antigravity, agy, false);
+        assert_eq!(agy_scan.prompt.as_deref(), Some("Summarize PR"));
     }
 
     #[test]

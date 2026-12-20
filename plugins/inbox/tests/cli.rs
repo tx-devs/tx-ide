@@ -378,6 +378,8 @@ fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
             "done",
             "--title",
             "Retry policy shipped",
+            "--prompt",
+            "<from-user session=\"dispatch\">Make retries exponential.</from-user>",
             "--summary",
             "Exponential with jitter.\n\nAll 42 tests pass.",
             "--artifact",
@@ -390,6 +392,7 @@ fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
         ],
     );
     assert_eq!(posted["title"], "Retry policy shipped");
+    assert_eq!(posted["prompt"], "Make retries exponential.");
     assert_eq!(
         posted["artifact"], "5f58ae68",
         "the first, for single-artifact readers"
@@ -401,13 +404,17 @@ fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
     let (code, shown, _) = inbox(&world, &["show", "alpha"]);
     assert_eq!(code, 0);
     assert!(shown.contains("\nRetry policy shipped\n"), "{shown}");
+    assert!(
+        shown.contains("\nYou > Make retries exponential.\n"),
+        "{shown}"
+    );
     assert_eq!(shown.matches("artifact: ").count(), 2, "each once: {shown}");
     assert!(
         shown.contains("All 42 tests pass."),
         "the full message: {shown}"
     );
 
-    // An item stored before titles and lists existed reads, its title derived.
+    // An item stored before titles, prompts and lists existed reads, its title derived.
     let item: tx_inbox::store::Item = serde_json::from_value(serde_json::json!({
         "id": "old", "key": "agent:beta", "agent": "beta", "kind": "done",
         "summary": "## Schema migrated\n\nAll good.", "artifact": "abc12345",
@@ -415,5 +422,26 @@ fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
     }))
     .unwrap();
     assert_eq!(item.display_title(), "Schema migrated");
+    assert_eq!(item.prompt, None);
     assert_eq!(item.attachments(), ["abc12345"]);
+
+    // Titles over 80 characters are rejected with a clear validation error.
+    let too_long = "a".repeat(81);
+    let (code, _, stderr) = inbox(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--title",
+            &too_long,
+            "--summary",
+            "Body.",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("--title must be at most 80 characters (got 81)"),
+        "{stderr}"
+    );
 }

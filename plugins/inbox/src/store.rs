@@ -174,6 +174,8 @@ pub struct HistoryEntry {
     pub kind: Kind,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
     pub priority: Priority,
     pub status: Status,
@@ -198,6 +200,9 @@ pub struct Item {
     pub title: Option<String>,
     /// The full message.
     pub summary: String,
+    /// The operator's original prompt for this turn, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     /// The first attachment, kept for readers of the single-artifact field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
@@ -224,6 +229,7 @@ impl Item {
             at,
             kind: self.kind,
             summary: self.summary.clone(),
+            prompt: self.prompt.clone(),
             artifact: self.artifact.clone(),
             priority: self.priority,
             status: self.status,
@@ -233,8 +239,8 @@ impl Item {
 
     /// The headline: the given title, else one derived from the summary.
     pub fn display_title(&self) -> String {
-        match self.title.as_deref().map(str::trim) {
-            Some(title) if !title.is_empty() => bounded_title(title),
+        match self.title.as_deref().map(normalize_title) {
+            Some(title) if !title.is_empty() => title,
             _ => derive_title(&self.summary),
         }
     }
@@ -270,6 +276,7 @@ pub struct Post {
     pub kind: Kind,
     pub title: Option<String>,
     pub summary: String,
+    pub prompt: Option<String>,
     /// The attachments; the first is also the item's `artifact`.
     pub artifacts: Vec<String>,
     pub priority: Priority,
@@ -277,22 +284,53 @@ pub struct Post {
     pub source: Source,
 }
 
-/// The longest title, in characters, before an ellipsis.
+/// The maximum length of an explicit or auto-derived title, in characters.
 pub const TITLE_CHARACTERS: usize = 80;
 
-fn bounded_title(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut characters = collapsed.chars();
-    let kept: String = characters.by_ref().take(TITLE_CHARACTERS).collect();
-    if characters.next().is_some() {
-        format!("{}…", kept.trim_end())
+/// Whitespace collapsed and control characters dropped, on one line.
+pub fn normalize_title(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|character| !character.is_control())
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Breaks `text` cleanly at a word boundary within [`TITLE_CHARACTERS`] characters, never adding
+/// an ellipsis.
+fn word_bounded_title(text: &str) -> String {
+    let collapsed = normalize_title(text);
+    if collapsed.chars().count() <= TITLE_CHARACTERS {
+        return collapsed;
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for word in collapsed.split_whitespace() {
+        let length = word.chars().count();
+        let added = if kept.is_empty() { length } else { length + 1 };
+        if used + added > TITLE_CHARACTERS {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(word);
+        used += added;
+    }
+    if kept.is_empty() {
+        collapsed.chars().take(TITLE_CHARACTERS).collect()
     } else {
         kept
     }
 }
 
 /// A headline from a summary: its first heading, else its first sentence, markdown markers
-/// (`#`, `*`, `>`, `-`) stripped, whitespace collapsed, at most [`TITLE_CHARACTERS`] characters.
+/// (`#`, `*`, `>`, `-`) stripped, whitespace collapsed, broken cleanly at a word boundary within
+/// [`TITLE_CHARACTERS`] characters (no ellipsis).
 pub fn derive_title(summary: &str) -> String {
     let strip = |line: &str| -> String {
         let plain = line.replace("**", "").replace("__", "").replace('`', "");
@@ -302,26 +340,33 @@ pub fn derive_title(summary: &str) -> String {
             })
             .to_owned()
     };
+    fn first_sentence(text: &str) -> &str {
+        let end = text
+            .char_indices()
+            .find(|(index, character)| {
+                matches!(character, '.' | '?' | '!')
+                    && text[index + character.len_utf8()..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+            })
+            .map(|(index, character)| index + character.len_utf8());
+        &text[..end.unwrap_or(text.len())]
+    }
     let lines: Vec<&str> = summary
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     if let Some(heading) = lines.iter().find(|line| line.starts_with('#')) {
-        return bounded_title(&strip(heading));
+        let stripped = strip(heading);
+        if stripped.chars().count() > TITLE_CHARACTERS {
+            return word_bounded_title(first_sentence(&stripped));
+        }
+        return word_bounded_title(&stripped);
     }
     let first = lines.first().map(|line| strip(line)).unwrap_or_default();
-    let end = first
-        .char_indices()
-        .find(|(index, character)| {
-            matches!(character, '.' | '?' | '!')
-                && first[index + character.len_utf8()..]
-                    .chars()
-                    .next()
-                    .is_none_or(char::is_whitespace)
-        })
-        .map(|(index, character)| index + character.len_utf8());
-    bounded_title(&first[..end.unwrap_or(first.len())])
+    word_bounded_title(first_sentence(&first))
 }
 
 /// `meta.dispatch_id` as text: a number or a string.
@@ -402,6 +447,7 @@ impl Inbox {
                 item.kind = post.kind;
                 item.title = post.title;
                 item.summary = post.summary;
+                item.prompt = post.prompt;
                 item.artifact = post.artifacts.first().cloned();
                 item.artifacts = post.artifacts;
                 item.priority = post.priority;
@@ -422,6 +468,7 @@ impl Inbox {
                     kind: post.kind,
                     title: post.title,
                     summary: post.summary,
+                    prompt: post.prompt,
                     artifact: post.artifacts.first().cloned(),
                     artifacts: post.artifacts,
                     priority: post.priority,
@@ -640,9 +687,25 @@ mod tests {
         );
         let long = derive_title(&"word ".repeat(40));
         assert!(
-            long.chars().count() <= TITLE_CHARACTERS + 1 && long.ends_with('…'),
+            long.chars().count() <= TITLE_CHARACTERS && !long.contains('…'),
             "{long}"
         );
+        assert!(long.ends_with("word"), "clean word boundary: {long}");
+        let sentence_without_period = derive_title(
+            "Implemented a comprehensive token-bucket rate limiting system for the public REST API endpoints with per-key burst quotas",
+        );
+        assert!(
+            sentence_without_period.chars().count() <= TITLE_CHARACTERS
+                && !sentence_without_period.contains('…'),
+            "{sentence_without_period}"
+        );
+        assert_eq!(
+            sentence_without_period,
+            "Implemented a comprehensive token-bucket rate limiting system for the public"
+        );
+        let unbroken = derive_title(&"a".repeat(100));
+        assert_eq!(unbroken.chars().count(), TITLE_CHARACTERS);
+        assert!(!unbroken.contains('…'));
         assert_eq!(derive_title(""), "");
     }
 
@@ -653,6 +716,7 @@ mod tests {
             kind,
             summary: summary.to_owned(),
             title: None,
+            prompt: None,
 
             artifacts: Vec::new(),
             priority: Priority::Normal,
@@ -664,25 +728,39 @@ mod tests {
     #[test]
     fn one_open_item_per_agent_keeps_history() {
         let mut inbox = Inbox::default();
-        let first = inbox.upsert(post("alpha", Kind::Waiting, "which db?"), 10.0);
+        let mut first_post = post("alpha", Kind::Waiting, "which db?");
+        first_post.prompt = Some("Migrate the database.".to_owned());
+        let first = inbox.upsert(first_post, 10.0);
         let index = inbox.find(&first).unwrap();
         inbox.set_status(index, Status::Seen, 11.0, None);
-        let second = inbox.upsert(post("alpha", Kind::Done, "migrated"), 12.0);
+        let mut second_post = post("alpha", Kind::Done, "migrated");
+        second_post.prompt = Some("Use postgres.".to_owned());
+        let second = inbox.upsert(second_post, 12.0);
         assert_eq!(first, second);
         assert_eq!(inbox.items.len(), 1);
         let item = &inbox.items[0];
         assert_eq!((item.kind, item.status), (Kind::Done, Status::New));
         assert_eq!(item.summary, "migrated");
+        assert_eq!(item.prompt.as_deref(), Some("Use postgres."));
         assert_eq!(item.created_at, 10.0);
         assert_eq!(item.updated_at, 12.0);
-        let said: Vec<(&str, Status)> = item
+        let said: Vec<(&str, Option<&str>, Status)> = item
             .history
             .iter()
-            .map(|entry| (entry.summary.as_str(), entry.status))
+            .map(|entry| {
+                (
+                    entry.summary.as_str(),
+                    entry.prompt.as_deref(),
+                    entry.status,
+                )
+            })
             .collect();
         assert_eq!(
             said,
-            [("which db?", Status::New), ("which db?", Status::Seen)]
+            [
+                ("which db?", Some("Migrate the database."), Status::New),
+                ("which db?", Some("Migrate the database."), Status::Seen),
+            ]
         );
     }
 

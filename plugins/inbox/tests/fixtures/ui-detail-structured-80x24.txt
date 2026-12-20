@@ -3,17 +3,17 @@
 │Implemented token-bucket rate limiting for the public API with per-key quotas.│
 │rate-limiter [backend, api] · done · just now · new                           │
 │                                                                              │
-│Attachments (o opens the first in nvim)                                       │
-│📎  artifact 0036d582 (PR 3 plan)                                              │
-│📎  artifact 5f58ae68                                                          │
+│Artifacts (2):                                                                │
+│  • 0036d582  PR 3 plan  [o to open]                                          │
+│  • 5f58ae68  [o to open]                                                     │
+│                                                                              │
+│You > Add per-key token-bucket rate limiting for the public API and run the   │
+│      full test suite.                                                        │
 │                                                                              │
 │Implemented token-bucket rate limiting for the public API with per-key quotas.│
 │                                                                              │
 │All 42 tests pass; the plan is in artifact 0036d582 and the diff is ready for │
 │review.                                                                       │
-│                                                                              │
-│                                                                              │
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

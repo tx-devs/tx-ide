@@ -37,11 +37,11 @@ const POPUP_INSIDE_ROWS: &str = "27";
 /// How often `watch` looks at the store.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
-const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post [--title T] --summary T [--artifact ID]… | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox";
+const INBOX_USAGE: &str = "inbox [ls [--all] [--json] | show <item> | post [--title T] --summary T [--prompt T] [--artifact ID]… | reply <item> -- T | dismiss | snooze | mark-seen | next | watch | bar | ui [--pane both|list|detail]]   the operator's inbox";
 const USAGE: &str = "\
 usage: tx inbox [ls] [--all] [--json]
        tx inbox show <item> [--json]
-       tx inbox post [--title <text>] --summary <text> [--agent <name>] [--kind <kind>]
+       tx inbox post [--title <text>] --summary <text> [--prompt <text>] [--agent <name>] [--kind <kind>]
                      [--artifact <id>]...
                      [--priority urgent|normal|low] [--meta <json>] [--dispatch-id <id>] [--json]
        tx inbox reply <item> -- <text>
@@ -112,6 +112,13 @@ fn item_detail(item: &Item, now: f64) -> String {
     for artifact in item.attachments() {
         text.push_str(&format!("artifact: {artifact}\n"));
     }
+    if let Some(prompt) = item
+        .prompt
+        .as_deref()
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        text.push_str(&format!("\nYou > {prompt}\n"));
+    }
     text.push_str(&format!(
         "\n{}\n",
         crate::last_reply::summarize(&item.summary)
@@ -158,6 +165,7 @@ fn flags<'a>(
 #[derive(Debug, Default, PartialEq)]
 pub struct PostArguments {
     pub summary: Option<String>,
+    pub prompt: Option<String>,
     pub agent: Option<String>,
     pub kind: Option<Kind>,
     pub title: Option<String>,
@@ -183,13 +191,24 @@ pub fn parse_post(argv: &[String]) -> Result<PostArguments, String> {
             .clone();
         match flag.as_str() {
             "--summary" => arguments.summary = Some(value),
+            "--prompt" => arguments.prompt = Some(value),
             "--agent" => arguments.agent = Some(value),
             "--kind" => {
                 arguments.kind = Some(
                     Kind::parse(&value).ok_or_else(|| format!("--kind: unknown kind '{value}'"))?,
                 )
             }
-            "--title" => arguments.title = Some(value),
+            "--title" => {
+                let normalized = store::normalize_title(&value);
+                let length = normalized.chars().count();
+                if length > store::TITLE_CHARACTERS {
+                    return Err(format!(
+                        "--title must be at most {} characters (got {length})",
+                        store::TITLE_CHARACTERS
+                    ));
+                }
+                arguments.title = (!normalized.is_empty()).then_some(normalized);
+            }
             "--artifact" => arguments.artifacts.push(value),
             "--priority" => {
                 arguments.priority = Some(Priority::parse(&value).ok_or_else(|| {
@@ -337,6 +356,9 @@ impl InboxVerb {
             kind: arguments.kind.unwrap_or(Kind::Fyi),
             title: arguments.title,
             summary,
+            prompt: arguments
+                .prompt
+                .and_then(|text| crate::last_reply::clean_prompt(&text)),
             artifacts: arguments.artifacts,
             priority: arguments.priority.unwrap_or_default(),
             meta,
@@ -788,6 +810,8 @@ mod tests {
         let arguments = parse_post(&argv(&[
             "--summary",
             "done",
+            "--prompt",
+            "ship it",
             "--kind",
             "dispatch-question",
             "--priority",
@@ -799,12 +823,27 @@ mod tests {
             "--json",
         ]))
         .unwrap();
+        assert_eq!(arguments.prompt.as_deref(), Some("ship it"));
         assert_eq!(arguments.kind, Some(Kind::DispatchQuestion));
         assert_eq!(arguments.priority, Some(Priority::Urgent));
         assert!(arguments.json);
         assert!(parse_post(&argv(&["--kind", "nope"])).is_err());
         assert!(parse_post(&argv(&["--meta", "{bad"])).is_err());
         assert!(parse_post(&argv(&["--summary"])).is_err());
+        let ok_title = "a".repeat(store::TITLE_CHARACTERS);
+        assert_eq!(
+            parse_post(&argv(&["--summary", "ok", "--title", &ok_title]))
+                .unwrap()
+                .title
+                .as_deref(),
+            Some(ok_title.as_str())
+        );
+        let too_long = "a".repeat(store::TITLE_CHARACTERS + 1);
+        let error = parse_post(&argv(&["--summary", "ok", "--title", &too_long])).unwrap_err();
+        assert!(
+            error.contains("--title must be at most 80 characters (got 81)"),
+            "{error}"
+        );
     }
 
     #[test]

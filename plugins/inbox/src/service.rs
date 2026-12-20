@@ -46,18 +46,32 @@ pub fn agent_of(core: &TxCore, agent_id: &str) -> Option<Agent> {
 
 /// Brings the items up to date with the agents, for every reader: snoozes that are due wake;
 /// state items whose agent works again or has ended close (an event a sink never got); a
-/// recent state fallback summary is read again from the transcript. Then the status line.
+/// recent state fallback summary is read again from the transcript, and open items missing
+/// `prompt` backfill it while the transcript is readable. Then the status line.
 pub fn reconcile(core: &TxCore, store: &Store, now: f64) -> std::io::Result<Inbox> {
     let inbox = store.update(|inbox| {
         inbox.wake(now);
         for index in 0..inbox.items.len() {
             let item = &inbox.items[index];
-            if !item.status.is_open() || item.source != Source::State {
+            if !item.status.is_open() {
                 continue;
             }
             let Some(agent_id) = item.agent_id.clone() else {
                 continue;
             };
+            let needs_prompt = item.prompt.is_none();
+            if item.source != Source::State {
+                if needs_prompt
+                    && let Some(agent) = agent_of(core, &agent_id)
+                    && agent.state == LlmEngineState::Idle
+                {
+                    let reply = last_reply(core, &agent);
+                    if reply.prompt.is_some() {
+                        inbox.items[index].prompt = reply.prompt;
+                    }
+                }
+                continue;
+            }
             let agent_name = item.agent.clone();
             let retry = is_fallback(item) && now - item.updated_at < FALLBACK_RETRY_SECONDS;
             match agent_of(core, &agent_id) {
@@ -86,12 +100,15 @@ pub fn reconcile(core: &TxCore, store: &Store, now: f64) -> std::io::Result<Inbo
                             "agent ended",
                         );
                     }
-                    LlmEngineState::Idle if retry => {
+                    LlmEngineState::Idle if retry || needs_prompt => {
                         let reply = last_reply(core, &agent);
-                        if !reply.is_fallback() {
-                            let item = &mut inbox.items[index];
+                        let item = &mut inbox.items[index];
+                        if retry && !reply.is_fallback() {
                             item.summary = reply.summary;
                             item.meta = Some(state_meta(false));
+                        }
+                        if item.prompt.is_none() {
+                            item.prompt = reply.prompt;
                         }
                     }
                     LlmEngineState::Idle => {}
@@ -210,4 +227,172 @@ pub fn next(core: &TxCore, store: &Store, now: f64) -> Result<Option<Item>, Stri
         return set_status(core, store, &first.id.clone(), Status::Seen, None, now).map(Some);
     }
     Ok(Some(first.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+    use tx_core::{
+        Agent, AgentId, AgentStore, CoreConfig, Directories, EngineError, EngineKind, IdleReason,
+        LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState,
+        TxCore,
+    };
+
+    use super::*;
+    use crate::store::{Kind, Priority};
+
+    struct ClaudeStub;
+
+    impl LlmEngine for ClaudeStub {
+        fn on_hook(&self, _: &Agent, _: &LlmEngineHook) -> LlmEngineChange {
+            LlmEngineChange::NONE
+        }
+
+        fn kind(&self) -> EngineKind {
+            EngineKind::CLAUDE
+        }
+
+        fn ext_key(&self) -> &'static str {
+            "claude"
+        }
+
+        fn configure(
+            &self,
+            _: &Agent,
+            options: &serde_json::Value,
+        ) -> Result<serde_json::Value, EngineError> {
+            Ok(options.clone())
+        }
+
+        fn start(&self, _: &LaunchRequest<'_>, _: &str) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+
+        fn resume(&self, _: &LaunchRequest<'_>) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+
+        fn fork(
+            &self,
+            _: &LaunchRequest<'_>,
+            _: &Agent,
+            _: &str,
+        ) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+    }
+
+    #[test]
+    fn reconcile_backfills_missing_prompt_from_readable_transcript() {
+        let directory = tempfile::Builder::new()
+            .prefix("tx-inbox-reconcile-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let transcript = directory.path().join("claude.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","uuid":"u1","isSidechain":false,"message":{"role":"user","content":"<from-user session=\"dispatch\">Migrate the schema.</from-user>"}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Schema migrated."}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mut core = TxCore::open(CoreConfig::new(Directories::under(
+            directory.path().join("state"),
+        )))
+        .unwrap();
+        core.register_engine(Box::new(ClaudeStub)).unwrap();
+
+        let mut ext = BTreeMap::new();
+        ext.insert(
+            "claude".to_owned(),
+            json!({
+                "conversation_id": "conv-1",
+                "transcript_path": transcript.to_string_lossy(),
+            }),
+        );
+        let agent = Agent {
+            id: "agent-alpha".parse::<AgentId>().unwrap(),
+            name: "alpha".to_owned(),
+            engine: EngineKind::CLAUDE,
+            working_directory: PathBuf::from("/tmp"),
+            roles: Vec::new(),
+            definition: None,
+            state: LlmEngineState::Idle,
+            idle_reason: Some(IdleReason::Finished),
+            created_at: 1.0,
+            last_modified_at: 1.0,
+            last_activity_at: Some(2.0),
+            tags: Vec::new(),
+            env: Vec::new(),
+            parent_id: None,
+            ext,
+            other: Default::default(),
+        };
+        AgentStore::new(core.config().directories.data.join("agents"))
+            .save(&agent)
+            .unwrap();
+
+        let inbox_store = store(&core);
+        // Existing open state item from before prompt capture (no fallback retry needed).
+        inbox_store
+            .update(|inbox| {
+                inbox.upsert(
+                    Post {
+                        agent: "alpha".to_owned(),
+                        agent_id: Some(agent.id.to_string()),
+                        kind: Kind::Done,
+                        title: None,
+                        summary: "Schema migrated.".to_owned(),
+                        prompt: None,
+                        artifacts: Vec::new(),
+                        priority: Priority::Normal,
+                        meta: Some(state_meta(false)),
+                        source: Source::State,
+                    },
+                    10.0,
+                );
+            })
+            .unwrap();
+
+        let updated = reconcile(&core, &inbox_store, 1000.0).unwrap();
+        assert_eq!(
+            updated.items[0].prompt.as_deref(),
+            Some("Migrate the schema.")
+        );
+
+        // Also backfills open posted items missing prompt without closing them.
+        inbox_store
+            .update(|inbox| {
+                inbox.items.clear();
+                inbox.upsert(
+                    Post {
+                        agent: "alpha".to_owned(),
+                        agent_id: Some(agent.id.to_string()),
+                        kind: Kind::Done,
+                        title: Some("Migration complete".to_owned()),
+                        summary: "All tables updated.".to_owned(),
+                        prompt: None,
+                        artifacts: Vec::new(),
+                        priority: Priority::Normal,
+                        meta: None,
+                        source: Source::Post,
+                    },
+                    20.0,
+                );
+            })
+            .unwrap();
+        let updated_post = reconcile(&core, &inbox_store, 1000.0).unwrap();
+        assert_eq!(
+            updated_post.items[0].prompt.as_deref(),
+            Some("Migrate the schema.")
+        );
+        assert_eq!(updated_post.items[0].status, Status::New);
+    }
 }

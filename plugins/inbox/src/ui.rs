@@ -1,9 +1,9 @@
-//! The message viewer's state and drawing: the open items on the left as cards (age, sender, its
-//! tags and the kind; the whole summary word-wrapped; a badge per artifact the item points at),
-//! the selected one's detail and history on the right, the
-//! keys or a reply prompt at the bottom, and a centered keyboard shortcuts overlay (`?`, or F1
-//! even while replying). Input becomes an [`Action`] that [`crate::run`] carries
-//! out, so drawing and keys are testable without a terminal.
+//! The message viewer's state and drawing: the open items on the left as cards (sender first, its
+//! tags, age, actionable kind badge and `[N artifact(s)]` badge on row 1; wrapped title below),
+//! the selected one's detail (artifacts, original `You >` prompt, full reply and history) on the
+//! right, the keys or a reply prompt at the bottom, and a centered keyboard shortcuts overlay (`?`,
+//! or F1 even while replying). Input becomes an [`Action`] that [`crate::run`] carries out, so
+//! drawing and keys are testable without a terminal.
 //!
 //! [`Pane`] picks what one terminal draws: both boxes split by `[` / `]` (the default), the list
 //! alone, or the detail alone; a list pane and a detail pane in two tmux panes stay in step
@@ -424,12 +424,30 @@ fn age(at: f64, now: f64) -> String {
     }
 }
 
-/// Title rows a card shows at most.
-const TITLE_ROWS: usize = 2;
+/// Actionable kind badges shown in list rows; finished and informational work stays unmarked.
+fn list_kind_badge(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Waiting => Some("waiting"),
+        Kind::Blocked => Some("blocked"),
+        Kind::Decision => Some("decision"),
+        Kind::DispatchQuestion => Some("question"),
+        Kind::Done | Kind::Fyi | Kind::DispatchAck | Kind::Answer => None,
+    }
+}
 
-/// One item as a two-line card `width` columns wide: age, sender, its tags, the kind (plus urgent
-/// or snoozed) and `📎 N` attachments on the first row; the title, wrapped to at most
-/// [`TITLE_ROWS`], below; a blank row after. The full message is the detail's.
+/// Terminal-safe artifact count badge for list rows.
+fn artifact_count_badge(count: usize) -> String {
+    if count == 1 {
+        "[1 artifact]".to_owned()
+    } else {
+        format!("[{count} artifacts]")
+    }
+}
+
+/// One item as a card `width` columns wide: sender first, its live tags, age, actionable kind
+/// badge (never `done`), urgent/snoozed and `[N artifact(s)]` on the first row; the full title
+/// cleanly word-wrapped below across as many rows as needed (never truncated); a blank row after.
+/// The prompt and full message are the detail's.
 fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
     let snoozed = item.status == Status::Snoozed;
     let new = item.status == Status::New;
@@ -438,10 +456,7 @@ fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
     if new {
         sender = sender.add_modifier(Modifier::BOLD);
     }
-    let mut header = vec![
-        Span::styled(format!("{} ", age(item.updated_at, app.now)), muted),
-        Span::styled(item.agent.clone(), sender),
-    ];
+    let mut header = vec![Span::styled(item.agent.clone(), sender)];
     if let Some(tags) = app
         .agent_tags
         .get(&item.agent)
@@ -450,41 +465,42 @@ fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
         header.push(Span::styled(format!(" [{}]", tags.join(", ")), muted));
     }
     header.push(Span::styled(
-        format!("  {}", item.kind.as_str()),
-        foreground(if snoozed {
-            calm::MUTED
-        } else {
-            kind_color(item)
-        }),
+        format!("  {}", age(item.updated_at, app.now)),
+        muted,
     ));
-    if item.priority == Priority::Urgent {
+    let mut has_badge = false;
+    if let Some(badge) = list_kind_badge(item.kind) {
         header.push(Span::styled(
-            " urgent",
+            format!("  {badge}"),
+            foreground(if snoozed {
+                calm::MUTED
+            } else {
+                kind_color(item)
+            }),
+        ));
+        has_badge = true;
+    }
+    if item.priority == Priority::Urgent {
+        let separator = if has_badge { " " } else { "  " };
+        header.push(Span::styled(
+            format!("{separator}urgent"),
             foreground(calm::ROSE).add_modifier(Modifier::BOLD),
         ));
+        has_badge = true;
     }
     if snoozed {
-        header.push(Span::styled(" snoozed", muted));
+        let separator = if has_badge { " " } else { "  " };
+        header.push(Span::styled(format!("{separator}snoozed"), muted));
     }
     let attachments = app.attachment_list(item).len();
     if attachments > 0 {
         header.push(Span::styled(
-            format!("  📎 {attachments}"),
-            foreground(calm::ACCENT),
+            format!("  {}", artifact_count_badge(attachments)),
+            foreground(if snoozed { calm::MUTED } else { calm::ACCENT }),
         ));
     }
     let body = if snoozed { muted } else { Style::default() };
-    let mut title = wrap_words(&item.display_title(), width);
-    if title.len() > TITLE_ROWS {
-        title.truncate(TITLE_ROWS);
-        let last = title.last_mut().expect("TITLE_ROWS is not zero");
-        *last = format!(
-            "{}…",
-            last.chars()
-                .take(width.saturating_sub(1))
-                .collect::<String>()
-        );
-    }
+    let title = wrap_words(&item.display_title(), width);
     let mut lines = vec![Line::from(header)];
     lines.extend(title.into_iter().map(|row| Line::styled(row, body)));
     lines.push(Line::default());
@@ -499,7 +515,7 @@ fn calm_block(title: &str) -> Block<'_> {
         .title(Span::styled(title, foreground(calm::MUTED)))
 }
 
-fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
+fn detail(item: &Item, app: &App, width: usize) -> Vec<Line<'static>> {
     let now = app.now;
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let muted = foreground(calm::MUTED);
@@ -530,7 +546,11 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
     if item.priority == Priority::Urgent {
         meta.push(Span::styled(" · urgent", foreground(calm::ROSE)));
     }
-    let mut lines = vec![Line::styled(item.display_title(), bold), Line::from(meta)];
+    let mut lines: Vec<Line<'static>> = wrap_words(&item.display_title(), width)
+        .into_iter()
+        .map(|row| Line::styled(row, bold))
+        .collect();
+    lines.push(Line::from(meta));
     if let Some(until) = item.snooze_until {
         let minutes = ((until - now) / 60.0).ceil().max(0.0);
         lines.push(Line::styled(format!("snoozed, back in {minutes}m"), muted));
@@ -539,14 +559,44 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
     if !attachments.is_empty() {
         lines.push(Line::default());
         lines.push(Line::styled(
-            "Attachments (o opens the first in nvim)",
+            format!("Artifacts ({}):", attachments.len()),
             bold,
         ));
-        lines.extend(
-            attachments
-                .iter()
-                .map(|artifact| Line::styled(artifact.badge(), foreground(calm::ACCENT))),
-        );
+        for artifact in &attachments {
+            let mut spans = vec![Span::styled(
+                format!("  • {}", artifact.short_id()),
+                foreground(calm::ACCENT),
+            )];
+            if let Some(title) = &artifact.title {
+                spans.push(Span::raw(format!("  {title}")));
+            }
+            spans.push(Span::styled("  [o to open]", muted));
+            lines.push(Line::from(spans));
+        }
+    }
+    if let Some(prompt) = item
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        const PREFIX: &str = "You > ";
+        let indent = " ".repeat(PREFIX.len());
+        let wrap_width = width.saturating_sub(PREFIX.len()).max(1);
+        let wrapped = wrap_words(prompt, wrap_width);
+        lines.push(Line::default());
+        for (index, row) in wrapped.into_iter().enumerate() {
+            if index == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(PREFIX, muted.add_modifier(Modifier::BOLD)),
+                    Span::styled(row, muted),
+                ]));
+            } else if row.is_empty() {
+                lines.push(Line::default());
+            } else {
+                lines.push(Line::styled(format!("{indent}{row}"), muted));
+            }
+        }
     }
     lines.push(Line::default());
     lines.extend(item.summary.lines().map(|line| Line::from(line.to_owned())));
@@ -672,8 +722,9 @@ fn render_detail(app: &App, frame: &mut Frame, area: Rect) {
     let Some(item) = app.selected_item() else {
         return;
     };
+    let width = usize::from(area.width.saturating_sub(2));
     frame.render_widget(
-        Paragraph::new(detail(item, app))
+        Paragraph::new(detail(item, app, width))
             .wrap(Wrap { trim: false })
             .scroll((app.detail_scroll, 0))
             .block(calm_block(" Detail ")),

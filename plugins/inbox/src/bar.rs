@@ -44,6 +44,7 @@ mod tests {
             kind: Kind::Done,
             summary: String::new(),
             title: None,
+            prompt: None,
 
             artifacts: Vec::new(),
             priority: Priority::Normal,
