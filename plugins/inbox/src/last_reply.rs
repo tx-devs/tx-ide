@@ -496,6 +496,15 @@ fn transcript_reply(
     }
 }
 
+/// The cleaned operator prompt of `agent`'s current turn, read from its transcript regardless of
+/// whether the agent is still working or idle; `None` when unavailable.
+pub fn current_prompt(core: &TxCore, agent: &Agent) -> Option<String> {
+    let engine = Engine::of(&agent.engine)?;
+    let conversation = core.conversation(&agent.id).ok()??;
+    let (bytes, truncated) = read_tail(&conversation.transcript_path, TAIL_BUDGET).ok()?;
+    scan(engine, &bytes, truncated).prompt
+}
+
 /// `agent`'s last reply by its fresh record: a transcript summary, else a state fallback.
 pub fn last_reply(core: &TxCore, agent: &Agent) -> LastReply {
     match transcript_reply(core, agent) {

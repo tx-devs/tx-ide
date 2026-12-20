@@ -388,13 +388,9 @@ fn confirm_first_holds_a_classified_write_until_confirmed() {
         harness.tx.sent.borrow().is_empty(),
         "nothing typed before confirm"
     );
-    let question = harness.tx.posts.borrow().last().cloned().unwrap();
-    assert_eq!(question.kind, "dispatch-question");
-    assert_eq!(question.dispatch_id, id);
     assert!(
-        question.summary.contains("alpha (96%)"),
-        "{}",
-        question.summary
+        harness.tx.posts.borrow().is_empty(),
+        "dispatch decisions stay in dispatch, never land in tx-inbox"
     );
     let LedgerEntry::Decision {
         shadowed, decision, ..
@@ -444,12 +440,7 @@ fn confirm_first_holds_explicit_writes_and_busy_forks_and_says_which() {
     );
     assert_eq!(thread.target_working, Some(false));
     assert!(harness.tx.sent.borrow().is_empty());
-    let question = harness.tx.posts.borrow().last().cloned().unwrap();
-    assert!(
-        question.summary.contains("send to alpha (addressed)"),
-        "{}",
-        question.summary
-    );
+    assert!(harness.tx.posts.borrow().is_empty());
     let thread = harness.dispatcher().confirm(id, None, 20.0).unwrap();
     assert_eq!(thread.status, ThreadStatus::Sent);
 
@@ -463,12 +454,7 @@ fn confirm_first_holds_explicit_writes_and_busy_forks_and_says_which() {
     );
     assert_eq!(thread.target_working, Some(true));
     assert!(thread.fork.is_none(), "nothing forked before confirm");
-    let question = harness.tx.posts.borrow().last().cloned().unwrap();
-    assert!(
-        question.summary.contains("fork beta (it is working)"),
-        "{}",
-        question.summary
-    );
+    assert!(harness.tx.posts.borrow().is_empty());
     let thread = harness.dispatcher().confirm(busy, None, 21.0).unwrap();
     assert_eq!(thread.status, ThreadStatus::ChangeFork);
     assert_eq!(
@@ -730,12 +716,8 @@ fn a_spawn_job_that_does_not_name_its_session_is_checked_against_tx() {
         )
     );
     assert!(
-        harness
-            .tx
-            .posts
-            .borrow()
-            .iter()
-            .all(|post| post.kind == "dispatch-question")
+        harness.tx.posts.borrow().is_empty(),
+        "dispatch posts nothing to tx-inbox"
     );
 }
 
@@ -807,15 +789,13 @@ fn the_duplicate_guard_and_ambiguity_ask_and_redirect_answers() {
     );
     let duplicate = harness.dispatch("start an agent for auth retries");
     assert_eq!(harness.status(duplicate), ThreadStatus::Asking);
+    assert!(harness.tx.posts.borrow().is_empty());
+    let Some(Action::Ask { question, .. }) = harness.store.thread(duplicate).unwrap().action else {
+        panic!("expected Ask action");
+    };
     assert!(
-        harness
-            .tx
-            .posts
-            .borrow()
-            .last()
-            .unwrap()
-            .summary
-            .contains("auth-refactor already works on this")
+        question.contains("auth-refactor already works on this"),
+        "{question}"
     );
 
     harness.script(

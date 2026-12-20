@@ -4,7 +4,8 @@ description: The operator's inbox, one open item per agent, in a message viewer 
 tier: ui
 requires: [ui]
 settings:
-  finished: own                  # which finished turns become items: own (the agents you started), all, none
+  finished: none                 # which finished turns become state items: own, all, none (default: none — explicit `tx inbox post` only)
+  waiting: false                 # whether waiting turns become state items automatically (default: false)
   keys:
     open: I                      # prefix+I: the inbox in a popup (set it to Space once attention is off)
 

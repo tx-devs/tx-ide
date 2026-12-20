@@ -445,3 +445,147 @@ fn post_takes_a_title_and_repeated_artifacts_and_old_items_still_read() {
         "{stderr}"
     );
 }
+
+#[test]
+fn post_auto_captures_current_turn_prompt_from_working_agent_transcript() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use tx_core::{
+        Agent, AgentId, AgentStore, EngineError, EngineKind, LaunchPlan, LaunchRequest, LlmEngine,
+        LlmEngineChange, LlmEngineHook, LlmEngineState,
+    };
+
+    struct ClaudeStub;
+    impl LlmEngine for ClaudeStub {
+        fn on_hook(&self, _: &Agent, _: &LlmEngineHook) -> LlmEngineChange {
+            LlmEngineChange::NONE
+        }
+        fn kind(&self) -> EngineKind {
+            EngineKind::CLAUDE
+        }
+        fn ext_key(&self) -> &'static str {
+            "claude"
+        }
+        fn configure(&self, _: &Agent, options: &Value) -> Result<Value, EngineError> {
+            Ok(options.clone())
+        }
+        fn start(&self, _: &LaunchRequest<'_>, _: &str) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+        fn resume(&self, _: &LaunchRequest<'_>) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+        fn fork(
+            &self,
+            _: &LaunchRequest<'_>,
+            _: &Agent,
+            _: &str,
+        ) -> Result<LaunchPlan, EngineError> {
+            Ok(LaunchPlan::default())
+        }
+    }
+
+    let mut world = world();
+    world.core.register_engine(Box::new(ClaudeStub)).unwrap();
+
+    let transcript = world._directory.path().join("claude.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","uuid":"u1","isSidechain":false,"message":{"role":"user","content":"<from-user session=\"dispatch\">Ship exponential backoff.</from-user>"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"a1","isSidechain":false,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Running tests now."}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let mut ext = BTreeMap::new();
+    ext.insert(
+        "claude".to_owned(),
+        serde_json::json!({
+            "conversation_id": "conv-1",
+            "transcript_path": transcript.to_string_lossy(),
+        }),
+    );
+    let working_agent = Agent {
+        id: "agent-alpha".parse::<AgentId>().unwrap(),
+        name: "alpha".to_owned(),
+        engine: EngineKind::CLAUDE,
+        working_directory: PathBuf::from("/tmp"),
+        roles: Vec::new(),
+        definition: None,
+        state: LlmEngineState::Working,
+        idle_reason: None,
+        created_at: 1.0,
+        last_modified_at: 1.0,
+        last_activity_at: Some(2.0),
+        tags: Vec::new(),
+        env: Vec::new(),
+        parent_id: None,
+        ext,
+        other: Default::default(),
+    };
+    AgentStore::new(world.core.config().directories.data.join("agents"))
+        .save(&working_agent)
+        .unwrap();
+
+    // Without --prompt, `tx inbox post` auto-captures the operator prompt even while Working.
+    let posted = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "done",
+            "--title",
+            "Backoff shipped",
+            "--summary",
+            "All 42 tests pass.",
+            "--json",
+        ],
+    );
+    assert_eq!(posted["prompt"], "Ship exponential backoff.");
+    let (code, shown, _) = inbox(&world, &["show", "alpha"]);
+    assert_eq!(code, 0);
+    assert!(
+        shown.contains("\nYou > Ship exponential backoff.\n"),
+        "{shown}"
+    );
+
+    // Explicit --prompt takes precedence over transcript capture.
+    let explicit = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "done",
+            "--prompt",
+            "Custom operator ask.",
+            "--summary",
+            "Updated brief.",
+            "--json",
+        ],
+    );
+    assert_eq!(explicit["prompt"], "Custom operator ask.");
+
+    // Missing transcript never fails `post`.
+    std::fs::remove_file(&transcript).unwrap();
+    let without_transcript = json(
+        &world,
+        &[
+            "post",
+            "--agent",
+            "alpha",
+            "--kind",
+            "done",
+            "--summary",
+            "Still posts without transcript.",
+            "--json",
+        ],
+    );
+    assert!(without_transcript["prompt"].is_null());
+}

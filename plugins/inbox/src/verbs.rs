@@ -337,18 +337,25 @@ impl InboxVerb {
             Ok(meta) => meta,
             Err(message) => return misuse(io, &message),
         };
-        let (agent, agent_id) = match arguments.agent {
+        let (agent, live_agent) = match arguments.agent {
             Some(agent) => {
-                let agent_id = core.resolve(&agent).ok().map(|id| id.to_string());
-                (agent, agent_id)
+                let live_agent = agent_of(core, &agent);
+                (agent, live_agent)
             }
             None => match std::env::var(tx_core::core::SESSION_ID_ENV) {
                 Ok(session) => {
-                    let agent = core.get_agent(&core.resolve(&session)?)?;
-                    (agent.name, Some(agent.id.to_string()))
+                    let record = core.get_agent(&core.resolve(&session)?)?;
+                    (record.name.clone(), Some(record))
                 }
                 Err(_) => return misuse(io, "post needs --agent outside an agent's session"),
             },
+        };
+        let agent_id = live_agent.as_ref().map(|record| record.id.to_string());
+        let prompt = match arguments.prompt {
+            Some(text) => crate::last_reply::clean_prompt(&text),
+            None => live_agent
+                .as_ref()
+                .and_then(|record| crate::last_reply::current_prompt(core, record)),
         };
         let post = Post {
             agent,
@@ -356,9 +363,7 @@ impl InboxVerb {
             kind: arguments.kind.unwrap_or(Kind::Fyi),
             title: arguments.title,
             summary,
-            prompt: arguments
-                .prompt
-                .and_then(|text| crate::last_reply::clean_prompt(&text)),
+            prompt,
             artifacts: arguments.artifacts,
             priority: arguments.priority.unwrap_or_default(),
             meta,

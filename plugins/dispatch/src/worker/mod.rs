@@ -25,7 +25,7 @@
 //!   starts the session (clean name, asked engine, cwd, tag, group) and reports it; the session
 //!   it names takes the writes parked for the proposal.
 //! - `ide-chore`: a fresh TX-ASSISTANT job with the focus envelope (D7).
-//! - `ask`: an inbox question; `redirect <id> <agent>` answers it.
+//! - `ask`: held as `asking` in the dispatch thread; `redirect <id> <agent>` answers it.
 //! - Confirm-first holds every `forward` and `ide-chore` as `confirming` — an explicit `@agent`
 //!   write and a busy agent's fork too — recording whether the target is working, so the operator
 //!   knows whether confirming types it in or forks.
@@ -41,10 +41,10 @@ use crate::forking::{self, EARLY_IDLE_GRACE, Progress};
 use crate::route::classifier::{Classifier, HeuristicFallbackClassifier};
 use crate::route::{self, RouteInput, cards};
 use crate::store::{Store, THREADS_FILE};
-use crate::tx::{AgentInfo, InboxItem, InboxPost, Tx};
+use crate::tx::{AgentInfo, InboxItem, Tx};
 use crate::types::{
     Action, AgentCard, AgentTurn, Correction, Cursor, Decision, DispatchId, ForkKind, LedgerEntry,
-    QueueItem, Stage, Sticky, Thread, ThreadStatus,
+    QueueItem, Sticky, Thread, ThreadStatus,
 };
 use crate::{Error, Result};
 use crate::{Settings, ask, fork_merge};
@@ -126,21 +126,6 @@ impl Dispatcher<'_> {
             Some(classifier) if !item.mock => classifier,
             _ => &HeuristicFallbackClassifier,
         }
-    }
-
-    fn post(
-        &self,
-        dispatch_id: DispatchId,
-        agent: Option<&str>,
-        kind: &'static str,
-        summary: String,
-    ) {
-        self.tx.inbox_post(&InboxPost {
-            dispatch_id,
-            agent: agent.unwrap_or("dispatch").to_owned(),
-            kind,
-            summary,
-        });
     }
 
     fn update(&self, id: DispatchId, now: f64, change: impl FnOnce(&mut Thread)) -> Result<Thread> {
@@ -272,11 +257,6 @@ impl Dispatcher<'_> {
                 self.read(&thread, target.as_deref(), *tier1, cards, inbox, now)
             }
             Action::Forward { target } if shadowed => {
-                let probability = decision
-                    .classification
-                    .as_ref()
-                    .and_then(|classification| classification.target.get(target).copied())
-                    .unwrap_or(0.0);
                 let working = self
                     .running(target)?
                     .is_some_and(|agent| agent.state == LlmEngineState::Working);
@@ -285,41 +265,15 @@ impl Dispatcher<'_> {
                     thread.target = Some(target.clone());
                     thread.target_working = Some(working);
                 })?;
-                let how = if working {
-                    format!("fork {target} (it is working)")
-                } else {
-                    format!("send to {target}")
-                };
-                let certainty = match decision.stage {
-                    Stage::Prerouter => "addressed".to_owned(),
-                    Stage::Classifier => format!("{:.0}%", probability * 100.0),
-                };
-                self.post(
-                    id,
-                    Some(target),
-                    "dispatch-question",
-                    format!(
-                        "#{id} → {how} ({certainty})? confirm: tx dispatch confirm {id} · redirect: tx dispatch redirect {id} <agent>"
-                    ),
-                );
                 Ok(())
             }
             Action::Forward { target } => self.forward(id, target, now),
             Action::IdeChore if shadowed => {
                 self.update(id, now, |thread| thread.status = ThreadStatus::Confirming)?;
-                self.post(
-                    id,
-                    None,
-                    "dispatch-question",
-                    format!(
-                        "#{id} run as an IDE job: \"{}\"? confirm: tx dispatch confirm {id}",
-                        thread.text
-                    ),
-                );
                 Ok(())
             }
             Action::IdeChore => self.job(&thread, now),
-            Action::Spawn { name, project, cwd } => {
+            Action::Spawn { name, .. } => {
                 self.update(id, now, |thread| {
                     thread.status = ThreadStatus::AwaitingApproval
                 })?;
@@ -327,29 +281,10 @@ impl Dispatcher<'_> {
                     agent: name.clone(),
                     at: now,
                 })?;
-                let place = match (project, cwd) {
-                    (Some(project), _) => format!("in {project}"),
-                    (None, Some(cwd)) => format!("in {}", cwd.display()),
-                    (None, None) => "(project unknown: add --cwd DIR)".to_owned(),
-                };
-                self.post(
-                    id,
-                    None,
-                    "dispatch-question",
-                    format!(
-                        "#{id}: start new agent {name} {place}? confirm: tx dispatch confirm {id}"
-                    ),
-                );
                 Ok(())
             }
-            Action::Ask { question, .. } => {
+            Action::Ask { .. } => {
                 self.update(id, now, |thread| thread.status = ThreadStatus::Asking)?;
-                self.post(
-                    id,
-                    None,
-                    "dispatch-question",
-                    format!("{question} answer: tx dispatch redirect {id} <agent>"),
-                );
                 Ok(())
             }
             Action::Redirect { of, target } => {

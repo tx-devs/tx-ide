@@ -63,12 +63,9 @@ pub fn reconcile(core: &TxCore, store: &Store, now: f64) -> std::io::Result<Inbo
             if item.source != Source::State {
                 if needs_prompt
                     && let Some(agent) = agent_of(core, &agent_id)
-                    && agent.state == LlmEngineState::Idle
+                    && let Some(prompt) = crate::last_reply::current_prompt(core, &agent)
                 {
-                    let reply = last_reply(core, &agent);
-                    if reply.prompt.is_some() {
-                        inbox.items[index].prompt = reply.prompt;
-                    }
+                    inbox.items[index].prompt = Some(prompt);
                 }
                 continue;
             }

@@ -1,12 +1,15 @@
-//! The `state-changed` sink: the agents' own state makes and closes items. The event carries
-//! only the agent's id (`{ts,type,id,name,actor,detail}`), so its fresh record says what
-//! changed. It never waits: one bounded transcript read, one store write, the status line.
+//! The `state-changed` sink: optionally turns agent state transitions into items (disabled by
+//! default: `finished: none`, `waiting: false`), and closes existing state items when their agent
+//! works again or ends. The event carries only the agent's id (`{ts,type,id,name,actor,detail}`),
+//! so its fresh record says what changed. It never waits: one bounded transcript read, one store
+//! write, the status line.
 //!
-//! - idle, waiting: a `waiting` item, summarised by [`last_reply`].
-//! - idle, finished after working, for the agents `finished` covers (`own`: the operator's, the
-//!   assistant's and dispatch jobs' starts): a `done` item, unless the
-//!   agent posted an open item itself (its own words beat a transcript excerpt). The dispatcher's
-//!   temporary helpers ([`HELPER_TAGS`]) never get one: dispatch reports their answers itself.
+//! - idle, waiting (when `settings.waiting` is `true`): a `waiting` item, summarised by
+//!   [`last_reply`].
+//! - idle, finished after working, for the agents `settings.finished` covers (`own`: the
+//!   operator's, the assistant's and dispatch jobs' starts; `all`; or `none`): a `done` item,
+//!   unless the agent posted an open item itself (its own words beat a transcript excerpt). The
+//!   dispatcher's temporary helpers ([`HELPER_TAGS`]) never get one.
 //! - working again, or ended: its open state item closes (`answered` / `dismissed`).
 
 use tx_client::tmux::Ui;
@@ -57,7 +60,12 @@ impl Sink {
                 Finished::None => false,
                 Finished::Own => is_own(&core, &agent)?,
             };
-        let change = change_for(&agent, worked(event), finished_covers);
+        let change = change_for(
+            &agent,
+            worked(event),
+            finished_covers,
+            self.settings.waiting,
+        );
         let Some(change) = change else {
             return Ok(());
         };
@@ -118,10 +126,18 @@ pub enum Change {
 }
 
 /// The change for `agent` after a state event; `worked`: the event left `working`;
-/// `finished_covers`: the `finished` setting covers this agent.
-pub fn change_for(agent: &Agent, worked: bool, finished_covers: bool) -> Option<Change> {
+/// `finished_covers`: the `finished` setting covers this agent; `waiting_covers`: the `waiting`
+/// setting is enabled.
+pub fn change_for(
+    agent: &Agent,
+    worked: bool,
+    finished_covers: bool,
+    waiting_covers: bool,
+) -> Option<Change> {
     match (agent.state, agent.idle_reason) {
-        (LlmEngineState::Idle, Some(IdleReason::Waiting)) => Some(Change::Upsert(Kind::Waiting)),
+        (LlmEngineState::Idle, Some(IdleReason::Waiting)) => {
+            waiting_covers.then_some(Change::Upsert(Kind::Waiting))
+        }
         (LlmEngineState::Idle, _) => {
             (worked && finished_covers).then_some(Change::Upsert(Kind::Done))
         }
@@ -197,38 +213,107 @@ mod tests {
     #[test]
     fn what_each_state_asks_of_the_inbox() {
         let waiting = agent(LlmEngineState::Idle, Some(IdleReason::Waiting));
+        assert_eq!(change_for(&waiting, false, false, false), None);
         assert_eq!(
-            change_for(&waiting, false, false),
+            change_for(&waiting, false, false, true),
             Some(Change::Upsert(Kind::Waiting))
         );
         let finished = agent(LlmEngineState::Idle, Some(IdleReason::Finished));
         assert_eq!(
-            change_for(&finished, true, true),
+            change_for(&finished, true, true, false),
             Some(Change::Upsert(Kind::Done))
         );
         // idle straight from starting, or not covered by `finished`: nothing
-        assert_eq!(change_for(&finished, false, true), None);
-        assert_eq!(change_for(&finished, true, false), None);
+        assert_eq!(change_for(&finished, false, true, false), None);
+        assert_eq!(change_for(&finished, true, false, false), None);
         // no reason reads as finished, as attention does
         let unknown = agent(LlmEngineState::Idle, None);
         assert_eq!(
-            change_for(&unknown, true, true),
+            change_for(&unknown, true, true, false),
             Some(Change::Upsert(Kind::Done))
         );
         let working = agent(LlmEngineState::Working, None);
         assert_eq!(
-            change_for(&working, false, true),
+            change_for(&working, false, false, false),
             Some(Change::Resolve(Status::Answered, "agent working again"))
         );
         let ended = agent(LlmEngineState::Ended, None);
         assert_eq!(
-            change_for(&ended, false, true),
+            change_for(&ended, false, false, false),
             Some(Change::Resolve(Status::Dismissed, "agent ended"))
         );
         assert_eq!(
-            change_for(&agent(LlmEngineState::Starting, None), false, true),
+            change_for(&agent(LlmEngineState::Starting, None), false, true, true),
             None
         );
+    }
+
+    #[test]
+    fn default_settings_create_zero_state_items_and_still_resolve_existing() {
+        let directory = tempfile::Builder::new()
+            .prefix("tx-inbox-sink-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config = CoreConfig::new(tx_core::Directories::under(directory.path().join("state")));
+        let core = TxCore::open(config.clone()).unwrap();
+        let agents_store = tx_core::AgentStore::new(core.config().directories.data.join("agents"));
+        let sink = Sink::new(Settings::default(), config);
+
+        let waiting = agent(LlmEngineState::Idle, Some(IdleReason::Waiting));
+        agents_store.save(&waiting).unwrap();
+        sink.on_event(&Event::new(
+            tx_core::EventType::StateChanged,
+            waiting.id.clone(),
+            waiting.name.clone(),
+            None,
+            "working → idle",
+        ));
+        assert!(store(&core).read().unwrap().items.is_empty());
+
+        let finished = agent(LlmEngineState::Idle, Some(IdleReason::Finished));
+        agents_store.save(&finished).unwrap();
+        sink.on_event(&Event::new(
+            tx_core::EventType::StateChanged,
+            finished.id.clone(),
+            finished.name.clone(),
+            None,
+            "working → idle",
+        ));
+        assert!(store(&core).read().unwrap().items.is_empty());
+
+        // An existing state item (e.g. if the operator had opted in) still resolves when the
+        // agent works again.
+        store(&core)
+            .update(|inbox| {
+                inbox.upsert(
+                    Post {
+                        agent: "alpha".into(),
+                        agent_id: Some(waiting.id.to_string()),
+                        kind: Kind::Waiting,
+                        title: None,
+                        summary: "Waiting.".into(),
+                        prompt: None,
+                        artifacts: Vec::new(),
+                        priority: Priority::Normal,
+                        meta: Some(state_meta(false)),
+                        source: Source::State,
+                    },
+                    3.0,
+                );
+            })
+            .unwrap();
+        let working = agent(LlmEngineState::Working, None);
+        agents_store.save(&working).unwrap();
+        sink.on_event(&Event::new(
+            tx_core::EventType::StateChanged,
+            working.id.clone(),
+            working.name.clone(),
+            None,
+            "idle → working",
+        ));
+        let items = store(&core).read().unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, Status::Answered);
     }
 
     #[test]

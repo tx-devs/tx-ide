@@ -89,7 +89,7 @@ pub struct InboxItem {
 }
 
 /// A dispatch item for the inbox, keyed by its dispatch id so it never replaces the agent's own
-/// state item. Only `dispatch-question`s are posted: acks and answers stay in the dispatch chat.
+/// state item. Kept on [`Tx`] for backwards compatibility; dispatch decisions live in dispatch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InboxPost {
     pub dispatch_id: DispatchId,

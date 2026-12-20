@@ -1,64 +1,77 @@
 ---
 name: tx-inbox
-description: Use when about to report to the operator — a finished top-level task, a blocker, or a decision only the operator can make — or when deciding whether to post to the operator's inbox at all. Covers spawner-first reporting, `tx inbox post`, kinds, priorities, titles, summaries and attached artifacts.
+description: Use when reporting finished top-level work, a blocker, or a decision only the operator can make — or when deciding whether to post to the operator's inbox. The inbox only receives explicit `tx inbox post` briefs (raw chat replies do not appear there).
 ---
 
 # Reporting through the inbox (`tx inbox`)
 
-The operator's inbox holds one open item per agent: everything that needs them, in one place,
-pulled when they choose (no notifications). The list shows each item's title and how many
-artifacts it carries; the detail shows the whole message and the artifacts. Your state already
-reaches it on its own: when you stop on a question or approval, or finish a turn the operator
-started, the inbox shows your last reply. Post only when you have something better to say than
-that.
+The operator's inbox holds **only explicit `tx inbox post` messages** — raw chat replies and turn
+state transitions do **not** appear there. If you finish top-level work, hit a blocker, or need an
+operator decision and you do not run `tx inbox post`, the operator will not see it in their inbox.
+
+One open item is kept per agent (no notifications; the operator pulls when ready). The list shows
+your sender name, your `--title`, and how many artifacts are attached; the detail view shows the
+operator's original prompt (`You > …`, captured automatically from your transcript), your structured
+brief, and the attached artifacts.
 
 ## First: who do you report to?
 
-Check your own record: `tx show "$(tx whoami)"` and look at `parent_id`.
+Check your own record with `tx show "$(tx whoami)"` and inspect `parent_id`:
 
-- **You were spawned by another agent** (`parent_id` names a peer agent, not `tx-assistant`):
-  report to that agent with `tx send <parent> -- <message>`, and do **not** post to the inbox.
-  Your spawner decides what the operator needs to hear. Escalate to the inbox only when your
-  spawner told you to, or it has ended and the operator must know.
-- **You are top-level** (no `parent_id`, or `tx-assistant` started you): you may post, under the
-  rule below.
+- **Spawned by a peer agent** (`parent_id` is another agent, not `tx-assistant`): report to your
+  spawner via `tx send <parent> -- <message>`, and do **not** run `tx inbox post`. Your spawner
+  decides what reaches the operator. Escalate to the inbox only if your spawner told you to, or if
+  your spawner has ended and the operator must know.
+- **Top-level** (no `parent_id`, or `tx-assistant` started you): report to the operator with
+  `tx inbox post` under the rules below.
 
-## The rule: only what the operator personally needs
+## When to message the operator
 
-Post when, and only when, one of these is true:
+Post when — and only when — one of these is true:
 
-- **done**: top-level work the operator asked for is complete.
-- **decision**: you need a choice no spawner can make, and you cannot proceed sensibly without it.
-- **blocked**: a genuine blocker or surprise (missing credentials, a broken environment, a
+- **`done`**: top-level work the operator asked for is complete and ready to review or use.
+- **`decision`**: you need a choice only the operator can make and cannot proceed sensibly without it.
+- **`blocked`**: a genuine blocker or surprise (missing credentials, broken environment, a
   destructive step you will not take on your own).
 
-Not for progress updates, routine questions you can resolve, or anything a spawner can answer.
+## When NOT to message
 
-## How to post
+- You have a peer spawner (use `tx send <parent>` instead).
+- Progress chatter, intermediate status updates, or "still working" notes.
+- Routine questions or ambiguity you can resolve from the codebase or tools.
+
+## How to write a structured operator brief
+
+Write a standalone brief for a busy operator — **never copy-paste your raw chat transcript**:
 
 ```bash
-tx inbox post --kind done --title "Retry policy shipped" \
-  --summary "Exponential backoff with jitter on every client call. All 42 tests pass; the plan and the diff are attached." \
+tx inbox post --kind done --title "Retry policy shipped (42 tests pass)" \
+  --summary "Added exponential backoff with jitter on every HTTP client call. Plan and diff attached." \
   --artifact <plan-id> --artifact <diff-id>
-tx inbox post --kind decision --title "Postgres or SQLite for the cache?" \
-  --summary "Both work; Postgres scales past one host, SQLite needs no service. Trade-offs in the artifact." \
-  --artifact <id>
-tx inbox post --kind blocked --priority urgent --title "No AWS credentials: deploy halted" \
-  --summary "This worktree has no AWS credentials, so the deploy stopped before touching anything."
+
+tx inbox post --kind decision --title "Cache store: Postgres or SQLite?" \
+  --summary "Need your call before writing the migration. Postgres scales across hosts; SQLite needs no service. Full trade-offs in the attached plan." \
+  --artifact <plan-id>
+
+tx inbox post --kind blocked --priority urgent --title "Deploy halted: no AWS credentials" \
+  --summary "Worktree has no AWS credentials configured, so deploy stopped before modifying any resources. Provide credentials or confirm dry-run."
 ```
 
-- `--title`: a crisp headline of at most 80 characters, the answer or the ask first (longer
-  titles are rejected by `tx inbox post`). It is what the list shows in full, wrapped cleanly;
-  without one, the inbox derives it cleanly from the summary's first heading or sentence.
-- `--summary`: the message itself, as long as it needs to be (paragraphs are kept), the answer
-  first. Longer material goes into a `tx artifact` (follow the `tx-artifacts` skill).
-- `--artifact <id>`: attach an artifact; repeat it for several. Artifact ids mentioned in the
-  summary are linked too.
-- `--kind`: `done`, `decision`, `blocked` or `fyi` (default). `waiting` is set by your state.
-- `--priority`: `urgent` only for what must not wait; `low` for nice-to-know; default `normal`.
-- `--agent` defaults to you (inside your session). Posting again updates your open item in place;
-  the earlier text stays in its history.
+- **`--title` (strongly recommended, ≤ 80 chars)**: a crisp, standalone headline with the takeaway
+  or ask first (longer titles are rejected). Never use filler like `"Done"`, `"Finished"`, or
+  `"Yes, I was waiting"`.
+- **`--summary`**: outcome or ask in the first sentence, followed only by what the operator needs
+  to decide or verify. No self-introduction, no preamble, no chat filler. Put detailed reasoning,
+  tables, or diffs in a `tx artifact` (follow the `tx-artifacts` skill) and attach it.
+- **`--artifact <id>`**: attach durable deliverables (plans, diffs, reports); repeat the flag for
+  multiple artifacts. Artifact ids mentioned in `--summary` are linked too.
+- **`--kind`**: `done`, `decision`, `blocked`, or `fyi` (default).
+- **`--priority`**: `urgent` only for what must not wait; `low` for nice-to-know; default `normal`.
+- **`--agent`**: defaults to you inside your session. Posting again updates your open item in place
+  while preserving earlier versions in its history.
+- **Original prompt**: captured automatically from your current turn's transcript so you do not
+  need to repeat what the operator asked (pass `--prompt` only to override).
 
-The operator answers with `tx inbox reply`, which arrives in your session as an operator message.
-Other verbs (`tx inbox ls`, `show`, `dismiss`, `snooze`, `watch --json`) are the operator's and the
-dispatcher's; `tx help` lists them.
+The operator answers with `tx inbox reply`, which delivers to your session as an operator message.
+Other verbs (`tx inbox ls`, `show`, `dismiss`, `snooze`, `watch --json`) are for the operator;
+`tx help` lists them.

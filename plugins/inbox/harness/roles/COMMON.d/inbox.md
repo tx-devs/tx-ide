@@ -3,4 +3,4 @@ skills: [tx-inbox]
 ---
 
 ## Inbox
-Before `tx inbox post`, follow the `tx-inbox` skill (report to your spawner via `tx send` first).
+Report finished top-level work, blockers, or operator decisions via the `tx-inbox` skill (`tx inbox post`); sub-agents report to their spawner via `tx send` instead.

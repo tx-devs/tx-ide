@@ -1,10 +1,11 @@
 //! tx-core plugin `inbox`: everything that needs the operator, one open item per agent.
 //!
-//! Items come from the agents' state changes ([`sink`], summarised by [`last_reply`]), from
-//! agents posting (`tx inbox post`, the `tx-inbox` skill) and from `dispatch`. They live in a
-//! locked JSON document ([`store`]); [`service`] holds the operations every front end shares
-//! (the verbs in [`verbs`], the message viewer in [`ui`] + [`run`]); [`bar`] is the status-line
-//! count. No desktop, sound or command notifications: the operator opens the inbox.
+//! By default items come only from explicit `tx inbox post` calls (the `tx-inbox` skill); state-
+//! derived items ([`sink`], summarised by [`last_reply`]) are opt-in via `settings.finished` and
+//! `settings.waiting`. Items live in a locked JSON document ([`store`]); [`service`] holds the
+//! operations every front end shares (the verbs in [`verbs`], the message viewer in [`ui`] +
+//! [`run`]); [`bar`] is the status-line count. No desktop, sound or command notifications: the
+//! operator opens the inbox.
 
 pub mod artifacts;
 pub mod bar;
