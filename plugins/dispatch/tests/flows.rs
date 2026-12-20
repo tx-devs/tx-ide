@@ -1991,3 +1991,72 @@ fn helper_worktree_cleanup_removes_merged_and_closed_helpers_without_touching_re
     assert!(!harness.tx.remove_worktree("alpha"));
     assert!(repo.exists());
 }
+
+#[test]
+fn worker_samples_fresh_timestamps_across_sequential_events() {
+    let mut harness = Harness::new();
+    harness.script(
+        "who is idle?",
+        classification(0.99, "existing_agent", &[("NONE", 1.0)]),
+    );
+    let item = worker::enqueue(
+        &harness.store,
+        Line {
+            text: "who is idle?".to_owned(),
+            ..Line::default()
+        },
+        100.0,
+    )
+    .unwrap();
+
+    // Stepping clock advances on every sample, mimicking wall-clock time spent in routing and
+    // spawning the ask agent during a single `drain` call.
+    let clock = std::cell::Cell::new(100.0);
+    let tick_clock = || {
+        let next = clock.get() + 0.5;
+        clock.set(next);
+        next
+    };
+    harness.dispatcher().drain(&tick_clock).unwrap();
+
+    let after_drain = harness.store.thread(item.id).unwrap();
+    let ask_agent = after_drain.job.as_ref().unwrap().agent.clone();
+    assert_eq!(after_drain.events.len(), 3);
+    let queued_at = after_drain.events[0].at;
+    let routed_at = after_drain.events[1].at;
+    let started_at = after_drain.events[2].at;
+    assert!(
+        queued_at < routed_at && routed_at < started_at,
+        "expected strictly advancing timestamps across Queued -> Routed -> Started: {:?}",
+        after_drain.events
+    );
+
+    // Move the ask agent through working -> idle with a reply, then run a single `tick_with`
+    // call with a stepping clock so `Answered` and `Stopped` capture distinct timestamps.
+    harness
+        .tx
+        .set(&ask_agent, LlmEngineState::Working, started_at + 1.0);
+    harness.dispatcher().tick(started_at + 1.5).unwrap();
+    harness
+        .tx
+        .set(&ask_agent, LlmEngineState::Idle, started_at + 5.0);
+    harness
+        .tx
+        .replies
+        .borrow_mut()
+        .insert(ask_agent.clone(), "alpha is idle.".to_owned());
+
+    clock.set(started_at + 5.0);
+    harness.dispatcher().tick_with(&tick_clock).unwrap();
+
+    let finished = harness.store.thread(item.id).unwrap();
+    assert_eq!(finished.status, ThreadStatus::Answered);
+    assert_eq!(finished.events.len(), 5);
+    let answered_at = finished.events[3].at;
+    let stopped_at = finished.events[4].at;
+    assert!(
+        started_at < answered_at && answered_at < stopped_at,
+        "expected strictly advancing timestamps across Started -> Answered -> Stopped: {:?}",
+        finished.events
+    );
+}

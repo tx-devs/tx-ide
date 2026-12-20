@@ -226,12 +226,12 @@ impl Dispatcher<'_> {
         let cursor = self.store.cursor()?;
         let items = self.store.queue_after(cursor.decided)?;
         for item in &items {
-            self.process(item, now())?;
+            self.process(item, now)?;
         }
         Ok(items.len())
     }
 
-    fn process(&self, item: &QueueItem, now: f64) -> Result<()> {
+    fn process(&self, item: &QueueItem, now: &dyn Fn() -> f64) -> Result<()> {
         let thread = self.store.thread(item.id)?;
         if thread.status != ThreadStatus::Queued {
             // Decided before a crash, the cursor not yet moved: never twice.
@@ -266,17 +266,18 @@ impl Dispatcher<'_> {
                 previous,
                 sticky: sticky.as_ref(),
                 sticky_ttl_secs: self.settings.sticky_ttl_secs,
-                now,
+                now: now(),
             },
             self.classifier_for(item),
         );
+        let routed_at = now();
         let shadowed = self.settings.confirm_first
             && matches!(decision.action, Action::Forward { .. } | Action::IdeChore);
         {
             let _lock = self.store.lock()?;
             self.store.append_ledger(&LedgerEntry::Decision {
                 id: item.id,
-                at: now,
+                at: routed_at,
                 line: item.text.clone(),
                 cards: cards.clone(),
                 sticky: sticky.clone(),
@@ -290,17 +291,18 @@ impl Dispatcher<'_> {
             thread.status = ThreadStatus::Executing;
             thread.action = Some(decision.action.clone());
             thread.reason = decision.rule.clone();
-            thread.push_event(now, routed_event(&decision));
-            thread.updated_at = now;
+            thread.push_event(routed_at, routed_event(&decision));
+            thread.updated_at = routed_at;
             self.store.write_threads(&threads)?;
             self.store.set_cursor(Cursor { decided: item.id })?;
         }
         if let Err(error) = self.execute(item.id, &decision, shadowed, &cards, &inbox, now) {
             let reason = error.to_string();
-            self.update(item.id, now, |thread| {
+            let failed_at = now();
+            self.update(item.id, failed_at, |thread| {
                 thread.status = ThreadStatus::Failed;
                 thread.error = Some(reason.clone());
-                thread.push_event(now, ThreadEventKind::Failed { reason });
+                thread.push_event(failed_at, ThreadEventKind::Failed { reason });
             })?;
         }
         Ok(())
@@ -313,7 +315,7 @@ impl Dispatcher<'_> {
         shadowed: bool,
         cards: &[AgentCard],
         inbox: &[InboxItem],
-        now: f64,
+        now: &dyn Fn() -> f64,
     ) -> Result<()> {
         let thread = self.store.thread(id)?;
         match &decision.action {
@@ -324,12 +326,13 @@ impl Dispatcher<'_> {
                 let working = self
                     .running(target)?
                     .is_some_and(|agent| agent.state == LlmEngineState::Working);
-                self.update(id, now, |thread| {
+                let at = now();
+                self.update(id, at, |thread| {
                     thread.status = ThreadStatus::Confirming;
                     thread.target = Some(target.clone());
                     thread.target_working = Some(working);
                     thread.push_event(
-                        now,
+                        at,
                         ThreadEventKind::AwaitingDecision {
                             kind: "confirm".to_owned(),
                         },
@@ -339,10 +342,11 @@ impl Dispatcher<'_> {
             }
             Action::Forward { target } => self.forward(id, target, now),
             Action::IdeChore if shadowed => {
-                self.update(id, now, |thread| {
+                let at = now();
+                self.update(id, at, |thread| {
                     thread.status = ThreadStatus::Confirming;
                     thread.push_event(
-                        now,
+                        at,
                         ThreadEventKind::AwaitingDecision {
                             kind: "confirm".to_owned(),
                         },
@@ -352,10 +356,11 @@ impl Dispatcher<'_> {
             }
             Action::IdeChore => self.job(&thread, now),
             Action::Spawn { name, .. } => {
-                self.update(id, now, |thread| {
+                let at = now();
+                self.update(id, at, |thread| {
                     thread.status = ThreadStatus::AwaitingApproval;
                     thread.push_event(
-                        now,
+                        at,
                         ThreadEventKind::AwaitingDecision {
                             kind: "spawn".to_owned(),
                         },
@@ -363,15 +368,16 @@ impl Dispatcher<'_> {
                 })?;
                 self.store.set_sticky(&Sticky {
                     agent: name.clone(),
-                    at: now,
+                    at,
                 })?;
                 Ok(())
             }
             Action::Ask { .. } => {
-                self.update(id, now, |thread| {
+                let at = now();
+                self.update(id, at, |thread| {
                     thread.status = ThreadStatus::Asking;
                     thread.push_event(
-                        now,
+                        at,
                         ThreadEventKind::AwaitingDecision {
                             kind: "ask".to_owned(),
                         },
@@ -380,8 +386,9 @@ impl Dispatcher<'_> {
                 Ok(())
             }
             Action::Redirect { of, target } => {
-                self.redirect(*of, target, now)?;
-                self.update(id, now, |thread| {
+                self.redirect_with(*of, target, now)?;
+                let at = now();
+                self.update(id, at, |thread| {
                     thread.status = ThreadStatus::Done;
                     thread.target = Some(target.clone());
                     thread.answer = Some(format!("redirected #{of} → {target}"));
@@ -398,7 +405,7 @@ impl Dispatcher<'_> {
         tier1: bool,
         cards: &[AgentCard],
         inbox: &[InboxItem],
-        now: f64,
+        now: &dyn Fn() -> f64,
     ) -> Result<()> {
         let id = thread.id;
         let Some(target) = target else {
@@ -407,12 +414,13 @@ impl Dispatcher<'_> {
         let parent = if tier1 { self.running(target)? } else { None };
         let Some(parent) = parent else {
             let answer = ask::tier0_answer(target, cards);
-            self.update(id, now, |thread| {
+            let answered_at = now();
+            self.update(id, answered_at, |thread| {
                 thread.status = ThreadStatus::Answered;
                 thread.target = Some(target.to_owned());
                 thread.answer = Some(answer.clone());
                 thread.push_event(
-                    now,
+                    answered_at,
                     ThreadEventKind::Answered {
                         agent: target.to_owned(),
                         model: None,
@@ -421,7 +429,7 @@ impl Dispatcher<'_> {
             })?;
             return Ok(());
         };
-        let fork = match ask::start_qa(self.tx, id, &parent, &thread.text, now) {
+        let fork = match ask::start_qa(self.tx, id, &parent, &thread.text, now()) {
             Ok(fork) => fork,
             // A fork can fail (a fresh agent with no conversation recorded yet): the answering
             // agent takes the question instead of the thread failing.
@@ -443,7 +451,7 @@ impl Dispatcher<'_> {
                     inbox,
                     now,
                 )?;
-                self.update(id, now, |thread| thread.target = Some(target.to_owned()))?;
+                self.update(id, now(), |thread| thread.target = Some(target.to_owned()))?;
                 return Ok(());
             }
         };
@@ -453,13 +461,14 @@ impl Dispatcher<'_> {
             .and_then(|agent| agent.model)
             .or_else(|| parent.model.clone());
         let fork_agent = fork.fork_agent.clone();
-        self.update(id, now, |thread| {
+        let started_at = now();
+        self.update(id, started_at, |thread| {
             thread.status = ThreadStatus::QaFork;
             thread.target = Some(parent.name.clone());
             thread.answer = None;
             thread.fork = Some(fork);
             thread.push_event(
-                now,
+                started_at,
                 ThreadEventKind::Started {
                     kind: "qa-fork".to_owned(),
                     agent: fork_agent,
@@ -482,7 +491,7 @@ impl Dispatcher<'_> {
         fallback: Option<String>,
         cards: &[AgentCard],
         inbox: &[InboxItem],
-        now: f64,
+        now: &dyn Fn() -> f64,
     ) -> Result<()> {
         let id = thread.id;
         let recent: Vec<Thread> = self
@@ -499,11 +508,12 @@ impl Dispatcher<'_> {
             &prompt,
             self.settings.ask_launch(),
         )?;
-        self.update(id, now, |thread| {
+        let started_at = now();
+        self.update(id, started_at, |thread| {
             thread.status = ThreadStatus::Reading;
             thread.answer = None;
             thread.push_event(
-                now,
+                started_at,
                 ThreadEventKind::Started {
                     kind: "ask".to_owned(),
                     agent: agent.name.clone(),
@@ -514,7 +524,7 @@ impl Dispatcher<'_> {
             );
             thread.job = Some(AgentTurn {
                 agent: agent.name,
-                baseline: agent.created_at.max(now) + EARLY_IDLE_GRACE,
+                baseline: agent.created_at.max(started_at) + EARLY_IDLE_GRACE,
                 seen_working: false,
                 done_at: None,
             });
@@ -554,10 +564,11 @@ impl Dispatcher<'_> {
     }
 
     /// Carries a write to `target` out, by its state.
-    fn forward(&self, id: DispatchId, target: &str, now: f64) -> Result<()> {
+    fn forward(&self, id: DispatchId, target: &str, now: &dyn Fn() -> f64) -> Result<()> {
         let agent = self.running(target)?;
         let park = |reason: &str| -> Result<()> {
-            self.update(id, now, |thread| {
+            let at = now();
+            self.update(id, at, |thread| {
                 thread.status = ThreadStatus::WaitingForAgent;
                 thread.target = Some(target.to_owned());
                 thread.answer = Some(reason.to_owned());
@@ -581,7 +592,7 @@ impl Dispatcher<'_> {
                     id,
                     &agent,
                     &self.store.thread(id)?.text,
-                    now,
+                    now(),
                 )?;
                 let model = self
                     .tx
@@ -589,12 +600,13 @@ impl Dispatcher<'_> {
                     .and_then(|info| info.model)
                     .or_else(|| agent.model.clone());
                 let fork_agent = fork.fork_agent.clone();
-                self.update(id, now, |thread| {
+                let started_at = now();
+                self.update(id, started_at, |thread| {
                     thread.status = ThreadStatus::ChangeFork;
                     thread.target = Some(target.to_owned());
                     thread.fork = Some(fork);
                     thread.push_event(
-                        now,
+                        started_at,
                         ThreadEventKind::Started {
                             kind: "change-fork".to_owned(),
                             agent: fork_agent,
@@ -606,7 +618,7 @@ impl Dispatcher<'_> {
                 })?;
                 self.store.set_sticky(&Sticky {
                     agent: target.to_owned(),
-                    at: now,
+                    at: started_at,
                 })?;
                 Ok(())
             }
@@ -616,16 +628,23 @@ impl Dispatcher<'_> {
     }
 
     /// Types the thread's line into `target` (D6) and marks it sent.
-    fn send(&self, id: DispatchId, target: &str, model: Option<String>, now: f64) -> Result<()> {
+    fn send(
+        &self,
+        id: DispatchId,
+        target: &str,
+        model: Option<String>,
+        now: &dyn Fn() -> f64,
+    ) -> Result<()> {
         let text = self.store.thread(id)?.text;
         self.tx
             .send(target, &format!("[via dispatch #{id}] {text}"))?;
-        self.update(id, now, |thread| {
+        let sent_at = now();
+        self.update(id, sent_at, |thread| {
             thread.status = ThreadStatus::Sent;
             thread.target = Some(target.to_owned());
             thread.answer = None;
             thread.push_event(
-                now,
+                sent_at,
                 ThreadEventKind::Started {
                     kind: "send".to_owned(),
                     agent: target.to_owned(),
@@ -637,13 +656,13 @@ impl Dispatcher<'_> {
         })?;
         self.store.set_sticky(&Sticky {
             agent: target.to_owned(),
-            at: now,
+            at: sent_at,
         })?;
         Ok(())
     }
 
     /// A fresh headless TX-ASSISTANT job for the thread's line, behind its focus envelope.
-    fn job(&self, thread: &Thread, now: f64) -> Result<()> {
+    fn job(&self, thread: &Thread, now: &dyn Fn() -> f64) -> Result<()> {
         let id = thread.id;
         let envelope = thread
             .focus_envelope
@@ -655,10 +674,11 @@ impl Dispatcher<'_> {
             thread.text
         );
         let agent = self.tx.job(&format!("dispatch-job-{id}"), &prompt)?;
-        self.update(id, now, |thread| {
+        let started_at = now();
+        self.update(id, started_at, |thread| {
             thread.status = ThreadStatus::Running;
             thread.push_event(
-                now,
+                started_at,
                 ThreadEventKind::Started {
                     kind: "ide-job".to_owned(),
                     agent: agent.name.clone(),
@@ -669,7 +689,7 @@ impl Dispatcher<'_> {
             );
             thread.job = Some(AgentTurn {
                 agent: agent.name,
-                baseline: agent.created_at.max(now) + EARLY_IDLE_GRACE,
+                baseline: agent.created_at.max(started_at) + EARLY_IDLE_GRACE,
                 seen_working: false,
                 done_at: None,
             });
@@ -679,6 +699,16 @@ impl Dispatcher<'_> {
 
     /// `tx dispatch confirm <id> [--cwd DIR]`: carries out a proposal held for the operator.
     pub fn confirm(&self, id: DispatchId, cwd: Option<PathBuf>, now: f64) -> Result<Thread> {
+        self.confirm_with(id, cwd, &|| now)
+    }
+
+    /// Like [`Self::confirm`], sampling `now` fresh after each side effect.
+    pub fn confirm_with(
+        &self,
+        id: DispatchId,
+        cwd: Option<PathBuf>,
+        now: &dyn Fn() -> f64,
+    ) -> Result<Thread> {
         let thread = self.store.thread(id)?;
         let action = thread
             .action
@@ -686,10 +716,11 @@ impl Dispatcher<'_> {
             .ok_or_else(|| Error::failed(format!("#{id} is not decided yet")))?;
         match (thread.status, action) {
             (ThreadStatus::Confirming, Action::Forward { target }) => {
-                self.correct(id, Correction::Confirm, now)?;
-                self.update(id, now, |thread| {
+                let confirmed_at = now();
+                self.correct(id, Correction::Confirm, confirmed_at)?;
+                self.update(id, confirmed_at, |thread| {
                     thread.push_event(
-                        now,
+                        confirmed_at,
                         ThreadEventKind::DecisionResolved {
                             choice: "confirmed".to_owned(),
                             target: Some(target.clone()),
@@ -699,10 +730,11 @@ impl Dispatcher<'_> {
                 self.forward(id, &target, now)?;
             }
             (ThreadStatus::Confirming, Action::IdeChore) => {
-                self.correct(id, Correction::Confirm, now)?;
-                self.update(id, now, |thread| {
+                let confirmed_at = now();
+                self.correct(id, Correction::Confirm, confirmed_at)?;
+                self.update(id, confirmed_at, |thread| {
                     thread.push_event(
-                        now,
+                        confirmed_at,
                         ThreadEventKind::DecisionResolved {
                             choice: "confirmed".to_owned(),
                             target: None,
@@ -712,10 +744,11 @@ impl Dispatcher<'_> {
                 self.job(&thread, now)?;
             }
             (ThreadStatus::AwaitingApproval, Action::Spawn { cwd: planned, .. }) => {
-                self.correct(id, Correction::Confirm, now)?;
-                self.update(id, now, |thread| {
+                let confirmed_at = now();
+                self.correct(id, Correction::Confirm, confirmed_at)?;
+                self.update(id, confirmed_at, |thread| {
                     thread.push_event(
-                        now,
+                        confirmed_at,
                         ThreadEventKind::DecisionResolved {
                             choice: "confirmed".to_owned(),
                             target: None,
@@ -738,7 +771,12 @@ impl Dispatcher<'_> {
     /// A confirmed spawn: a TX-ASSISTANT job `dispatch-spawn-<id>` starts the session from
     /// `asks/ask-<id>.md` (a clean name, the asked engine, a working directory — `cwd` when the
     /// operator gave one —, a tag and a group) and reports what it started.
-    fn spawn_via_assistant(&self, thread: &Thread, cwd: Option<PathBuf>, now: f64) -> Result<()> {
+    fn spawn_via_assistant(
+        &self,
+        thread: &Thread,
+        cwd: Option<PathBuf>,
+        now: &dyn Fn() -> f64,
+    ) -> Result<()> {
         let id = thread.id;
         let threads = self.store.threads()?;
         let agents = self.tx.agents()?;
@@ -754,10 +792,11 @@ impl Dispatcher<'_> {
             &format!("dispatch-spawn-{id}"),
             &ask::spawn_prompt(id, &context_path),
         )?;
-        self.update(id, now, |thread| {
+        let started_at = now();
+        self.update(id, started_at, |thread| {
             thread.status = ThreadStatus::Running;
             thread.push_event(
-                now,
+                started_at,
                 ThreadEventKind::Started {
                     kind: "spawn-job".to_owned(),
                     agent: agent.name.clone(),
@@ -768,7 +807,7 @@ impl Dispatcher<'_> {
             );
             thread.job = Some(AgentTurn {
                 agent: agent.name,
-                baseline: agent.created_at.max(now) + EARLY_IDLE_GRACE,
+                baseline: agent.created_at.max(started_at) + EARLY_IDLE_GRACE,
                 seen_working: false,
                 done_at: None,
             });
@@ -818,13 +857,24 @@ impl Dispatcher<'_> {
     /// `tx dispatch redirect <id> <agent>` (or `no, <agent>`): the line goes to `target` instead.
     /// When it was already typed into another agent, that agent is told to ignore it.
     pub fn redirect(&self, id: DispatchId, target: &str, now: f64) -> Result<Thread> {
+        self.redirect_with(id, target, &|| now)
+    }
+
+    /// Like [`Self::redirect`], sampling `now` fresh after each side effect.
+    pub fn redirect_with(
+        &self,
+        id: DispatchId,
+        target: &str,
+        now: &dyn Fn() -> f64,
+    ) -> Result<Thread> {
         let thread = self.store.thread(id)?;
+        let redirected_at = now();
         self.correct(
             id,
             Correction::Redirect {
                 target: target.to_owned(),
             },
-            now,
+            redirected_at,
         )?;
         if thread.status == ThreadStatus::Sent
             && let Some(previous) = thread.target.as_deref()
@@ -836,7 +886,7 @@ impl Dispatcher<'_> {
                 &format!("[via dispatch #{id}] ignore #{id}: it was meant for {target}"),
             )?;
         }
-        self.update(id, now, |thread| {
+        self.update(id, redirected_at, |thread| {
             thread.action = Some(Action::Forward {
                 target: target.to_owned(),
             });
@@ -845,7 +895,7 @@ impl Dispatcher<'_> {
             thread.reason = format!("redirected by the operator to {target}");
             thread.status = ThreadStatus::Executing;
             thread.push_event(
-                now,
+                redirected_at,
                 ThreadEventKind::DecisionResolved {
                     choice: "redirected".to_owned(),
                     target: Some(target.to_owned()),
@@ -854,10 +904,11 @@ impl Dispatcher<'_> {
         })?;
         if let Err(error) = self.forward(id, target, now) {
             let reason = error.to_string();
-            self.update(id, now, |thread| {
+            let failed_at = now();
+            self.update(id, failed_at, |thread| {
                 thread.status = ThreadStatus::Failed;
                 thread.error = Some(reason.clone());
-                thread.push_event(now, ThreadEventKind::Failed { reason });
+                thread.push_event(failed_at, ThreadEventKind::Failed { reason });
             })?;
         }
         self.tx.inbox_resolve(id);
@@ -866,6 +917,11 @@ impl Dispatcher<'_> {
 
     /// Follows the agents' turns; see the module docs.
     pub fn tick(&self, now: f64) -> Result<()> {
+        self.tick_with(&|| now)
+    }
+
+    /// Like [`Self::tick`], sampling `now` fresh after each side effect.
+    pub fn tick_with(&self, now: &dyn Fn() -> f64) -> Result<()> {
         let threads = self.store.threads()?;
         let mut delivered: Vec<String> = Vec::new();
         for thread in threads.values() {
@@ -878,7 +934,7 @@ impl Dispatcher<'_> {
                         .running(&fork.parent_agent)?
                         .is_none_or(|parent| parent.state == LlmEngineState::Idle)
                     {
-                        fork_merge::merge_fork(self.store, self.tx, thread.id, now)?;
+                        fork_merge::merge_fork(self.store, self.tx, thread.id, now())?;
                     }
                 }
                 ThreadStatus::Running => self.follow_job(thread, now)?,
@@ -907,10 +963,11 @@ impl Dispatcher<'_> {
                         None if self.pending_spawn(&target)? => {}
                         None => {
                             let reason = format!("{target} ended before this was delivered");
-                            self.update(thread.id, now, |thread| {
+                            let failed_at = now();
+                            self.update(thread.id, failed_at, |thread| {
                                 thread.status = ThreadStatus::Failed;
                                 thread.error = Some(reason.clone());
-                                thread.push_event(now, ThreadEventKind::Failed { reason });
+                                thread.push_event(failed_at, ThreadEventKind::Failed { reason });
                             })?;
                             continue;
                         }
@@ -921,11 +978,11 @@ impl Dispatcher<'_> {
                 _ => {}
             }
         }
-        ask::reap_idle(self.store, self.tx, self.settings.qa_idle_ttl_mins, now)?;
+        ask::reap_idle(self.store, self.tx, self.settings.qa_idle_ttl_mins, now())?;
         Ok(())
     }
 
-    fn follow_fork(&self, thread: &Thread, now: f64) -> Result<()> {
+    fn follow_fork(&self, thread: &Thread, now: &dyn Fn() -> f64) -> Result<()> {
         let mut fork = thread.fork.clone().expect("a fork thread has a fork");
         let parent = self.tx.agent(&fork.parent_agent)?;
         fork.parent_updated = parent
@@ -933,7 +990,8 @@ impl Dispatcher<'_> {
             .is_some_and(|parent| ask::parent_updated(&fork, parent));
         let agent = self.tx.agent(&fork.fork_agent)?;
         let model = agent.as_ref().and_then(|agent| agent.model.clone());
-        let progress = forking::observe(&mut fork.turn, agent.as_ref(), false, now);
+        let observed_at = now();
+        let progress = forking::observe(&mut fork.turn, agent.as_ref(), false, observed_at);
         let kind = fork.kind;
         let fork_agent = fork.fork_agent.clone();
         let id = thread.id;
@@ -943,18 +1001,19 @@ impl Dispatcher<'_> {
             && progress != Progress::Ended
             && let Some(done_at) = fork.turn.done_at
         {
-            let Some(answer) = self.settled_reply(&fork_agent, done_at, now) else {
+            let Some(answer) = self.settled_reply(&fork_agent, done_at, observed_at) else {
                 if !unchanged {
-                    self.update(id, now, |thread| thread.fork = Some(fork))?;
+                    self.update(id, now(), |thread| thread.fork = Some(fork))?;
                 }
                 return Ok(());
             };
-            self.update(id, now, |thread| {
+            let answered_at = now();
+            self.update(id, answered_at, |thread| {
                 thread.fork = Some(fork);
                 thread.status = ThreadStatus::Answered;
                 thread.answer = Some(answer.clone());
                 thread.push_event(
-                    now,
+                    answered_at,
                     ThreadEventKind::Answered {
                         agent: fork_agent,
                         model,
@@ -975,11 +1034,12 @@ impl Dispatcher<'_> {
                  can still be merged: tx dispatch merge-fork {id}"
             ),
         };
-        self.update(id, now, |thread| {
+        let settled_at = now();
+        self.update(id, settled_at, |thread| {
             thread.fork = Some(fork);
             if progress == Progress::Finished && kind == ForkKind::Change {
                 thread.push_event(
-                    now,
+                    settled_at,
                     ThreadEventKind::Answered {
                         agent: fork_agent,
                         model,
@@ -989,7 +1049,7 @@ impl Dispatcher<'_> {
                 thread.status = ThreadStatus::Failed;
                 thread.error = Some(ended_error.clone());
                 thread.push_event(
-                    now,
+                    settled_at,
                     ThreadEventKind::Failed {
                         reason: ended_error,
                     },
@@ -1004,7 +1064,7 @@ impl Dispatcher<'_> {
     fn follow_turn(
         &self,
         thread: &Thread,
-        now: f64,
+        now: &dyn Fn() -> f64,
     ) -> Result<Option<(AgentTurn, Option<String>, TurnOutcome)>> {
         let mut turn = thread.job.clone().expect("a followed thread has its agent");
         let agent = self.tx.agent(&turn.agent)?;
@@ -1021,24 +1081,25 @@ impl Dispatcher<'_> {
                     .last_reply(&turn.agent)
                     .is_some_and(|reply| !reply.trim().is_empty())
         });
-        if forking::observe(&mut turn, agent.as_ref(), has_reply, now) == Progress::Ended {
+        let observed_at = now();
+        if forking::observe(&mut turn, agent.as_ref(), has_reply, observed_at) == Progress::Ended {
             return Ok(Some((turn, model, TurnOutcome::Ended)));
         }
         let settled = turn
             .done_at
-            .and_then(|done_at| self.settled_reply(&turn.agent, done_at, now));
+            .and_then(|done_at| self.settled_reply(&turn.agent, done_at, observed_at));
         match settled {
             Some(reply) => Ok(Some((turn, model, TurnOutcome::Replied(reply)))),
             None => {
                 if Some(&turn) != thread.job.as_ref() {
-                    self.update(thread.id, now, |thread| thread.job = Some(turn))?;
+                    self.update(thread.id, now(), |thread| thread.job = Some(turn))?;
                 }
                 Ok(None)
             }
         }
     }
 
-    fn follow_job(&self, thread: &Thread, now: f64) -> Result<()> {
+    fn follow_job(&self, thread: &Thread, now: &dyn Fn() -> f64) -> Result<()> {
         let Some((turn, model, outcome)) = self.follow_turn(thread, now)? else {
             return Ok(());
         };
@@ -1057,7 +1118,8 @@ impl Dispatcher<'_> {
             (TurnOutcome::Replied(reply), None) => (Some(reply.clone()), None),
             (TurnOutcome::Ended, _) => (None, None),
         };
-        self.update(id, now, |thread| {
+        let answered_at = now();
+        self.update(id, answered_at, |thread| {
             thread.job = Some(turn);
             match &answer {
                 Some(answer) => {
@@ -1065,7 +1127,7 @@ impl Dispatcher<'_> {
                     thread.answer = Some(answer.clone());
                     if let Some(agent) = &spawned {
                         thread.push_event(
-                            now,
+                            answered_at,
                             ThreadEventKind::Spawned {
                                 agent: agent.name.clone(),
                                 model: agent.model.clone(),
@@ -1074,7 +1136,7 @@ impl Dispatcher<'_> {
                         );
                     } else {
                         thread.push_event(
-                            now,
+                            answered_at,
                             ThreadEventKind::Answered {
                                 agent: name.clone(),
                                 model,
@@ -1086,7 +1148,7 @@ impl Dispatcher<'_> {
                     let reason = format!("IDE job {name} ended before finishing");
                     thread.status = ThreadStatus::Failed;
                     thread.error = Some(reason.clone());
-                    thread.push_event(now, ThreadEventKind::Failed { reason });
+                    thread.push_event(answered_at, ThreadEventKind::Failed { reason });
                 }
             }
         })?;
@@ -1094,14 +1156,15 @@ impl Dispatcher<'_> {
         // stopped at once, its work done.
         if let Some(planned) = &planned {
             if let Some(agent) = &spawned {
-                self.adopt_spawned(id, planned, agent, now)?;
+                self.adopt_spawned(id, planned, agent, answered_at)?;
             }
             if self.running(&name)?.is_some() {
                 self.tx.stop(&name)?;
                 let worktree_removed = self.tx.remove_worktree(&name);
-                self.update(id, now, |thread| {
+                let stopped_at = now();
+                self.update(id, stopped_at, |thread| {
                     thread.push_event(
-                        now,
+                        stopped_at,
                         ThreadEventKind::Stopped {
                             agent: name.clone(),
                             worktree_removed,
@@ -1139,20 +1202,21 @@ impl Dispatcher<'_> {
     }
 
     /// A global question's answering agent: its reply becomes the answer, then it is stopped.
-    fn follow_ask(&self, thread: &Thread, now: f64) -> Result<()> {
+    fn follow_ask(&self, thread: &Thread, now: &dyn Fn() -> f64) -> Result<()> {
         let Some((turn, model, outcome)) = self.follow_turn(thread, now)? else {
             return Ok(());
         };
         let name = turn.agent.clone();
         let id = thread.id;
-        self.update(id, now, |thread| {
+        let answered_at = now();
+        self.update(id, answered_at, |thread| {
             thread.job = Some(turn);
             match &outcome {
                 TurnOutcome::Replied(answer) => {
                     thread.status = ThreadStatus::Answered;
                     thread.answer = Some(answer.clone());
                     thread.push_event(
-                        now,
+                        answered_at,
                         ThreadEventKind::Answered {
                             agent: name.clone(),
                             model,
@@ -1163,16 +1227,17 @@ impl Dispatcher<'_> {
                     let reason = format!("answering agent {name} ended before answering");
                     thread.status = ThreadStatus::Failed;
                     thread.error = Some(reason.clone());
-                    thread.push_event(now, ThreadEventKind::Failed { reason });
+                    thread.push_event(answered_at, ThreadEventKind::Failed { reason });
                 }
             }
         })?;
         if self.running(&name)?.is_some() {
             self.tx.stop(&name)?;
             let worktree_removed = self.tx.remove_worktree(&name);
-            self.update(id, now, |thread| {
+            let stopped_at = now();
+            self.update(id, stopped_at, |thread| {
                 thread.push_event(
-                    now,
+                    stopped_at,
                     ThreadEventKind::Stopped {
                         agent: name.clone(),
                         worktree_removed,
@@ -1184,22 +1249,23 @@ impl Dispatcher<'_> {
     }
 
     /// Stops a job agent `JOB_STOP_GRACE` after its turn ended.
-    fn stop_finished_job(&self, thread: &Thread, now: f64) -> Result<()> {
+    fn stop_finished_job(&self, thread: &Thread, now: &dyn Fn() -> f64) -> Result<()> {
         let Some(turn) = &thread.job else {
             return Ok(());
         };
         let Some(done_at) = turn.done_at else {
             return Ok(());
         };
-        if !matches!(thread.action, Some(Action::IdeChore)) || now - done_at < JOB_STOP_GRACE {
+        if !matches!(thread.action, Some(Action::IdeChore)) || now() - done_at < JOB_STOP_GRACE {
             return Ok(());
         }
         if self.running(&turn.agent)?.is_some() {
             self.tx.stop(&turn.agent)?;
             let worktree_removed = self.tx.remove_worktree(&turn.agent);
-            self.update(thread.id, now, |thread| {
+            let stopped_at = now();
+            self.update(thread.id, stopped_at, |thread| {
                 thread.push_event(
-                    now,
+                    stopped_at,
                     ThreadEventKind::Stopped {
                         agent: turn.agent.clone(),
                         worktree_removed,

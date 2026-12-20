@@ -472,21 +472,42 @@ pub fn breadcrumb(thread: &Thread, now: f64) -> String {
     format!("#{}  [{elapsed}] {}", thread.id, segments.join(" → "))
 }
 
+/// Seconds elapsed since the previous recorded event (or `thread.created_at` for the first).
+fn event_delta(thread: &Thread, index: usize) -> f64 {
+    let event = &thread.events[index];
+    let previous_at = if index == 0 {
+        thread.created_at
+    } else {
+        thread.events[index - 1].at
+    };
+    (event.at - previous_at).max(0.0)
+}
+
 /// Expanded step-by-step timeline for `/trace [N|all]` and NORMAL `t`, with wall-clock time,
-/// relative offset, and per-step / live running durations.
+/// inter-event delta (`+Δ`), and per-step / live running durations.
 pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
     if thread.events.is_empty() {
         return vec!["no events recorded for this thread".to_owned()];
     }
+    let last_event_at = thread
+        .events
+        .last()
+        .map_or(thread.created_at, |event| event.at);
     let mut started_at: BTreeMap<String, f64> = BTreeMap::new();
     let mut last_spawn_job_start: Option<f64> = None;
     let mut rows = Vec::with_capacity(thread.events.len());
     for (index, event) in thread.events.iter().enumerate() {
         let clock = format_clock(event.at);
-        let offset = format!("+{}", format_duration(event.at - thread.created_at));
+        let offset = format!("+{}", format_duration(event_delta(thread, index)));
         let later_events = &thread.events[index + 1..];
         let detail = match &event.kind {
-            ThreadEventKind::Queued => "queued".to_owned(),
+            ThreadEventKind::Queued => {
+                if later_events.is_empty() && thread.status.is_active() {
+                    format!("queued  [{} running]", format_duration(now - last_event_at))
+                } else {
+                    "queued".to_owned()
+                }
+            }
             ThreadEventKind::Routed {
                 classifier,
                 intent,
@@ -508,7 +529,7 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
                 if waiting {
                     format!(
                         "awaiting {kind}  [{} running]",
-                        format_duration(now - event.at)
+                        format_duration(now - last_event_at)
                     )
                 } else {
                     format!("awaiting {kind}")
@@ -550,7 +571,7 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
                     _ => false,
                 });
                 let running_part = if kind != "send" && !ended_later && thread.status.is_active() {
-                    format!("  [{} running]", format_duration(now - event.at))
+                    format!("  [{} running]", format_duration(now - last_event_at))
                 } else {
                     String::new()
                 };
@@ -585,7 +606,23 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
                 format!("answered  {agent}{model_part}{duration_part}")
             }
             ThreadEventKind::MergeQueued { fork, parent } => {
-                format!("merge-queued  {fork} → {parent}")
+                let waiting = thread.status.is_active()
+                    && !later_events.iter().any(|later| {
+                        matches!(
+                            later.kind,
+                            ThreadEventKind::Merged { .. }
+                                | ThreadEventKind::MergeBlocked { .. }
+                                | ThreadEventKind::Failed { .. }
+                        )
+                    });
+                if waiting {
+                    format!(
+                        "merge-queued  {fork} → {parent}  [{} running]",
+                        format_duration(now - last_event_at)
+                    )
+                } else {
+                    format!("merge-queued  {fork} → {parent}")
+                }
             }
             ThreadEventKind::Merged { fork, parent } => {
                 let duration_part = started_at
@@ -631,17 +668,21 @@ pub struct MilestoneLine {
 
 /// Compact inline lifecycle milestones rendered under a turn when `show_events` is on.
 pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
+    let last_event_at = thread
+        .events
+        .last()
+        .map_or(thread.created_at, |event| event.at);
     let mut rows = Vec::new();
     for (index, event) in thread.events.iter().enumerate() {
         let clock = format_clock(event.at);
-        let offset = format!("+{}", format_duration(event.at - thread.created_at));
+        let offset = format!("+{}", format_duration(event_delta(thread, index)));
         let prefix = format!("{CONTINUATION}{clock}  {offset:>6}  ");
         let later_events = &thread.events[index + 1..];
         let entry: Option<(String, Role)> = match &event.kind {
             ThreadEventKind::Queued => {
                 if later_events.is_empty() {
                     let live = if thread.status.is_active() {
-                        format!("  [{}…]", format_duration(now - event.at))
+                        format!("  [{}…]", format_duration(now - last_event_at))
                     } else {
                         String::new()
                     };
@@ -661,7 +702,7 @@ pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
                         )
                     });
                 let live = if waiting {
-                    format!("  [{}…]", format_duration(now - event.at))
+                    format!("  [{}…]", format_duration(now - last_event_at))
                 } else {
                     String::new()
                 };
@@ -698,7 +739,7 @@ pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
                     _ => false,
                 });
                 let live = if kind != "send" && !ended_later && thread.status.is_active() {
-                    format!("  [{}…]", format_duration(now - event.at))
+                    format!("  [{}…]", format_duration(now - last_event_at))
                 } else {
                     String::new()
                 };
@@ -739,7 +780,24 @@ pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
                 Some((format!("✓ answered {agent}{model_part}"), Role::Info))
             }
             ThreadEventKind::MergeQueued { fork, parent } => {
-                Some((format!("… merge queued {fork} → {parent}"), Role::Signal))
+                let waiting = thread.status.is_active()
+                    && !later_events.iter().any(|later| {
+                        matches!(
+                            later.kind,
+                            ThreadEventKind::Merged { .. }
+                                | ThreadEventKind::MergeBlocked { .. }
+                                | ThreadEventKind::Failed { .. }
+                        )
+                    });
+                let live = if waiting {
+                    format!("  [{}…]", format_duration(now - last_event_at))
+                } else {
+                    String::new()
+                };
+                Some((
+                    format!("… merge queued {fork} → {parent}{live}"),
+                    Role::Signal,
+                ))
             }
             ThreadEventKind::Merged { fork, parent } => {
                 Some((format!("⇄ merged {fork} → {parent}"), Role::Info))
@@ -882,10 +940,6 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     width,
                     note,
                 );
-                let style = outcome_style(thread);
-                for text in outcome(thread) {
-                    push_wrapped(&mut lines, CONTINUATION, &text, width, style);
-                }
                 if app.is_traced(thread.id) {
                     for text in trace_lines(thread, app.now) {
                         push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
@@ -901,6 +955,10 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                             width,
                         );
                     }
+                }
+                let style = outcome_style(thread);
+                for text in outcome(thread) {
+                    push_wrapped(&mut lines, CONTINUATION, &text, width, style);
                 }
                 if app.explained.contains(&thread.id) {
                     for text in explanation_lines(thread, app) {
@@ -1962,12 +2020,14 @@ mod tests {
             "{running_text}"
         );
         assert!(
-            running_text
-                .contains("started  ask dispatch-ask-10 (claude-sonnet-5-5)  [3.2s running]"),
+            running_text.contains(
+                "+0.1s  started  ask dispatch-ask-10 (claude-sonnet-5-5)  [3.2s running]"
+            ),
             "{running_text}"
         );
 
-        // Once answered and stopped, the running marker disappears and durations show on end events.
+        // Once answered and stopped, the running marker disappears, +Δ shows step-to-step deltas,
+        // and the final answer renders underneath the trace lines.
         active.status = ThreadStatus::Answered;
         active.answer = Some("all idle.".to_owned());
         active.push_event(
@@ -1988,12 +2048,22 @@ mod tests {
         let done_text = render_snapshot(&app, 110, 24);
         assert!(!done_text.contains("running]"), "{done_text}");
         assert!(
-            done_text.contains("+4.5s  answered  dispatch-ask-10 (claude-sonnet-5-5)  [4.0s]"),
+            done_text.contains("+4.0s  answered  dispatch-ask-10 (claude-sonnet-5-5)  [4.0s]"),
             "{done_text}"
         );
         assert!(
-            done_text.contains("+4.6s  stopped  dispatch-ask-10  [4.1s]"),
+            done_text.contains("+0.1s  stopped  dispatch-ask-10  [4.1s]"),
             "{done_text}"
+        );
+        assert!(
+            !done_text.contains("+4.5s") && !done_text.contains("+4.6s"),
+            "cumulative offsets should not appear: {done_text}"
+        );
+        let stopped_position = done_text.find("stopped  dispatch-ask-10").unwrap();
+        let answer_position = done_text.find("#10 · all idle.").unwrap();
+        assert!(
+            stopped_position < answer_position,
+            "answer must render below /trace lines:\n{done_text}"
         );
     }
 
@@ -2155,12 +2225,20 @@ mod tests {
         // Redundant created event for readme-audit is deduplicated.
         assert!(!text.contains("·  created readme-audit"), "{text}");
 
-        // Global session events interleaved in exact chronological order.
+        // Global session events interleaved in exact chronological order, and each thread's
+        // answer lands below its inline events.
         let pos = |needle: &str| {
             text.find(needle)
                 .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
         };
-        assert!(pos("> start readme audit") < pos("·  exited understand-tx-ide"));
+        assert!(pos("> start readme audit") < pos("#61  [18.2s]"));
+        assert!(pos("#61  [18.2s]") < pos("+0.2s  ? awaiting spawn"));
+        assert!(pos("+0.2s  ? awaiting spawn") < pos("+3.5s  ✓ confirmed"));
+        assert!(pos("+3.5s  ✓ confirmed") < pos("+0.2s  ▸ started spawn-job"));
+        assert!(pos("+0.2s  ▸ started spawn-job") < pos("+14.0s  + spawned readme-audit"));
+        assert!(pos("+14.0s  + spawned readme-audit") < pos("+0.0s  ■ stopped dispatch-spawn-61"));
+        assert!(pos("+0.0s  ■ stopped dispatch-spawn-61") < pos("#61 · Spawned readme-audit."));
+        assert!(pos("#61 · Spawned readme-audit.") < pos("·  exited understand-tx-ide"));
         assert!(pos("·  exited understand-tx-ide") < pos("·  forked alpha → alpha-fork"));
         assert!(pos("·  forked alpha → alpha-fork") < pos("> how does retry work?"));
         assert!(pos("> broken command") < pos("·  stopped readme-audit"));
@@ -2213,5 +2291,93 @@ mod tests {
         );
         // 1-line breadcrumb remains visible in compact mode.
         assert!(compact_text.contains("#61  [18.2s]"), "{compact_text}");
+    }
+
+    #[test]
+    fn answer_renders_below_inline_events_with_step_to_step_deltas_and_explain_at_bottom() {
+        let mut ask_thread = sample_thread(73, ThreadStatus::Reading, None);
+        ask_thread.text = "who is idle?".to_owned();
+        ask_thread.reason = "read matched".to_owned();
+        ask_thread.created_at = 1_700_000_100.0;
+        ask_thread.updated_at = 1_700_000_100.6;
+        ask_thread.push_event(1_700_000_100.0, ThreadEventKind::Queued);
+        ask_thread.push_event(
+            1_700_000_100.5,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(1.0),
+            },
+        );
+        ask_thread.push_event(
+            1_700_000_100.6,
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: "dispatch-ask-73".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+
+        // While active, live step timer shows elapsed time since last event (103.0 - 100.6 = 2.4s),
+        // while the breadcrumb shows total elapsed (103.0 - 100.0 = 3.0s).
+        let mut app = App::new(1_700_000_103.0);
+        app.set_threads(vec![ask_thread.clone()]);
+        let active_text = render_snapshot(&app, 110, 24);
+        assert!(active_text.contains("#73  [3.0s…]"), "{active_text}");
+        assert!(
+            active_text
+                .contains("+0.1s  ▸ started ask dispatch-ask-73 (claude-sonnet-5-5)  [2.4s…]"),
+            "{active_text}"
+        );
+
+        // Once answered and stopped, inline events show +Δ deltas (+0.1s, +5.8s, +0.0s), followed
+        // by the answer, followed by /explain debug lines when toggled.
+        ask_thread.status = ThreadStatus::Answered;
+        ask_thread.answer = Some("alpha is idle.".to_owned());
+        ask_thread.updated_at = 1_700_000_106.4;
+        ask_thread.push_event(
+            1_700_000_106.4,
+            ThreadEventKind::Answered {
+                agent: "dispatch-ask-73".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            },
+        );
+        ask_thread.push_event(
+            1_700_000_106.4,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-ask-73".to_owned(),
+                worktree_removed: true,
+            },
+        );
+        app.upsert_thread(ask_thread);
+        app.explained.insert(73);
+        let done_text = render_snapshot(&app, 110, 24);
+
+        let pos = |needle: &str| {
+            done_text
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{done_text}"))
+        };
+        let prompt_pos = pos("> who is idle?");
+        let crumb_pos = pos("#73  [6.4s]");
+        let started_pos = pos("+0.1s  ▸ started ask dispatch-ask-73 (claude-sonnet-5-5)");
+        let answered_pos = pos("+5.8s  ✓ answered dispatch-ask-73 (claude-sonnet-5-5)");
+        let stopped_pos = pos("+0.0s  ■ stopped dispatch-ask-73 (worktree removed)");
+        let answer_pos = pos("#73 · alpha is idle.");
+        let explain_pos = pos("why: read matched");
+
+        assert!(prompt_pos < crumb_pos);
+        assert!(crumb_pos < started_pos);
+        assert!(started_pos < answered_pos);
+        assert!(answered_pos < stopped_pos);
+        assert!(stopped_pos < answer_pos);
+        assert!(answer_pos < explain_pos);
+        assert!(
+            !done_text.contains("+0.6s") && !done_text.contains("+6.4s"),
+            "cumulative offsets must not replace inter-event deltas:\n{done_text}"
+        );
     }
 }

@@ -568,8 +568,8 @@ impl DispatchVerb {
             "confirm" => {
                 let id = id()?;
                 let cwd = arguments.value("--cwd").map(PathBuf::from);
-                let thread =
-                    self.with_dispatcher(core, |dispatcher| dispatcher.confirm(id, cwd, now()))?;
+                let thread = self
+                    .with_dispatcher(core, |dispatcher| dispatcher.confirm_with(id, cwd, &now))?;
                 daemon::ensure_running(core, &store(core), self.jev().is_some())?;
                 say(io.stdout, &format!("{}\n", thread_line(&thread)))?;
                 Ok(0)
@@ -579,8 +579,9 @@ impl DispatchVerb {
                 let Some(agent) = arguments.words.get(1) else {
                     return usage_error(io, "redirect: expected ID AGENT".to_owned());
                 };
-                let thread =
-                    self.with_dispatcher(core, |dispatcher| dispatcher.redirect(id, agent, now()))?;
+                let thread = self.with_dispatcher(core, |dispatcher| {
+                    dispatcher.redirect_with(id, agent, &now)
+                })?;
                 daemon::ensure_running(core, &store(core), self.jev().is_some())?;
                 say(io.stdout, &format!("{}\n", thread_line(&thread)))?;
                 Ok(i32::from(

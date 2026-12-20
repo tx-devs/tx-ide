@@ -100,7 +100,7 @@ pub fn run(dispatcher: &Dispatcher<'_>, now: &dyn Fn() -> f64) -> Result<()> {
             last_work = Instant::now();
         }
         if last_tick.elapsed() >= TICK {
-            if let Err(error) = dispatcher.tick(now()) {
+            if let Err(error) = dispatcher.tick_with(now) {
                 eprintln!("tx dispatch worker: tick: {error}");
             }
             last_tick = Instant::now();
