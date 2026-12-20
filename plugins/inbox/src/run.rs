@@ -37,6 +37,14 @@ pub const GOTO_OPTION: &str = "@tx_inbox_goto";
 pub const GOTO_ARTIFACT: &str = "artifact";
 pub const GOTO_ARTIFACTS: &str = "artifacts";
 
+/// Shared handles for the running viewer loop.
+struct Context<'a> {
+    core: &'a TxCore,
+    ui: &'a Ui,
+    store: &'a Store,
+    resident: Option<&'a str>,
+}
+
 pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> {
     let ui = Ui::from_core(core);
     let store = service::store(core);
@@ -52,15 +60,13 @@ pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> 
     let mut enricher = Enricher::default();
     enricher.enrich(&mut app, core);
     let mut terminal = ratatui::try_init()?;
-    let result = event_loop(
-        &mut terminal,
-        &mut app,
+    let context = Context {
         core,
-        &ui,
-        &store,
+        ui: &ui,
+        store: &store,
         resident,
-        &mut enricher,
-    );
+    };
+    let result = event_loop(&mut terminal, &mut app, &context, &mut enricher);
     ratatui::restore();
     result
 }
@@ -68,10 +74,7 @@ pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> 
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    core: &TxCore,
-    ui: &Ui,
-    store: &Store,
-    resident: Option<&str>,
+    context: &Context<'_>,
     enricher: &mut Enricher,
 ) -> io::Result<()> {
     let tick = match app.pane {
@@ -84,10 +87,10 @@ fn event_loop(
     let mut published: Option<Option<String>> = None;
     loop {
         if app.pane == Pane::List {
-            publish_focus(app, store, &mut published)?;
+            publish_focus(app, context.store, &mut published)?;
         }
         if let Some(artifact) = app.artifact_to_preview() {
-            let preview = artifact_preview(core, &artifact);
+            let preview = artifact_preview(context.core, &artifact);
             app.artifact_previews.insert(artifact, preview);
         }
         terminal.draw(|frame| ui::render(app, frame))?;
@@ -108,16 +111,19 @@ fn event_loop(
             app.handle_key(key);
         }
         if let Some(action) = app.action.take() {
-            perform(app, action, core, ui, store, resident)?;
+            perform(app, action, context)?;
             next_tick = Instant::now();
         }
         if app.quit {
-            let Some(session) = resident else {
+            let Some(session) = context.resident else {
                 return Ok(());
             };
-            ui.detach_latest_client(session).map_err(io::Error::other)?;
+            context
+                .ui
+                .detach_latest_client(session)
+                .map_err(io::Error::other)?;
             app.quit = false;
-            pending = wait_while_detached(ui, session)?;
+            pending = wait_while_detached(context.ui, session)?;
             next_tick = Instant::now();
         }
         if Instant::now() >= next_tick {
@@ -125,16 +131,16 @@ fn event_loop(
             // A store or focus hiccup keeps the last frame; the next tick retries.
             match app.pane {
                 Pane::Detail => {
-                    let _ = follow_focus(app, store, now);
+                    let _ = follow_focus(app, context.store, now);
                 }
                 Pane::Both | Pane::List => {
-                    if let Ok(inbox) = service::reconcile(core, store, now) {
+                    if let Ok(inbox) = service::reconcile(context.core, context.store, now) {
                         app.refresh(&inbox, now);
                     }
                 }
             }
             if enricher.is_due(app) {
-                enricher.enrich(app, core);
+                enricher.enrich(app, context.core);
             }
             next_tick = Instant::now() + tick;
         }
@@ -273,32 +279,34 @@ fn wait_while_detached(ui: &Ui, session: &str) -> io::Result<Option<Event>> {
     Ok(None)
 }
 
-fn perform(
-    app: &mut App,
-    action: Action,
-    core: &TxCore,
-    ui: &Ui,
-    store: &Store,
-    resident: Option<&str>,
-) -> io::Result<()> {
+fn perform(app: &mut App, action: Action, context: &Context<'_>) -> io::Result<()> {
     let now = tx_core::events::now();
     let outcome = match action {
         Action::Seen(id) => {
-            service::set_status(core, store, &id, Status::Seen, None, now).map(drop)
+            service::set_status(context.core, context.store, &id, Status::Seen, None, now).map(drop)
         }
-        Action::Dismiss(id) => {
-            service::set_status(core, store, &id, Status::Dismissed, None, now).map(drop)
-        }
-        Action::Snooze(id) => {
-            service::snooze(core, store, &id, DEFAULT_SNOOZE_MINUTES, now).map(drop)
-        }
-        Action::Reply { id, text } => service::reply(core, store, &id, &text, now)
+        Action::Dismiss(id) => service::set_status(
+            context.core,
+            context.store,
+            &id,
+            Status::Dismissed,
+            None,
+            now,
+        )
+        .map(drop),
+        Action::Snooze(id) => service::snooze(
+            context.core,
+            context.store,
+            &id,
+            DEFAULT_SNOOZE_MINUTES,
+            now,
+        )
+        .map(drop),
+        Action::Reply { id, text } => service::reply(context.core, context.store, &id, &text, now)
             .map(|item| app.notice = Some(format!("→ {}: {}", item.agent, item.status.as_str()))),
-        Action::ShowAgent { id, show } => {
-            show_agent(app, &id, show, core, ui, store, resident, now)
-        }
-        Action::Artifacts(id) => open_agent_artifacts(app, &id, core, ui, resident),
-        Action::OpenArtifact(artifact) => open_artifact(&artifact, core, ui, resident),
+        Action::ShowAgent { id, show } => show_agent(app, &id, show, context, now),
+        Action::Artifacts(id) => open_agent_artifacts(app, &id, context),
+        Action::OpenArtifact(artifact) => open_artifact(&artifact, context),
     };
     if let Err(reason) = outcome {
         app.notice = Some(reason);
@@ -318,10 +326,7 @@ fn show_agent(
     app: &App,
     id: &str,
     show: Show,
-    core: &TxCore,
-    ui: &Ui,
-    store: &Store,
-    resident: Option<&str>,
+    context: &Context<'_>,
     now: f64,
 ) -> Result<(), String> {
     let item = app
@@ -332,19 +337,26 @@ fn show_agent(
     let agent = item
         .agent_id
         .as_deref()
-        .and_then(|agent_id| agent_of(core, agent_id))
-        .or_else(|| agent_of(core, &item.agent))
+        .and_then(|agent_id| agent_of(context.core, agent_id))
+        .or_else(|| agent_of(context.core, &item.agent))
         .filter(|agent| agent.state != LlmEngineState::Ended)
         .ok_or_else(|| format!("{}: not a running agent", item.agent))?;
-    service::set_status(core, store, id, Status::Seen, None, now)?;
-    match resident {
-        Some(session) => hand_over(ui, session, &format!("{} {}", show.name(), agent.name)),
+    service::set_status(context.core, context.store, id, Status::Seen, None, now)?;
+    match context.resident {
+        Some(session) => hand_over(
+            context.ui,
+            session,
+            &format!("{} {}", show.name(), agent.name),
+        ),
         None => {
-            let client = ui
+            let client = context
+                .ui
                 .display_message("#{client_name}", None)
                 .ok_or_else(|| "not inside tmux".to_owned())?;
-            let pane = ui.current_pane_id();
-            ui.show_session(&client, show, &agent.name, pane.as_deref())
+            let pane = context.ui.current_pane_id();
+            context
+                .ui
+                .show_session(&client, show, &agent.name, pane.as_deref())
         }
     }
 }
@@ -399,13 +411,7 @@ pub fn open_agent_artifacts_now(
 
 /// Opens the item's agent's artifacts menu (`A`), falling back to the item's first attached or
 /// mentioned artifact when the item is not backed by a tx agent.
-fn open_agent_artifacts(
-    app: &App,
-    id: &str,
-    core: &TxCore,
-    ui: &Ui,
-    resident: Option<&str>,
-) -> Result<(), String> {
+fn open_agent_artifacts(app: &App, id: &str, context: &Context<'_>) -> Result<(), String> {
     let item = app
         .items
         .iter()
@@ -414,22 +420,27 @@ fn open_agent_artifacts(
     let agent = item
         .agent_id
         .as_deref()
-        .and_then(|agent_id| agent_of(core, agent_id))
-        .or_else(|| agent_of(core, &item.agent));
+        .and_then(|agent_id| agent_of(context.core, agent_id))
+        .or_else(|| agent_of(context.core, &item.agent));
     let Some(agent) = agent else {
         if let Some(artifact) = app.first_artifact(item) {
-            return open_artifact(&artifact, core, ui, resident);
+            return open_artifact(&artifact, context);
         }
         return Err(format!("{}: not a tx agent", item.agent));
     };
-    match resident {
-        Some(session) => hand_over(ui, session, &format!("{GOTO_ARTIFACTS} {}", agent.id)),
+    match context.resident {
+        Some(session) => hand_over(
+            context.ui,
+            session,
+            &format!("{GOTO_ARTIFACTS} {}", agent.id),
+        ),
         None => {
-            let client = ui
+            let client = context
+                .ui
                 .display_message("#{client_name}", None)
                 .ok_or_else(|| "not inside tmux".to_owned())?;
-            let pane = ui.current_pane_id();
-            open_agent_artifacts_now(core, agent.id.as_str(), &client, pane.as_deref())
+            let pane = context.ui.current_pane_id();
+            open_agent_artifacts_now(context.core, agent.id.as_str(), &client, pane.as_deref())
         }
     }
 }
@@ -457,14 +468,9 @@ pub fn open_artifact_now(core: &TxCore, artifact: &str) -> Result<(), String> {
     }
 }
 
-fn open_artifact(
-    artifact: &str,
-    core: &TxCore,
-    ui: &Ui,
-    resident: Option<&str>,
-) -> Result<(), String> {
-    match resident {
-        Some(session) => hand_over(ui, session, &format!("{GOTO_ARTIFACT} {artifact}")),
-        None => open_artifact_now(core, artifact),
+fn open_artifact(artifact: &str, context: &Context<'_>) -> Result<(), String> {
+    match context.resident {
+        Some(session) => hand_over(context.ui, session, &format!("{GOTO_ARTIFACT} {artifact}")),
+        None => open_artifact_now(context.core, artifact),
     }
 }
