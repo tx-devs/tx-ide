@@ -1,8 +1,8 @@
 api: 1
 id: dispatch
 description: "The front door (`tx dispatch`): a durable queue routed by direct Jev to agents, Q&A and change forks with merge-back, spawns and IDE jobs."
-tier: ide
-requires: [ide, assistant]
+tier: ui
+requires: [ui, assistant]
 needs: [git, curl]
 settings:
   confirm_first: true                                  # shadow mode: a write the classifier routed waits for `tx dispatch confirm <id>`

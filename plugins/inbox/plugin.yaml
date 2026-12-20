@@ -1,8 +1,8 @@
 api: 1
 id: inbox
 description: The operator's inbox, one open item per agent, in a message viewer (prefix+I); no notifications.
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 settings:
   finished: own                  # which finished turns become items: own (the agents you started), all, none
   keys:
