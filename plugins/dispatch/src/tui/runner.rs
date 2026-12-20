@@ -28,8 +28,8 @@ pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
     tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
-/// Runs the dispatch TUI. When `resident` is `Some(session)`, `Esc` on empty input and `Ctrl+C`
-/// detach the client instead of exiting the process.
+/// Runs the dispatch TUI. When `resident` is `Some(session)`, `Ctrl+C` and `/quit` detach the
+/// client instead of exiting the process.
 pub fn run(core: &TxCore, resident: Option<&str>) -> io::Result<()> {
     let tmux = Ui::from_core(core);
     let invocation = TxInvocation::from_core(core);

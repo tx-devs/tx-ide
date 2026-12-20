@@ -17,18 +17,18 @@
 
 
 
-┌ Decision 1/1 · #2 · Start a new agent? ──────────────────────────────────────────────────────────┐
+┌ Decision 1/1 · #2 · Start a new agent? · Tab to answer ──────────────────────────────────────────┐
 │> "start an agent for rate limiting"                                                              │
 │▸ 1. Yes — spawn new session (via assistant)                                                      │
 │  2. No — cancel                                                                                  │
-│  3. Other — type a target agent or a message below                                               │
-│Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel                                   │
+│  3. Other — speak or type a reply below                                                          │
+│Tab to focus and answer · typing below sends a new chat message                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ [INSERT]  Enter sends · Alt+Enter new line · Esc NORMAL ─────────────────────────────────────────┐
-│> Type what you want done…                                                                        │
+┌ Message · Enter sends · Alt+Enter newline · Tab → answer #2 ─────────────────────────────────────┐
+│> Type or speak what you want done…                                                               │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- Enter send · Alt+Enter newline · Esc NORMAL · PgUp/PgDn scroll · Tab decision · F1 help
+ Enter send · Alt+Enter newline · Tab answer decision · PgUp/PgDn scroll · F1 help
