@@ -216,6 +216,27 @@ impl Tx for FakeTx {
         Ok(())
     }
 
+    fn remove_worktree(&self, agent: &str) -> bool {
+        let Some(info) = self
+            .agents
+            .borrow()
+            .iter()
+            .rev()
+            .find(|info| info.name == agent)
+            .cloned()
+        else {
+            return false;
+        };
+        let is_helper = info
+            .tags
+            .iter()
+            .any(|tag| tx_dispatch::tx::HELPER_TAGS.contains(&tag.as_str()));
+        if !is_helper {
+            return false;
+        }
+        tx_dispatch::git::remove_linked_worktree(&info.working_directory)
+    }
+
     fn inbox_items(&self) -> Vec<InboxItem> {
         self.inbox.clone()
     }
@@ -1664,7 +1685,10 @@ fn thread_events_record_read_fork_fallback_spawn_confirm_cancel_and_merge() {
                 agent: asker.clone(),
                 model: None,
             },
-            ThreadEventKind::Stopped { agent: asker },
+            ThreadEventKind::Stopped {
+                agent: asker,
+                worktree_removed: false,
+            },
         ]
     );
 
@@ -1821,7 +1845,149 @@ fn thread_events_record_read_fork_fallback_spawn_confirm_cancel_and_merge() {
                 model: Some("gemini-4-neon".to_owned()),
                 tags: vec!["project".to_owned()],
             },
-            ThreadEventKind::Stopped { agent: spawn_job },
+            ThreadEventKind::Stopped {
+                agent: spawn_job,
+                worktree_removed: false,
+            },
         ]
     );
+}
+
+#[test]
+fn helper_worktree_cleanup_removes_merged_and_closed_helpers_without_touching_real_agents() {
+    let mut harness = Harness::new();
+    let repo = repository(&harness.root.join("repo"));
+    harness.settings.confirm_first = false;
+    harness.tx.add("alpha", LlmEngineState::Working, &repo);
+
+    // 1. Busy write spawns change-fork worktree; merging removes the helper worktree, not alpha.
+    harness.script(
+        "add retry jitter",
+        classification(0.02, "existing_agent", &[("alpha", 0.96), ("NONE", 0.04)]),
+    );
+    let change_id = harness.dispatch("add retry jitter");
+    let change_fork = harness
+        .store
+        .thread(change_id)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    let change_dir = harness
+        .tx
+        .agent(&change_fork)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    assert!(change_dir.exists());
+    std::fs::write(change_dir.join("jitter.txt"), "jitter\n").unwrap();
+    git(&change_dir, &["add", "jitter.txt"]);
+    git(&change_dir, &["commit", "-q", "-m", "add jitter"]);
+    harness.tx.set("alpha", LlmEngineState::Idle, 200.0);
+    let merged = fork_merge::merge_fork(&harness.store, &harness.tx, change_id, 210.0).unwrap();
+    assert_eq!(merged.status, ThreadStatus::Merged);
+    assert!(!change_dir.exists(), "merged change-fork worktree removed");
+    assert!(repo.exists(), "real agent checkout untouched");
+    assert!(merged.events.iter().any(|event| {
+        event.kind
+            == ThreadEventKind::Stopped {
+                agent: change_fork.clone(),
+                worktree_removed: true,
+            }
+    }));
+
+    // 2. Closed Q&A fork removes its worktree and records worktree_removed = true.
+    let qa_id = harness.dispatch("? @alpha how does retry work?");
+    let qa_fork = harness
+        .store
+        .thread(qa_id)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    let qa_dir = harness
+        .tx
+        .agent(&qa_fork)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    assert!(qa_dir.exists());
+    let closed_qa = ask::close_thread(&harness.store, &harness.tx, qa_id, 220.0).unwrap();
+    assert_eq!(closed_qa.status, ThreadStatus::Closed);
+    assert!(!qa_dir.exists(), "closed qa-fork worktree removed");
+    assert!(closed_qa.events.iter().any(|event| {
+        event.kind
+            == ThreadEventKind::Stopped {
+                agent: qa_fork.clone(),
+                worktree_removed: true,
+            }
+    }));
+
+    // 3. Reaped idle Q&A fork removes its worktree and records worktree_removed = true.
+    let qa_reap_id = harness.dispatch("? @alpha check backoff constants");
+    let qa_reap_fork = harness
+        .store
+        .thread(qa_reap_id)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    let qa_reap_dir = harness
+        .tx
+        .agent(&qa_reap_fork)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    assert!(qa_reap_dir.exists());
+    harness.tx.set(&qa_reap_fork, LlmEngineState::Idle, 300.0);
+    let reaped = ask::reap_idle(&harness.store, &harness.tx, 45, 300.0 + 45.0 * 60.0).unwrap();
+    assert_eq!(reaped, vec![qa_reap_id]);
+    assert!(!qa_reap_dir.exists(), "reaped qa-fork worktree removed");
+    let reaped_thread = harness.store.thread(qa_reap_id).unwrap();
+    assert!(reaped_thread.events.iter().any(|event| {
+        event.kind
+            == ThreadEventKind::Stopped {
+                agent: qa_reap_fork.clone(),
+                worktree_removed: true,
+            }
+    }));
+
+    // 4. Unmerged change-fork closed via close_thread does NOT delete its worktree.
+    harness.tx.set("alpha", LlmEngineState::Working, 400.0);
+    harness.script(
+        "rewrite parser",
+        classification(0.02, "existing_agent", &[("alpha", 0.96), ("NONE", 0.04)]),
+    );
+    let unmerged_id = harness.dispatch("rewrite parser");
+    let unmerged_fork = harness
+        .store
+        .thread(unmerged_id)
+        .unwrap()
+        .fork
+        .unwrap()
+        .fork_agent;
+    let unmerged_dir = harness
+        .tx
+        .agent(&unmerged_fork)
+        .unwrap()
+        .unwrap()
+        .working_directory;
+    assert!(unmerged_dir.exists());
+    let closed_unmerged =
+        ask::close_thread(&harness.store, &harness.tx, unmerged_id, 410.0).unwrap();
+    assert!(
+        unmerged_dir.exists(),
+        "unmerged change-fork worktree preserved"
+    );
+    assert!(closed_unmerged.events.iter().any(|event| {
+        event.kind
+            == ThreadEventKind::Stopped {
+                agent: unmerged_fork.clone(),
+                worktree_removed: false,
+            }
+    }));
+
+    // 5. Real agent worktree is never removed even if remove_worktree is called directly.
+    assert!(!harness.tx.remove_worktree("alpha"));
+    assert!(repo.exists());
 }

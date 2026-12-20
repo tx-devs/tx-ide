@@ -19,7 +19,7 @@ settings:
 
 verbs:
   - name: dispatch
-    usage: "dispatch LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--json] | ls | show ID | explain ID | confirm ID | redirect ID AGENT | followup ID -- TEXT | promote ID | close-thread ID | merge-fork ID | route LINE | eval FILE | watch [--json] | worker | ui   the front door: queue a line (prints #id at once) and route it to an agent, a Q&A or change fork, a spawn or an IDE job; inspect, confirm, redirect and merge back"
+    usage: "dispatch LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--json] | ls | show ID | explain ID | confirm ID | redirect ID AGENT | followup ID -- TEXT | promote ID | close-thread ID | merge-fork ID | route LINE | eval FILE | events [--limit N] [--json] | watch [--json] | worker | ui   the front door: queue a line (prints #id at once) and route it to an agent, a Q&A or change fork, a spawn or an IDE job; inspect, confirm, redirect and merge back"
     bin: tx-dispatch
     args: [dispatch]
   - name: _dispatch-resident

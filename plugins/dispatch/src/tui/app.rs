@@ -27,7 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::types::{Action, DispatchId, ForkKind, LedgerEntry, Thread, ThreadStatus, WatchEvent};
+use crate::types::{
+    Action, DispatchId, ForkKind, LedgerEntry, SessionLifecycleEvent, Thread, ThreadStatus,
+    WatchEvent,
+};
 
 use super::client::{BackendMessage, sanitize_single_line};
 
@@ -447,6 +450,11 @@ pub fn choices(thread: &Thread) -> Vec<Choice> {
 pub struct App {
     /// Every thread, oldest first.
     pub threads: Vec<Thread>,
+    /// Global tx-core session lifecycle events from `<data>/log.jsonl`, oldest first.
+    pub session_events: Vec<SessionLifecycleEvent>,
+    /// Default `true`: render inline lifecycle milestones and interleaved global session events.
+    /// When `false` (`events: compact`), show only the 1-line breadcrumb per turn.
+    pub show_events: bool,
     pub explanations: BTreeMap<DispatchId, Vec<LedgerEntry>>,
     pub requested_explanations: BTreeSet<DispatchId>,
     /// Threads whose routing note is shown in the transcript (`/explain N`).
@@ -485,6 +493,8 @@ impl App {
     pub fn new(now: f64) -> Self {
         Self {
             threads: Vec::new(),
+            session_events: Vec::new(),
+            show_events: true,
             explanations: BTreeMap::new(),
             requested_explanations: BTreeSet::new(),
             explained: BTreeSet::new(),
@@ -513,6 +523,33 @@ impl App {
         self.threads.sort_by_key(|thread| thread.id);
     }
 
+    pub fn set_session_events(&mut self, events: Vec<SessionLifecycleEvent>) {
+        for event in events {
+            self.push_session_event(event);
+        }
+    }
+
+    pub fn push_session_event(&mut self, event: SessionLifecycleEvent) {
+        if !self.session_events.contains(&event) {
+            self.session_events.push(event);
+            self.session_events
+                .sort_by(|left, right| left.at.total_cmp(&right.at));
+        }
+    }
+
+    pub fn toggle_events(&mut self) {
+        self.set_show_events(!self.show_events);
+    }
+
+    pub fn set_show_events(&mut self, enabled: bool) {
+        self.show_events = enabled;
+        self.last_ack = Some(if enabled {
+            "events: on".to_owned()
+        } else {
+            "events: compact".to_owned()
+        });
+    }
+
     pub fn upsert_thread(&mut self, thread: Thread) {
         match self
             .threads
@@ -538,9 +575,11 @@ impl App {
     pub fn apply_backend_message(&mut self, message: BackendMessage) {
         match message {
             BackendMessage::ThreadsSnapshot(threads) => self.set_threads(threads),
+            BackendMessage::SessionEventsSnapshot(events) => self.set_session_events(events),
             BackendMessage::DispatchWatch(event) => match *event {
                 WatchEvent::Thread { thread } => self.upsert_thread(thread),
                 WatchEvent::Ledger { entry } => self.push_ledger_entry(entry),
+                WatchEvent::Session(session_event) => self.push_session_event(session_event),
             },
             BackendMessage::Explanation { id, entries } => {
                 self.explanations.insert(id, entries);
@@ -871,6 +910,7 @@ impl App {
             }
             KeyCode::Char('g') => self.operator = Some('g'),
             KeyCode::Char('G') => self.scroll_from_bottom = 0,
+            KeyCode::Char('e') => self.toggle_events(),
             KeyCode::Char('t') => {
                 self.toggle_trace_latest();
             }
@@ -954,11 +994,22 @@ impl App {
             .push(UiCommand::RedirectThread { id, agent });
     }
 
-    /// `/explain [N]`, `/trace [N|all]`, `/merge N`, `/help`.
+    /// `/explain [N]`, `/trace [N|all]`, `/events [on|compact]`, `/merge N`, `/help`.
     fn slash_command(&mut self, command: &str) {
         let mut words = command.split_whitespace();
         let name = words.next().unwrap_or_default();
         let argument = words.next();
+        if name == "events" {
+            match argument {
+                None => self.toggle_events(),
+                Some("on") => self.set_show_events(true),
+                Some("compact" | "off") => self.set_show_events(false),
+                Some(other) => {
+                    self.notice = Some(format!("/events: expected on or compact, got {other:?}"));
+                }
+            }
+            return;
+        }
         if name == "trace" {
             match argument {
                 Some("all") => {
@@ -1041,7 +1092,7 @@ impl App {
             }
             other => {
                 self.notice = Some(format!(
-                    "unknown command /{other} (try /explain N, /trace [N|all], /merge N, /help)"
+                    "unknown command /{other} (try /explain N, /trace [N|all], /events, /merge N, /help)"
                 ));
             }
         }
@@ -1738,5 +1789,53 @@ pub(crate) mod tests {
             choices(&approval)[0].label,
             "Yes — spawn new session (via assistant)"
         );
+    }
+
+    #[test]
+    fn events_toggle_via_normal_e_and_slash_events_and_session_events_deduplicate() {
+        let mut app = App::new(500.0);
+        assert!(app.show_events, "events feed is enabled by default");
+
+        // Pressing `e` in NORMAL mode toggles show_events.
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(!app.show_events);
+        assert_eq!(app.last_ack.as_deref(), Some("events: compact"));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.show_events);
+        assert_eq!(app.last_ack.as_deref(), Some("events: on"));
+
+        // `/events` toggles; `/events compact` and `/events on` set explicitly.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(send(&mut app, "/events").is_empty());
+        assert!(!app.show_events);
+        assert!(send(&mut app, "/events on").is_empty());
+        assert!(app.show_events);
+        assert!(send(&mut app, "/events compact").is_empty());
+        assert!(!app.show_events);
+        assert!(send(&mut app, "/events bogus").is_empty());
+        assert!(app.notice.as_deref().unwrap().contains("/events:"));
+
+        // Session events arrive sorted chronologically and deduplicated across snapshot + watch.
+        let first = SessionLifecycleEvent {
+            at: 200.0,
+            kind: "stopped".to_owned(),
+            agent: "readme-audit-summary".to_owned(),
+            detail: String::new(),
+        };
+        let earlier = SessionLifecycleEvent {
+            at: 150.0,
+            kind: "exited".to_owned(),
+            agent: "understand-tx-ide".to_owned(),
+            detail: String::new(),
+        };
+        app.apply_backend_message(BackendMessage::SessionEventsSnapshot(vec![
+            first.clone(),
+            earlier.clone(),
+        ]));
+        app.apply_backend_message(BackendMessage::DispatchWatch(Box::new(
+            WatchEvent::Session(first.clone()),
+        )));
+        assert_eq!(app.session_events, vec![earlier, first]);
     }
 }

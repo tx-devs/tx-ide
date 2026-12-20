@@ -363,18 +363,25 @@ pub fn promote(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Result<T
 /// closes it. Closing a proposal (confirming, approval, asking) is logged as "not wanted".
 pub fn close_thread(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Result<Thread> {
     let thread = store.thread(id)?;
-    let agent = match (&thread.fork, &thread.job, thread.status) {
-        (Some(fork), _, _) => Some(fork.fork_agent.clone()),
-        (None, Some(job), ThreadStatus::Running) => Some(job.agent.clone()),
+    let target = match (&thread.fork, &thread.job, thread.status) {
+        (Some(fork), _, _) => Some((fork.fork_agent.clone(), fork.kind == ForkKind::Qa)),
+        (None, Some(job), ThreadStatus::Running | ThreadStatus::Reading) => {
+            Some((job.agent.clone(), true))
+        }
         _ => None,
     };
     let mut stopped_agent = None;
-    if let Some(agent) = agent
+    if let Some((agent, cleanup_worktree)) = target
         && let Some(info) = tx.agent(&agent)?
         && info.state != LlmEngineState::Ended
     {
         tx.stop(&agent)?;
-        stopped_agent = Some(agent);
+        let worktree_removed = if cleanup_worktree {
+            tx.remove_worktree(&agent)
+        } else {
+            false
+        };
+        stopped_agent = Some((agent, worktree_removed));
     }
     let was_pending = matches!(
         thread.status,
@@ -398,8 +405,14 @@ pub fn close_thread(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Res
                 },
             );
         }
-        if let Some(agent) = stopped_agent {
-            thread.push_event(now, ThreadEventKind::Stopped { agent });
+        if let Some((agent, worktree_removed)) = stopped_agent {
+            thread.push_event(
+                now,
+                ThreadEventKind::Stopped {
+                    agent,
+                    worktree_removed,
+                },
+            );
         }
     })?;
     tx.inbox_resolve(id);
@@ -423,13 +436,20 @@ pub fn reap_idle(store: &Store, tx: &dyn Tx, ttl_mins: u64, now: f64) -> Result<
         let idle_since = agent.last_activity_at.unwrap_or(agent.created_at);
         if agent.state == LlmEngineState::Idle && now - idle_since >= (ttl_mins * 60) as f64 {
             tx.stop(&fork.fork_agent)?;
+            let worktree_removed = tx.remove_worktree(&fork.fork_agent);
             let fork_agent = fork.fork_agent.clone();
             store.update_thread(thread.id, now, |thread| {
                 thread.status = ThreadStatus::Closed;
                 thread
                     .answer
                     .get_or_insert_with(|| "closed after its idle TTL".to_owned());
-                thread.push_event(now, ThreadEventKind::Stopped { agent: fork_agent });
+                thread.push_event(
+                    now,
+                    ThreadEventKind::Stopped {
+                        agent: fork_agent,
+                        worktree_removed,
+                    },
+                );
             })?;
             reaped.push(thread.id);
         }

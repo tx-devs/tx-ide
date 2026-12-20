@@ -70,6 +70,9 @@ fn spawn_refresh(invocation: &TxInvocation, sender: &Sender<BackendMessage>) {
         if let Ok(threads) = client::fetch_threads(&invocation) {
             let _ = sender.send(BackendMessage::ThreadsSnapshot(threads));
         }
+        if let Ok(events) = client::fetch_session_events(&invocation) {
+            let _ = sender.send(BackendMessage::SessionEventsSnapshot(events));
+        }
     });
 }
 

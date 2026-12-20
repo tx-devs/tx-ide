@@ -42,8 +42,10 @@ fn paint(role: Role) -> Style {
     Style::default().fg(foreground).bg(Color::Reset)
 }
 
+use crate::lifecycle;
 use crate::types::{
-    ClassifierKind, Correction, LedgerEntry, Stage, Thread, ThreadEventKind, ThreadStatus,
+    ClassifierKind, Correction, LedgerEntry, SessionLifecycleEvent, Stage, Thread, ThreadEventKind,
+    ThreadStatus,
 };
 
 use super::app::{App, Choice, InputMode, card_question, choices, is_pending, outcome};
@@ -59,8 +61,7 @@ const NOTE_INDENT: &str = "    ";
 
 const KEYS_INSERT: &str =
     "Enter send · Alt+Enter newline · Esc NORMAL · PgUp/PgDn scroll · Tab decision · F1 help";
-const KEYS_NORMAL: &str =
-    "j/k move · Enter pick · y/n 1-9 · h/l decision · t trace · i insert · gg/G · q quit · ? help";
+const KEYS_NORMAL: &str = "j/k move · Enter pick · y/n 1-9 · h/l · e events · t trace · i insert · gg/G · q quit · ? help";
 const CARD_HINT_INSERT: &str = "Esc, then: j/k choose · Enter pick · 1-9 · y approve · n cancel";
 const CARD_HINT_NORMAL: &str =
     "j/k choose · Enter pick · 1-9 pick · y approve · n cancel · i type a new line";
@@ -97,11 +98,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
         "[NORMAL] chat",
         &[
-            ("Ctrl-u / Ctrl-d", "scroll half a page up / down"),
             (
-                "gg / G, PgUp/PgDn",
-                "oldest / newest, scroll (either mode, wheel)",
+                "Ctrl-u/d, gg/G, PgUp/PgDn",
+                "scroll half-page, oldest/newest, page (wheel)",
             ),
+            ("e", "toggle inline lifecycle events (on / compact)"),
             ("t", "toggle event trace on the latest thread"),
         ],
     ),
@@ -121,8 +122,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/explain [N]", "show / hide thread N's routing note"),
             ("/trace [N|all]", "show / hide thread step timeline"),
-            ("/merge N", "merge thread N's change fork back"),
-            ("/help", "toggle this help"),
+            ("/events", "toggle inline lifecycle events (on / compact)"),
+            (
+                "/merge N · /help",
+                "merge change fork N back / toggle this help",
+            ),
         ],
     ),
     (
@@ -186,6 +190,30 @@ fn push_wrapped(
             .into_iter()
             .map(|row| Line::styled(row, style)),
     );
+}
+
+fn push_two_tone_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    prefix_style: Style,
+    body: &str,
+    body_style: Style,
+    width: usize,
+) {
+    let prefix_width = prefix.chars().count();
+    let indent = " ".repeat(prefix_width);
+    let room = width.saturating_sub(prefix_width).max(1);
+    for (index, row) in wrap("", body, room).into_iter().enumerate() {
+        let lead = if index == 0 {
+            prefix.to_owned()
+        } else {
+            indent.clone()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(lead, prefix_style),
+            Span::styled(row, body_style),
+        ]));
+    }
 }
 
 fn outcome_style(thread: &Thread) -> Style {
@@ -515,7 +543,7 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
                     .unwrap_or_default();
                 let ended_later = later_events.iter().any(|later| match &later.kind {
                     ThreadEventKind::Answered { agent: other, .. }
-                    | ThreadEventKind::Stopped { agent: other } => other == agent,
+                    | ThreadEventKind::Stopped { agent: other, .. } => other == agent,
                     ThreadEventKind::Spawned { .. } if kind == "spawn-job" => true,
                     ThreadEventKind::Merged { fork, .. } if fork == agent => true,
                     ThreadEventKind::Failed { .. } => true,
@@ -569,12 +597,20 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
             ThreadEventKind::MergeBlocked { reason } => {
                 format!("merge-blocked  {}", sanitize_single_line(reason))
             }
-            ThreadEventKind::Stopped { agent } => {
+            ThreadEventKind::Stopped {
+                agent,
+                worktree_removed,
+            } => {
+                let worktree_part = if *worktree_removed {
+                    " (worktree removed)"
+                } else {
+                    ""
+                };
                 let duration_part = started_at
                     .get(agent)
                     .map(|start| format!("  [{}]", format_duration(event.at - start)))
                     .unwrap_or_default();
-                format!("stopped  {agent}{duration_part}")
+                format!("stopped  {agent}{worktree_part}{duration_part}")
             }
             ThreadEventKind::Failed { reason } => {
                 format!("failed  {}", sanitize_single_line(reason))
@@ -585,10 +621,202 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
     rows
 }
 
-/// Every transcript row at `width` columns, oldest thread first.
+/// One inline lifecycle milestone row under a chat turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MilestoneLine {
+    pub prefix: String,
+    pub body: String,
+    pub role: Role,
+}
+
+/// Compact inline lifecycle milestones rendered under a turn when `show_events` is on.
+pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
+    let mut rows = Vec::new();
+    for (index, event) in thread.events.iter().enumerate() {
+        let clock = format_clock(event.at);
+        let offset = format!("+{}", format_duration(event.at - thread.created_at));
+        let prefix = format!("{CONTINUATION}{clock}  {offset:>6}  ");
+        let later_events = &thread.events[index + 1..];
+        let entry: Option<(String, Role)> = match &event.kind {
+            ThreadEventKind::Queued => {
+                if later_events.is_empty() {
+                    let live = if thread.status.is_active() {
+                        format!("  [{}…]", format_duration(now - event.at))
+                    } else {
+                        String::new()
+                    };
+                    Some((format!("… queued{live}"), Role::Signal))
+                } else {
+                    None
+                }
+            }
+            ThreadEventKind::Routed { .. } => None,
+            ThreadEventKind::AwaitingDecision { kind } => {
+                let waiting = thread.status.is_active()
+                    && !later_events.iter().any(|later| {
+                        matches!(
+                            later.kind,
+                            ThreadEventKind::DecisionResolved { .. }
+                                | ThreadEventKind::Failed { .. }
+                        )
+                    });
+                let live = if waiting {
+                    format!("  [{}…]", format_duration(now - event.at))
+                } else {
+                    String::new()
+                };
+                Some((format!("? awaiting {kind}{live}"), Role::Signal))
+            }
+            ThreadEventKind::DecisionResolved { choice, target } => match choice.as_str() {
+                "cancelled" => Some(("■ cancelled".to_owned(), Role::Muted)),
+                "redirected" => match target.as_deref() {
+                    Some(agent) => Some((format!("✓ redirected → {agent}"), Role::Info)),
+                    None => Some(("✓ redirected".to_owned(), Role::Info)),
+                },
+                _ => match target.as_deref() {
+                    Some(agent) => Some((format!("✓ {choice} → {agent}"), Role::Info)),
+                    None => Some((format!("✓ {choice}"), Role::Info)),
+                },
+            },
+            ThreadEventKind::Started {
+                kind,
+                agent,
+                parent,
+                model,
+                fallback,
+            } => {
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                let ended_later = later_events.iter().any(|later| match &later.kind {
+                    ThreadEventKind::Answered { agent: other, .. }
+                    | ThreadEventKind::Stopped { agent: other, .. } => other == agent,
+                    ThreadEventKind::Spawned { .. } if kind == "spawn-job" => true,
+                    ThreadEventKind::Merged { fork, .. } if fork == agent => true,
+                    ThreadEventKind::Failed { .. } => true,
+                    _ => false,
+                });
+                let live = if kind != "send" && !ended_later && thread.status.is_active() {
+                    format!("  [{}…]", format_duration(now - event.at))
+                } else {
+                    String::new()
+                };
+                let text = match kind.as_str() {
+                    "qa-fork" | "change-fork" => match parent.as_deref() {
+                        Some(parent) => format!("⑂ forked {parent} → {agent}{model_part}{live}"),
+                        None => format!("⑂ forked {agent}{model_part}{live}"),
+                    },
+                    "send" => format!("→ sent to {agent}{model_part}"),
+                    "ask" if fallback.is_some() => format!(
+                        "▸ ask {agent}{model_part} (fallback: {}){live}",
+                        sanitize_single_line(fallback.as_deref().unwrap_or_default())
+                    ),
+                    _ => format!("▸ started {kind} {agent}{model_part}{live}"),
+                };
+                Some((text, Role::Working))
+            }
+            ThreadEventKind::Spawned { agent, model, tags } => {
+                let tags_part = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                Some((
+                    format!("+ spawned {agent}{tags_part}{model_part}"),
+                    Role::Info,
+                ))
+            }
+            ThreadEventKind::Answered { agent, model } => {
+                let model_part = model
+                    .as_deref()
+                    .map(|model| format!(" ({model})"))
+                    .unwrap_or_default();
+                Some((format!("✓ answered {agent}{model_part}"), Role::Info))
+            }
+            ThreadEventKind::MergeQueued { fork, parent } => {
+                Some((format!("… merge queued {fork} → {parent}"), Role::Signal))
+            }
+            ThreadEventKind::Merged { fork, parent } => {
+                Some((format!("⇄ merged {fork} → {parent}"), Role::Info))
+            }
+            ThreadEventKind::MergeBlocked { reason } => Some((
+                format!("✗ merge blocked: {}", sanitize_single_line(reason)),
+                Role::Failed,
+            )),
+            ThreadEventKind::Stopped {
+                agent,
+                worktree_removed,
+            } => {
+                let worktree_part = if *worktree_removed {
+                    " (worktree removed)"
+                } else {
+                    ""
+                };
+                Some((format!("■ stopped {agent}{worktree_part}"), Role::Muted))
+            }
+            ThreadEventKind::Failed { reason } => Some((
+                format!("✗ failed: {}", sanitize_single_line(reason)),
+                Role::Failed,
+            )),
+        };
+        if let Some((body, role)) = entry {
+            rows.push(MilestoneLine { prefix, body, role });
+        }
+    }
+    rows
+}
+
+fn session_event_role(event: &SessionLifecycleEvent) -> Role {
+    match event.kind.as_str() {
+        "created" => Role::Info,
+        "forked" | "respawned" => Role::Working,
+        "exited" | "archive-failed" => Role::Failed,
+        _ => Role::Muted,
+    }
+}
+
+fn is_redundant_spawn_created(event: &SessionLifecycleEvent, threads: &[Thread]) -> bool {
+    if event.kind != "created" {
+        return false;
+    }
+    threads.iter().any(|thread| {
+        thread.events.iter().any(|thread_event| {
+            matches!(
+                &thread_event.kind,
+                ThreadEventKind::Spawned { agent, .. }
+                    if agent == &event.agent
+                        && thread_event.at >= event.at - 5.0
+                        && thread_event.at <= event.at + 120.0
+            )
+        })
+    })
+}
+
+enum TimelineEntry {
+    Thread(usize),
+    Session(usize),
+}
+
+/// Every transcript row at `width` columns, oldest entry first (threads interleaved
+/// chronologically with standalone global session lifecycle events when `app.show_events` is on).
 pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if app.threads.is_empty() {
+    let visible_sessions: Vec<usize> = if app.show_events {
+        app.session_events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| !is_redundant_spawn_created(event, &app.threads))
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if app.threads.is_empty() && visible_sessions.is_empty() {
         let muted = paint(Role::Muted);
         push_wrapped(
             &mut lines,
@@ -600,44 +828,103 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         push_wrapped(&mut lines, "", "? shows every key.", width, muted);
         return lines;
     }
+    let mut timeline: Vec<(f64, u8, u64, TimelineEntry)> =
+        Vec::with_capacity(app.threads.len() + visible_sessions.len());
+    for (index, thread) in app.threads.iter().enumerate() {
+        timeline.push((
+            thread.created_at,
+            0,
+            thread.id,
+            TimelineEntry::Thread(index),
+        ));
+    }
+    for index in visible_sessions {
+        let event = &app.session_events[index];
+        timeline.push((event.at, 1, index as u64, TimelineEntry::Session(index)));
+    }
+    timeline.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+
     let user = paint(Role::Text).add_modifier(Modifier::BOLD);
     let note = paint(Role::Muted);
-    for (index, thread) in app.threads.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-        }
-        for (row, text) in thread.text.lines().enumerate() {
-            let prefix = if row == 0 { PROMPT } else { CONTINUATION };
-            for wrapped in wrap(prefix, &sanitize_single_line(text), width) {
-                // The prompt in the accent, the operator's words crisp.
-                lines.push(match wrapped.strip_prefix(PROMPT) {
-                    Some(rest) => Line::from(vec![
-                        Span::styled(PROMPT, paint(Role::Accent).add_modifier(Modifier::BOLD)),
-                        Span::styled(rest.to_owned(), user),
-                    ]),
-                    None => Line::styled(wrapped, user),
-                });
+    let mut previous_was_session = false;
+    for (position, (_, _, _, entry)) in timeline.into_iter().enumerate() {
+        match entry {
+            TimelineEntry::Thread(index) => {
+                if position > 0 {
+                    lines.push(Line::default());
+                }
+                let thread = &app.threads[index];
+                for (row, text) in thread.text.lines().enumerate() {
+                    let prefix = if row == 0 { PROMPT } else { CONTINUATION };
+                    for wrapped in wrap(prefix, &sanitize_single_line(text), width) {
+                        // The prompt in the accent, the operator's words crisp.
+                        lines.push(match wrapped.strip_prefix(PROMPT) {
+                            Some(rest) => Line::from(vec![
+                                Span::styled(
+                                    PROMPT,
+                                    paint(Role::Accent).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(rest.to_owned(), user),
+                            ]),
+                            None => Line::styled(wrapped, user),
+                        });
+                    }
+                }
+                push_wrapped(
+                    &mut lines,
+                    CONTINUATION,
+                    &breadcrumb(thread, app.now),
+                    width,
+                    note,
+                );
+                let style = outcome_style(thread);
+                for text in outcome(thread) {
+                    push_wrapped(&mut lines, CONTINUATION, &text, width, style);
+                }
+                if app.is_traced(thread.id) {
+                    for text in trace_lines(thread, app.now) {
+                        push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
+                    }
+                } else if app.show_events {
+                    for milestone in inline_milestone_lines(thread, app.now) {
+                        push_two_tone_wrapped(
+                            &mut lines,
+                            &milestone.prefix,
+                            note,
+                            &milestone.body,
+                            paint(milestone.role),
+                            width,
+                        );
+                    }
+                }
+                if app.explained.contains(&thread.id) {
+                    for text in explanation_lines(thread, app) {
+                        push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
+                    }
+                }
+                previous_was_session = false;
             }
-        }
-        push_wrapped(
-            &mut lines,
-            CONTINUATION,
-            &breadcrumb(thread, app.now),
-            width,
-            note,
-        );
-        let style = outcome_style(thread);
-        for text in outcome(thread) {
-            push_wrapped(&mut lines, CONTINUATION, &text, width, style);
-        }
-        if app.is_traced(thread.id) {
-            for text in trace_lines(thread, app.now) {
-                push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
-            }
-        }
-        if app.explained.contains(&thread.id) {
-            for text in explanation_lines(thread, app) {
-                push_wrapped(&mut lines, NOTE_INDENT, &text, width, note);
+            TimelineEntry::Session(index) => {
+                if position > 0 && !previous_was_session {
+                    lines.push(Line::default());
+                }
+                let event = &app.session_events[index];
+                let prefix = format!("{CONTINUATION}{}  ·  ", format_clock(event.at));
+                let body = sanitize_single_line(&lifecycle::describe_event(event));
+                push_two_tone_wrapped(
+                    &mut lines,
+                    &prefix,
+                    note,
+                    &body,
+                    paint(session_event_role(event)),
+                    width,
+                );
+                previous_was_session = true;
             }
         }
     }
@@ -754,6 +1041,10 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
             format!("{pending} awaiting you"),
             paint(Role::Signal).add_modifier(Modifier::BOLD),
         ));
+    }
+    if !app.show_events {
+        spans.push(Span::styled("  ·  ", paint(Role::Rule)));
+        spans.push(Span::styled("events: compact", paint(Role::Muted)));
     }
     if app.scroll_from_bottom > 0 {
         spans.push(Span::styled("  ·  ", paint(Role::Rule)));
@@ -1526,6 +1817,7 @@ mod tests {
             1_004.5,
             ThreadEventKind::Stopped {
                 agent: "dispatch-ask-64".to_owned(),
+                worktree_removed: false,
             },
         );
         assert_eq!(
@@ -1616,6 +1908,7 @@ mod tests {
             3_018.2,
             ThreadEventKind::Stopped {
                 agent: "dispatch-spawn-61".to_owned(),
+                worktree_removed: true,
             },
         );
         assert_eq!(
@@ -1688,6 +1981,7 @@ mod tests {
             1_700_000_004.6,
             ThreadEventKind::Stopped {
                 agent: "dispatch-ask-10".to_owned(),
+                worktree_removed: false,
             },
         );
         app.upsert_thread(active);
@@ -1701,5 +1995,223 @@ mod tests {
             done_text.contains("+4.6s  stopped  dispatch-ask-10  [4.1s]"),
             "{done_text}"
         );
+    }
+
+    #[test]
+    fn inline_lifecycle_feed_interleaves_chronologically_colors_calmly_and_toggles_compact() {
+        let mut spawn_thread = sample_thread(61, ThreadStatus::Done, Some("readme-audit"));
+        spawn_thread.text = "start readme audit".to_owned();
+        spawn_thread.created_at = 1_700_000_000.0;
+        spawn_thread.updated_at = 1_700_000_018.2;
+        spawn_thread.answer = Some("Spawned readme-audit.".to_owned());
+        spawn_thread.push_event(1_700_000_000.0, ThreadEventKind::Queued);
+        spawn_thread.push_event(
+            1_700_000_000.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "spawn".to_owned(),
+                target: None,
+                confidence: Some(1.0),
+            },
+        );
+        spawn_thread.push_event(
+            1_700_000_000.5,
+            ThreadEventKind::AwaitingDecision {
+                kind: "spawn".to_owned(),
+            },
+        );
+        spawn_thread.push_event(
+            1_700_000_004.0,
+            ThreadEventKind::DecisionResolved {
+                choice: "confirmed".to_owned(),
+                target: None,
+            },
+        );
+        spawn_thread.push_event(
+            1_700_000_004.2,
+            ThreadEventKind::Started {
+                kind: "spawn-job".to_owned(),
+                agent: "dispatch-spawn-61".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        spawn_thread.push_event(
+            1_700_000_018.2,
+            ThreadEventKind::Spawned {
+                agent: "readme-audit".to_owned(),
+                model: Some("gemini-4-neon".to_owned()),
+                tags: vec!["project".to_owned()],
+            },
+        );
+        spawn_thread.push_event(
+            1_700_000_018.2,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-spawn-61".to_owned(),
+                worktree_removed: true,
+            },
+        );
+
+        let mut active_qa = sample_thread(62, ThreadStatus::QaFork, Some("alpha"));
+        active_qa.text = "how does retry work?".to_owned();
+        active_qa.created_at = 1_700_000_040.0;
+        active_qa.updated_at = 1_700_000_040.5;
+        active_qa.push_event(1_700_000_040.0, ThreadEventKind::Queued);
+        active_qa.push_event(
+            1_700_000_040.5,
+            ThreadEventKind::Started {
+                kind: "qa-fork".to_owned(),
+                agent: "alpha-qa-62".to_owned(),
+                parent: Some("alpha".to_owned()),
+                model: Some("opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+
+        let mut merged_thread = sample_thread(63, ThreadStatus::Merged, Some("alpha"));
+        merged_thread.text = "add jitter".to_owned();
+        merged_thread.created_at = 1_700_000_050.0;
+        merged_thread.updated_at = 1_700_000_055.0;
+        merged_thread.push_event(
+            1_700_000_055.0,
+            ThreadEventKind::Merged {
+                fork: "alpha-change-63".to_owned(),
+                parent: "alpha".to_owned(),
+            },
+        );
+
+        let mut failed_thread = sample_thread(64, ThreadStatus::Failed, None);
+        failed_thread.text = "broken command".to_owned();
+        failed_thread.error = Some("boom".to_owned());
+        failed_thread.created_at = 1_700_000_060.0;
+        failed_thread.updated_at = 1_700_000_061.0;
+        failed_thread.push_event(
+            1_700_000_061.0,
+            ThreadEventKind::Failed {
+                reason: "boom".to_owned(),
+            },
+        );
+
+        let mut app = App::new(1_700_000_043.7);
+        app.set_threads(vec![spawn_thread, active_qa, merged_thread, failed_thread]);
+        app.set_session_events(vec![
+            // Redundant created event for readme-audit spawned by thread #61 -> deduplicated.
+            SessionLifecycleEvent {
+                at: 1_700_000_010.0,
+                kind: "created".to_owned(),
+                agent: "readme-audit".to_owned(),
+                detail: String::new(),
+            },
+            // Between thread #61 (000) and thread #62 (040).
+            SessionLifecycleEvent {
+                at: 1_700_000_025.0,
+                kind: "exited".to_owned(),
+                agent: "understand-tx-ide".to_owned(),
+                detail: String::new(),
+            },
+            SessionLifecycleEvent {
+                at: 1_700_000_030.0,
+                kind: "forked".to_owned(),
+                agent: "alpha-fork".to_owned(),
+                detail: "alpha".to_owned(),
+            },
+            // After thread #64 (060).
+            SessionLifecycleEvent {
+                at: 1_700_000_070.0,
+                kind: "stopped".to_owned(),
+                agent: "readme-audit".to_owned(),
+                detail: String::new(),
+            },
+        ]);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 45)).expect("test backend");
+        terminal
+            .draw(|frame| render(&app, frame))
+            .expect("draw frame");
+        let buffer = terminal.backend().buffer().clone();
+        let text = buffer_text(&buffer);
+
+        // Zero solid background blocks.
+        for cell in buffer.content() {
+            assert_eq!(cell.bg, Color::Reset, "calm palette: {cell:?}");
+        }
+
+        // Inline milestones rendered with symbols, worktree cleanup, and live ticking timer.
+        assert!(
+            text.contains("+ spawned readme-audit [project] (gemini-4-neon)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("■ stopped dispatch-spawn-61 (worktree removed)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("⑂ forked alpha → alpha-qa-62 (opus-5-5)  [3.2s…]"),
+            "{text}"
+        );
+        assert!(text.contains("⇄ merged alpha-change-63 → alpha"), "{text}");
+        assert!(text.contains("✗ failed: boom"), "{text}");
+        // Redundant created event for readme-audit is deduplicated.
+        assert!(!text.contains("·  created readme-audit"), "{text}");
+
+        // Global session events interleaved in exact chronological order.
+        let pos = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
+        };
+        assert!(pos("> start readme audit") < pos("·  exited understand-tx-ide"));
+        assert!(pos("·  exited understand-tx-ide") < pos("·  forked alpha → alpha-fork"));
+        assert!(pos("·  forked alpha → alpha-fork") < pos("> how does retry work?"));
+        assert!(pos("> broken command") < pos("·  stopped readme-audit"));
+
+        // Verify calm palette colors on key elements.
+        let cell_fg = |needle: &str| -> Color {
+            let (row, line) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?}"));
+            let col = line[..line.find(needle).unwrap()].chars().count();
+            buffer[(col as u16, row as u16)].fg
+        };
+        assert_eq!(cell_fg("+ spawned readme-audit"), palette::SAGE);
+        assert_eq!(cell_fg("⇄ merged alpha-change-63"), palette::SAGE);
+        assert_eq!(cell_fg("⑂ forked alpha → alpha-qa-62"), palette::SKY);
+        assert_eq!(cell_fg("forked alpha → alpha-fork"), palette::SKY);
+        assert_eq!(cell_fg("? awaiting spawn"), palette::AMBER);
+        assert_eq!(cell_fg("✗ failed: boom"), palette::ROSE);
+        assert_eq!(cell_fg("exited understand-tx-ide"), palette::ROSE);
+        assert_eq!(cell_fg("■ stopped dispatch-spawn-61"), palette::MUTED);
+        assert_eq!(cell_fg("stopped readme-audit"), palette::MUTED);
+
+        // Toggle to compact mode via NORMAL `e`: hides inline milestones & global session lines.
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Esc,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let normal_text = render_snapshot(&app, 120, 45);
+        assert!(normal_text.contains("e events"), "{normal_text}");
+
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('e'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let compact_text = render_snapshot(&app, 120, 45);
+        assert!(compact_text.contains("events: compact"), "{compact_text}");
+        assert!(
+            !compact_text.contains("+ spawned readme-audit"),
+            "{compact_text}"
+        );
+        assert!(
+            !compact_text.contains("exited understand-tx-ide"),
+            "{compact_text}"
+        );
+        assert!(
+            !compact_text.contains("stopped readme-audit"),
+            "{compact_text}"
+        );
+        // 1-line breadcrumb remains visible in compact mode.
+        assert!(compact_text.contains("#61  [18.2s]"), "{compact_text}");
     }
 }

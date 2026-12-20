@@ -10,6 +10,7 @@ use std::time::Duration;
 use tx_client::tmux::Ui;
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
+use crate::lifecycle::{self, DEFAULT_EVENTS_LIMIT, LifecycleReader};
 use crate::route::classifier::{Classifier, HeuristicFallbackClassifier, JevClassifier};
 use crate::route::{self, RouteInput, cards, eval};
 use crate::store::{self, LEDGER_FILE, Store, THREADS_FILE};
@@ -23,10 +24,10 @@ usage: tx dispatch [--] LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--m
        tx dispatch ls [--all] [--json] | show ID [--json] | explain ID [--json]
        tx dispatch confirm ID [--cwd DIR] | redirect ID AGENT | close-thread ID
        tx dispatch followup ID -- TEXT… | promote ID | merge-fork ID|FORK [--force-wait]
-       tx dispatch route LINE… [--mock] [--json] | eval FILE [--json] | watch [--json]
-       tx dispatch worker | ui
+       tx dispatch route LINE… [--mock] [--json] | eval FILE [--json] | events [--limit N] [--json]
+       tx dispatch watch [--json] | worker | ui
 ";
-const SUBCOMMANDS: [&str; 15] = [
+const SUBCOMMANDS: [&str; 16] = [
     "ls",
     "show",
     "explain",
@@ -38,6 +39,7 @@ const SUBCOMMANDS: [&str; 15] = [
     "merge-fork",
     "route",
     "eval",
+    "events",
     "watch",
     "worker",
     "ui",
@@ -61,6 +63,11 @@ pub fn verbs(settings: &Settings) -> Vec<Arc<dyn Verb>> {
 
 pub fn store(core: &TxCore) -> Store {
     Store::new(core.config().plugin_data_dir(PLUGIN_ID))
+}
+
+fn resolve_agent_name(core: &TxCore, agent_id: &str) -> Option<String> {
+    let id = core.resolve(agent_id).ok()?;
+    core.get_agent(&id).ok().map(|agent| agent.name)
 }
 
 fn failed(error: impl std::fmt::Display) -> Error {
@@ -381,13 +388,38 @@ impl DispatchVerb {
         Ok(0)
     }
 
-    /// Prints every thread, then each change and each ledger line as it comes, until the
-    /// reader goes away.
+    fn events(&self, core: &TxCore, io: &mut VerbIo<'_>, arguments: Arguments) -> Result<i32> {
+        let limit = match arguments.value("--limit") {
+            Some(text) => text
+                .parse::<usize>()
+                .map_err(|_| Error::failed(format!("--limit: not a number: {text}")))?,
+            None => DEFAULT_EVENTS_LIMIT,
+        };
+        let log_path = core.config().directories.data.join("log.jsonl");
+        let events = lifecycle::read_recent(&log_path, limit, |id| resolve_agent_name(core, id));
+        if arguments.has("--json") {
+            json_pretty(io.stdout, &events)?;
+        } else {
+            for event in &events {
+                say(
+                    io.stdout,
+                    &format!("{}\n", lifecycle::format_event_line(event)),
+                )?;
+            }
+        }
+        Ok(0)
+    }
+
+    /// Prints every thread and recent global session lifecycle events, then each change, ledger
+    /// line, and new lifecycle event as it comes, until the reader goes away.
     fn watch(&self, core: &TxCore, io: &mut VerbIo<'_>, arguments: Arguments) -> Result<i32> {
         let store = store(core);
         let json = arguments.has("--json");
         let mut seen: BTreeMap<DispatchId, (f64, usize)> = BTreeMap::new();
         let mut ledger_lines = store.ledger()?.len();
+        let log_path = core.config().directories.data.join("log.jsonl");
+        let mut lifecycle_reader = LifecycleReader::new();
+        let mut first_poll = true;
         loop {
             let mut events = Vec::new();
             if store.path(THREADS_FILE).exists() {
@@ -406,6 +438,17 @@ impl DispatchVerb {
                 }
                 ledger_lines = ledger.len();
             }
+            let session_events = if first_poll {
+                first_poll = false;
+                lifecycle_reader.read_initial(&log_path, DEFAULT_EVENTS_LIMIT, |id| {
+                    resolve_agent_name(core, id)
+                })
+            } else {
+                lifecycle_reader.poll_new(&log_path, |id| resolve_agent_name(core, id))
+            };
+            for session_event in session_events {
+                events.push(WatchEvent::Session(session_event));
+            }
             for event in &events {
                 let written = if json {
                     serde_json::to_string(event)
@@ -418,6 +461,9 @@ impl DispatchVerb {
                     let text = match event {
                         WatchEvent::Thread { thread } => thread_line(thread),
                         WatchEvent::Ledger { entry } => explain_entry(entry).trim_end().to_owned(),
+                        WatchEvent::Session(session_event) => {
+                            lifecycle::format_event_line(session_event)
+                        }
                     };
                     writeln!(io.stdout, "{text}").map_err(|error| Error::failed(error.to_string()))
                 };
@@ -494,6 +540,7 @@ impl DispatchVerb {
         let arguments = match first {
             "ls" => parse(&[], &["--all", "--json"]),
             "show" | "explain" | "eval" | "watch" => parse(&[], &["--json"]),
+            "events" => parse(&["--limit"], &["--json"]),
             "confirm" => parse(&["--cwd"], &[]),
             "merge-fork" => parse(&[], &["--force-wait"]),
             "route" => parse(&["--inbox-item", "--cwd"], &["--mock", "--json"]),
@@ -514,6 +561,7 @@ impl DispatchVerb {
             "explain" => self.explain(core, io, arguments),
             "route" => self.route_dry_run(core, io, arguments),
             "eval" => self.eval(io, arguments),
+            "events" => self.events(core, io, arguments),
             "watch" => self.watch(core, io, arguments),
             "worker" => self.worker(core, io),
             "merge-fork" => self.merge(core, io, arguments),
@@ -572,7 +620,7 @@ impl Verb for DispatchVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "dispatch LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--json] | ls | show ID | explain ID | confirm ID | redirect ID AGENT | followup ID -- TEXT | promote ID | close-thread ID | merge-fork ID | route LINE | eval FILE | watch [--json] | worker | ui   the front door: queue a line (prints #id at once) and route it to an agent, a Q&A or change fork, a spawn or an IDE job; inspect, confirm, redirect and merge back"
+        "dispatch LINE… [--inbox-item ID] [--pane PANE] [--cwd DIR] [--json] | ls | show ID | explain ID | confirm ID | redirect ID AGENT | followup ID -- TEXT | promote ID | close-thread ID | merge-fork ID | route LINE | eval FILE | events [--limit N] [--json] | watch [--json] | worker | ui   the front door: queue a line (prints #id at once) and route it to an agent, a Q&A or change fork, a spawn or an IDE job; inspect, confirm, redirect and merge back"
     }
 
     fn run(

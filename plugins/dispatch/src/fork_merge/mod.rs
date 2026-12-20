@@ -253,9 +253,13 @@ pub fn merge_fork(store: &Store, tx: &dyn Tx, id: DispatchId, now: f64) -> Resul
     }];
     if fork_agent.state != LlmEngineState::Ended {
         tx.stop(&fork.fork_agent)?;
+        let worktree_removed = tx.remove_worktree(&fork.fork_agent);
         events.push(ThreadEventKind::Stopped {
             agent: fork.fork_agent.clone(),
+            worktree_removed,
         });
+    } else {
+        let _ = tx.remove_worktree(&fork.fork_agent);
     }
     settle(
         store,

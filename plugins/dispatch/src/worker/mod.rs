@@ -1098,11 +1098,13 @@ impl Dispatcher<'_> {
             }
             if self.running(&name)?.is_some() {
                 self.tx.stop(&name)?;
+                let worktree_removed = self.tx.remove_worktree(&name);
                 self.update(id, now, |thread| {
                     thread.push_event(
                         now,
                         ThreadEventKind::Stopped {
                             agent: name.clone(),
+                            worktree_removed,
                         },
                     );
                 })?;
@@ -1167,11 +1169,13 @@ impl Dispatcher<'_> {
         })?;
         if self.running(&name)?.is_some() {
             self.tx.stop(&name)?;
+            let worktree_removed = self.tx.remove_worktree(&name);
             self.update(id, now, |thread| {
                 thread.push_event(
                     now,
                     ThreadEventKind::Stopped {
                         agent: name.clone(),
+                        worktree_removed,
                     },
                 );
             })?;
@@ -1192,11 +1196,13 @@ impl Dispatcher<'_> {
         }
         if self.running(&turn.agent)?.is_some() {
             self.tx.stop(&turn.agent)?;
+            let worktree_removed = self.tx.remove_worktree(&turn.agent);
             self.update(thread.id, now, |thread| {
                 thread.push_event(
                     now,
                     ThreadEventKind::Stopped {
                         agent: turn.agent.clone(),
+                        worktree_removed,
                     },
                 );
             })?;

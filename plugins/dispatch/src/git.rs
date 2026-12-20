@@ -79,3 +79,101 @@ pub fn subjects(directory: &Path, commits: &[String]) -> Result<Vec<String>> {
         .map(|commit| run(directory, &["log", "-1", "--format=%h %s", commit]))
         .collect()
 }
+
+/// Removes `directory` if and only if it is an existing linked git worktree (never a main
+/// checkout or a non-git directory). Best effort: returns `false` on any failure or when already
+/// gone.
+pub fn remove_linked_worktree(directory: &Path) -> bool {
+    if !directory.exists() {
+        return false;
+    }
+    let Ok(git_directory) = run(
+        directory,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ) else {
+        return false;
+    };
+    let Ok(common_directory) = run(
+        directory,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return false;
+    };
+    if Path::new(&git_directory) == Path::new(&common_directory) {
+        return false;
+    }
+    let Some(parent_repo) = checkout_of(directory) else {
+        return false;
+    };
+    if let (Ok(canonical_worktree), Ok(canonical_parent)) = (
+        std::fs::canonicalize(directory),
+        std::fs::canonicalize(&parent_repo),
+    ) && canonical_worktree == canonical_parent
+    {
+        return false;
+    }
+    let Some(worktree_argument) = directory.to_str() else {
+        return false;
+    };
+    run(
+        &parent_repo,
+        &["worktree", "remove", "--force", worktree_argument],
+    )
+    .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(directory: &Path, args: &[&str]) {
+        run(directory, args).unwrap();
+    }
+
+    #[test]
+    fn remove_linked_worktree_removes_only_linked_worktrees() {
+        let root = tempfile::tempdir().unwrap();
+        let main_repo = root.path().join("repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git(&main_repo, &["init", "-q"]);
+        git(&main_repo, &["config", "user.email", "test@example.com"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        // Non-git directory is left untouched.
+        let plain_directory = root.path().join("plain");
+        std::fs::create_dir_all(&plain_directory).unwrap();
+        assert!(!remove_linked_worktree(&plain_directory));
+        assert!(plain_directory.exists());
+
+        // Main checkout is NEVER removed.
+        assert!(!remove_linked_worktree(&main_repo));
+        assert!(main_repo.exists());
+
+        // Linked worktree (even with untracked files like .claude/) IS removed.
+        let linked = root.path().join("wt-helper");
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::create_dir_all(linked.join(".claude")).unwrap();
+        std::fs::write(linked.join(".claude/marker"), "tmp").unwrap();
+        assert!(linked.exists());
+
+        assert!(remove_linked_worktree(&linked));
+        assert!(!linked.exists());
+        assert!(main_repo.exists());
+
+        // Calling again on the already-removed path is a safe no-op returning false.
+        assert!(!remove_linked_worktree(&linked));
+    }
+}

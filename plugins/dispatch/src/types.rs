@@ -219,6 +219,8 @@ pub enum ThreadEventKind {
     },
     Stopped {
         agent: String,
+        #[serde(default)]
+        worktree_removed: bool,
     },
     Failed {
         reason: String,
@@ -477,6 +479,17 @@ pub enum Correction {
     Close,
 }
 
+/// A global tx-core session lifecycle event read from `<data>/log.jsonl` (excluding noisy
+/// `state-changed` records and dispatch's own throwaway helpers).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionLifecycleEvent {
+    pub at: f64,
+    pub kind: String,
+    pub agent: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
 /// One line of `tx dispatch watch --json`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -486,6 +499,8 @@ pub enum WatchEvent {
     Thread { thread: Thread },
     /// A line appended to `decisions.jsonl`.
     Ledger { entry: LedgerEntry },
+    /// A global tx-core session lifecycle event.
+    Session(SessionLifecycleEvent),
 }
 
 #[cfg(test)]
@@ -529,5 +544,31 @@ mod tests {
         let serialized = serde_json::to_string(&thread).unwrap();
         let restored: Thread = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored.events, thread.events);
+
+        // Legacy Stopped event without `worktree_removed` defaults to false.
+        let legacy_stopped = serde_json::json!({
+            "at": 105.0,
+            "kind": { "type": "stopped", "agent": "dispatch-ask-8" }
+        });
+        let event: ThreadEvent = serde_json::from_value(legacy_stopped).unwrap();
+        assert_eq!(
+            event.kind,
+            ThreadEventKind::Stopped {
+                agent: "dispatch-ask-8".to_owned(),
+                worktree_removed: false,
+            }
+        );
+
+        // WatchEvent::Session round-trips cleanly.
+        let watch = WatchEvent::Session(SessionLifecycleEvent {
+            at: 200.0,
+            kind: "forked".to_owned(),
+            agent: "alpha-fork".to_owned(),
+            detail: "alpha".to_owned(),
+        });
+        let watch_json = serde_json::to_string(&watch).unwrap();
+        assert!(watch_json.contains(r#""type":"session""#), "{watch_json}");
+        let restored_watch: WatchEvent = serde_json::from_str(&watch_json).unwrap();
+        assert_eq!(restored_watch, watch);
     }
 }

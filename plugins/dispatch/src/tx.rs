@@ -16,7 +16,7 @@ use tx_core::{
 };
 
 use crate::settings::AskLaunch;
-use crate::types::DispatchId;
+use crate::types::{DispatchId, ForkKind};
 use crate::{Error, Result};
 
 /// Where dispatch says a message came from (`<from-user session="dispatch">`).
@@ -25,6 +25,8 @@ pub const VIA: &str = "dispatch";
 pub const JOB_TAG: &str = "dispatch-job";
 /// The tag of the temporary agents that answer global questions.
 pub const ASK_TAG: &str = "dispatch-ask";
+/// Tags that identify throwaway dispatch helper agents whose linked worktrees may be cleaned up.
+pub const HELPER_TAGS: [&str; 4] = [ASK_TAG, JOB_TAG, ForkKind::Qa.tag(), ForkKind::Change.tag()];
 /// The `inbox` plugin's verb.
 const INBOX_VERB: &str = "inbox";
 
@@ -121,6 +123,9 @@ pub trait Tx {
     /// Replaces `agent`'s tags.
     fn set_tags(&self, agent: &str, tags: Vec<String>) -> Result<()>;
     fn stop(&self, agent: &str) -> Result<()>;
+    /// Best-effort removal of a throwaway helper's linked git worktree after `stop`. Never fails
+    /// or removes real operator agent worktrees.
+    fn remove_worktree(&self, agent: &str) -> bool;
     /// The open inbox items; none when the inbox plugin is not there.
     fn inbox_items(&self) -> Vec<InboxItem>;
     /// Best effort: nothing happens when the inbox plugin is not there.
@@ -284,6 +289,23 @@ impl Tx for CoreTx<'_> {
     fn stop(&self, agent: &str) -> Result<()> {
         self.core.stop_agent(&self.id(agent)?)?;
         Ok(())
+    }
+
+    fn remove_worktree(&self, agent: &str) -> bool {
+        let Ok(id) = self.core.resolve(agent) else {
+            return false;
+        };
+        let Ok(record) = self.core.get_agent(&id) else {
+            return false;
+        };
+        let is_helper = record
+            .tags
+            .iter()
+            .any(|tag| HELPER_TAGS.contains(&tag.as_str()));
+        if !is_helper {
+            return false;
+        }
+        crate::git::remove_linked_worktree(&record.working_directory)
     }
 
     fn inbox_items(&self) -> Vec<InboxItem> {

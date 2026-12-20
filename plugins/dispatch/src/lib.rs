@@ -22,6 +22,7 @@ pub mod focus;
 pub mod fork_merge;
 pub mod forking;
 pub mod git;
+pub mod lifecycle;
 pub mod route;
 pub mod settings;
 pub mod store;

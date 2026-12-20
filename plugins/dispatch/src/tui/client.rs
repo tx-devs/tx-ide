@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use serde_json::Value;
 use tx_core::TxCore;
 
-use crate::types::{DispatchId, LedgerEntry, Thread, WatchEvent};
+use crate::types::{DispatchId, LedgerEntry, SessionLifecycleEvent, Thread, WatchEvent};
 
 /// How to spawn `tx` subprocesses for this server/config.
 #[derive(Clone, Debug)]
@@ -88,6 +88,7 @@ pub fn sanitize_single_line(text: &str) -> String {
 #[derive(Clone, Debug)]
 pub enum BackendMessage {
     ThreadsSnapshot(Vec<Thread>),
+    SessionEventsSnapshot(Vec<SessionLifecycleEvent>),
     DispatchWatch(Box<WatchEvent>),
     Explanation {
         id: DispatchId,
@@ -105,6 +106,11 @@ pub enum BackendMessage {
 /// Parse `tx dispatch ls --json`.
 pub fn parse_threads_json(text: &str) -> Result<Vec<Thread>, String> {
     serde_json::from_str(text).map_err(|error| format!("parse dispatch ls: {error}"))
+}
+
+/// Parse `tx dispatch events --json`.
+pub fn parse_session_events_json(text: &str) -> Result<Vec<SessionLifecycleEvent>, String> {
+    serde_json::from_str(text).map_err(|error| format!("parse dispatch events: {error}"))
 }
 
 /// Parse `tx dispatch explain <id> --json`.
@@ -132,6 +138,14 @@ pub fn parse_enqueue_output(text: &str) -> Result<DispatchId, String> {
 pub fn fetch_threads(invocation: &TxInvocation) -> Result<Vec<Thread>, String> {
     let output = invocation.run_capture(&["dispatch", "ls", "--json"])?;
     parse_threads_json(&output)
+}
+
+/// Read recent global session lifecycle events via `tx dispatch events --json`.
+pub fn fetch_session_events(
+    invocation: &TxInvocation,
+) -> Result<Vec<SessionLifecycleEvent>, String> {
+    let output = invocation.run_capture(&["dispatch", "events", "--json"])?;
+    parse_session_events_json(&output)
 }
 
 /// Read routing explanation via `tx dispatch explain <id> --json`.
