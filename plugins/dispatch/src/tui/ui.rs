@@ -484,7 +484,7 @@ fn event_delta(thread: &Thread, index: usize) -> f64 {
 }
 
 /// Expanded step-by-step timeline for `/trace [N|all]` and NORMAL `t`, with wall-clock time,
-/// inter-event delta (`+Δ`), and per-step / live running durations.
+/// inter-event delta, and per-step / live running durations.
 pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
     if thread.events.is_empty() {
         return vec!["no events recorded for this thread".to_owned()];
@@ -498,7 +498,7 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
     let mut rows = Vec::with_capacity(thread.events.len());
     for (index, event) in thread.events.iter().enumerate() {
         let clock = format_clock(event.at);
-        let offset = format!("+{}", format_duration(event_delta(thread, index)));
+        let delta = format_duration(event_delta(thread, index));
         let later_events = &thread.events[index + 1..];
         let detail = match &event.kind {
             ThreadEventKind::Queued => {
@@ -653,7 +653,7 @@ pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
                 format!("failed  {}", sanitize_single_line(reason))
             }
         };
-        rows.push(format!("{clock}  {offset:>6}  {detail}"));
+        rows.push(format!("{clock}  {delta:>6}  {detail}"));
     }
     rows
 }
@@ -666,59 +666,191 @@ pub struct MilestoneLine {
     pub role: Role,
 }
 
-/// Compact inline lifecycle milestones rendered under a turn when `show_events` is on.
+fn format_model_suffix(model: Option<&str>) -> String {
+    model.map(|model| format!(" ({model})")).unwrap_or_default()
+}
+
+fn finished_milestone(started_at: f64, ended_at: f64, body: String, role: Role) -> MilestoneLine {
+    let clock = format_clock(started_at);
+    let duration = format_duration(ended_at - started_at);
+    MilestoneLine {
+        prefix: format!("{CONTINUATION}{clock}  {duration:>6}  "),
+        body,
+        role,
+    }
+}
+
+fn active_milestone(started_at: f64, now: f64, body: String, role: Role) -> MilestoneLine {
+    let clock = format_clock(started_at);
+    let duration = format!("{}…", format_duration(now - started_at));
+    MilestoneLine {
+        prefix: format!("{CONTINUATION}{clock}  {duration:>6}  "),
+        body,
+        role,
+    }
+}
+
+enum OpenPhase {
+    Queued {
+        started_at: f64,
+    },
+    AwaitingDecision {
+        started_at: f64,
+        kind: String,
+    },
+    Started {
+        started_at: f64,
+        kind: String,
+        agent: String,
+        parent: Option<String>,
+        model: Option<String>,
+        fallback: Option<String>,
+    },
+    MergeQueued {
+        started_at: f64,
+        fork: String,
+        parent: String,
+    },
+}
+
+impl OpenPhase {
+    fn started_at(&self) -> f64 {
+        match self {
+            Self::Queued { started_at }
+            | Self::AwaitingDecision { started_at, .. }
+            | Self::Started { started_at, .. }
+            | Self::MergeQueued { started_at, .. } => *started_at,
+        }
+    }
+
+    fn into_label(self) -> (f64, String, Role) {
+        match self {
+            Self::Queued { started_at } => (started_at, "… queued".to_owned(), Role::Signal),
+            Self::AwaitingDecision { started_at, kind } => {
+                (started_at, format!("? awaiting {kind}"), Role::Signal)
+            }
+            Self::Started {
+                started_at,
+                kind,
+                agent,
+                parent,
+                model,
+                fallback,
+            } => {
+                let model_part = format_model_suffix(model.as_deref());
+                let body = match kind.as_str() {
+                    "qa-fork" | "change-fork" => match parent.as_deref() {
+                        Some(parent) => format!("⑂ fork {parent} → {agent}{model_part}"),
+                        None => format!("⑂ fork {agent}{model_part}"),
+                    },
+                    "ask" if fallback.is_some() => format!(
+                        "▸ ask {agent}{model_part} (fallback: {})",
+                        sanitize_single_line(fallback.as_deref().unwrap_or_default())
+                    ),
+                    _ => format!("▸ {kind} {agent}{model_part}"),
+                };
+                (started_at, body, Role::Working)
+            }
+            Self::MergeQueued {
+                started_at,
+                fork,
+                parent,
+            } => (
+                started_at,
+                format!("… merge queued {fork} → {parent}"),
+                Role::Signal,
+            ),
+        }
+    }
+}
+
+fn flush_open_phase(
+    open: &mut Option<OpenPhase>,
+    ended_at: f64,
+    cursor_at: &mut f64,
+    rows: &mut Vec<MilestoneLine>,
+) {
+    let Some(phase) = open.take() else {
+        return;
+    };
+    if matches!(phase, OpenPhase::Queued { .. }) {
+        return;
+    }
+    let (started_at, body, role) = phase.into_label();
+    rows.push(finished_milestone(started_at, ended_at, body, role));
+    *cursor_at = ended_at.max(*cursor_at);
+}
+
+/// Sequential inline lifecycle phases rendered under a turn when `show_events` is on.
+/// Partitions the thread timeline from `thread.created_at` to the final event (or `now` while
+/// active) with exact per-phase durations and zero hidden gaps.
 pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
-    let last_event_at = thread
-        .events
-        .last()
-        .map_or(thread.created_at, |event| event.at);
+    if thread.events.is_empty() {
+        return Vec::new();
+    }
+    let mut cursor_at = thread.created_at;
+    let mut open: Option<OpenPhase> = None;
     let mut rows = Vec::new();
-    for (index, event) in thread.events.iter().enumerate() {
-        let clock = format_clock(event.at);
-        let offset = format!("+{}", format_duration(event_delta(thread, index)));
-        let prefix = format!("{CONTINUATION}{clock}  {offset:>6}  ");
-        let later_events = &thread.events[index + 1..];
-        let entry: Option<(String, Role)> = match &event.kind {
+
+    for event in &thread.events {
+        match &event.kind {
             ThreadEventKind::Queued => {
-                if later_events.is_empty() {
-                    let live = if thread.status.is_active() {
-                        format!("  [{}…]", format_duration(now - last_event_at))
-                    } else {
-                        String::new()
-                    };
-                    Some((format!("… queued{live}"), Role::Signal))
-                } else {
-                    None
+                if open.is_none() {
+                    open = Some(OpenPhase::Queued {
+                        started_at: cursor_at,
+                    });
                 }
             }
-            ThreadEventKind::Routed { .. } => None,
-            ThreadEventKind::AwaitingDecision { kind } => {
-                let waiting = thread.status.is_active()
-                    && !later_events.iter().any(|later| {
-                        matches!(
-                            later.kind,
-                            ThreadEventKind::DecisionResolved { .. }
-                                | ThreadEventKind::Failed { .. }
-                        )
-                    });
-                let live = if waiting {
-                    format!("  [{}…]", format_duration(now - last_event_at))
-                } else {
-                    String::new()
-                };
-                Some((format!("? awaiting {kind}{live}"), Role::Signal))
+            ThreadEventKind::Routed {
+                classifier,
+                intent,
+                target,
+                confidence,
+            } => {
+                flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                let detail = format_routed(classifier, intent, target.as_deref(), *confidence);
+                rows.push(finished_milestone(
+                    cursor_at,
+                    event.at,
+                    format!("⚡ routed ({detail})"),
+                    Role::Muted,
+                ));
+                cursor_at = event.at.max(cursor_at);
             }
-            ThreadEventKind::DecisionResolved { choice, target } => match choice.as_str() {
-                "cancelled" => Some(("■ cancelled".to_owned(), Role::Muted)),
-                "redirected" => match target.as_deref() {
-                    Some(agent) => Some((format!("✓ redirected → {agent}"), Role::Info)),
-                    None => Some(("✓ redirected".to_owned(), Role::Info)),
-                },
-                _ => match target.as_deref() {
-                    Some(agent) => Some((format!("✓ {choice} → {agent}"), Role::Info)),
-                    None => Some((format!("✓ {choice}"), Role::Info)),
-                },
-            },
+            ThreadEventKind::AwaitingDecision { kind } => {
+                flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                open = Some(OpenPhase::AwaitingDecision {
+                    started_at: cursor_at,
+                    kind: kind.clone(),
+                });
+            }
+            ThreadEventKind::DecisionResolved { choice, target } => {
+                let started_at = match open.take() {
+                    Some(
+                        OpenPhase::AwaitingDecision { started_at, .. }
+                        | OpenPhase::Queued { started_at },
+                    ) => started_at,
+                    Some(other) => {
+                        open = Some(other);
+                        flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                        cursor_at
+                    }
+                    None => cursor_at,
+                };
+                let (body, role) = match choice.as_str() {
+                    "cancelled" => ("■ cancelled".to_owned(), Role::Muted),
+                    "redirected" => match target.as_deref() {
+                        Some(agent) => (format!("✓ redirected → {agent}"), Role::Info),
+                        None => ("✓ redirected".to_owned(), Role::Info),
+                    },
+                    _ => match target.as_deref() {
+                        Some(agent) => (format!("✓ {choice} → {agent}"), Role::Info),
+                        None => (format!("✓ {choice}"), Role::Info),
+                    },
+                };
+                rows.push(finished_milestone(started_at, event.at, body, role));
+                cursor_at = event.at.max(cursor_at);
+            }
             ThreadEventKind::Started {
                 kind,
                 agent,
@@ -726,36 +858,26 @@ pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
                 model,
                 fallback,
             } => {
-                let model_part = model
-                    .as_deref()
-                    .map(|model| format!(" ({model})"))
-                    .unwrap_or_default();
-                let ended_later = later_events.iter().any(|later| match &later.kind {
-                    ThreadEventKind::Answered { agent: other, .. }
-                    | ThreadEventKind::Stopped { agent: other, .. } => other == agent,
-                    ThreadEventKind::Spawned { .. } if kind == "spawn-job" => true,
-                    ThreadEventKind::Merged { fork, .. } if fork == agent => true,
-                    ThreadEventKind::Failed { .. } => true,
-                    _ => false,
-                });
-                let live = if kind != "send" && !ended_later && thread.status.is_active() {
-                    format!("  [{}…]", format_duration(now - last_event_at))
+                flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                if kind == "send" {
+                    let model_part = format_model_suffix(model.as_deref());
+                    rows.push(finished_milestone(
+                        cursor_at,
+                        event.at,
+                        format!("→ sent to {agent}{model_part}"),
+                        Role::Info,
+                    ));
+                    cursor_at = event.at.max(cursor_at);
                 } else {
-                    String::new()
-                };
-                let text = match kind.as_str() {
-                    "qa-fork" | "change-fork" => match parent.as_deref() {
-                        Some(parent) => format!("⑂ forked {parent} → {agent}{model_part}{live}"),
-                        None => format!("⑂ forked {agent}{model_part}{live}"),
-                    },
-                    "send" => format!("→ sent to {agent}{model_part}"),
-                    "ask" if fallback.is_some() => format!(
-                        "▸ ask {agent}{model_part} (fallback: {}){live}",
-                        sanitize_single_line(fallback.as_deref().unwrap_or_default())
-                    ),
-                    _ => format!("▸ started {kind} {agent}{model_part}{live}"),
-                };
-                Some((text, Role::Working))
+                    open = Some(OpenPhase::Started {
+                        started_at: cursor_at,
+                        kind: kind.clone(),
+                        agent: agent.clone(),
+                        parent: parent.clone(),
+                        model: model.clone(),
+                        fallback: fallback.clone(),
+                    });
+                }
             }
             ThreadEventKind::Spawned { agent, model, tags } => {
                 let tags_part = if tags.is_empty() {
@@ -763,69 +885,174 @@ pub fn inline_milestone_lines(thread: &Thread, now: f64) -> Vec<MilestoneLine> {
                 } else {
                     format!(" [{}]", tags.join(", "))
                 };
-                let model_part = model
-                    .as_deref()
-                    .map(|model| format!(" ({model})"))
-                    .unwrap_or_default();
-                Some((
-                    format!("+ spawned {agent}{tags_part}{model_part}"),
-                    Role::Info,
-                ))
+                let model_part = format_model_suffix(model.as_deref());
+                let body = format!("+ spawned {agent}{tags_part}{model_part}");
+                let started_at = match open.take() {
+                    Some(OpenPhase::Started {
+                        started_at, kind, ..
+                    }) if kind == "spawn-job" => started_at,
+                    Some(OpenPhase::Queued { started_at }) => started_at,
+                    Some(other) => {
+                        open = Some(other);
+                        flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                        cursor_at
+                    }
+                    None => cursor_at,
+                };
+                rows.push(finished_milestone(started_at, event.at, body, Role::Info));
+                cursor_at = event.at.max(cursor_at);
             }
             ThreadEventKind::Answered { agent, model } => {
-                let model_part = model
-                    .as_deref()
-                    .map(|model| format!(" ({model})"))
-                    .unwrap_or_default();
-                Some((format!("✓ answered {agent}{model_part}"), Role::Info))
+                match open.take() {
+                    Some(OpenPhase::Started {
+                        started_at,
+                        kind,
+                        agent: started_agent,
+                        parent,
+                        model: started_model,
+                        fallback,
+                    }) if started_agent == *agent => {
+                        let model_part =
+                            format_model_suffix(model.as_deref().or(started_model.as_deref()));
+                        let body = match kind.as_str() {
+                            "qa-fork" | "change-fork" => match parent.as_deref() {
+                                Some(parent) => format!("✓ fork {parent} → {agent}{model_part}"),
+                                None => format!("✓ {kind} {agent}{model_part}"),
+                            },
+                            "ask" if fallback.is_some() => format!(
+                                "✓ ask {agent}{model_part} (fallback: {})",
+                                sanitize_single_line(fallback.as_deref().unwrap_or_default())
+                            ),
+                            _ => format!("✓ {kind} {agent}{model_part}"),
+                        };
+                        rows.push(finished_milestone(started_at, event.at, body, Role::Info));
+                    }
+                    other => {
+                        open = other;
+                        flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                        let model_part = format_model_suffix(model.as_deref());
+                        rows.push(finished_milestone(
+                            cursor_at,
+                            event.at,
+                            format!("✓ answered {agent}{model_part}"),
+                            Role::Info,
+                        ));
+                    }
+                }
+                cursor_at = event.at.max(cursor_at);
             }
             ThreadEventKind::MergeQueued { fork, parent } => {
-                let waiting = thread.status.is_active()
-                    && !later_events.iter().any(|later| {
-                        matches!(
-                            later.kind,
-                            ThreadEventKind::Merged { .. }
-                                | ThreadEventKind::MergeBlocked { .. }
-                                | ThreadEventKind::Failed { .. }
-                        )
-                    });
-                let live = if waiting {
-                    format!("  [{}…]", format_duration(now - last_event_at))
-                } else {
-                    String::new()
-                };
-                Some((
-                    format!("… merge queued {fork} → {parent}{live}"),
-                    Role::Signal,
-                ))
+                flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                open = Some(OpenPhase::MergeQueued {
+                    started_at: cursor_at,
+                    fork: fork.clone(),
+                    parent: parent.clone(),
+                });
             }
             ThreadEventKind::Merged { fork, parent } => {
-                Some((format!("⇄ merged {fork} → {parent}"), Role::Info))
+                let started_at = match open.take() {
+                    Some(
+                        OpenPhase::MergeQueued { started_at, .. }
+                        | OpenPhase::Queued { started_at },
+                    ) => started_at,
+                    Some(OpenPhase::Started {
+                        started_at, agent, ..
+                    }) if agent == *fork => started_at,
+                    Some(other) => {
+                        open = Some(other);
+                        flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                        cursor_at
+                    }
+                    None => cursor_at,
+                };
+                rows.push(finished_milestone(
+                    started_at,
+                    event.at,
+                    format!("⇄ merged {fork} → {parent}"),
+                    Role::Info,
+                ));
+                cursor_at = event.at.max(cursor_at);
             }
-            ThreadEventKind::MergeBlocked { reason } => Some((
-                format!("✗ merge blocked: {}", sanitize_single_line(reason)),
-                Role::Failed,
-            )),
+            ThreadEventKind::MergeBlocked { reason } => {
+                let started_at = match open.take() {
+                    Some(
+                        OpenPhase::MergeQueued { started_at, .. }
+                        | OpenPhase::Queued { started_at },
+                    ) => started_at,
+                    Some(other) => {
+                        open = Some(other);
+                        flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
+                        cursor_at
+                    }
+                    None => cursor_at,
+                };
+                rows.push(finished_milestone(
+                    started_at,
+                    event.at,
+                    format!("✗ merge blocked: {}", sanitize_single_line(reason)),
+                    Role::Failed,
+                ));
+                cursor_at = event.at.max(cursor_at);
+            }
             ThreadEventKind::Stopped {
                 agent,
                 worktree_removed,
             } => {
+                flush_open_phase(&mut open, event.at, &mut cursor_at, &mut rows);
                 let worktree_part = if *worktree_removed {
                     " (worktree removed)"
                 } else {
                     ""
                 };
-                Some((format!("■ stopped {agent}{worktree_part}"), Role::Muted))
+                rows.push(finished_milestone(
+                    cursor_at,
+                    event.at,
+                    format!("■ stopped {agent}{worktree_part}"),
+                    Role::Muted,
+                ));
+                cursor_at = event.at.max(cursor_at);
             }
-            ThreadEventKind::Failed { reason } => Some((
-                format!("✗ failed: {}", sanitize_single_line(reason)),
-                Role::Failed,
-            )),
-        };
-        if let Some((body, role)) = entry {
-            rows.push(MilestoneLine { prefix, body, role });
+            ThreadEventKind::Failed { reason } => {
+                let clean_reason = sanitize_single_line(reason);
+                let (started_at, body) = match open.take() {
+                    Some(OpenPhase::Started {
+                        started_at,
+                        kind,
+                        agent,
+                        ..
+                    }) => (started_at, format!("✗ {kind} {agent}: {clean_reason}")),
+                    Some(OpenPhase::AwaitingDecision { started_at, kind }) => {
+                        (started_at, format!("✗ awaiting {kind}: {clean_reason}"))
+                    }
+                    Some(OpenPhase::MergeQueued {
+                        started_at,
+                        fork,
+                        parent,
+                    }) => (
+                        started_at,
+                        format!("✗ merge {fork} → {parent}: {clean_reason}"),
+                    ),
+                    Some(OpenPhase::Queued { started_at }) => {
+                        (started_at, format!("✗ failed: {clean_reason}"))
+                    }
+                    None => (cursor_at, format!("✗ failed: {clean_reason}")),
+                };
+                rows.push(finished_milestone(started_at, event.at, body, Role::Failed));
+                cursor_at = event.at.max(cursor_at);
+            }
         }
     }
+
+    if let Some(phase) = open {
+        let ended_at = thread.updated_at.max(phase.started_at());
+        let (started_at, body, role) = phase.into_label();
+        if thread.status.is_active() {
+            rows.push(active_milestone(started_at, now, body, role));
+        } else {
+            rows.push(finished_milestone(started_at, ended_at, body, role));
+        }
+    }
+
     rows
 }
 
@@ -1356,9 +1583,15 @@ pub fn buffer_text(buffer: &Buffer) -> String {
     let mut output = String::new();
     for y in area.y..area.y + area.height {
         let mut row = String::new();
-        for x in area.x..area.x + area.width {
+        let mut x = area.x;
+        while x < area.x + area.width {
             if let Some(cell) = buffer.cell((x, y)) {
-                row.push_str(cell.symbol());
+                let symbol = cell.symbol();
+                row.push_str(symbol);
+                let step = u16::try_from(Span::raw(symbol).width().max(1)).unwrap_or(1);
+                x = x.saturating_add(step);
+            } else {
+                x += 1;
             }
         }
         output.push_str(row.trim_end());
@@ -2012,22 +2245,27 @@ mod tests {
         app.traced.insert(10);
         let running_text = render_snapshot(&app, 110, 24);
         assert!(
-            running_text.contains(&format!("{clock}   +0.0s  queued")),
+            running_text.contains(&format!("{clock}    0.0s  queued")),
             "{running_text}"
         );
         assert!(
-            running_text.contains("+0.4s  routed  jev: read (0.98)"),
+            running_text.contains("0.4s  routed  jev: read (0.98)"),
             "{running_text}"
         );
         assert!(
-            running_text.contains(
-                "+0.1s  started  ask dispatch-ask-10 (claude-sonnet-5-5)  [3.2s running]"
-            ),
+            running_text
+                .contains("0.1s  started  ask dispatch-ask-10 (claude-sonnet-5-5)  [3.2s running]"),
             "{running_text}"
+        );
+        assert!(
+            !running_text.contains("+0.0s")
+                && !running_text.contains("+0.4s")
+                && !running_text.contains("+0.1s"),
+            "trace durations must not include + prefix:\n{running_text}"
         );
 
-        // Once answered and stopped, the running marker disappears, +Δ shows step-to-step deltas,
-        // and the final answer renders underneath the trace lines.
+        // Once answered and stopped, the running marker disappears, Δ shows step-to-step deltas
+        // without + prefix, and the final answer renders underneath the trace lines.
         active.status = ThreadStatus::Answered;
         active.answer = Some("all idle.".to_owned());
         active.push_event(
@@ -2048,16 +2286,19 @@ mod tests {
         let done_text = render_snapshot(&app, 110, 24);
         assert!(!done_text.contains("running]"), "{done_text}");
         assert!(
-            done_text.contains("+4.0s  answered  dispatch-ask-10 (claude-sonnet-5-5)  [4.0s]"),
+            done_text.contains("4.0s  answered  dispatch-ask-10 (claude-sonnet-5-5)  [4.0s]"),
             "{done_text}"
         );
         assert!(
-            done_text.contains("+0.1s  stopped  dispatch-ask-10  [4.1s]"),
+            done_text.contains("0.1s  stopped  dispatch-ask-10  [4.1s]"),
             "{done_text}"
         );
         assert!(
-            !done_text.contains("+4.5s") && !done_text.contains("+4.6s"),
-            "cumulative offsets should not appear: {done_text}"
+            !done_text.contains("+4.0s")
+                && !done_text.contains("+0.1s")
+                && !done_text.contains("4.5s  answered")
+                && !done_text.contains("4.6s  stopped"),
+            "cumulative offsets and + prefixes should not appear: {done_text}"
         );
         let stopped_position = done_text.find("stopped  dispatch-ask-10").unwrap();
         let answer_position = done_text.find("#10 · all idle.").unwrap();
@@ -2139,6 +2380,27 @@ mod tests {
             },
         );
 
+        let mut awaiting_thread = sample_thread(65, ThreadStatus::AwaitingApproval, None);
+        awaiting_thread.text = "spin up docs worker".to_owned();
+        awaiting_thread.created_at = 1_700_000_042.0;
+        awaiting_thread.updated_at = 1_700_000_042.3;
+        awaiting_thread.push_event(1_700_000_042.0, ThreadEventKind::Queued);
+        awaiting_thread.push_event(
+            1_700_000_042.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "spawn".to_owned(),
+                target: None,
+                confidence: Some(0.95),
+            },
+        );
+        awaiting_thread.push_event(
+            1_700_000_042.4,
+            ThreadEventKind::AwaitingDecision {
+                kind: "spawn".to_owned(),
+            },
+        );
+
         let mut merged_thread = sample_thread(63, ThreadStatus::Merged, Some("alpha"));
         merged_thread.text = "add jitter".to_owned();
         merged_thread.created_at = 1_700_000_050.0;
@@ -2164,7 +2426,13 @@ mod tests {
         );
 
         let mut app = App::new(1_700_000_043.7);
-        app.set_threads(vec![spawn_thread, active_qa, merged_thread, failed_thread]);
+        app.set_threads(vec![
+            spawn_thread,
+            active_qa,
+            awaiting_thread,
+            merged_thread,
+            failed_thread,
+        ]);
         app.set_session_events(vec![
             // Redundant created event for readme-audit spawned by thread #61 -> deduplicated.
             SessionLifecycleEvent {
@@ -2195,7 +2463,7 @@ mod tests {
             },
         ]);
 
-        let mut terminal = Terminal::new(TestBackend::new(120, 45)).expect("test backend");
+        let mut terminal = Terminal::new(TestBackend::new(120, 50)).expect("test backend");
         terminal
             .draw(|frame| render(&app, frame))
             .expect("draw frame");
@@ -2207,23 +2475,39 @@ mod tests {
             assert_eq!(cell.bg, Color::Reset, "calm palette: {cell:?}");
         }
 
-        // Inline milestones rendered with symbols, worktree cleanup, and live ticking timer.
+        // Sequential collapsed phases rendered with exact durations, symbols, worktree cleanup,
+        // and live ticking duration in the left column (no + prefix, no duplicate suffix).
         assert!(
-            text.contains("+ spawned readme-audit [project] (gemini-4-neon)"),
+            text.contains("0.3s  ⚡ routed (jev: spawn (1.00))"),
+            "{text}"
+        );
+        assert!(text.contains("3.7s  ✓ confirmed"), "{text}");
+        assert!(
+            text.contains("14.2s  + spawned readme-audit [project] (gemini-4-neon)"),
             "{text}"
         );
         assert!(
-            text.contains("■ stopped dispatch-spawn-61 (worktree removed)"),
+            text.contains("0.0s  ■ stopped dispatch-spawn-61 (worktree removed)"),
             "{text}"
         );
         assert!(
-            text.contains("⑂ forked alpha → alpha-qa-62 (opus-5-5)  [3.2s…]"),
+            text.contains("3.7s…  ⑂ fork alpha → alpha-qa-62 (opus-5-5)"),
             "{text}"
         );
-        assert!(text.contains("⇄ merged alpha-change-63 → alpha"), "{text}");
-        assert!(text.contains("✗ failed: boom"), "{text}");
+        assert!(
+            !text.contains("(opus-5-5)  [") && !text.contains("awaiting spawn  ["),
+            "active phase must tick in the left duration column without duplicate suffix:\n{text}"
+        );
+        assert!(text.contains("1.4s…  ? awaiting spawn"), "{text}");
+        assert!(
+            text.contains("5.0s  ⇄ merged alpha-change-63 → alpha"),
+            "{text}"
+        );
+        assert!(text.contains("1.0s  ✗ failed: boom"), "{text}");
         // Redundant created event for readme-audit is deduplicated.
         assert!(!text.contains("·  created readme-audit"), "{text}");
+        // Collapsed openers do not leak separate rows.
+        assert!(!text.contains("started spawn-job"), "{text}");
 
         // Global session events interleaved in exact chronological order, and each thread's
         // answer lands below its inline events.
@@ -2232,12 +2516,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
         };
         assert!(pos("> start readme audit") < pos("#61  [18.2s]"));
-        assert!(pos("#61  [18.2s]") < pos("+0.2s  ? awaiting spawn"));
-        assert!(pos("+0.2s  ? awaiting spawn") < pos("+3.5s  ✓ confirmed"));
-        assert!(pos("+3.5s  ✓ confirmed") < pos("+0.2s  ▸ started spawn-job"));
-        assert!(pos("+0.2s  ▸ started spawn-job") < pos("+14.0s  + spawned readme-audit"));
-        assert!(pos("+14.0s  + spawned readme-audit") < pos("+0.0s  ■ stopped dispatch-spawn-61"));
-        assert!(pos("+0.0s  ■ stopped dispatch-spawn-61") < pos("#61 · Spawned readme-audit."));
+        assert!(pos("#61  [18.2s]") < pos("0.3s  ⚡ routed (jev: spawn (1.00))"));
+        assert!(pos("0.3s  ⚡ routed (jev: spawn (1.00))") < pos("3.7s  ✓ confirmed"));
+        assert!(pos("3.7s  ✓ confirmed") < pos("14.2s  + spawned readme-audit"));
+        assert!(pos("14.2s  + spawned readme-audit") < pos("0.0s  ■ stopped dispatch-spawn-61"));
+        assert!(pos("0.0s  ■ stopped dispatch-spawn-61") < pos("#61 · Spawned readme-audit."));
         assert!(pos("#61 · Spawned readme-audit.") < pos("·  exited understand-tx-ide"));
         assert!(pos("·  exited understand-tx-ide") < pos("·  forked alpha → alpha-fork"));
         assert!(pos("·  forked alpha → alpha-fork") < pos("> how does retry work?"));
@@ -2253,9 +2536,10 @@ mod tests {
             let col = line[..line.find(needle).unwrap()].chars().count();
             buffer[(col as u16, row as u16)].fg
         };
+        assert_eq!(cell_fg("⚡ routed (jev: spawn (1.00))"), palette::MUTED);
         assert_eq!(cell_fg("+ spawned readme-audit"), palette::SAGE);
         assert_eq!(cell_fg("⇄ merged alpha-change-63"), palette::SAGE);
-        assert_eq!(cell_fg("⑂ forked alpha → alpha-qa-62"), palette::SKY);
+        assert_eq!(cell_fg("⑂ fork alpha → alpha-qa-62"), palette::SKY);
         assert_eq!(cell_fg("forked alpha → alpha-fork"), palette::SKY);
         assert_eq!(cell_fg("? awaiting spawn"), palette::AMBER);
         assert_eq!(cell_fg("✗ failed: boom"), palette::ROSE);
@@ -2268,14 +2552,14 @@ mod tests {
             ratatui::crossterm::event::KeyCode::Esc,
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
-        let normal_text = render_snapshot(&app, 120, 45);
+        let normal_text = render_snapshot(&app, 120, 50);
         assert!(normal_text.contains("e events"), "{normal_text}");
 
         app.handle_key(ratatui::crossterm::event::KeyEvent::new(
             ratatui::crossterm::event::KeyCode::Char('e'),
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
-        let compact_text = render_snapshot(&app, 120, 45);
+        let compact_text = render_snapshot(&app, 120, 50);
         assert!(compact_text.contains("events: compact"), "{compact_text}");
         assert!(
             !compact_text.contains("+ spawned readme-audit"),
@@ -2294,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_renders_below_inline_events_with_step_to_step_deltas_and_explain_at_bottom() {
+    fn answer_renders_below_inline_events_with_sequential_phases_and_explain_at_bottom() {
         let mut ask_thread = sample_thread(73, ThreadStatus::Reading, None);
         ask_thread.text = "who is idle?".to_owned();
         ask_thread.reason = "read matched".to_owned();
@@ -2321,23 +2605,32 @@ mod tests {
             },
         );
 
-        // While active, live step timer shows elapsed time since last event (103.0 - 100.6 = 2.4s),
-        // while the breadcrumb shows total elapsed (103.0 - 100.0 = 3.0s).
+        // While active, finished `routed` (0.5s) + live ticking `▸ ask …` (2.5s…) partition
+        // `[3.0s…]` with zero hidden gap and no duplicate trailing `[2.5s…]` suffix.
         let mut app = App::new(1_700_000_103.0);
         app.set_threads(vec![ask_thread.clone()]);
         let active_text = render_snapshot(&app, 110, 24);
         assert!(active_text.contains("#73  [3.0s…]"), "{active_text}");
         assert!(
-            active_text
-                .contains("+0.1s  ▸ started ask dispatch-ask-73 (claude-sonnet-5-5)  [2.4s…]"),
+            active_text.contains("0.5s  ⚡ routed (jev: read (1.00))"),
             "{active_text}"
         );
+        assert!(
+            active_text.contains("2.5s…  ▸ ask dispatch-ask-73 (claude-sonnet-5-5)"),
+            "{active_text}"
+        );
+        assert!(
+            !active_text.contains("[2.4s…]")
+                && !active_text.contains("[2.5s…]")
+                && !active_text.contains("+0."),
+            "active ask must have no duplicate suffix and no + prefix:\n{active_text}"
+        );
 
-        // Once answered and stopped, inline events show +Δ deltas (+0.1s, +5.8s, +0.0s), followed
-        // by the answer, followed by /explain debug lines when toggled.
+        // Once answered and stopped, completed ask renders exactly 3 sequential phase rows
+        // (0.5s + 5.9s + 0.1s = 6.5s == [6.5s]), followed by answer, followed by /explain.
         ask_thread.status = ThreadStatus::Answered;
         ask_thread.answer = Some("alpha is idle.".to_owned());
-        ask_thread.updated_at = 1_700_000_106.4;
+        ask_thread.updated_at = 1_700_000_106.5;
         ask_thread.push_event(
             1_700_000_106.4,
             ThreadEventKind::Answered {
@@ -2346,12 +2639,36 @@ mod tests {
             },
         );
         ask_thread.push_event(
-            1_700_000_106.4,
+            1_700_000_106.5,
             ThreadEventKind::Stopped {
                 agent: "dispatch-ask-73".to_owned(),
                 worktree_removed: true,
             },
         );
+        let milestones = inline_milestone_lines(&ask_thread, 1_700_000_200.0);
+        assert_eq!(milestones.len(), 3, "{milestones:?}");
+        assert_eq!(
+            milestones[0].prefix,
+            format!("  {}    0.5s  ", format_clock(1_700_000_100.0))
+        );
+        assert_eq!(milestones[0].body, "⚡ routed (jev: read (1.00))");
+        assert_eq!(
+            milestones[1].prefix,
+            format!("  {}    5.9s  ", format_clock(1_700_000_100.5))
+        );
+        assert_eq!(
+            milestones[1].body,
+            "✓ ask dispatch-ask-73 (claude-sonnet-5-5)"
+        );
+        assert_eq!(
+            milestones[2].prefix,
+            format!("  {}    0.1s  ", format_clock(1_700_000_106.4))
+        );
+        assert_eq!(
+            milestones[2].body,
+            "■ stopped dispatch-ask-73 (worktree removed)"
+        );
+
         app.upsert_thread(ask_thread);
         app.explained.insert(73);
         let done_text = render_snapshot(&app, 110, 24);
@@ -2362,22 +2679,458 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle:?} in:\n{done_text}"))
         };
         let prompt_pos = pos("> who is idle?");
-        let crumb_pos = pos("#73  [6.4s]");
-        let started_pos = pos("+0.1s  ▸ started ask dispatch-ask-73 (claude-sonnet-5-5)");
-        let answered_pos = pos("+5.8s  ✓ answered dispatch-ask-73 (claude-sonnet-5-5)");
-        let stopped_pos = pos("+0.0s  ■ stopped dispatch-ask-73 (worktree removed)");
+        let crumb_pos = pos("#73  [6.5s]");
+        let routed_pos = pos("0.5s  ⚡ routed (jev: read (1.00))");
+        let ask_pos = pos("5.9s  ✓ ask dispatch-ask-73 (claude-sonnet-5-5)");
+        let stopped_pos = pos("0.1s  ■ stopped dispatch-ask-73 (worktree removed)");
         let answer_pos = pos("#73 · alpha is idle.");
         let explain_pos = pos("why: read matched");
 
         assert!(prompt_pos < crumb_pos);
-        assert!(crumb_pos < started_pos);
-        assert!(started_pos < answered_pos);
-        assert!(answered_pos < stopped_pos);
+        assert!(crumb_pos < routed_pos);
+        assert!(routed_pos < ask_pos);
+        assert!(ask_pos < stopped_pos);
         assert!(stopped_pos < answer_pos);
         assert!(answer_pos < explain_pos);
         assert!(
-            !done_text.contains("+0.6s") && !done_text.contains("+6.4s"),
-            "cumulative offsets must not replace inter-event deltas:\n{done_text}"
+            !done_text.contains("+0.") && !done_text.contains("+5.") && !done_text.contains("+6."),
+            "inline phase rows must not include + prefix:\n{done_text}"
+        );
+    }
+
+    #[test]
+    fn sequential_phases_collapse_every_flow_with_exact_durations_and_no_gaps() {
+        // 1. Queued active -> ticks live in left column; no later events.
+        let mut queued = sample_thread(80, ThreadStatus::Queued, None);
+        queued.created_at = 1_000.0;
+        queued.push_event(1_000.0, ThreadEventKind::Queued);
+        let rows = inline_milestone_lines(&queued, 1_000.4);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            MilestoneLine {
+                prefix: format!("  {}   0.4s…  ", format_clock(1_000.0)),
+                body: "… queued".to_owned(),
+                role: Role::Signal,
+            }
+        );
+
+        // 2. Awaiting -> redirected & awaiting -> cancelled.
+        let mut redirected = sample_thread(81, ThreadStatus::Sent, Some("alpha"));
+        redirected.created_at = 2_000.0;
+        redirected.push_event(2_000.0, ThreadEventKind::Queued);
+        redirected.push_event(
+            2_000.2,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "ambiguous".to_owned(),
+                target: None,
+                confidence: Some(0.41),
+            },
+        );
+        redirected.push_event(
+            2_000.3,
+            ThreadEventKind::AwaitingDecision {
+                kind: "target".to_owned(),
+            },
+        );
+        redirected.push_event(
+            2_003.2,
+            ThreadEventKind::DecisionResolved {
+                choice: "redirected".to_owned(),
+                target: Some("alpha".to_owned()),
+            },
+        );
+        redirected.push_event(
+            2_003.4,
+            ThreadEventKind::Started {
+                kind: "send".to_owned(),
+                agent: "alpha".to_owned(),
+                parent: None,
+                model: Some("claude-opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        let rows = inline_milestone_lines(&redirected, 2_100.0);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(
+            rows[0].prefix,
+            format!("  {}    0.2s  ", format_clock(2_000.0))
+        );
+        assert_eq!(rows[0].body, "⚡ routed (jev: ambiguous (0.41))");
+        assert_eq!(
+            rows[1].prefix,
+            format!("  {}    3.0s  ", format_clock(2_000.2))
+        );
+        assert_eq!(rows[1].body, "✓ redirected → alpha");
+        assert_eq!(rows[1].role, Role::Info);
+        assert_eq!(
+            rows[2].prefix,
+            format!("  {}    0.2s  ", format_clock(2_003.2))
+        );
+        assert_eq!(rows[2].body, "→ sent to alpha (claude-opus-5-5)");
+        assert_eq!(rows[2].role, Role::Info);
+
+        let mut cancelled = sample_thread(82, ThreadStatus::Closed, None);
+        cancelled.created_at = 2_100.0;
+        cancelled.push_event(2_100.0, ThreadEventKind::Queued);
+        cancelled.push_event(
+            2_100.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "spawn".to_owned(),
+                target: None,
+                confidence: Some(0.90),
+            },
+        );
+        cancelled.push_event(
+            2_100.4,
+            ThreadEventKind::AwaitingDecision {
+                kind: "spawn".to_owned(),
+            },
+        );
+        cancelled.push_event(
+            2_102.3,
+            ThreadEventKind::DecisionResolved {
+                choice: "cancelled".to_owned(),
+                target: None,
+            },
+        );
+        let rows = inline_milestone_lines(&cancelled, 2_200.0);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            rows[1].prefix,
+            format!("  {}    2.0s  ", format_clock(2_100.3))
+        );
+        assert_eq!(rows[1].body, "■ cancelled");
+        assert_eq!(rows[1].role, Role::Muted);
+
+        // 3. Q&A fork completed + ask with fallback.
+        let mut qa_done = sample_thread(83, ThreadStatus::Answered, Some("alpha"));
+        qa_done.created_at = 3_000.0;
+        qa_done.push_event(3_000.0, ThreadEventKind::Queued);
+        qa_done.push_event(
+            3_000.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: Some("alpha".to_owned()),
+                confidence: Some(0.88),
+            },
+        );
+        qa_done.push_event(
+            3_000.7,
+            ThreadEventKind::Started {
+                kind: "qa-fork".to_owned(),
+                agent: "alpha-qa-83".to_owned(),
+                parent: Some("alpha".to_owned()),
+                model: Some("claude-opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        qa_done.push_event(
+            3_005.3,
+            ThreadEventKind::Answered {
+                agent: "alpha-qa-83".to_owned(),
+                model: Some("claude-opus-5-5".to_owned()),
+            },
+        );
+        let rows = inline_milestone_lines(&qa_done, 3_100.0);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            rows[0].prefix,
+            format!("  {}    0.3s  ", format_clock(3_000.0))
+        );
+        assert_eq!(
+            rows[1].prefix,
+            format!("  {}    5.0s  ", format_clock(3_000.3))
+        );
+        assert_eq!(rows[1].body, "✓ fork alpha → alpha-qa-83 (claude-opus-5-5)");
+        assert_eq!(rows[1].role, Role::Info);
+
+        let mut ask_fallback = sample_thread(84, ThreadStatus::Answered, None);
+        ask_fallback.created_at = 3_500.0;
+        ask_fallback.push_event(3_500.0, ThreadEventKind::Queued);
+        ask_fallback.push_event(
+            3_500.2,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: Some("alpha".to_owned()),
+                confidence: Some(0.75),
+            },
+        );
+        ask_fallback.push_event(
+            3_500.4,
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: "dispatch-ask-84".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: Some("fork unsupported".to_owned()),
+            },
+        );
+        // Active ask fallback.
+        ask_fallback.status = ThreadStatus::Reading;
+        let active_rows = inline_milestone_lines(&ask_fallback, 3_502.2);
+        assert_eq!(active_rows.len(), 2);
+        assert_eq!(
+            active_rows[1].body,
+            "▸ ask dispatch-ask-84 (claude-sonnet-5-5) (fallback: fork unsupported)"
+        );
+        assert_eq!(
+            active_rows[1].prefix,
+            format!("  {}   2.0s…  ", format_clock(3_500.2))
+        );
+        // Answered ask fallback.
+        ask_fallback.status = ThreadStatus::Answered;
+        ask_fallback.push_event(
+            3_504.2,
+            ThreadEventKind::Answered {
+                agent: "dispatch-ask-84".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            },
+        );
+        let done_rows = inline_milestone_lines(&ask_fallback, 3_600.0);
+        assert_eq!(done_rows.len(), 2);
+        assert_eq!(
+            done_rows[1].body,
+            "✓ ask dispatch-ask-84 (claude-sonnet-5-5) (fallback: fork unsupported)"
+        );
+        assert_eq!(
+            done_rows[1].prefix,
+            format!("  {}    4.0s  ", format_clock(3_500.2))
+        );
+
+        // 4. Change fork -> answered -> merge-queued (active) -> merged -> stopped.
+        let mut change = sample_thread(85, ThreadStatus::MergeQueued, Some("alpha"));
+        change.created_at = 4_000.0;
+        change.push_event(4_000.0, ThreadEventKind::Queued);
+        change.push_event(
+            4_000.4,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "write".to_owned(),
+                target: Some("alpha".to_owned()),
+                confidence: Some(0.92),
+            },
+        );
+        change.push_event(
+            4_000.8,
+            ThreadEventKind::Started {
+                kind: "change-fork".to_owned(),
+                agent: "alpha-change-85".to_owned(),
+                parent: Some("alpha".to_owned()),
+                model: Some("claude-opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        change.push_event(
+            4_010.4,
+            ThreadEventKind::Answered {
+                agent: "alpha-change-85".to_owned(),
+                model: Some("claude-opus-5-5".to_owned()),
+            },
+        );
+        change.push_event(
+            4_011.0,
+            ThreadEventKind::MergeQueued {
+                fork: "alpha-change-85".to_owned(),
+                parent: "alpha".to_owned(),
+            },
+        );
+        let active_merge = inline_milestone_lines(&change, 4_012.9);
+        assert_eq!(active_merge.len(), 3, "{active_merge:?}");
+        assert_eq!(
+            active_merge[2].prefix,
+            format!("  {}   2.5s…  ", format_clock(4_010.4))
+        );
+        assert_eq!(
+            active_merge[2].body,
+            "… merge queued alpha-change-85 → alpha"
+        );
+        assert_eq!(active_merge[2].role, Role::Signal);
+
+        change.status = ThreadStatus::Merged;
+        change.push_event(
+            4_014.4,
+            ThreadEventKind::Merged {
+                fork: "alpha-change-85".to_owned(),
+                parent: "alpha".to_owned(),
+            },
+        );
+        change.push_event(
+            4_014.6,
+            ThreadEventKind::Stopped {
+                agent: "alpha-change-85".to_owned(),
+                worktree_removed: true,
+            },
+        );
+        let merged_rows = inline_milestone_lines(&change, 4_100.0);
+        assert_eq!(merged_rows.len(), 4, "{merged_rows:?}");
+        assert_eq!(
+            merged_rows[0].prefix,
+            format!("  {}    0.4s  ", format_clock(4_000.0))
+        );
+        assert_eq!(
+            merged_rows[1].prefix,
+            format!("  {}   10.0s  ", format_clock(4_000.4))
+        );
+        assert_eq!(
+            merged_rows[1].body,
+            "✓ fork alpha → alpha-change-85 (claude-opus-5-5)"
+        );
+        assert_eq!(
+            merged_rows[2].prefix,
+            format!("  {}    4.0s  ", format_clock(4_010.4))
+        );
+        assert_eq!(merged_rows[2].body, "⇄ merged alpha-change-85 → alpha");
+        assert_eq!(
+            merged_rows[3].prefix,
+            format!("  {}    0.2s  ", format_clock(4_014.4))
+        );
+        assert_eq!(
+            merged_rows[3].body,
+            "■ stopped alpha-change-85 (worktree removed)"
+        );
+        // 0.4 + 10.0 + 4.0 + 0.2 = 14.6s == breadcrumb [14.6s].
+        assert!(breadcrumb(&change, 4_100.0).contains("[14.6s]"));
+
+        // 5. MergeQueued -> MergeBlocked.
+        let mut blocked = sample_thread(86, ThreadStatus::MergeBlocked, Some("alpha"));
+        blocked.created_at = 5_000.0;
+        blocked.push_event(
+            5_001.0,
+            ThreadEventKind::MergeQueued {
+                fork: "alpha-change-86".to_owned(),
+                parent: "alpha".to_owned(),
+            },
+        );
+        blocked.push_event(
+            5_003.5,
+            ThreadEventKind::MergeBlocked {
+                reason: "parent worktree dirty".to_owned(),
+            },
+        );
+        let blocked_rows = inline_milestone_lines(&blocked, 5_100.0);
+        assert_eq!(blocked_rows.len(), 1);
+        assert_eq!(
+            blocked_rows[0].prefix,
+            format!("  {}    3.5s  ", format_clock(5_000.0))
+        );
+        assert_eq!(
+            blocked_rows[0].body,
+            "✗ merge blocked: parent worktree dirty"
+        );
+        assert_eq!(blocked_rows[0].role, Role::Failed);
+
+        // 6. Failed while Started is open collapses into one failed work phase.
+        let mut failed_work = sample_thread(87, ThreadStatus::Failed, None);
+        failed_work.created_at = 6_000.0;
+        failed_work.push_event(6_000.0, ThreadEventKind::Queued);
+        failed_work.push_event(
+            6_000.3,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: None,
+                confidence: Some(0.95),
+            },
+        );
+        failed_work.push_event(
+            6_000.5,
+            ThreadEventKind::Started {
+                kind: "ask".to_owned(),
+                agent: "dispatch-ask-87".to_owned(),
+                parent: None,
+                model: Some("claude-sonnet-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        failed_work.push_event(
+            6_004.3,
+            ThreadEventKind::Failed {
+                reason: "agent exited".to_owned(),
+            },
+        );
+        let failed_rows = inline_milestone_lines(&failed_work, 6_100.0);
+        assert_eq!(failed_rows.len(), 2, "{failed_rows:?}");
+        assert_eq!(
+            failed_rows[0].prefix,
+            format!("  {}    0.3s  ", format_clock(6_000.0))
+        );
+        assert_eq!(
+            failed_rows[1].prefix,
+            format!("  {}    4.0s  ", format_clock(6_000.3))
+        );
+        assert_eq!(failed_rows[1].body, "✗ ask dispatch-ask-87: agent exited");
+        assert_eq!(failed_rows[1].role, Role::Failed);
+
+        // 7. Closed fork (Started -> Stopped without Answered) preserves both facts cleanly.
+        let mut closed_fork = sample_thread(88, ThreadStatus::Closed, Some("alpha"));
+        closed_fork.created_at = 7_000.0;
+        closed_fork.push_event(7_000.0, ThreadEventKind::Queued);
+        closed_fork.push_event(
+            7_000.2,
+            ThreadEventKind::Routed {
+                classifier: "jev".to_owned(),
+                intent: "read".to_owned(),
+                target: Some("alpha".to_owned()),
+                confidence: Some(0.8),
+            },
+        );
+        closed_fork.push_event(
+            7_000.5,
+            ThreadEventKind::Started {
+                kind: "qa-fork".to_owned(),
+                agent: "alpha-qa-88".to_owned(),
+                parent: Some("alpha".to_owned()),
+                model: Some("opus-5-5".to_owned()),
+                fallback: None,
+            },
+        );
+        closed_fork.push_event(
+            7_005.2,
+            ThreadEventKind::Stopped {
+                agent: "alpha-qa-88".to_owned(),
+                worktree_removed: true,
+            },
+        );
+        let closed_rows = inline_milestone_lines(&closed_fork, 7_100.0);
+        assert_eq!(closed_rows.len(), 3, "{closed_rows:?}");
+        assert_eq!(
+            closed_rows[1].prefix,
+            format!("  {}    5.0s  ", format_clock(7_000.2))
+        );
+        assert_eq!(closed_rows[1].body, "⑂ fork alpha → alpha-qa-88 (opus-5-5)");
+        assert_eq!(
+            closed_rows[2].prefix,
+            format!("  {}    0.0s  ", format_clock(7_005.2))
+        );
+        assert_eq!(
+            closed_rows[2].body,
+            "■ stopped alpha-qa-88 (worktree removed)"
+        );
+
+        // 8. Standalone legacy Answered without preceding Started still renders cleanly.
+        let mut legacy = sample_thread(89, ThreadStatus::Answered, None);
+        legacy.created_at = 8_000.0;
+        legacy.push_event(
+            8_002.5,
+            ThreadEventKind::Answered {
+                agent: "dispatch-ask-89".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            },
+        );
+        let legacy_rows = inline_milestone_lines(&legacy, 8_100.0);
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(
+            legacy_rows[0].prefix,
+            format!("  {}    2.5s  ", format_clock(8_000.0))
+        );
+        assert_eq!(
+            legacy_rows[0].body,
+            "✓ answered dispatch-ask-89 (claude-sonnet-5-5)"
         );
     }
 }
