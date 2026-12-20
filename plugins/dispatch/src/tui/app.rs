@@ -1,22 +1,24 @@
 //! State machine for the dispatch front-door chat: the transcript of threads (oldest first, each
-//! the operator's line and a short outcome), the pending Decision Box, separate multiline draft
-//! buffers for chat and decision replies, the keyboard shortcuts overlay, and key handling. Pure
-//! state transitions with no terminal or process I/O so every interaction is testable directly.
-//! The inbox is its own resident session (`tx-inbox`), not part of this view.
+//! the operator's line and a short outcome), the pending Decision Box, a single always-ready
+//! multiline input buffer (which switches to `Answering #N` when `Other` is picked), the keyboard
+//! shortcuts overlay, and key handling. Pure state transitions with no terminal or process I/O so
+//! every interaction is testable directly. The inbox is its own resident session (`tx-inbox`), not
+//! part of this view.
 //!
-//! Input is model-less and always ready for typing or voice dictation, with a single `Tab` focus
-//! toggle ([`Focus`]):
-//! - [`Focus::Input`] (default): typing or dictating + `Enter` always dispatches a new chat
-//!   message (or slash command) and never touches pending decisions. `Tab` focuses the pending
-//!   Decision Box while keeping the chat draft intact in `input`.
-//! - [`Focus::Decision`]: still in input mode, editing a separate `decision_input` buffer. `Tab`
-//!   toggles straight back to chat, `Esc` clears `decision_input` or returns to chat, `Shift+Tab`
-//!   (and `Left`/`Right` on empty input) cycles pending decisions, `Up`/`Down` + `Enter` on empty
-//!   input picks the `▸` option, `Ctrl+Y`/`Ctrl+N` confirm/cancel, and speaking or typing `"yes"`,
-//!   `"no"`, `"1"`–`"9"`, an agent name, or a full reply + `Enter` resolves the decision.
+//! Input is model-less and always ready for typing or voice dictation:
+//! - When a Decision Box is visible, input is empty, and not in `Answering #N` mode: pressing
+//!   `1`–`9` (within the card's options) immediately executes that option (`Yes`, `No`, candidate,
+//!   or `Other`, which switches the input box to `Answering #N`). `Ctrl+Y`/`Ctrl+N` confirm/cancel.
+//! - Typing any non-matching character (or digits mid-sentence / inside `Answering #N`) inserts
+//!   normally into the single `input` buffer. Empty `Enter` is always a safe no-op.
+//! - `Tab` / `Shift+Tab` cycles between pending decisions (and exits `Answering #N` when switching
+//!   to another decision).
+//! - In `Answering #N`: `Enter` submits the spoken/typed answer (confirm/cancel phrases, target
+//!   agent redirect on `Asking` cards, or `<reply> (re #N: "<original>")`), and `Esc` cancels back
+//!   to the normal Message box.
 //!
-//! Slash commands (work in either focus): `/explain [N]`, `/trace [N|all]`,
-//! `/events [on|compact]`, `/merge N`, `/help`, `/quit` (`/q`).
+//! Slash commands: `/explain [N]`, `/trace [N|all]`, `/events [on|compact]`, `/merge N`, `/help`,
+//! `/quit` (`/q`).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,15 +35,6 @@ use super::client::{BackendMessage, sanitize_single_line};
 /// Transcript lines one PgUp / PgDn moves; Ctrl+U / Ctrl+D move half that, the wheel 3.
 pub const PAGE: u16 = 10;
 pub const WHEEL: u16 = 3;
-
-/// Which surface receives typing/voice and Enter: the main chat composer, or the pending
-/// Decision Box (still always in input mode with its own draft buffer).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Focus {
-    #[default]
-    Input,
-    Decision,
-}
 
 const AFFIRMATIVE_PHRASES: &[&str] = &[
     "y",
@@ -95,19 +88,6 @@ fn is_affirmative(normalized: &str) -> bool {
 
 fn is_negative(normalized: &str) -> bool {
     NEGATIVE_PHRASES.contains(&normalized)
-}
-
-fn parse_option_number(normalized: &str) -> Option<usize> {
-    let digit_text = normalized
-        .strip_prefix("option ")
-        .map(str::trim)
-        .unwrap_or(normalized);
-    let mut characters = digit_text.chars();
-    let digit = characters.next()?;
-    if characters.next().is_some() || !('1'..='9').contains(&digit) {
-        return None;
-    }
-    Some(digit as usize - '1' as usize)
 }
 
 /// How much of the original line the reply badge quotes, in characters.
@@ -449,7 +429,7 @@ pub fn choices(thread: &Thread) -> Vec<Choice> {
             })
             .collect();
         options.push(choice("Cancel / ignore".to_owned(), ChoiceAction::Cancel));
-        options.push(other("Other — speak or type a target agent below"));
+        options.push(other("Other — type target agent in input box"));
         return options;
     }
     let approve = match &thread.action {
@@ -464,7 +444,7 @@ pub fn choices(thread: &Thread) -> Vec<Choice> {
     vec![
         choice(approve, ChoiceAction::Confirm),
         choice("No — cancel".to_owned(), ChoiceAction::Cancel),
-        other("Other — speak or type a reply below"),
+        other("Other — answer in input box"),
     ]
 }
 
@@ -485,24 +465,18 @@ pub struct App {
     pub traced: BTreeSet<DispatchId>,
     /// Expand the event step timeline on every thread (`/trace all`).
     pub trace_all: bool,
-    /// Main chat message draft buffer (active when `focus == Focus::Input`).
+    /// Single always-ready input buffer (chat message, or custom answer while `answering` is set).
     pub input: TextInput,
-    /// Reply draft buffer for the focused Decision Box (active when `focus == Focus::Decision`).
-    pub decision_input: TextInput,
     /// Transcript lines scrolled up from the bottom; 0 follows the newest.
     pub scroll_from_bottom: u16,
     /// The furthest the transcript can scroll, as of the last frame drawn.
     pub max_scroll: Cell<u16>,
     /// The centered keyboard shortcuts overlay.
     pub show_help: bool,
-    /// The choice card's `▸`, and the pending thread it belongs to: a newer pending thread
-    /// starts back at the first option.
-    pub choice_cursor: usize,
-    pub choice_thread: Option<DispatchId>,
-    /// Which surface receives typing/voice and Enter: chat composer or Decision Box.
-    pub focus: Focus,
-    /// The decision the card shows, picked with Shift+Tab / ←/→; `None` (or no longer pending):
-    /// the newest.
+    /// Pending thread currently being answered via the input box (entered via `Other`).
+    pub answering: Option<DispatchId>,
+    /// The decision the card shows, cycled with `Tab` / `Shift+Tab`; `None` (or no longer
+    /// pending): the newest.
     pub decision: Option<DispatchId>,
     pub last_ack: Option<String>,
     pub notice: Option<String>,
@@ -523,13 +497,10 @@ impl App {
             traced: BTreeSet::new(),
             trace_all: false,
             input: TextInput::default(),
-            decision_input: TextInput::default(),
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             show_help: false,
-            choice_cursor: 0,
-            choice_thread: None,
-            focus: Focus::Input,
+            answering: None,
             decision: None,
             last_ack: None,
             notice: None,
@@ -542,7 +513,7 @@ impl App {
     pub fn set_threads(&mut self, threads: Vec<Thread>) {
         self.threads = threads;
         self.threads.sort_by_key(|thread| thread.id);
-        self.reconcile_focus();
+        self.reconcile_answering();
     }
 
     pub fn set_session_events(&mut self, events: Vec<SessionLifecycleEvent>) {
@@ -582,7 +553,7 @@ impl App {
             None => self.threads.push(thread),
         }
         self.threads.sort_by_key(|thread| thread.id);
-        self.reconcile_focus();
+        self.reconcile_answering();
     }
 
     pub fn push_ledger_entry(&mut self, entry: LedgerEntry) {
@@ -655,32 +626,41 @@ impl App {
         Some((index + 1, decisions.len()))
     }
 
-    /// Moves the card `step` decisions on, wrapping.
+    /// Moves the card `step` decisions on, wrapping. Clears `answering` if switching away from
+    /// the decision currently being answered.
     fn cycle_decision(&mut self, step: isize) {
         let identifiers: Vec<DispatchId> =
             self.decisions().iter().map(|thread| thread.id).collect();
         let Some((position, count)) = self.decision_position() else {
             return;
         };
+        let current = identifiers[position - 1];
         let next = (position as isize - 1 + step).rem_euclid(count as isize) as usize;
-        self.decision = Some(identifiers[next]);
-    }
-
-    /// Ensures focus falls back to [`Focus::Input`] whenever no pending decisions remain.
-    fn reconcile_focus(&mut self) {
-        if self.pending().is_none() {
-            self.focus = Focus::Input;
-            self.decision_input.clear();
+        let next_id = identifiers[next];
+        self.decision = Some(next_id);
+        if self.answering.is_some() && next_id != current {
+            self.answering = None;
         }
     }
 
-    /// The currently active text input buffer (`input` in chat focus, `decision_input` in decision
-    /// focus).
-    pub fn active_input(&self) -> &TextInput {
-        match self.focus {
-            Focus::Input => &self.input,
-            Focus::Decision => &self.decision_input,
+    /// Clears `answering` automatically if that thread is no longer pending.
+    fn reconcile_answering(&mut self) {
+        if let Some(id) = self.answering
+            && !self
+                .threads
+                .iter()
+                .any(|thread| thread.id == id && is_pending(thread))
+        {
+            self.answering = None;
         }
+    }
+
+    /// The pending thread currently being answered via `Answering #N`, if still pending.
+    pub fn answering_thread(&self) -> Option<&Thread> {
+        let id = self.answering?;
+        self.threads
+            .iter()
+            .find(|thread| thread.id == id && is_pending(thread))
     }
 
     pub fn active_threads_count(&self) -> usize {
@@ -724,12 +704,9 @@ impl App {
         Some(id)
     }
 
-    /// Header for the input box while focused on a decision: `Answering #id: "<40 chars>"`.
+    /// Header for the input box while in `Answering #N` mode: `Answering #id: "<40 chars>"`.
     pub fn answering_header(&self) -> Option<String> {
-        if self.focus != Focus::Decision {
-            return None;
-        }
-        let thread = self.pending()?;
+        let thread = self.answering_thread()?;
         let line = sanitize_single_line(&thread.text);
         let mut quoted: String = line.chars().take(REPLY_QUOTE_CHARACTERS).collect();
         if line.chars().count() > REPLY_QUOTE_CHARACTERS {
@@ -738,25 +715,10 @@ impl App {
         Some(format!("Answering #{}: \"{quoted}\"", thread.id))
     }
 
-    /// Where the choice card's `▸` is for the pending thread.
-    pub fn cursor(&self) -> usize {
-        match self.pending() {
-            Some(thread) if self.choice_thread == Some(thread.id) => self.choice_cursor,
-            _ => 0,
-        }
-    }
-
-    /// Moves the card's `▸` by `step`, clamped.
-    fn move_choice(&mut self, thread: &Thread, options: &[Choice], step: isize) {
-        let next = (self.cursor() as isize + step).clamp(0, options.len() as isize - 1);
-        self.choice_cursor = next as usize;
-        self.choice_thread = Some(thread.id);
-    }
-
-    /// After resolving `resolved_id`, clears `decision_input` and advances to another pending
-    /// decision if one exists, otherwise returns focus to [`Focus::Input`].
+    /// After resolving `resolved_id`, exits `Answering #N` and advances to another pending
+    /// decision if one exists.
     fn after_resolve(&mut self, resolved_id: DispatchId) {
-        self.decision_input.clear();
+        self.answering = None;
         let identifiers: Vec<DispatchId> =
             self.decisions().iter().map(|thread| thread.id).collect();
         if let Some(position) = identifiers.iter().position(|&id| id == resolved_id)
@@ -764,11 +726,7 @@ impl App {
         {
             let next = identifiers[(position + 1) % identifiers.len()];
             self.decision = Some(next);
-            self.choice_cursor = 0;
-            self.choice_thread = Some(next);
-            return;
         }
-        self.focus = Focus::Input;
     }
 
     fn execute_choice(&mut self, thread: &Thread, action: ChoiceAction) {
@@ -789,7 +747,8 @@ impl App {
                 self.after_resolve(id);
             }
             ChoiceAction::Other => {
-                self.last_ack = Some("Speak or type your reply, then press Enter".to_owned());
+                self.decision = Some(id);
+                self.answering = Some(id);
             }
         }
     }
@@ -817,6 +776,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Char('c') && control {
             self.quit = true;
             return;
@@ -834,16 +794,79 @@ impl App {
             }
             return;
         }
-        self.reconcile_focus();
+        self.reconcile_answering();
         match key.code {
             KeyCode::PageUp => self.scroll(i32::from(PAGE)),
             KeyCode::PageDown => self.scroll(-i32::from(PAGE)),
             KeyCode::Char('u') if control => self.scroll(i32::from(PAGE / 2)),
             KeyCode::Char('d') if control => self.scroll(-i32::from(PAGE / 2)),
-            _ => match self.focus {
-                Focus::Input => self.input_key(key),
-                Focus::Decision => self.decision_key(key),
-            },
+            KeyCode::Tab => self.cycle_decision(1),
+            KeyCode::BackTab => self.cycle_decision(-1),
+            KeyCode::Esc => {
+                if self.answering.is_some() {
+                    self.answering = None;
+                    self.input.clear();
+                    self.notice = None;
+                }
+            }
+            KeyCode::Char('y') if control => {
+                if self.answering.is_none()
+                    && self.input.is_empty()
+                    && let Some(thread) = self.pending().cloned()
+                    && thread.status != ThreadStatus::Asking
+                {
+                    self.execute_choice(&thread, ChoiceAction::Confirm);
+                }
+            }
+            KeyCode::Char('n') if control => {
+                if self.answering.is_none()
+                    && self.input.is_empty()
+                    && let Some(thread) = self.pending().cloned()
+                {
+                    self.execute_choice(&thread, ChoiceAction::Cancel);
+                }
+            }
+            KeyCode::Char(digit @ '1'..='9')
+                if !control && !alt && self.answering.is_none() && self.input.is_empty() =>
+            {
+                if let Some(thread) = self.pending().cloned() {
+                    let options = choices(&thread);
+                    let index = digit as usize - '1' as usize;
+                    if let Some(option) = options.get(index) {
+                        self.execute_choice(&thread, option.action.clone());
+                        return;
+                    }
+                }
+                self.input.insert(digit);
+            }
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                if let Some(thread) = self.answering_thread().cloned() {
+                    self.submit_answering_input(&thread);
+                } else {
+                    self.submit_chat_input();
+                }
+            }
+            KeyCode::Up => {
+                if self.input.is_multiline() {
+                    self.input.move_up();
+                } else {
+                    self.scroll(1);
+                }
+            }
+            KeyCode::Down => {
+                if self.input.is_multiline() {
+                    self.input.move_down();
+                } else {
+                    self.scroll(-1);
+                }
+            }
+            _ => {
+                Self::edit_buffer_key(&mut self.input, key);
+            }
         }
     }
 
@@ -908,107 +931,6 @@ impl App {
         }
     }
 
-    /// [`Focus::Input`]: always-ready chat composer. Typing/dictating + Enter always dispatches a
-    /// new message (or slash command) and never touches pending decisions.
-    fn input_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Tab => {
-                if self.pending().is_some() {
-                    self.focus = Focus::Decision;
-                }
-            }
-            KeyCode::Enter
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-            {
-                self.submit_chat_input();
-            }
-            KeyCode::Up => {
-                if self.input.is_multiline() {
-                    self.input.move_up();
-                } else {
-                    self.scroll(1);
-                }
-            }
-            KeyCode::Down => {
-                if self.input.is_multiline() {
-                    self.input.move_down();
-                } else {
-                    self.scroll(-1);
-                }
-            }
-            _ => {
-                Self::edit_buffer_key(&mut self.input, key);
-            }
-        }
-    }
-
-    /// [`Focus::Decision`]: Decision Box focused, still in input mode with separate
-    /// `decision_input` buffer for voice dictation and typing.
-    fn decision_key(&mut self, key: KeyEvent) {
-        let Some(thread) = self.pending().cloned() else {
-            self.focus = Focus::Input;
-            self.decision_input.clear();
-            return;
-        };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let options = choices(&thread);
-        match key.code {
-            KeyCode::Tab => {
-                self.focus = Focus::Input;
-            }
-            KeyCode::BackTab => {
-                self.cycle_decision(1);
-            }
-            KeyCode::Esc => {
-                if self.decision_input.is_empty() {
-                    self.focus = Focus::Input;
-                } else {
-                    self.decision_input.clear();
-                }
-            }
-            KeyCode::Char('y') if control => {
-                if thread.status != ThreadStatus::Asking {
-                    self.execute_choice(&thread, ChoiceAction::Confirm);
-                }
-            }
-            KeyCode::Char('n') if control => {
-                self.execute_choice(&thread, ChoiceAction::Cancel);
-            }
-            KeyCode::Left if self.decision_input.is_empty() => {
-                self.cycle_decision(-1);
-            }
-            KeyCode::Right if self.decision_input.is_empty() => {
-                self.cycle_decision(1);
-            }
-            KeyCode::Up => {
-                if self.decision_input.is_empty() {
-                    self.move_choice(&thread, &options, -1);
-                } else if self.decision_input.is_multiline() {
-                    self.decision_input.move_up();
-                }
-            }
-            KeyCode::Down => {
-                if self.decision_input.is_empty() {
-                    self.move_choice(&thread, &options, 1);
-                } else if self.decision_input.is_multiline() {
-                    self.decision_input.move_down();
-                }
-            }
-            KeyCode::Enter
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-            {
-                self.submit_decision_input(&thread, &options);
-            }
-            _ => {
-                Self::edit_buffer_key(&mut self.decision_input, key);
-            }
-        }
-    }
-
     fn submit_chat_input(&mut self) {
         let text = self.input.text.trim().to_owned();
         self.input.clear();
@@ -1024,19 +946,14 @@ impl App {
         self.dispatch(text);
     }
 
-    fn submit_decision_input(&mut self, thread: &Thread, options: &[Choice]) {
-        if self.decision_input.is_empty() {
-            let action = options[self.cursor()].action.clone();
-            self.execute_choice(thread, action);
-            return;
-        }
-        let raw = self.decision_input.text.trim().to_owned();
-        self.decision_input.clear();
-        self.notice = None;
-        self.scroll_from_bottom = 0;
+    fn submit_answering_input(&mut self, thread: &Thread) {
+        let raw = self.input.text.trim().to_owned();
         if raw.is_empty() {
             return;
         }
+        self.input.clear();
+        self.notice = None;
+        self.scroll_from_bottom = 0;
         if let Some(command) = raw.strip_prefix('/') {
             self.slash_command(command);
             return;
@@ -1052,12 +969,6 @@ impl App {
         if is_negative(&normalized) {
             self.cancel(id);
             self.after_resolve(id);
-            return;
-        }
-        if let Some(index) = parse_option_number(&normalized)
-            && let Some(option) = options.get(index)
-        {
-            self.execute_choice(thread, option.action.clone());
             return;
         }
         if thread.status == ThreadStatus::Asking {
@@ -1363,7 +1274,7 @@ pub(crate) mod tests {
             [
                 "Yes — send to alpha",
                 "No — cancel",
-                "Other — speak or type a reply below"
+                "Other — answer in input box"
             ]
         );
         assert_eq!(card_question(&idle), "#1 · Confirm this write?");
@@ -1388,7 +1299,7 @@ pub(crate) mod tests {
                 "Send to auth-refactor (38%)",
                 "Send to login-tests (5%)",
                 "Cancel / ignore",
-                "Other — speak or type a target agent below"
+                "Other — type target agent in input box"
             ]
         );
         assert_eq!(
@@ -1398,160 +1309,171 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn focus_input_always_dispatches_even_when_decision_is_pending() {
+    fn instant_number_keys_on_empty_input_execute_options_without_enter() {
+        // Confirm card: 1 confirms, 2 cancels, 3 switches input box to Answering #N.
         let mut app = App::new(500.0);
         app.set_threads(vec![sample_thread(
             3,
             ThreadStatus::Confirming,
             Some("gamma"),
         )]);
-        assert_eq!(app.focus, Focus::Input);
         assert!(
             press(&mut app, KeyCode::Enter).is_empty(),
-            "empty Enter does nothing"
+            "empty Enter must never accidentally confirm a card"
         );
-        type_text(&mut app, "yn1?q");
-        assert_eq!(app.input.text, "yn1?q");
-        assert!(!app.show_help && !app.quit);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('1')),
+            [UiCommand::ConfirmThread(3)],
+            "single keypress 1 confirms immediately"
+        );
+        assert!(app.input.is_empty());
+        assert_eq!(app.answering, None);
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('2')),
+            [UiCommand::CloseThread(3)],
+            "single keypress 2 cancels immediately"
+        );
+        assert!(app.input.is_empty());
+
+        assert!(
+            press(&mut app, KeyCode::Char('3')).is_empty(),
+            "single keypress 3 enters Answering #3 without emitting a command"
+        );
+        assert_eq!(app.answering, Some(3));
+        assert!(app.input.is_empty());
+
+        // Asking card: 1 and 2 redirect immediately, 3 cancels, 4 enters Answering #N.
+        let mut app = App::new(500.0);
+        app.set_threads(vec![asking(13)]);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('1')),
+            [UiCommand::RedirectThread {
+                id: 13,
+                agent: "auth-refactor".to_owned()
+            }]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('2')),
+            [UiCommand::RedirectThread {
+                id: 13,
+                agent: "login-tests".to_owned()
+            }]
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('3')),
+            [UiCommand::CloseThread(13)]
+        );
+        assert!(press(&mut app, KeyCode::Char('4')).is_empty());
+        assert_eq!(app.answering, Some(13));
+    }
+
+    #[test]
+    fn digits_type_normally_when_mid_sentence_out_of_range_answering_or_no_card() {
+        // No pending card: digits insert normally.
+        let mut app = App::new(500.0);
+        type_text(&mut app, "123");
+        assert_eq!(app.input.text, "123");
+        assert!(app.drain_commands().is_empty());
+
+        // Pending 3-option card: out-of-range digit '4' inserts as text; mid-sentence digits insert.
         app.input.clear();
+        app.set_threads(vec![sample_thread(
+            3,
+            ThreadStatus::Confirming,
+            Some("gamma"),
+        )]);
+        type_text(&mut app, "4");
+        assert_eq!(app.input.text, "4", "out-of-range digit inserts normally");
+        assert!(app.drain_commands().is_empty());
+        type_text(&mut app, "123");
+        assert_eq!(app.input.text, "4123", "digits mid-sentence insert normally");
+        assert!(app.drain_commands().is_empty());
+        app.input.clear();
+
+        // Typing normal chat messages (even starting with yes/no/y/n) dispatches normally.
         for typed in [
             "yes",
             "Yes",
-            "You should add retries too",
+            "You should add 1 or 2 retries",
             "cancel",
             "No, delta",
-            "1",
+            "99 bottles",
         ] {
             assert_eq!(
                 send(&mut app, typed),
                 [UiCommand::SubmitLine(typed.to_owned())]
             );
-            assert_eq!(app.focus, Focus::Input);
+            assert_eq!(app.answering, None);
         }
-        // Esc in Focus::Input does not quit or enter any Vim mode.
+
+        // Inside Answering #3: digits 1..9 insert normally instead of firing card options.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.answering, Some(3));
+        type_text(&mut app, "123 retry attempts");
+        assert_eq!(app.input.text, "123 retry attempts");
+        assert!(app.drain_commands().is_empty());
+        assert_eq!(app.answering, Some(3));
+
+        // Esc in normal mode does not quit or enter any Vim mode.
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.answering, None);
+        assert!(app.input.is_empty());
+        app.handle_key(key(KeyCode::Esc));
         assert!(!app.quit);
     }
 
     #[test]
-    fn tab_toggles_focus_and_preserves_separate_draft_buffers() {
+    fn tab_and_shift_tab_cycle_pending_questions_and_clear_answering() {
         let mut app = App::new(500.0);
-        // Tab with no pending decision is a no-op.
+        // Tab / Shift+Tab with no pending decisions are harmless no-ops.
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Input);
-        type_text(&mut app, "half-typed chat message");
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(app.pending().is_none());
 
-        app.set_threads(vec![sample_thread(
-            3,
-            ThreadStatus::Confirming,
-            Some("gamma"),
-        )]);
-        // Tab moves to Decision Box while preserving `input`.
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Decision);
-        assert_eq!(app.input.text, "half-typed chat message");
-        assert!(app.decision_input.is_empty());
-
-        // Typing in Decision Box goes into `decision_input` and never misfires on y/n/1.
-        type_text(&mut app, "yn1 reply draft");
-        assert_eq!(app.decision_input.text, "yn1 reply draft");
-        assert_eq!(app.input.text, "half-typed chat message");
-        assert!(app.drain_commands().is_empty());
-
-        // Tab toggles straight back to Focus::Input with both buffers preserved.
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Input);
-        assert_eq!(app.input.text, "half-typed chat message");
-        assert_eq!(app.decision_input.text, "yn1 reply draft");
-
-        // Tab back to Decision Box: Esc clears decision_input first, second Esc returns to chat.
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Decision);
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.focus, Focus::Decision);
-        assert!(app.decision_input.is_empty());
-        assert_eq!(app.input.text, "half-typed chat message");
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.focus, Focus::Input);
-        assert_eq!(app.input.text, "half-typed chat message");
-    }
-
-    #[test]
-    fn decision_box_empty_input_keyboard_controls_and_cycling() {
-        let mut app = App::new(500.0);
         app.set_threads(vec![
             sample_thread(1, ThreadStatus::Confirming, Some("alpha")),
             sample_thread(2, ThreadStatus::Sent, Some("beta")),
             asking(3),
             sample_thread(4, ThreadStatus::Confirming, Some("gamma")),
         ]);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Decision);
         assert_eq!(app.pending().unwrap().id, 4, "newest pending first");
         assert_eq!(app.decision_position(), Some((3, 3)));
 
-        // Shift+Tab and Left/Right (when decision_input is empty) cycle pending decisions.
+        // Tab cycles forward (wrapping), Shift+Tab cycles backward.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.pending().unwrap().id, 1, "Tab wraps to first");
+        assert_eq!(app.decision_position(), Some((1, 3)));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.pending().unwrap().id, 3, "Tab moves to second");
         app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.pending().unwrap().id, 1, "Shift+Tab wraps to first");
-        app.handle_key(key(KeyCode::Right));
-        assert_eq!(app.pending().unwrap().id, 3, "Right moves to next");
-        app.handle_key(key(KeyCode::Left));
-        assert_eq!(app.pending().unwrap().id, 1, "Left moves to previous");
+        assert_eq!(app.pending().unwrap().id, 1, "Shift+Tab moves backward");
 
-        // When decision_input is non-empty, Left/Right move cursor instead of cycling decisions.
-        type_text(&mut app, "abc");
-        app.handle_key(key(KeyCode::Left));
-        assert_eq!(app.pending().unwrap().id, 1, "did not cycle decision");
-        assert_eq!(app.decision_input.cursor, 2);
-        app.handle_key(key(KeyCode::Right));
-        assert_eq!(app.decision_input.cursor, 3);
-        app.handle_key(key(KeyCode::Esc));
-        assert!(app.decision_input.is_empty());
-
-        // Up/Down on empty decision_input move ▸ cursor (clamped); Enter on Other prompts and keeps focus.
-        app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.cursor(), 1);
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.cursor(), 2, "clamped at Other");
-        assert!(press(&mut app, KeyCode::Enter).is_empty());
-        assert_eq!(app.focus, Focus::Decision);
+        // Entering Answering #1 then pressing Tab switches to #3 and clears answering.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.answering, Some(1));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.pending().unwrap().id, 3);
         assert_eq!(
-            app.last_ack.as_deref(),
-            Some("Speak or type your reply, then press Enter")
+            app.answering, None,
+            "switching questions clears Answering mode"
         );
 
-        // Move up to No and press Enter -> closes #1 and advances to next pending (#3).
-        app.handle_key(key(KeyCode::Up));
-        assert_eq!(app.cursor(), 1);
-        assert_eq!(press(&mut app, KeyCode::Enter), [UiCommand::CloseThread(1)]);
-        assert_eq!(app.focus, Focus::Decision);
-        assert_eq!(app.pending().unwrap().id, 3);
-
-        // On Asking card (#3): Ctrl+Y is a no-op; Ctrl+N cancels and advances to #4.
-        app.upsert_thread(sample_thread(1, ThreadStatus::Closed, Some("alpha")));
+        // Ctrl+Y is a no-op on Asking card (#3); Ctrl+N cancels #3 and advances to #4.
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
         assert!(app.drain_commands().is_empty(), "no Ctrl+Y on Asking card");
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         assert_eq!(app.drain_commands(), [UiCommand::CloseThread(3)]);
-        assert_eq!(app.focus, Focus::Decision);
         assert_eq!(app.pending().unwrap().id, 4);
 
-        // Once #3 closes and #4 is the last pending decision, Ctrl+Y confirms #4 and returns to Focus::Input.
+        // Ctrl+Y confirms #4 on empty input.
         app.upsert_thread(sample_thread(3, ThreadStatus::Closed, None));
-        assert_eq!(app.pending_count(), 1);
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
         assert_eq!(app.drain_commands(), [UiCommand::ConfirmThread(4)]);
-        assert_eq!(
-            app.focus,
-            Focus::Input,
-            "auto-return to Focus::Input when last decision resolves"
-        );
     }
 
     #[test]
-    fn decision_box_voice_and_typed_reply_matching() {
+    fn answering_mode_handles_replies_redirects_voice_phrases_and_esc() {
         // 1. Affirmative phrases on confirm / spawn / ide cards.
         for phrase in [
             "Yes.",
@@ -1576,14 +1498,18 @@ pub(crate) mod tests {
                 ThreadStatus::Confirming,
                 Some("alpha"),
             )]);
-            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(key(KeyCode::Char('3')));
+            assert_eq!(app.answering, Some(10));
+            // Empty Enter inside Answering #10 is a safe no-op.
+            assert!(press(&mut app, KeyCode::Enter).is_empty());
+            assert_eq!(app.answering, Some(10));
             assert_eq!(
                 send(&mut app, phrase),
                 [UiCommand::ConfirmThread(10)],
                 "phrase={phrase:?}"
             );
-            assert!(app.decision_input.is_empty());
-            assert_eq!(app.focus, Focus::Input);
+            assert!(app.input.is_empty());
+            assert_eq!(app.answering, None);
         }
 
         // 2. Negative phrases on any card (confirm and asking).
@@ -1604,40 +1530,20 @@ pub(crate) mod tests {
         ] {
             let mut app = App::new(500.0);
             app.set_threads(vec![asking(11)]);
-            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(key(KeyCode::Char('4')));
+            assert_eq!(app.answering, Some(11));
             assert_eq!(
                 send(&mut app, phrase),
                 [UiCommand::CloseThread(11)],
                 "phrase={phrase:?}"
             );
-            assert_eq!(app.focus, Focus::Input);
+            assert_eq!(app.answering, None);
         }
 
-        // 3. Numeric option picks ("1".."9" and "option 1".."option 9"), including Other.
-        let mut app = App::new(500.0);
-        app.set_threads(vec![sample_thread(
-            12,
-            ThreadStatus::AwaitingApproval,
-            None,
-        )]);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(send(&mut app, "1"), [UiCommand::ConfirmThread(12)]);
-
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(send(&mut app, "option 2."), [UiCommand::CloseThread(12)]);
-
-        app.handle_key(key(KeyCode::Tab));
-        assert!(send(&mut app, "3").is_empty(), "3 is Other");
-        assert_eq!(app.focus, Focus::Decision, "Other keeps focus");
-        assert_eq!(
-            app.last_ack.as_deref(),
-            Some("Speak or type your reply, then press Enter")
-        );
-
-        // 4. Candidate match and single-word agent redirect on Asking cards.
+        // 3. Candidate match and single-word agent redirect on Asking cards.
         let mut app = App::new(500.0);
         app.set_threads(vec![asking(13)]);
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(
             send(&mut app, "Auth-Refactor."),
             [UiCommand::RedirectThread {
@@ -1645,15 +1551,9 @@ pub(crate) mod tests {
                 agent: "auth-refactor".to_owned()
             }]
         );
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(
-            send(&mut app, "option 2"),
-            [UiCommand::RedirectThread {
-                id: 13,
-                agent: "login-tests".to_owned()
-            }]
-        );
-        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.answering, None);
+
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(
             send(&mut app, "readme-audit!"),
             [UiCommand::RedirectThread {
@@ -1662,7 +1562,7 @@ pub(crate) mod tests {
             }]
         );
         // "yes" on Asking card is NOT redirected to an agent named "yes".
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(
             send(&mut app, "Yes."),
             [
@@ -1671,12 +1571,12 @@ pub(crate) mod tests {
             ]
         );
 
-        // 5. Full natural counter-proposal sentences close #id and dispatch contextual reply.
+        // 4. Full natural counter-proposal sentences close #id and dispatch contextual reply.
         let mut app = App::new(500.0);
         let mut thread = sample_thread(14, ThreadStatus::AwaitingApproval, None);
         thread.text = "start a worker for readme".to_owned();
         app.set_threads(vec![thread]);
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('3')));
         assert_eq!(
             send(&mut app, "Actually use Opus instead"),
             [
@@ -1686,9 +1586,9 @@ pub(crate) mod tests {
                 )
             ]
         );
-        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.answering, None);
 
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('3')));
         assert_eq!(
             send(&mut app, "No, send it to readme-audit"),
             [
@@ -1699,27 +1599,35 @@ pub(crate) mod tests {
                 )
             ]
         );
+
+        // 5. Esc cancels Answering #14 and clears the reply draft.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.answering, Some(14));
+        type_text(&mut app, "half typed reply");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.answering, None);
+        assert!(app.input.is_empty());
+        assert!(app.drain_commands().is_empty());
     }
 
     #[test]
-    fn focus_auto_returns_to_input_when_backend_resolves_last_pending_decision() {
+    fn answering_clears_automatically_when_backend_resolves_thread() {
         let mut app = App::new(500.0);
         app.set_threads(vec![sample_thread(
             7,
             ThreadStatus::Confirming,
             Some("alpha"),
         )]);
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('3')));
         type_text(&mut app, "partial reply");
-        assert_eq!(app.focus, Focus::Decision);
+        assert_eq!(app.answering, Some(7));
 
         app.apply_backend_message(BackendMessage::DispatchWatch(Box::new(
             WatchEvent::Thread {
                 thread: sample_thread(7, ThreadStatus::Sent, Some("alpha")),
             },
         )));
-        assert_eq!(app.focus, Focus::Input);
-        assert!(app.decision_input.is_empty());
+        assert_eq!(app.answering, None);
     }
 
     #[test]
@@ -1825,13 +1733,13 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::F(1)));
         assert!(!app.show_help);
 
-        // Slash commands also work while focused on the Decision Box.
+        // Slash commands also work while in Answering #N mode.
         app.upsert_thread(sample_thread(7, ThreadStatus::Confirming, Some("alpha")));
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Decision);
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.answering, Some(7));
         assert!(send(&mut app, "/events compact").is_empty());
         assert!(!app.show_events);
-        assert_eq!(app.focus, Focus::Decision);
+        assert_eq!(app.answering, Some(7));
 
         // /quit and /q quit/detach.
         assert!(send(&mut app, "/quit").is_empty());
@@ -1863,7 +1771,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ctrl_c_quits_from_either_focus() {
+    fn ctrl_c_quits_from_normal_and_answering_states() {
         let mut app = App::new(500.0);
         type_text(&mut app, "draft");
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -1875,8 +1783,8 @@ pub(crate) mod tests {
             ThreadStatus::Confirming,
             Some("alpha"),
         )]);
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Decision);
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.answering, Some(1));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.quit);
     }

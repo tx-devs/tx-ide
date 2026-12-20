@@ -17,18 +17,18 @@
 
 
 
-┌ Decision 1/1 · #2 · Start a new agent? · Tab to answer ──────────────────────────────────────────┐
+┌ Decision · #2 · Start a new agent? · press 1-3 to answer ────────────────────────────────────────┐
 │> "start an agent for rate limiting"                                                              │
-│▸ 1. Yes — spawn new session (via assistant)                                                      │
-│  2. No — cancel                                                                                  │
-│  3. Other — speak or type a reply below                                                          │
-│Tab to focus and answer · typing below sends a new chat message                                   │
+│1  Yes — spawn new session (via assistant)                                                        │
+│2  No — cancel                                                                                    │
+│3  Other — answer in input box                                                                    │
+│Press 1-3 on empty input · typing below sends a new chat message                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Message · Enter sends · Alt+Enter newline · Tab → answer #2 ─────────────────────────────────────┐
+┌ Message · 1-3 answer #2 · Enter sends ───────────────────────────────────────────────────────────┐
 │> Type or speak what you want done…                                                               │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- Enter send · Alt+Enter newline · Tab answer decision · PgUp/PgDn scroll · F1 help
+ 1-9 answer · Enter send · Alt+Enter newline · PgUp/PgDn scroll · F1 help

@@ -5,10 +5,11 @@
 //! - Transcript (the rest): every thread oldest first — `> <line>`, inline phase milestones, its
 //!   outcome (`#N · Sent to alpha.`), and its routing note when `/explain N` asked for it. Follows
 //!   the newest thread unless scrolled up.
-//! - Decision Box (only while a thread waits for the operator): quoted message, numbered options
-//!   with `▸`, and hints. Muted while chat input is focused; terracotta when focused via `Tab`.
-//! - Input (5 rows inside a border): always in input mode for typing or voice dictation, backed by
-//!   `input` in chat focus and `decision_input` in decision focus.
+//! - Decision Box (only while a thread waits for the operator): quoted message, cleanly numbered
+//!   options (`1`..`N`), and hints. Pressing `1`–`9` on empty input executes immediately; `Tab` /
+//!   `Shift+Tab` cycles between pending questions.
+//! - Input (5 rows inside a border): single always-ready composer (`Message`), switching to a
+//!   distinct `Answering #N` border and title when `Other` is selected on a decision card.
 //! - Footer (1 row): the last acknowledgement or error, and the keys, ending in `F1 help`.
 //! - `F1` or `/help`: a centered keyboard shortcuts overlay.
 //!
@@ -49,7 +50,7 @@ use crate::types::{
     ThreadStatus,
 };
 
-use super::app::{App, Choice, Focus, card_question, choices, is_pending, outcome};
+use super::app::{App, Choice, card_question, choices, is_pending, outcome};
 use super::client::sanitize_single_line;
 
 /// Rows of text inside the input box.
@@ -62,32 +63,26 @@ const NOTE_INDENT: &str = "    ";
 
 const KEYS_INPUT: &str =
     "Enter send · Alt+Enter newline · PgUp/PgDn scroll · F1 help · Ctrl+C quit";
-const KEYS_INPUT_PENDING: &str =
-    "Enter send · Alt+Enter newline · Tab answer decision · PgUp/PgDn scroll · F1 help";
-const KEYS_DECISION: &str = "Enter pick/send · ↑/↓ option · Ctrl+Y yes · Ctrl+N cancel · Shift+Tab next · Tab chat · F1 help";
-
-const CARD_HINT_UNFOCUSED: &str = "Tab to focus and answer · typing below sends a new chat message";
-const CARD_HINT_FOCUSED: &str =
-    "↑/↓ choose · Enter pick ▸ · Ctrl+Y yes · Ctrl+N cancel · Tab back to chat";
-const CARD_HINT_FOCUSED_MULTI: &str =
-    "↑/↓ choose · Enter pick ▸ · Ctrl+Y yes · Ctrl+N cancel · ←/→ or Shift+Tab next · Tab chat";
+const KEYS_PENDING_SINGLE: &str =
+    "1-9 answer · Enter send · Alt+Enter newline · PgUp/PgDn scroll · F1 help";
+const KEYS_PENDING_MULTI: &str =
+    "1-9 answer · Tab next question · Enter send · Alt+Enter newline · F1 help";
+const KEYS_ANSWERING: &str =
+    "Enter send answer · Esc cancel · Alt+Enter newline · PgUp/PgDn scroll · F1 help";
 
 const INPUT_PLACEHOLDER_CHAT: &str = "Type or speak what you want done…";
-const INPUT_PLACEHOLDER_DECISION: &str =
-    "Enter picks ▸ option · ↑/↓ choose · or speak/type \"yes\", \"no\", or a reply…";
 
 /// Every binding, grouped, as shown in the `F1` / `/help` overlay.
 pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
-        "Chat input (default — always ready for typing or voice)",
+        "Chat input (always ready for typing or voice)",
         &[
-            ("Enter", "send message (or /command)"),
+            ("Enter", "send message (or /command); empty is a no-op"),
             ("Alt/Shift+Enter, Ctrl+J", "insert new line"),
             (
                 "←/→ Home/End Ctrl+A/E/W",
                 "move cursor / delete previous word",
             ),
-            ("Tab", "focus pending Decision Box (keeps chat draft)"),
             (
                 "↑/↓, PgUp/PgDn, Ctrl+U/D",
                 "scroll transcript (↑/↓ on single-line input; wheel)",
@@ -95,18 +90,19 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "Decision Box (after Tab — still in input mode)",
+        "Decision Box (instant keys on empty input)",
         &[
-            ("Tab", "return to chat input (drafts stay separate)"),
-            ("Esc", "clear reply draft, or return to chat input"),
-            ("Shift+Tab, ←/→ (empty)", "cycle between pending decisions"),
-            ("↑/↓ (empty)", "move ▸ cursor across options"),
-            ("Enter (empty)", "pick highlighted ▸ option"),
-            ("Ctrl+Y / Ctrl+N", "confirm (approve cards) / cancel"),
             (
-                "Speak/type + Enter",
-                "\"yes\"/\"go ahead\", \"no\"/\"cancel\", \"1\"-\"9\", agent, or reply",
+                "1–9 (empty input)",
+                "pick option immediately (Other → Answering #N)",
             ),
+            ("Tab / Shift+Tab", "cycle between pending questions"),
+            ("Ctrl+Y / Ctrl+N (empty)", "confirm (approve cards) / cancel"),
+            (
+                "Answering #N: Enter",
+                "send custom reply, agent, \"yes\", or \"no\"",
+            ),
+            ("Answering #N: Esc", "cancel Answering #N and clear draft"),
         ],
     ),
     (
@@ -473,8 +469,8 @@ fn event_delta(thread: &Thread, index: usize) -> f64 {
     (event.at - previous_at).max(0.0)
 }
 
-/// Expanded step-by-step timeline for `/trace [N|all]` and NORMAL `t`, with wall-clock time,
-/// inter-event delta, and per-step / live running durations.
+/// Expanded step-by-step timeline for `/trace [N|all]`, with wall-clock time, inter-event delta,
+/// and per-step / live running durations.
 pub fn trace_lines(thread: &Thread, now: f64) -> Vec<String> {
     if thread.events.is_empty() {
         return vec!["no events recorded for this thread".to_owned()];
@@ -1263,12 +1259,13 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
     let card = app.pending().map(|thread| {
         (
+            thread.id,
             card_question(thread),
             quote_lines(thread, usize::from(area.width.saturating_sub(2))),
             choices(thread),
         )
     });
-    let card_rows = card.as_ref().map_or(0, |(_, quote, options)| {
+    let card_rows = card.as_ref().map_or(0, |(_, _, quote, options)| {
         (quote.len() + options.len()) as u16 + 3
     });
     let [
@@ -1288,8 +1285,8 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     render_transcript(app, frame, transcript_area);
     render_header(app, frame, header_area);
-    if let Some((question, quote, options)) = card {
-        render_card(app, frame, card_area, &question, &quote, &options);
+    if let Some((thread_id, question, quote, options)) = card {
+        render_card(app, frame, card_area, thread_id, &question, &quote, &options);
     }
     render_input(app, frame, input_area);
     render_footer(app, frame, footer_area);
@@ -1346,7 +1343,7 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).scroll((max_scroll - scroll, 0)), area);
 }
 
-/// The pending thread's question, its numbered options with `▸` on the cursor, and a hint.
+/// The pending thread's question, its cleanly numbered options, and a hint.
 /// The line a decision is about, quoted for its card: `> "<line>"`, at most [`QUOTE_ROWS`] rows
 /// at `width`, the last ending in `…` when it is cut.
 pub fn quote_lines(thread: &Thread, width: usize) -> Vec<String> {
@@ -1375,69 +1372,67 @@ fn render_card(
     app: &App,
     frame: &mut Frame,
     area: Rect,
+    thread_id: crate::types::DispatchId,
     question: &str,
     quote: &[String],
     options: &[Choice],
 ) {
-    let focused = app.focus == Focus::Decision;
-    let cursor = app.cursor();
+    let answering_this = app.answering == Some(thread_id);
+    let max_option = options.len();
     let mut lines: Vec<Line> = quote
         .iter()
         .map(|row| Line::styled(row.clone(), paint(Role::Text)))
         .collect();
     lines.extend(options.iter().enumerate().map(|(index, option)| {
-        let marker = if index == cursor { "▸" } else { " " };
-        let text = format!("{marker} {}. {}", index + 1, option.label);
-        if index == cursor && focused {
-            Line::styled(text, paint(Role::Selection).add_modifier(Modifier::BOLD))
-        } else if index == cursor {
-            Line::from(vec![
-                Span::styled(marker, paint(Role::Muted)),
-                Span::styled(
-                    format!(" {}. {}", index + 1, option.label),
-                    paint(Role::Text),
-                ),
-            ])
-        } else {
-            Line::styled(text, paint(Role::Text))
-        }
+        Line::from(vec![
+            Span::styled(
+                format!("{}  ", index + 1),
+                paint(Role::Accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(option.label.clone(), paint(Role::Text)),
+        ])
     }));
-    let multi = matches!(app.decision_position(), Some((_, count)) if count > 1);
-    let hint = if !focused {
-        CARD_HINT_UNFOCUSED
+    let position_info = app.decision_position();
+    let multi = matches!(position_info, Some((_, count)) if count > 1);
+    let hint = if answering_this {
+        format!("Answering #{thread_id} in input box below · Enter sends · Esc cancels")
     } else if multi {
-        CARD_HINT_FOCUSED_MULTI
+        format!(
+            "Press 1-{max_option} on empty input · Tab / Shift+Tab next question · typing sends new message"
+        )
     } else {
-        CARD_HINT_FOCUSED
+        format!("Press 1-{max_option} on empty input · typing below sends a new chat message")
     };
     lines.push(Line::styled(hint, paint(Role::Muted)));
 
-    let border_style = if focused {
-        paint(Role::Accent)
+    let border_style = if answering_this {
+        paint(Role::Working)
     } else {
         paint(Role::Rule)
     };
-    let header_prefix = match app.decision_position() {
-        Some((position, count)) => format!(" Decision {position}/{count} · {question}"),
-        None => format!(" {question}"),
-    };
-    let title = if focused {
-        let mut spans = vec![Span::styled(
-            format!("{header_prefix} "),
-            paint(Role::Accent).add_modifier(Modifier::BOLD),
-        )];
-        if multi {
-            spans.push(Span::styled("· Shift+Tab next ", paint(Role::Muted)));
-        }
-        Line::from(spans)
+    let title_style = if answering_this {
+        paint(Role::Working).add_modifier(Modifier::BOLD)
     } else {
-        Line::from(vec![
+        paint(Role::Signal).add_modifier(Modifier::BOLD)
+    };
+    let title = match position_info {
+        Some((position, count)) if count > 1 => Line::from(vec![
             Span::styled(
-                format!("{header_prefix} "),
-                paint(Role::Signal).add_modifier(Modifier::BOLD),
+                format!(" Decision {position}/{count} · {question} "),
+                title_style,
             ),
-            Span::styled("· Tab to answer ", paint(Role::Muted)),
-        ])
+            Span::styled(
+                format!("· 1-{max_option} answer · Tab next "),
+                paint(Role::Muted),
+            ),
+        ]),
+        _ => Line::from(vec![
+            Span::styled(format!(" Decision · {question} "), title_style),
+            Span::styled(
+                format!("· press 1-{max_option} to answer "),
+                paint(Role::Muted),
+            ),
+        ]),
     };
 
     frame.render_widget(
@@ -1452,37 +1447,55 @@ fn render_card(
 }
 
 fn render_input(app: &App, frame: &mut Frame, area: Rect) {
-    let decision_focused = app.focus == Focus::Decision && app.pending().is_some();
-    let (border_style, title) = if decision_focused {
-        let answering = app
+    let answering_thread = app.answering_thread();
+    let (border_style, prompt_style, title, placeholder) = if let Some(thread) = answering_thread {
+        let header = app
             .answering_header()
-            .unwrap_or_else(|| "Answering decision".to_owned());
+            .unwrap_or_else(|| format!("Answering #{}", thread.id));
         (
-            paint(Role::Signal),
+            paint(Role::Working),
+            paint(Role::Working).add_modifier(Modifier::BOLD),
             Line::from(vec![
                 Span::styled(
-                    format!(" {answering} "),
+                    format!(" {header} "),
+                    paint(Role::Working).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· Enter sends · Esc cancels ", paint(Role::Muted)),
+            ]),
+            format!("Speak or type your answer to #{}, then Enter…", thread.id),
+        )
+    } else if let Some(thread) = app.pending() {
+        let max_option = choices(thread).len();
+        (
+            paint(Role::Accent),
+            paint(Role::Accent).add_modifier(Modifier::BOLD),
+            Line::from(vec![
+                Span::styled(
+                    " Message ",
                     paint(Role::Accent).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("· Tab back to chat ", paint(Role::Muted)),
+                Span::styled("· ", paint(Role::Muted)),
+                Span::styled(
+                    format!("1-{max_option} answer #{} ", thread.id),
+                    paint(Role::Signal),
+                ),
+                Span::styled("· Enter sends ", paint(Role::Muted)),
             ]),
+            INPUT_PLACEHOLDER_CHAT.to_owned(),
         )
     } else {
-        let mut spans = vec![
-            Span::styled(
-                " Message ",
-                paint(Role::Accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("· Enter sends · Alt+Enter newline ", paint(Role::Muted)),
-        ];
-        if let Some(thread) = app.pending() {
-            spans.push(Span::styled("· ", paint(Role::Muted)));
-            spans.push(Span::styled(
-                format!("Tab → answer #{} ", thread.id),
-                paint(Role::Signal),
-            ));
-        }
-        (paint(Role::Accent), Line::from(spans))
+        (
+            paint(Role::Accent),
+            paint(Role::Accent).add_modifier(Modifier::BOLD),
+            Line::from(vec![
+                Span::styled(
+                    " Message ",
+                    paint(Role::Accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· Enter sends · Alt+Enter newline ", paint(Role::Muted)),
+            ]),
+            INPUT_PLACEHOLDER_CHAT.to_owned(),
+        )
     };
 
     let block = Block::default()
@@ -1490,19 +1503,13 @@ fn render_input(app: &App, frame: &mut Frame, area: Rect) {
         .border_style(border_style)
         .title(title);
 
-    let buffer = app.active_input();
+    let buffer = &app.input;
     let inner_width = usize::from(area.width.saturating_sub(2));
     let (rows, (cursor_row, cursor_column)) =
         input_layout(&buffer.text, buffer.cursor, inner_width);
     let first_shown = (cursor_row + 1).saturating_sub(usize::from(INPUT_ROWS));
-    let prompt_style = paint(Role::Accent).add_modifier(Modifier::BOLD);
-    let placeholder = if decision_focused {
-        INPUT_PLACEHOLDER_DECISION
-    } else {
-        INPUT_PLACEHOLDER_CHAT
-    };
     let lines: Vec<Line> = if buffer.is_empty() {
-        wrap(PROMPT, placeholder, inner_width)
+        wrap(PROMPT, &placeholder, inner_width)
             .into_iter()
             .take(usize::from(INPUT_ROWS))
             .enumerate()
@@ -1544,10 +1551,12 @@ fn render_input(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
-    let keys = if app.focus == Focus::Decision && app.pending().is_some() {
-        KEYS_DECISION
+    let keys = if app.answering_thread().is_some() {
+        KEYS_ANSWERING
+    } else if matches!(app.decision_position(), Some((_, count)) if count > 1) {
+        KEYS_PENDING_MULTI
     } else if app.pending().is_some() {
-        KEYS_INPUT_PENDING
+        KEYS_PENDING_SINGLE
     } else {
         KEYS_INPUT
     };
@@ -1767,7 +1776,7 @@ mod tests {
         let card_top = text
             .lines()
             .position(|line| {
-                line.contains("Decision 1/1 · #2 · Start a new agent? · Tab to answer")
+                line.contains("Decision · #2 · Start a new agent? · press 1-3 to answer")
             })
             .unwrap_or_else(|| panic!("{text}"));
         let lines: Vec<&str> = text.lines().collect();
@@ -1776,93 +1785,89 @@ mod tests {
             "the quoted line under the border: {text}"
         );
         assert!(
-            lines[card_top + 2].contains("▸ 1. Yes — spawn new session (via assistant)"),
+            lines[card_top + 2].contains("│1  Yes — spawn new session (via assistant)"),
             "{text}"
         );
         assert!(
             !text.contains("add-rate-limiting"),
             "the router's guessed name is never shown: {text}"
         );
-        assert!(lines[card_top + 3].contains("  2. No — cancel"), "{text}");
+        assert!(lines[card_top + 3].contains("│2  No — cancel"), "{text}");
         assert!(
-            lines[card_top + 4].contains("  3. Other — speak or type a reply below"),
+            lines[card_top + 4].contains("│3  Other — answer in input box"),
             "{text}"
         );
         assert!(
-            lines[card_top + 5].contains("Tab to focus and answer"),
+            !text.contains("▸ 1."),
+            "no fake ▸ selection cursor on decision options: {text}"
+        );
+        assert!(
+            lines[card_top + 5].contains("Press 1-3 on empty input"),
             "{text}"
         );
         assert!(
-            lines[card_top + 7]
-                .contains("Message · Enter sends · Alt+Enter newline · Tab → answer #2"),
-            "the card sits right above the input with Tab cue: {text}"
+            lines[card_top + 7].contains("Message · 1-3 answer #2 · Enter sends"),
+            "the card sits right above the input with 1-N answer cue: {text}"
         );
         assert!(text.ends_with("F1 help\n"), "{text}");
 
-        // Tab focuses the Decision Box (preserving chat draft) and ↓ moves the ▸.
-        let mut moved = conversation();
-        moved.input.set("my chat draft");
-        moved.handle_key(ratatui::crossterm::event::KeyEvent::new(
-            ratatui::crossterm::event::KeyCode::Tab,
+        // Pressing 3 (Other) switches the input box into Answering #2 mode; Esc cancels cleanly.
+        let mut answering = conversation();
+        answering.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('3'),
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
-        moved.handle_key(ratatui::crossterm::event::KeyEvent::new(
-            ratatui::crossterm::event::KeyCode::Down,
-            ratatui::crossterm::event::KeyModifiers::NONE,
-        ));
-        let text = render_snapshot(&moved, 100, 30);
-        assert!(text.contains("│▸ 2. No — cancel"), "{text}");
-        assert!(
-            text.contains("Answering #2: \"start an agent for rate limiting\" · Tab back to chat"),
-            "{text}"
-        );
+        let text = render_snapshot(&answering, 100, 30);
         assert!(
             text.contains(
-                "Enter picks ▸ option · ↑/↓ choose · or speak/type \"yes\", \"no\", or a reply…"
+                "Answering #2: \"start an agent for rate limiting\" · Enter sends · Esc cancels"
             ),
             "{text}"
         );
         assert!(
-            !text.contains("my chat draft"),
-            "chat draft stays hidden in its own buffer while answering decision: {text}"
+            text.contains("> Speak or type your answer to #2, then Enter…"),
+            "{text}"
         );
-        assert!(text.contains("│  1. Yes — spawn new session"), "{text}");
         assert!(text.ends_with("F1 help\n"), "{text}");
 
-        // Tab back restores the chat draft in view.
-        moved.handle_key(ratatui::crossterm::event::KeyEvent::new(
-            ratatui::crossterm::event::KeyCode::Tab,
+        answering.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Esc,
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
-        let back = render_snapshot(&moved, 100, 30);
-        assert!(back.contains("│> my chat draft"), "{back}");
+        let back = render_snapshot(&answering, 100, 30);
+        assert!(back.contains("Message · 1-3 answer #2 · Enter sends"), "{back}");
+        assert!(!back.contains("Answering #2:"), "{back}");
 
-        // Two decisions: K/N in the title, Shift+Tab cue when focused.
+        // Two decisions: K/M in the title, Tab cycles between pending questions.
         let mut two = conversation();
         two.upsert_thread(sample_thread(5, ThreadStatus::Confirming, Some("alpha")));
         let text = render_snapshot(&two, 110, 32);
         assert!(
-            text.contains("Decision 2/2 · #5 · Confirm this write? · Tab to answer"),
+            text.contains("Decision 2/2 · #5 · Confirm this write? · 1-3 answer · Tab next"),
             "{text}"
         );
-        assert!(text.contains("Tab → answer #5"), "{text}");
+        assert!(text.contains("1-3 answer #5"), "{text}");
         two.handle_key(ratatui::crossterm::event::KeyEvent::new(
             ratatui::crossterm::event::KeyCode::Tab,
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         let text = render_snapshot(&two, 110, 32);
-        assert!(text.contains("· Shift+Tab next"), "{text}");
         assert!(
-            text.contains("Answering #5: \"task 5\" · Tab back to chat"),
+            text.contains("Decision 1/2 · #2 · Start a new agent? · 1-3 answer · Tab next"),
             "{text}"
         );
+        assert!(text.contains("1-3 answer #2"), "{text}");
 
-        // No pending thread: no card.
+        // No pending thread: no card, normal Message title.
         let mut settled = conversation();
         settled.upsert_thread(sample_thread(2, ThreadStatus::Closed, None));
         let text = render_snapshot(&settled, 100, 30);
         assert!(!text.contains("Start a new agent?"), "{text}");
         assert!(text.contains("#2 · Closed."), "{text}");
+        assert!(
+            text.contains("Message · Enter sends · Alt+Enter newline"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2032,12 +2037,15 @@ mod tests {
         for cell in buffer.content() {
             assert_eq!(cell.bg, Color::Reset, "no solid blocks: {cell:?}");
         }
-        // In Focus::Input: input box border is terracotta ACCENT; Decision Box border is muted RULE.
+        // Normal state: input box border is terracotta ACCENT; Decision Box border is muted RULE,
+        // option numbers are bold terracotta ACCENT.
         let (x, y) = find(&buffer, "Message");
         assert_eq!(buffer[(x, y)].fg, palette::ACCENT, "Message title");
         assert_eq!(buffer[(0, y)].fg, palette::ACCENT, "active input border");
-        let (_, y) = find(&buffer, "Decision 1/1");
+        let (_, y) = find(&buffer, "Decision · #2");
         assert_eq!(buffer[(0, y)].fg, palette::RULE, "muted decision border");
+        let (x, y) = find(&buffer, "1  Yes");
+        assert_eq!(buffer[(x, y)].fg, palette::ACCENT, "terracotta option number");
         let (x, y) = find(&buffer, "> make retry");
         assert_eq!(buffer[(x, y)].fg, palette::ACCENT, "the prompt");
         assert_eq!(
@@ -2052,25 +2060,28 @@ mod tests {
         let (x, y) = find(&buffer, "Enter sends");
         assert_eq!(buffer[(x, y)].fg, palette::MUTED, "hints");
 
-        // Tab to Focus::Decision: Decision Box lights up terracotta ACCENT, selection is ACCENT.
+        // Pressing 3 (Other) switches to Answering #2: distinct SKY border and title.
         app.handle_key(ratatui::crossterm::event::KeyEvent::new(
-            ratatui::crossterm::event::KeyCode::Tab,
+            ratatui::crossterm::event::KeyCode::Char('3'),
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         let buffer = draw(&app);
         for cell in buffer.content() {
-            assert_eq!(cell.bg, Color::Reset, "no solid blocks in decision focus");
+            assert_eq!(cell.bg, Color::Reset, "no solid blocks in answering state");
         }
-        let (_, y) = find(&buffer, "Decision 1/1");
+        let (_, y) = find(&buffer, "Decision · #2");
         assert_eq!(
             buffer[(0, y)].fg,
-            palette::ACCENT,
-            "focused decision box border lights up terracotta"
+            palette::SKY,
+            "decision box border shifts to sky while answering"
         );
-        let (x, y) = find(&buffer, "▸ 1.");
-        assert_eq!(buffer[(x, y)].fg, palette::ACCENT, "the focused selection");
         let (x, y) = find(&buffer, "Answering #2:");
-        assert_eq!(buffer[(x, y)].fg, palette::ACCENT, "Answering header");
+        assert_eq!(buffer[(x, y)].fg, palette::SKY, "Answering header in sky");
+        assert_eq!(
+            buffer[(0, y)].fg,
+            palette::SKY,
+            "Answering input border shifts cleanly to sky"
+        );
 
         let mut failed = conversation();
         let mut thread = crate::tui::app::tests::sample_thread(9, ThreadStatus::Failed, Some("x"));
@@ -2099,13 +2110,13 @@ mod tests {
         let text = render_snapshot(&app, 62, 30);
         assert!(text.contains(&format!("│{}", rows[1])), "{text}");
         app.handle_key(ratatui::crossterm::event::KeyEvent::new(
-            ratatui::crossterm::event::KeyCode::Tab,
+            ratatui::crossterm::event::KeyCode::Char('3'),
             ratatui::crossterm::event::KeyModifiers::NONE,
         ));
         let text = render_snapshot(&app, 110, 30);
         assert!(
             text.contains(
-                "Answering #7: \"rewrite the whole retry module to use ex…\" · Tab back to chat"
+                "Answering #7: \"rewrite the whole retry module to use ex…\" · Enter sends · Esc cancels"
             ),
             "{text}"
         );
