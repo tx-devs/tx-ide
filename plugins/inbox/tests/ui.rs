@@ -113,7 +113,11 @@ fn keys_become_actions() {
     let beta = app.selected_item().unwrap().id.clone();
     assert_eq!(app.selected_item().unwrap().agent, "beta");
     app.handle_key(key(KeyCode::Char('o')));
-    assert_eq!(app.action.take(), Some(Action::OpenArtifact(beta.clone())));
+    assert_eq!(
+        app.action.take(),
+        Some(Action::OpenArtifact("5f58ae68".to_owned())),
+        "its own artifact, by artifact id"
+    );
     for (code, expected) in [
         ('d', Action::Dismiss(beta.clone())),
         ('s', Action::Snooze(beta.clone())),
@@ -348,15 +352,85 @@ fn the_calm_palette_no_solid_blocks_accent_selection_sky_agents_rose_urgent() {
         let column = line[..line.find(needle).unwrap()].chars().count();
         (column as u16, row as u16)
     };
+    assert!(
+        !text.contains('●') && !text.contains('○'),
+        "no status dots: {text}"
+    );
     let (x, y) = find("▸");
     assert_eq!(buffer[(x, y)].fg, calm::ACCENT, "the selection");
-    let (x, y) = find("! waiting");
-    assert_eq!(buffer[(x, y)].fg, calm::ROSE, "urgent");
-    assert_eq!(buffer[(x + 2, y)].fg, calm::AMBER, "needs a reply");
-    let (x, y) = find("gamma");
-    assert_eq!(buffer[(x, y)].fg, calm::SKY, "agent names");
-    let (x, y) = find("done ");
-    assert_eq!(buffer[(x, y)].fg, calm::SAGE, "done");
+    let (x, y) = find("waiting urgent");
+    assert_eq!(buffer[(x, y)].fg, calm::AMBER, "needs a reply");
+    assert_eq!(buffer[(x + 8, y)].fg, calm::ROSE, "urgent");
+    let (x, y) = find("1m alpha");
+    assert_eq!(buffer[(x, y)].fg, calm::MUTED, "the age");
+    assert_eq!(buffer[(x + 3, y)].fg, calm::SKY, "agent names");
+    let (x, y) = find("beta  done");
+    assert_eq!(
+        buffer[(x + 6, y)].fg,
+        calm::MUTED,
+        "done is calm, not green"
+    );
     let (x, y) = find("┌ Items");
     assert_eq!(buffer[(x, y)].fg, calm::RULE, "muted rules");
+}
+
+#[test]
+fn cards_show_tags_the_whole_summary_wrapped_and_artifact_badges() {
+    use tx_inbox::artifacts::ArtifactRef;
+    let mut inbox = Inbox::default();
+    let mut long = post(
+        "rate-limiter",
+        Kind::Done,
+        "Implemented token-bucket rate limiting for the public API with per-key quotas.\n\nAll 42 \
+         tests pass; the plan is in artifact 0036d582 and the diff is ready for review.",
+    );
+    long.agent_id = None;
+    let id = inbox.upsert(long, NOW - 5.0);
+    let mut app = App::new(&inbox, NOW, Pane::List);
+    app.agent_tags.insert(
+        "rate-limiter".to_owned(),
+        vec!["backend".to_owned(), "api".to_owned()],
+    );
+    app.artifacts.insert(
+        id.clone(),
+        vec![ArtifactRef {
+            id: "0036d582-f45b-456f-99da-f8ac859e7d17".to_owned(),
+            title: Some("PR 3 plan".to_owned()),
+        }],
+    );
+    let screen = draw(&app, 60, 16);
+    check_snapshot("ui-card-60x16.txt", &screen);
+    assert!(
+        screen.contains("▸ just now rate-limiter [backend, api]  done"),
+        "{screen}"
+    );
+    for words in ["per-key quotas.", "All 42 tests pass;", "ready for review."] {
+        assert!(
+            screen.contains(words),
+            "the whole summary, wrapped: {words}: {screen}"
+        );
+    }
+    assert!(!screen.contains('…'), "nothing truncated: {screen}");
+    // 📎 is two columns wide: the buffer keeps a blank cell after it.
+    assert!(
+        screen.contains("📎  artifact 0036d582 (PR 3 plan)"),
+        "{screen}"
+    );
+    // `o` opens the mentioned artifact; the detail lists it too.
+    app.handle_key(key(KeyCode::Char('o')));
+    assert_eq!(
+        app.action.take(),
+        Some(Action::OpenArtifact(
+            "0036d582-f45b-456f-99da-f8ac859e7d17".to_owned()
+        ))
+    );
+    app.pane = Pane::Detail;
+    app.follow(Some(&id));
+    let detail = draw(&app, 80, 20);
+    assert!(detail.contains("tags: backend, api"), "{detail}");
+    assert!(
+        detail.contains("📎  artifact 0036d582 (PR 3 plan)"),
+        "{detail}"
+    );
+    assert!(detail.contains("o opens the first"), "{detail}");
 }

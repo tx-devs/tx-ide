@@ -17,7 +17,7 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use tx_core::state::LlmEngineState;
-use tx_inbox::last_reply::summarize;
+use tx_inbox::last_reply::summarize_line;
 
 /// Recent dispatch turns a global question's context recalls.
 pub const MEMORY_TURNS: usize = 60;
@@ -64,8 +64,8 @@ pub fn tier0_answer(target: &str, cards: &[AgentCard]) -> String {
 /// One recalled dispatch turn: what the operator wrote, and what came of it in brief.
 fn memory_line(thread: &Thread) -> String {
     let outcome = match (&thread.answer, &thread.error) {
-        (Some(answer), _) => summarize(answer),
-        (None, Some(error)) => format!("failed: {}", summarize(error)),
+        (Some(answer), _) => summarize_line(answer),
+        (None, Some(error)) => format!("failed: {}", summarize_line(error)),
         (None, None) => {
             let status = serde_json::to_value(thread.status).expect("a status serializes");
             let status = status.as_str().unwrap_or_default().to_owned();
@@ -79,7 +79,7 @@ fn memory_line(thread: &Thread) -> String {
     format!(
         "- #{} operator: {} → {outcome}",
         thread.id,
-        summarize(&thread.text)
+        summarize_line(&thread.text)
     )
 }
 

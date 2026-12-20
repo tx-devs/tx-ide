@@ -1,10 +1,10 @@
  Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
 ┌ Items ──────────────────────────────────────────────┐┌ Detail ───────────────────────────────────┐
-│▸● ! waiting   alpha        Run the migration on prod││alpha  waiting · new · urgent              │
-│ ●   done      beta         Migrated the schema; all ││updated 1m · created 5m                    │
+│▸ 1m alpha  waiting urgent                           ││alpha  waiting · new · urgent              │
+│  Run the migration on prod? Approve or deny.        ││updated 1m · created 5m                    │
 │                                                     ││                                           │
-│                                                     ││Run the migration on prod? Approve or deny.│
-│                                                     ││                                           │
+│  10m beta  done                                     ││Run the migration on prod? Approve or deny.│
+│  Migrated the schema; all tests pass.               ││                                           │
 │                                                     ││History                                    │
 │                                                     ││1m new waiting: Looking at the retry       │
 │                                                     ││module.                                    │

@@ -20,8 +20,10 @@ use tx_core::{Agent, EngineKind, IdleReason, LlmEngineState, TxCore};
 
 /// The most of a transcript's end that is read: an engineering bound, not an engine limit.
 pub const TAIL_BUDGET: u64 = 8 * 1024 * 1024;
-/// The longest summary, in characters, before an ellipsis.
-pub const SUMMARY_CHARACTERS: usize = 280;
+/// The longest summary, in characters, before an ellipsis: a finished reply in full, or nearly.
+pub const SUMMARY_CHARACTERS: usize = 1200;
+/// The longest one-line summary ([`summarize_line`]), in characters, before an ellipsis.
+pub const LINE_CHARACTERS: usize = 280;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -161,11 +163,9 @@ pub fn is_turn_boundary(engine: Engine, record: &Value) -> bool {
     }
 }
 
-/// One line: whitespace collapsed, control characters dropped, at most
-/// [`SUMMARY_CHARACTERS`] characters then `…`.
-pub fn summarize(text: &str) -> String {
-    let collapsed = text
-        .split_whitespace()
+/// The words of `line`, control characters dropped, one space apart.
+fn collapse(line: &str) -> String {
+    line.split_whitespace()
         .map(|word| {
             word.chars()
                 .filter(|character| !character.is_control())
@@ -173,14 +173,40 @@ pub fn summarize(text: &str) -> String {
         })
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    let mut characters = collapsed.chars();
-    let summary: String = characters.by_ref().take(SUMMARY_CHARACTERS).collect();
+        .join(" ")
+}
+
+/// At most `limit` characters of `text`, then `…` when it was longer.
+fn bounded(text: &str, limit: usize) -> String {
+    let mut characters = text.chars();
+    let kept: String = characters.by_ref().take(limit).collect();
     if characters.next().is_some() {
-        format!("{summary}…")
+        format!("{}…", kept.trim_end())
     } else {
-        summary
+        kept
     }
+}
+
+/// The reply kept for reading: each line's whitespace collapsed and control characters dropped,
+/// line breaks kept and runs of blank lines made one paragraph break, at most
+/// [`SUMMARY_CHARACTERS`] characters then `…`.
+pub fn summarize(text: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for line in text.lines().map(collapse) {
+        if !line.is_empty() || kept.last().is_some_and(|last| !last.is_empty()) {
+            kept.push(line);
+        }
+    }
+    while kept.last().is_some_and(String::is_empty) {
+        kept.pop();
+    }
+    bounded(&kept.join("\n"), SUMMARY_CHARACTERS)
+}
+
+/// One line: whitespace collapsed, control characters dropped, at most [`LINE_CHARACTERS`]
+/// characters then `…`.
+pub fn summarize_line(text: &str) -> String {
+    bounded(&collapse(text), LINE_CHARACTERS)
 }
 
 /// What a bounded read of one transcript found in its current turn.
@@ -490,11 +516,20 @@ mod tests {
     }
 
     #[test]
-    fn summaries_are_one_bounded_line() {
-        assert_eq!(summarize("  a\n\tb \u{1b}[31mc  "), "a b [31mc");
+    fn summaries_keep_paragraphs_within_their_bound_and_lines_are_one_line() {
+        assert_eq!(
+            summarize("  Fixed  the\tretry. \u{1b}[31m\n\n\n\nAll tests pass.\nPR #12.\n\n"),
+            "Fixed the retry. [31m\n\nAll tests pass.\nPR #12."
+        );
         let long = "é".repeat(SUMMARY_CHARACTERS + 1);
         let summary = summarize(&long);
         assert_eq!(summary.chars().count(), SUMMARY_CHARACTERS + 1);
         assert!(summary.ends_with('…'));
+        assert_eq!(summarize_line("  a\n\tb \u{1b}[31mc  "), "a b [31mc");
+        let line = summarize_line(&"word ".repeat(100));
+        assert!(
+            line.chars().count() <= LINE_CHARACTERS + 1 && line.ends_with('…'),
+            "{line}"
+        );
     }
 }

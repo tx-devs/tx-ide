@@ -1,0 +1,16 @@
+ Inbox  needs you · 1 of 1 open · 1 new  (f: all open)
+┌ Items ───────────────────────────────────────────────────┐
+│▸ just now rate-limiter [backend, api]  done              │
+│  Implemented token-bucket rate limiting for the public   │
+│  API with per-key quotas.                                │
+│                                                          │
+│  All 42 tests pass; the plan is in artifact 0036d582 and │
+│  the diff is ready for review.                           │
+│  📎  artifact 0036d582 (PR 3 plan)                        │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ j/k move  Enter seen  r reply  d dismiss  s snooze  g goto

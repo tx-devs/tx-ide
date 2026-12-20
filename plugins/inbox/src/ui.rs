@@ -1,5 +1,6 @@
-//! The message viewer's state and drawing: the open items on the left (status, priority, kind,
-//! agent, summary, artifact badge), the selected one's detail and history on the right, the
+//! The message viewer's state and drawing: the open items on the left as cards (age, sender, its
+//! tags and the kind; the whole summary word-wrapped; a badge per artifact the item points at),
+//! the selected one's detail and history on the right, the
 //! keys or a reply prompt at the bottom, and a centered keyboard shortcuts overlay (`?`, or F1
 //! even while replying). Input becomes an [`Action`] that [`crate::run`] carries
 //! out, so drawing and keys are testable without a terminal.
@@ -20,6 +21,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use tx_client::palette::calm;
 use tx_client::render::reltime;
 
+use crate::artifacts::ArtifactRef;
 use crate::store::{Inbox, Item, Kind, Priority, Status};
 
 pub const KEYS_HELP: &str = "j/k move  Enter seen  r reply  d dismiss  s snooze  g goto  o artifact  f filter  q quit  ? help";
@@ -131,10 +133,14 @@ impl Filter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Seen(String),
-    Reply { id: String, text: String },
+    Reply {
+        id: String,
+        text: String,
+    },
     Dismiss(String),
     Snooze(String),
     Goto(String),
+    /// By artifact id: the item's own, else the first it mentions.
     OpenArtifact(String),
 }
 
@@ -162,6 +168,10 @@ pub struct App {
     pub detail_scroll: u16,
     /// Artifact id → its first lines, for the detail.
     pub artifact_previews: BTreeMap<String, String>,
+    /// Agent name → its live tags, shown beside the sender.
+    pub agent_tags: BTreeMap<String, Vec<String>>,
+    /// Item id → the artifacts it points at (its own, then the ones it mentions).
+    pub artifacts: BTreeMap<String, Vec<ArtifactRef>>,
 }
 
 impl App {
@@ -190,10 +200,21 @@ impl App {
         if self.pane == Pane::List {
             return None;
         }
-        self.selected_item()?
-            .artifact
-            .clone()
+        self.first_artifact(self.selected_item()?)
             .filter(|artifact| !self.artifact_previews.contains_key(artifact))
+    }
+
+    /// The artifacts `item` points at; none known yet: none.
+    pub fn artifacts_of(&self, item: &Item) -> &[ArtifactRef] {
+        self.artifacts.get(&item.id).map_or(&[], Vec::as_slice)
+    }
+
+    /// What `o` opens: the item's first artifact (its own before the ones it mentions).
+    pub fn first_artifact(&self, item: &Item) -> Option<String> {
+        self.artifacts_of(item)
+            .first()
+            .map(|artifact| artifact.id.clone())
+            .or_else(|| item.artifact.clone())
     }
 
     /// New items; the selection stays on the same item when it is still there.
@@ -325,8 +346,8 @@ impl App {
                     KeyCode::Char('d') => Some(Action::Dismiss(id)),
                     KeyCode::Char('s') => Some(Action::Snooze(id)),
                     KeyCode::Char('g') => Some(Action::Goto(id)),
-                    KeyCode::Char('o') => match &item.artifact {
-                        Some(_) => Some(Action::OpenArtifact(id)),
+                    KeyCode::Char('o') => match self.first_artifact(item) {
+                        Some(artifact) => Some(Action::OpenArtifact(artifact)),
                         None => {
                             self.notice = Some("no artifact on this item".to_owned());
                             None
@@ -339,77 +360,109 @@ impl App {
     }
 }
 
-fn status_glyph(status: Status) -> &'static str {
-    match status {
-        Status::New => "●",
-        Status::Seen => "○",
-        Status::Discussing => "◆",
-        Status::Snoozed => "z",
-        Status::Answered => "✓",
-        Status::Dismissed => "×",
-    }
-}
-
-fn priority_mark(priority: Priority) -> &'static str {
-    match priority {
-        Priority::Urgent => "!",
-        Priority::Normal => " ",
-        Priority::Low => "·",
-    }
-}
-
 fn foreground(color: Color) -> Style {
     Style::default().fg(color)
 }
 
-/// Needs a reply: amber; done: sage; the rest: muted.
+/// Blocked: rose; the rest asking for a reply: amber; anything else: muted.
 fn kind_color(item: &Item) -> Color {
     match item.kind {
+        Kind::Blocked => calm::ROSE,
         _ if item.kind.needs_reply() => calm::AMBER,
-        Kind::Done | Kind::Answer => calm::SAGE,
         _ => calm::MUTED,
     }
 }
 
-fn row(item: &Item) -> ListItem<'static> {
-    let snoozed = item.status == Status::Snoozed;
-    let tone = |color: Color| {
-        let style = foreground(if snoozed { calm::MUTED } else { color });
-        if item.status == Status::New {
-            style.add_modifier(Modifier::BOLD)
-        } else {
-            style
+/// `text` word-wrapped to `width` columns: its line breaks kept, a word longer than a row split.
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        for word in line.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            let used = row.chars().count();
+            if used > 0 && used + 1 + word.len() <= width {
+                row.push(' ');
+                row.extend(word);
+                continue;
+            }
+            if used > 0 {
+                rows.push(std::mem::take(&mut row));
+            }
+            while word.len() > width {
+                rows.push(word.drain(..width).collect());
+            }
+            row = word.into_iter().collect();
         }
-    };
-    let priority_color = match item.priority {
-        Priority::Urgent => calm::ROSE,
-        _ => calm::MUTED,
-    };
-    let badge = if item.artifact.is_some() { " ▣" } else { "" };
-    ListItem::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", status_glyph(item.status)),
-            tone(kind_color(item)),
-        ),
-        Span::styled(
-            format!("{} ", priority_mark(item.priority)),
-            foreground(priority_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{:<9} ", item.kind.as_str()),
-            tone(kind_color(item)),
-        ),
-        Span::styled(format!("{:<12} ", item.agent), tone(calm::SKY)),
-        Span::styled(
-            item.display_summary(),
-            if snoozed {
-                foreground(calm::MUTED)
-            } else {
-                Style::default()
-            },
-        ),
-        Span::styled(badge.to_owned(), foreground(calm::ACCENT)),
-    ]))
+        rows.push(row);
+    }
+    rows
+}
+
+/// How long ago: `just now` under a minute, else `2m`, `1h`, `3d`.
+fn age(at: f64, now: f64) -> String {
+    if now - at < 60.0 {
+        "just now".to_owned()
+    } else {
+        reltime(Some(at), now)
+    }
+}
+
+/// One item as a card `width` columns wide: age, sender, its tags and the kind (plus urgent or
+/// snoozed) on the first row; the whole summary word-wrapped below; a badge per artifact it
+/// points at; a blank row after.
+fn card(item: &Item, app: &App, width: usize) -> ListItem<'static> {
+    let snoozed = item.status == Status::Snoozed;
+    let new = item.status == Status::New;
+    let muted = foreground(calm::MUTED);
+    let mut sender = foreground(if snoozed { calm::MUTED } else { calm::SKY });
+    if new {
+        sender = sender.add_modifier(Modifier::BOLD);
+    }
+    let mut header = vec![
+        Span::styled(format!("{} ", age(item.updated_at, app.now)), muted),
+        Span::styled(item.agent.clone(), sender),
+    ];
+    if let Some(tags) = app
+        .agent_tags
+        .get(&item.agent)
+        .filter(|tags| !tags.is_empty())
+    {
+        header.push(Span::styled(format!(" [{}]", tags.join(", ")), muted));
+    }
+    header.push(Span::styled(
+        format!("  {}", item.kind.as_str()),
+        foreground(if snoozed {
+            calm::MUTED
+        } else {
+            kind_color(item)
+        }),
+    ));
+    if item.priority == Priority::Urgent {
+        header.push(Span::styled(
+            " urgent",
+            foreground(calm::ROSE).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if snoozed {
+        header.push(Span::styled(" snoozed", muted));
+    }
+    let body = if snoozed { muted } else { Style::default() };
+    let mut lines = vec![Line::from(header)];
+    lines.extend(
+        wrap_words(&item.summary, width)
+            .into_iter()
+            .map(|row| Line::styled(row, body)),
+    );
+    lines.extend(app.artifacts_of(item).iter().map(|artifact| {
+        Line::styled(
+            artifact.badge().chars().take(width).collect::<String>(),
+            foreground(calm::ACCENT),
+        )
+    }));
+    lines.push(Line::default());
+    ListItem::new(lines)
 }
 
 /// A bordered box in the calm palette: muted gray rules, a muted title.
@@ -452,22 +505,32 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
             muted,
         ),
     ];
-    if let Some(artifact) = &item.artifact {
-        lines.push(Line::styled(
-            format!("artifact {artifact}  (o opens)"),
-            muted,
-        ));
-    }
     if let Some(until) = item.snooze_until {
         let minutes = ((until - now) / 60.0).ceil().max(0.0);
         lines.push(Line::styled(format!("snoozed, back in {minutes}m"), muted));
     }
+    if let Some(tags) = app
+        .agent_tags
+        .get(&item.agent)
+        .filter(|tags| !tags.is_empty())
+    {
+        lines.push(Line::styled(format!("tags: {}", tags.join(", ")), muted));
+    }
     lines.push(Line::default());
-    lines.push(Line::from(item.display_summary()));
-    if let Some(preview) = item
-        .artifact
-        .as_ref()
-        .and_then(|artifact| app.artifact_previews.get(artifact))
+    lines.extend(item.summary.lines().map(|line| Line::from(line.to_owned())));
+    let artifacts = app.artifacts_of(item);
+    if !artifacts.is_empty() {
+        lines.push(Line::default());
+        lines.extend(
+            artifacts
+                .iter()
+                .map(|artifact| Line::styled(artifact.badge(), foreground(calm::ACCENT))),
+        );
+        lines.push(Line::styled("o opens the first", muted));
+    }
+    if let Some(preview) = app
+        .first_artifact(item)
+        .and_then(|artifact| app.artifact_previews.get(&artifact))
     {
         lines.push(Line::default());
         lines.push(Line::styled("Artifact", bold));
@@ -486,10 +549,10 @@ fn detail(item: &Item, app: &App) -> Vec<Line<'static>> {
                 reltime(Some(entry.at), now),
                 entry.status.as_str(),
                 entry.kind.as_str(),
-                crate::last_reply::summarize(&entry.summary)
+                crate::last_reply::summarize_line(&entry.summary)
             );
             if let Some(note) = &entry.note {
-                text.push_str(&format!(" — {}", crate::last_reply::summarize(note)));
+                text.push_str(&format!(" — {}", crate::last_reply::summarize_line(note)));
             }
             lines.push(Line::styled(text, muted));
         }
@@ -640,11 +703,16 @@ fn render_help(frame: &mut Frame, area: Rect) {
 }
 
 fn render_list(app: &App, frame: &mut Frame, area: Rect) {
-    let list = List::new(app.items.iter().map(row).collect::<Vec<_>>())
-        .block(calm_block(" Items "))
-        // Bold, not recoloured: the row keeps its status colours; the ▸ carries the accent.
-        .highlight_style(Style::default().add_modifier(Modifier::BOLD))
-        .highlight_symbol(Line::styled("▸", foreground(calm::ACCENT)));
+    // Inside the border, after the `▸ ` every row is indented by.
+    let width = usize::from(area.width.saturating_sub(4));
+    let list = List::new(
+        app.items
+            .iter()
+            .map(|item| card(item, app, width))
+            .collect::<Vec<_>>(),
+    )
+    .block(calm_block(" Items "))
+    .highlight_symbol(Line::styled("▸ ", foreground(calm::ACCENT)));
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
 }

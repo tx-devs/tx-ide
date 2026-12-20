@@ -48,7 +48,7 @@ use crate::types::{
 };
 use crate::{Error, Result};
 use crate::{Settings, ask, fork_merge};
-use tx_inbox::last_reply::summarize;
+use tx_inbox::last_reply::summarize_line;
 
 /// A finished job agent is stopped this long after its turn, so the inbox has read its reply.
 pub const JOB_STOP_GRACE: f64 = 60.0;
@@ -69,7 +69,7 @@ pub fn spawn_report(spawned: Option<&AgentInfo>, reply: &str) -> String {
     let Some(agent) = spawned else {
         return format!(
             "No new session could be verified. The assistant said: {}",
-            summarize(reply)
+            summarize_line(reply)
         );
     };
     let tags = if agent.tags.is_empty() {
@@ -83,7 +83,7 @@ pub fn spawn_report(spawned: Option<&AgentInfo>, reply: &str) -> String {
         agent.engine,
         agent.model.as_deref().unwrap_or("default model"),
         agent.working_directory.display(),
-        summarize(reply)
+        summarize_line(reply)
     )
 }
 

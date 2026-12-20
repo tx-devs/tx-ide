@@ -6,6 +6,7 @@
 //! (the verbs in [`verbs`], the message viewer in [`ui`] + [`run`]); [`bar`] is the status-line
 //! count. No desktop, sound or command notifications: the operator opens the inbox.
 
+pub mod artifacts;
 pub mod bar;
 pub mod focus;
 pub mod last_reply;

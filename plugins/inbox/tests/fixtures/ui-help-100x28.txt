@@ -1,10 +1,10 @@
  Inbox  needs you · 2 of 3 open · 2 new  (f: all open)
 ┌ Items ───────────┌ Keyboard Shortcuts · Esc closes ──────────────────────────┐───────────────────┐
-│▸● ! waiting   alp│Items                                                      │rgent              │
-│ ●   done      bet│  j/k ↓/↑      select an item                              │                   │
+│▸ 1m alpha  waitin│Items                                                      │rgent              │
+│  Run the migratio│  j/k ↓/↑      select an item                              │                   │
 │                  │  Enter        mark the item seen                          │                   │
-│                  │  r            reply to the item's agent                   │d? Approve or deny.│
-│                  │  d            dismiss the item                            │                   │
+│  10m beta  done  │  r            reply to the item's agent                   │d? Approve or deny.│
+│  Migrated the sch│  d            dismiss the item                            │                   │
 │                  │  s            snooze the item                             │                   │
 │                  │  g            go to the item's agent                      │at the retry       │
 │                  │  o            open the item's artifact                    │                   │

@@ -231,7 +231,7 @@ impl Item {
     /// The summary as shown: whitespace collapsed and terminal control characters dropped
     /// (a post or a transcript may carry escapes).
     pub fn display_summary(&self) -> String {
-        crate::last_reply::summarize(&self.summary)
+        crate::last_reply::summarize_line(&self.summary)
     }
 }
 

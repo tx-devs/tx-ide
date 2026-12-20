@@ -18,6 +18,9 @@ use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, TxCore};
 
+use std::collections::BTreeMap;
+
+use crate::artifacts::{ARTIFACTS_PLUGIN, ArtifactIndex};
 use crate::focus::{self, Focus};
 use crate::service::{self, DEFAULT_SNOOZE_MINUTES, agent_of};
 use crate::store::{Status, Store};
@@ -45,8 +48,18 @@ pub fn run(core: &TxCore, resident: Option<&str>, pane: Pane) -> io::Result<()> 
         }
         Pane::Both | Pane::List => App::new(&service::reconcile(core, &store, now)?, now, pane),
     };
+    let mut enricher = Enricher::default();
+    enricher.enrich(&mut app, core);
     let mut terminal = ratatui::try_init()?;
-    let result = event_loop(&mut terminal, &mut app, core, &ui, &store, resident);
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        core,
+        &ui,
+        &store,
+        resident,
+        &mut enricher,
+    );
     ratatui::restore();
     result
 }
@@ -58,6 +71,7 @@ fn event_loop(
     ui: &Ui,
     store: &Store,
     resident: Option<&str>,
+    enricher: &mut Enricher,
 ) -> io::Result<()> {
     let tick = match app.pane {
         Pane::Detail => DETAIL_TICK,
@@ -118,8 +132,51 @@ fn event_loop(
                     }
                 }
             }
+            if enricher.is_due(app) {
+                enricher.enrich(app, core);
+            }
             next_tick = Instant::now() + tick;
         }
+    }
+}
+
+/// Fills what the view shows beside the store: the senders' live tags and the artifacts each item
+/// points at. At most every [`TICK`] (a detail pane reads the store every [`DETAIL_TICK`]), or
+/// when other items are shown; artifact titles are read once.
+#[derive(Default)]
+struct Enricher {
+    titles: BTreeMap<String, Option<String>>,
+    last: Option<(Instant, Vec<String>)>,
+}
+
+impl Enricher {
+    fn shown(app: &App) -> Vec<String> {
+        app.open_items.iter().map(|item| item.id.clone()).collect()
+    }
+
+    fn is_due(&self, app: &App) -> bool {
+        match &self.last {
+            Some((at, shown)) => at.elapsed() >= TICK || *shown != Self::shown(app),
+            None => true,
+        }
+    }
+
+    fn enrich(&mut self, app: &mut App, core: &TxCore) {
+        let index = ArtifactIndex::load(&core.config().plugin_data_dir(ARTIFACTS_PLUGIN));
+        app.artifacts = app
+            .open_items
+            .iter()
+            .map(|item| (item.id.clone(), index.refs(item, &mut self.titles)))
+            .collect();
+        app.agent_tags = app
+            .open_items
+            .iter()
+            .filter_map(|item| {
+                let agent = agent_of(core, item.agent_id.as_deref()?)?;
+                Some((item.agent.clone(), agent.tags))
+            })
+            .collect();
+        self.last = Some((Instant::now(), Self::shown(app)));
     }
 }
 
@@ -237,7 +294,7 @@ fn perform(
         Action::Reply { id, text } => service::reply(core, store, &id, &text, now)
             .map(|item| app.notice = Some(format!("→ {}: {}", item.agent, item.status.as_str()))),
         Action::Goto(id) => goto(app, &id, core, ui, store, resident, now),
-        Action::OpenArtifact(id) => open_artifact(app, &id, core, ui, resident),
+        Action::OpenArtifact(artifact) => open_artifact(&artifact, core, ui, resident),
     };
     if let Err(reason) = outcome {
         app.notice = Some(reason);
@@ -314,20 +371,13 @@ pub fn open_artifact_now(core: &TxCore, artifact: &str) -> Result<(), String> {
 }
 
 fn open_artifact(
-    app: &App,
-    id: &str,
+    artifact: &str,
     core: &TxCore,
     ui: &Ui,
     resident: Option<&str>,
 ) -> Result<(), String> {
-    let artifact = app
-        .items
-        .iter()
-        .find(|item| item.id == id)
-        .and_then(|item| item.artifact.clone())
-        .ok_or_else(|| "no artifact on this item".to_owned())?;
     match resident {
         Some(session) => hand_over(ui, session, &format!("{GOTO_ARTIFACT} {artifact}")),
-        None => open_artifact_now(core, &artifact),
+        None => open_artifact_now(core, artifact),
     }
 }

@@ -110,7 +110,10 @@ fn item_detail(item: &Item, now: f64) -> String {
     if let Some(artifact) = &item.artifact {
         text.push_str(&format!("artifact: {artifact}\n"));
     }
-    text.push_str(&format!("\n{}\n", item.display_summary()));
+    text.push_str(&format!(
+        "\n{}\n",
+        crate::last_reply::summarize(&item.summary)
+    ));
     if !item.history.is_empty() {
         text.push_str("\nhistory:\n");
         for entry in item.history.iter().rev() {
@@ -119,10 +122,10 @@ fn item_detail(item: &Item, now: f64) -> String {
                 reltime(Some(entry.at), now),
                 entry.status.as_str(),
                 entry.kind.as_str(),
-                crate::last_reply::summarize(&entry.summary)
+                crate::last_reply::summarize_line(&entry.summary)
             ));
             if let Some(note) = &entry.note {
-                text.push_str(&format!(" — {}", crate::last_reply::summarize(note)));
+                text.push_str(&format!(" — {}", crate::last_reply::summarize_line(note)));
             }
             text.push('\n');
         }
