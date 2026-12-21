@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tx_client::tmux::Ui;
+use tx_core::harness::DefinitionChoice;
 use tx_core::{
     Agent, AgentId, CoreError, CreateOptions, EngineKind, LaunchOptions, ListFilter,
     LlmEngineState, Plugin, PluginError, Registry, SendOptions, Sender, TxCore, Verb, VerbError,
@@ -36,6 +37,7 @@ use tx_engine_claude::trust::trust_project;
 
 pub const PLUGIN_ID: &str = "assistant";
 pub const SESSION_NAME: &str = "tx-assistant";
+pub const AGENT_DEFINITION: &str = "tx-assistant";
 pub const ROLE: &str = "TX-ASSISTANT";
 pub const COMMON_ROLE: &str = "COMMON";
 pub const TAG: &str = "tx-system";
@@ -173,21 +175,26 @@ fn io_error(path: &Path, source: std::io::Error) -> CoreError {
     .into()
 }
 
-/// The assistant session: COMMON + TX-ASSISTANT on claude, greeted with `GREETING`, tagged
-/// `tx-system`, in a worktree of its own repository (so the engine's skill links land there, not
-/// in `$HOME`).
+/// The assistant session: `tx-assistant` agent definition (which carries COMMON + TX-ASSISTANT)
+/// on claude, greeted with `GREETING`, tagged `tx-system`, in a worktree of its own repository
+/// (so the engine's skill links land there, not in `$HOME`).
 pub fn create_options(core: &TxCore, settings: &Settings) -> Result<CreateOptions, CoreError> {
     let launch = LaunchOptions::agent(ENGINE)
-        .profile([COMMON_ROLE, ROLE])
+        .definition(DefinitionChoice::new(AGENT_DEFINITION))
         .option("model", settings.model.as_str())
         .option("effort", settings.effort.as_str())
         .initial_prompt(GREETING);
     Ok(CreateOptions::new(SESSION_NAME, ensure_home(core)?, launch).tags([TAG]))
 }
 
-/// An agent launched with the TX-ASSISTANT role, whatever its name ended up as.
+/// An agent launched with the `tx-assistant` agent definition (or legacy `TX-ASSISTANT` role),
+/// whatever its name ended up as.
 fn is_assistant(session: &Agent) -> bool {
-    session.roles.iter().any(|role| role == ROLE)
+    session
+        .definition
+        .as_ref()
+        .is_some_and(|choice| choice.agent == AGENT_DEFINITION)
+        || session.roles.iter().any(|role| role == ROLE)
 }
 
 /// The running assistant's id, after a liveness check; `None` when there is none. Found by its
