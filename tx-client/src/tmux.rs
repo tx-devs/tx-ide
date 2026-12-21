@@ -24,20 +24,20 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 /// A view's session option naming the agent of this machine it stands for: tile headers and agent
 /// shortcuts treat the view as that agent.
 pub const SHOWS_OPTION: &str = "@tx-shows";
-/// Pane option (`1`) marking a transient follower pane (`tx timeline follow`) so `attachment_map`
+/// Pane option (`1`) marking a transient peek pane (`tx timeline peek`) so `attachment_map`
 /// and `focus_session` ignore its nested client while navigation and border labels still see it.
-pub const FOLLOW_PANE_OPTION: &str = "@tx-follow-pane";
-/// Session option on a `timeline-follow` session naming the local tmux session currently shown
+pub const PEEK_PANE_OPTION: &str = "@tx-peek-pane";
+/// Session option on a `timeline-peek` session naming the local tmux session currently shown
 /// inside it (a local agent or `<agent>@<host>` remote proxy) so outer pane borders display its
-/// live label without making `prefix+X` kill the followed agent.
-pub const FOLLOW_TARGET_OPTION: &str = "@tx-follow-target";
-/// Pane/session option naming the timeline focus channel (`"default"` or `<key>`) followed by
-/// `tx timeline follow`, so pane borders display a distinct follow badge.
-pub const FOLLOW_CHANNEL_OPTION: &str = "@tx-follow-channel";
-/// Session option on a `timeline-follow` session naming the focused lane's agent id (or
+/// live label without making `prefix+X` kill the peeked agent.
+pub const PEEK_TARGET_OPTION: &str = "@tx-peek-target";
+/// Pane/session option naming the timeline focus channel (`"default"` or `<key>`) watched by
+/// `tx timeline peek`, so pane borders display a distinct peek badge.
+pub const PEEK_CHANNEL_OPTION: &str = "@tx-peek-channel";
+/// Session option on a `timeline-peek` session naming the focused lane's agent id (or
 /// `<host>:<agent>` for remotes), kept even when the lane is ended so `prefix+A` still opens its
 /// artifacts.
-pub const FOLLOW_SID_OPTION: &str = "@tx-follow-sid";
+pub const PEEK_SID_OPTION: &str = "@tx-peek-sid";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).
@@ -369,10 +369,10 @@ impl Ui {
     }
 
     /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
-    /// Panes marked with [`FOLLOW_PANE_OPTION`] are excluded from the attachment map.
+    /// Panes marked with [`PEEK_PANE_OPTION`] are excluded from the attachment map.
     pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
         let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{FOLLOW_PANE_OPTION}}}"
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{PEEK_PANE_OPTION}}}"
         );
         let (_, sections) = self.quiet_batch(&[
             &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
@@ -453,11 +453,11 @@ impl Ui {
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep
-    /// first-seen order. Transient follower panes ([`FOLLOW_PANE_OPTION`]) are excluded so `focus`
+    /// first-seen order. Transient peek panes ([`PEEK_PANE_OPTION`]) are excluded so `focus`
     /// and picker locations reflect real attachments.
     pub fn attachment_map(&self) -> Vec<(String, Vec<Location>)> {
         let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{FOLLOW_PANE_OPTION}}}"
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{PEEK_PANE_OPTION}}}"
         );
         let (_, sections) = self.quiet_batch(&[
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
@@ -477,14 +477,14 @@ impl Ui {
 
     /// The session the agent shortcuts (prefix+e, f, u, X) act on from `pane`: the one nested in
     /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) or
-    /// following a timeline lane ([`FOLLOW_TARGET_OPTION`]) stands for that target.
+    /// peeking a timeline lane ([`PEEK_TARGET_OPTION`]) stands for that target.
     pub fn session_in_pane(&self, pane_id: &str) -> Option<String> {
         let session = self
             .inner_for_pane(pane_id)
             .or_else(|| self.display_message("#{session_name}", Some(pane_id)))?;
         Some(
             self.session_option(&session, SHOWS_OPTION)
-                .or_else(|| self.session_option(&session, FOLLOW_TARGET_OPTION))
+                .or_else(|| self.session_option(&session, PEEK_TARGET_OPTION))
                 .unwrap_or(session),
         )
     }
@@ -972,8 +972,8 @@ pub fn parse_attachment_join(clients: &str, panes: &str) -> Vec<(String, Locatio
     out
 }
 
-/// Like [`parse_attachment_join`], for 7-column pane rows carrying `#{@tx-follow-pane}`: skips
-/// transient follower panes (`"1"`) so `attachment_map` and `focus_session` only see pinned panes.
+/// Like [`parse_attachment_join`], for 7-column pane rows carrying `#{@tx-peek-pane}`: skips
+/// transient peek panes (`"1"`) so `attachment_map` and `focus_session` only see pinned panes.
 fn parse_pinned_attachment_join(clients: &str, panes: &str) -> Vec<(String, Location)> {
     let mut session_by_tty: HashMap<&str, &str> = HashMap::new();
     for line in clients.lines() {
@@ -993,12 +993,12 @@ fn parse_pinned_attachment_join(clients: &str, panes: &str) -> Vec<(String, Loca
             window_name,
             pane_id,
             pane_index,
-            follow_flag,
+            peek_flag,
         ] = fields.as_slice()
         else {
             continue;
         };
-        if *follow_flag == "1" {
+        if *peek_flag == "1" {
             continue;
         }
         if let Some(inner) = session_by_tty.get(pane_tty)

@@ -1,4 +1,4 @@
-//! Shared focus channel linking `tx timeline` (producer) and `tx timeline follow` (consumer).
+//! Shared focus channel linking `tx timeline` (producer) and `tx timeline peek` (consumer).
 //!
 //! Stored as a tmux server global option (`@tx-timeline-focus` for the default key, or
 //! `@tx-timeline-focus-<key>` for named channels), so focus state stays scoped to the `tx`
@@ -11,7 +11,7 @@ use crate::model::Lane;
 
 pub const DEFAULT_KEY: &str = "default";
 const FOCUS_OPTION_PREFIX: &str = "@tx-timeline-focus";
-const FOLLOW_SESSION_PREFIX: &str = "timeline-follow";
+const PEEK_SESSION_PREFIX: &str = "timeline-peek";
 const MAX_KEY_LENGTH: usize = 32;
 
 /// Validates a `--key` channel name (`[A-Za-z0-9_-]`, 1..=32 bytes).
@@ -45,11 +45,11 @@ pub fn focus_option(key: Option<&str>) -> String {
     }
 }
 
-/// Managed `tx` session name for `tx timeline follow --open [--key <key>]`.
-pub fn follow_session_name(key: Option<&str>) -> String {
+/// Managed `tx` session name for `tx timeline peek --open [--key <key>]`.
+pub fn peek_session_name(key: Option<&str>) -> String {
     match normalize_key(key) {
-        Some(channel) => format!("{FOLLOW_SESSION_PREFIX}-{channel}"),
-        None => FOLLOW_SESSION_PREFIX.to_owned(),
+        Some(channel) => format!("{PEEK_SESSION_PREFIX}-{channel}"),
+        None => PEEK_SESSION_PREFIX.to_owned(),
     }
 }
 
@@ -144,9 +144,9 @@ mod tests {
         assert_eq!(focus_option(Some("default")), "@tx-timeline-focus");
         assert_eq!(focus_option(Some("left")), "@tx-timeline-focus-left");
 
-        assert_eq!(follow_session_name(None), "timeline-follow");
-        assert_eq!(follow_session_name(Some("default")), "timeline-follow");
-        assert_eq!(follow_session_name(Some("left")), "timeline-follow-left");
+        assert_eq!(peek_session_name(None), "timeline-peek");
+        assert_eq!(peek_session_name(Some("default")), "timeline-peek");
+        assert_eq!(peek_session_name(Some("left")), "timeline-peek-left");
     }
 
     #[test]

@@ -13,7 +13,7 @@ settings:
 
 verbs:
   - name: timeline
-    usage: "timeline [--last DURATION] [--key NAME] [--snapshot] | follow [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
+    usage: "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
     bin: tx-timeline
     args: [timeline]
   - name: _timeline-resident

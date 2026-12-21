@@ -17,8 +17,8 @@ use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use crate::focus;
-use crate::follow;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
+use crate::peek;
 use crate::{PLUGIN_ID, run};
 
 pub const RESIDENT_VERB: &str = "_timeline-resident";
@@ -33,10 +33,10 @@ const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
-       tx timeline follow [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]
+       tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]
        tx timeline health
 ";
-const FOLLOW_USAGE: &str = "usage: tx timeline follow [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]\n";
+const PEEK_USAGE: &str = "usage: tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -153,7 +153,7 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FollowOptions {
+pub struct PeekOptions {
     pub key: Option<String>,
     pub interactive: bool,
     pub open: bool,
@@ -161,8 +161,8 @@ pub struct FollowOptions {
     pub show: Show,
 }
 
-pub fn parse_follow_options(argv: &[String]) -> Result<FollowOptions, String> {
-    let mut options = FollowOptions {
+pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
+    let mut options = PeekOptions {
         key: None,
         interactive: false,
         open: false,
@@ -222,7 +222,7 @@ impl Verb for Timeline {
         if self.resident {
             "_timeline-resident [--last DURATION] [--key NAME]   the popup's resident timeline; q detaches (internal)"
         } else {
-            "timeline [--last DURATION] [--key NAME] [--snapshot] | follow [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
+            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
         }
     }
 
@@ -234,16 +234,16 @@ impl Verb for Timeline {
             }
             return health(core, io);
         }
-        if !self.resident && argv.first().map(String::as_str) == Some("follow") {
-            let options = match parse_follow_options(&argv[1..]) {
+        if !self.resident && argv.first().map(String::as_str) == Some("peek") {
+            let options = match parse_peek_options(&argv[1..]) {
                 Ok(options) => options,
                 Err(message) => {
-                    say(io.stderr, &format!("tx timeline follow: {message}\n{FOLLOW_USAGE}"))?;
+                    say(io.stderr, &format!("tx timeline peek: {message}\n{PEEK_USAGE}"))?;
                     return Ok(2);
                 }
             };
             if options.open {
-                let printed = follow::open_session(
+                let printed = peek::open_session(
                     core,
                     options.key.as_deref(),
                     options.interactive,
@@ -256,7 +256,7 @@ impl Verb for Timeline {
                 }
                 return Ok(0);
             }
-            follow::run(core, options.key.as_deref(), options.interactive).map_err(failed)?;
+            peek::run(core, options.key.as_deref(), options.interactive).map_err(failed)?;
             return Ok(0);
         }
         let allowed = [

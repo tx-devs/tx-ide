@@ -24,7 +24,7 @@ use tx_client::render::{
 };
 use tx_client::show::Show;
 use tx_client::tmux::{
-    FOLLOW_CHANNEL_OPTION, FOLLOW_SID_OPTION, FOLLOW_TARGET_OPTION, Ui, shell_quote,
+    PEEK_CHANNEL_OPTION, PEEK_SID_OPTION, PEEK_TARGET_OPTION, Ui, shell_quote,
 };
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, View, ViewKind,
@@ -335,20 +335,20 @@ impl Nav<'_> {
     pub fn menu(&self, session: &str, client: &str) -> Result<i32, VerbError> {
         if let Some(target) = self
             .ui
-            .session_option(session, FOLLOW_TARGET_OPTION)
-            .or_else(|| self.ui.session_option(session, FOLLOW_SID_OPTION))
+            .session_option(session, PEEK_TARGET_OPTION)
+            .or_else(|| self.ui.session_option(session, PEEK_SID_OPTION))
             && target != session
         {
             return self.menu(&target, client);
         }
         if self
             .ui
-            .session_option(session, FOLLOW_CHANNEL_OPTION)
+            .session_option(session, PEEK_CHANNEL_OPTION)
             .is_some()
         {
             self.ui.display_status(
                 client,
-                &format!("{}: timeline-follow has no active agent", self.label()),
+                &format!("{}: timeline-peek has no active agent", self.label()),
             );
             return Ok(1);
         }

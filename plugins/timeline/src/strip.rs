@@ -1,4 +1,4 @@
-//! Capture-pane ANSI processing and bottom input-box stripping for `tx timeline follow`.
+//! Capture-pane ANSI processing and bottom input-box stripping for `tx timeline peek`.
 //!
 //! Preserves SGR colors across lines, trims the bottom Claude / Codex / Antigravity input box
 //! and footer chrome while keeping active approval/selection menus intact, and clips each row

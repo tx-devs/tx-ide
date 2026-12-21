@@ -1,4 +1,4 @@
-//! Live companion session (`tx timeline follow [--key NAME] [--interactive] [--open]`): a
+//! Live companion session (`tx timeline peek [--key NAME] [--interactive] [--open]`): a
 //! separate `tx` process linked to the timeline's focused lane for both local agents and remote
 //! `<host>:<agent>` agents.
 //!
@@ -26,7 +26,7 @@ use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use tx_client::show::Show;
 use tx_client::tmux::{
-    FOLLOW_CHANNEL_OPTION, FOLLOW_PANE_OPTION, FOLLOW_SID_OPTION, FOLLOW_TARGET_OPTION, Ui,
+    PEEK_CHANNEL_OPTION, PEEK_PANE_OPTION, PEEK_SID_OPTION, PEEK_TARGET_OPTION, Ui,
 };
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
@@ -102,28 +102,28 @@ impl Drop for ViewerTerminal {
     }
 }
 
-/// Ensures transient follow options are cleaned up on exit without wiping `@tx-follow-channel`
-/// from a managed `timeline-follow` session during a pane respawn.
+/// Ensures transient peek options are cleaned up on exit without wiping `@tx-peek-channel`
+/// from a managed `timeline-peek` session during a pane respawn.
 struct PaneCleanup<'a> {
     ui: &'a Ui,
     own_pane: Option<String>,
     own_session: Option<String>,
-    owns_follow_session: bool,
+    owns_peek_session: bool,
 }
 
 impl Drop for PaneCleanup<'_> {
     fn drop(&mut self) {
         if let Some(pane) = self.own_pane.as_deref() {
-            self.ui.unset_pane_option(pane, FOLLOW_PANE_OPTION);
-            self.ui.unset_pane_option(pane, FOLLOW_CHANNEL_OPTION);
+            self.ui.unset_pane_option(pane, PEEK_PANE_OPTION);
+            self.ui.unset_pane_option(pane, PEEK_CHANNEL_OPTION);
         }
-        if self.owns_follow_session
+        if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
-            self.ui.unset_session_option(session, FOLLOW_SID_OPTION);
+            self.ui.unset_session_option(session, PEEK_TARGET_OPTION);
+            self.ui.unset_session_option(session, PEEK_SID_OPTION);
         }
-        if self.own_pane.is_some() || self.owns_follow_session {
+        if self.own_pane.is_some() || self.owns_peek_session {
             self.ui.refresh_labels();
         }
     }
@@ -141,7 +141,7 @@ struct ActiveAttach {
     session: String,
 }
 
-/// Creates (or reuses) the managed `timeline-follow[-<key>]` `tx` session and optionally shows it.
+/// Creates (or reuses) the managed `timeline-peek[-<key>]` `tx` session and optionally shows it.
 pub fn open_session(
     core: &TxCore,
     key: Option<&str>,
@@ -150,12 +150,12 @@ pub fn open_session(
     show: Show,
 ) -> Result<Option<String>, String> {
     let ui = Ui::from_core(core);
-    let session_name = focus::follow_session_name(key);
+    let session_name = focus::peek_session_name(key);
     let normalized_key = focus::normalize_key(key);
 
     if !ui.has_session(&session_name) {
         let mut arguments = core.config().cli_arguments();
-        arguments.extend(["timeline".to_owned(), "follow".to_owned()]);
+        arguments.extend(["timeline".to_owned(), "peek".to_owned()]);
         if let Some(channel) = normalized_key {
             arguments.extend(["--key".to_owned(), channel.to_owned()]);
         }
@@ -180,7 +180,7 @@ pub fn open_session(
         ui.set_session_option(&session_name, "status", "off")
             .map_err(|error| error.to_string())?;
         let channel_value = normalized_key.unwrap_or(focus::DEFAULT_KEY);
-        ui.set_session_option(&session_name, FOLLOW_CHANNEL_OPTION, channel_value)
+        ui.set_session_option(&session_name, PEEK_CHANNEL_OPTION, channel_value)
             .map_err(|error| error.to_string())?;
     }
 
@@ -216,36 +216,36 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
 
     let tx_program = tx_core::sdk::tx_bin();
     let tx_arguments = core.config().cli_arguments();
-    let channel_label = focus::follow_session_name(key);
+    let channel_label = focus::peek_session_name(key);
     let channel_value = focus::normalize_key(key).unwrap_or(focus::DEFAULT_KEY);
-    let owns_follow_session = own_session.as_deref() == Some(channel_label.as_str());
+    let owns_peek_session = own_session.as_deref() == Some(channel_label.as_str());
 
     if let Some(pane) = own_pane.as_deref() {
-        let _ = ui.set_pane_option(pane, FOLLOW_PANE_OPTION, "1");
-        let _ = ui.set_pane_option(pane, FOLLOW_CHANNEL_OPTION, channel_value);
+        let _ = ui.set_pane_option(pane, PEEK_PANE_OPTION, "1");
+        let _ = ui.set_pane_option(pane, PEEK_CHANNEL_OPTION, channel_value);
     }
-    if owns_follow_session
+    if owns_peek_session
         && let Some(session) = own_session.as_deref()
     {
-        let _ = ui.set_session_option(session, FOLLOW_CHANNEL_OPTION, channel_value);
+        let _ = ui.set_session_option(session, PEEK_CHANNEL_OPTION, channel_value);
     }
-    if own_pane.is_some() || owns_follow_session {
+    if own_pane.is_some() || owns_peek_session {
         ui.refresh_labels();
     }
     let _cleanup = PaneCleanup {
         ui: &ui,
         own_pane: own_pane.clone(),
         own_session: own_session.clone(),
-        owns_follow_session,
+        owns_peek_session,
     };
 
-    let mut state = FollowerState {
+    let mut state = PeekState {
         ui: &ui,
         key,
         always_interactive: interactive,
         own_tty,
         own_session,
-        owns_follow_session,
+        owns_peek_session,
         tx_program,
         tx_arguments,
         channel_label,
@@ -275,13 +275,13 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
     Ok(())
 }
 
-struct FollowerState<'a> {
+struct PeekState<'a> {
     ui: &'a Ui,
     key: Option<&'a str>,
     always_interactive: bool,
     own_tty: Option<String>,
     own_session: Option<String>,
-    owns_follow_session: bool,
+    owns_peek_session: bool,
     tx_program: PathBuf,
     tx_arguments: Vec<String>,
     channel_label: String,
@@ -301,13 +301,13 @@ struct FollowerState<'a> {
     scroll_offset: usize,
 }
 
-impl FollowerState<'_> {
+impl PeekState<'_> {
     /// One tick of the supervisor loop. Returns `Ok(true)` when the operator asked to quit.
     fn step(&mut self) -> io::Result<bool> {
         // 1. Check whether an active nested tmux client exited on its own.
         if let Some(exited_session) = self.poll_active_exit()? {
             if self.always_interactive {
-                self.clear_follow_target();
+                self.clear_peek_target();
                 if self.ui.has_session(&exited_session)
                     && let Some(focus) = &self.last_seen_focus
                 {
@@ -341,7 +341,7 @@ impl FollowerState<'_> {
                 self.focus_changed_at = Some(Instant::now());
             }
             self.last_seen_focus = current_focus;
-            self.publish_follow_sid();
+            self.publish_peek_sid();
         }
 
         // 4. Reconcile active attachment / stripped capture view / status screen with focus.
@@ -476,7 +476,7 @@ impl FollowerState<'_> {
         let Some(entry) = self.last_seen_focus.clone() else {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             self.draw_status(
                 &self.channel_label.clone(),
                 "waiting for timeline focus",
@@ -489,7 +489,7 @@ impl FollowerState<'_> {
         if self.always_interactive && self.detached_focus_key.as_ref() == Some(&focus_identity) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             self.draw_status(
                 &entry.name,
                 "detached",
@@ -501,7 +501,7 @@ impl FollowerState<'_> {
         if !entry.live {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             let detail = if entry.meta.is_empty() {
                 "ended".to_owned()
             } else {
@@ -533,7 +533,7 @@ impl FollowerState<'_> {
             {
                 self.detach_active();
                 self.displayed_session = None;
-                self.clear_follow_target();
+                self.clear_peek_target();
                 self.draw_status(&entry.name, &reason, "move cursor in timeline  ·  q quit")?;
                 return Ok(());
             }
@@ -547,7 +547,7 @@ impl FollowerState<'_> {
 
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             self.draw_status(
                 &entry.name,
                 "connecting remote proxy...",
@@ -568,7 +568,7 @@ impl FollowerState<'_> {
         if !self.ui.has_session(&entry.name) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             self.draw_status(
                 &entry.name,
                 "session not running",
@@ -587,10 +587,10 @@ impl FollowerState<'_> {
         if self.own_session.as_deref() == Some(target_session) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_follow_target();
+            self.clear_peek_target();
             self.draw_status(
                 target_session,
-                "cannot follow own session",
+                "cannot peek own session",
                 "move cursor in timeline  ·  q quit",
             )?;
             return Ok(());
@@ -610,7 +610,7 @@ impl FollowerState<'_> {
             self.scroll_offset = 0;
             self.last_frame = None;
         }
-        self.publish_follow_target(target_session);
+        self.publish_peek_target(target_session);
         self.has_shown_once = true;
 
         let (columns, rows) = terminal_dimensions();
@@ -750,7 +750,7 @@ impl FollowerState<'_> {
                     active.session = target_session.to_owned();
                 }
                 self.displayed_session = Some(target_session.to_owned());
-                self.publish_follow_target(target_session);
+                self.publish_peek_target(target_session);
                 return Ok(());
             }
             self.detach_active();
@@ -774,7 +774,7 @@ impl FollowerState<'_> {
         });
         self.displayed_session = Some(target_session.to_owned());
         self.has_shown_once = true;
-        self.publish_follow_target(target_session);
+        self.publish_peek_target(target_session);
         Ok(())
     }
 
@@ -800,8 +800,8 @@ impl FollowerState<'_> {
         self.last_frame = None;
     }
 
-    fn publish_follow_sid(&self) {
-        if !self.owns_follow_session {
+    fn publish_peek_sid(&self) {
+        if !self.owns_peek_session {
             return;
         }
         let Some(session) = self.own_session.as_deref() else {
@@ -818,35 +818,35 @@ impl FollowerState<'_> {
                 };
                 let _ = self
                     .ui
-                    .set_session_option(session, FOLLOW_SID_OPTION, token);
+                    .set_session_option(session, PEEK_SID_OPTION, token);
             }
-            None => self.ui.unset_session_option(session, FOLLOW_SID_OPTION),
+            None => self.ui.unset_session_option(session, PEEK_SID_OPTION),
         }
     }
 
-    fn publish_follow_target(&mut self, target_session: &str) {
+    fn publish_peek_target(&mut self, target_session: &str) {
         if self.published_target.as_deref() == Some(target_session) {
             return;
         }
         self.published_target = Some(target_session.to_owned());
-        if self.owns_follow_session
+        if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
             let _ = self
                 .ui
-                .set_session_option(session, FOLLOW_TARGET_OPTION, target_session);
+                .set_session_option(session, PEEK_TARGET_OPTION, target_session);
         }
         self.ui.refresh_labels();
     }
 
-    fn clear_follow_target(&mut self) {
+    fn clear_peek_target(&mut self) {
         if self.published_target.take().is_none() {
             return;
         }
-        if self.owns_follow_session
+        if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
+            self.ui.unset_session_option(session, PEEK_TARGET_OPTION);
         }
         self.ui.refresh_labels();
     }

@@ -10,8 +10,8 @@
 pub mod app;
 pub mod cache;
 pub mod focus;
-pub mod follow;
 pub mod model;
+pub mod peek;
 pub use tx_chat::transcript::{clock, metadata, rows};
 pub mod run;
 pub mod settings;
