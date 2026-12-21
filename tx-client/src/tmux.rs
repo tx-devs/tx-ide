@@ -472,14 +472,15 @@ impl Ui {
     }
 
     /// The session the agent shortcuts (prefix+e, f, u, X) act on from `pane`: the one nested in
-    /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) stands
-    /// for that agent.
+    /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) or
+    /// following a timeline lane ([`FOLLOW_TARGET_OPTION`]) stands for that target.
     pub fn session_in_pane(&self, pane_id: &str) -> Option<String> {
         let session = self
             .inner_for_pane(pane_id)
             .or_else(|| self.display_message("#{session_name}", Some(pane_id)))?;
         Some(
             self.session_option(&session, SHOWS_OPTION)
+                .or_else(|| self.session_option(&session, FOLLOW_TARGET_OPTION))
                 .unwrap_or(session),
         )
     }
