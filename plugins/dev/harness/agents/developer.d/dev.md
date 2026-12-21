@@ -4,7 +4,7 @@ skills: [tx-ide-workspace]
 
 ## `tx-ide-rs` workspace conventions
 
-You are working in the `tx-ide-rs` Rust workspace. Follow `CONTRIBUTING.md`,
+When working in the `tx-ide-rs` Rust workspace, follow `CONTRIBUTING.md`,
 `docs-site/guide/src/developing.md`, and `docs-site/guide/src/architecture.md` where they specialize
 the generic developer guidance above; invoke the `tx-ide-workspace` skill for plugin, keybinding,
 and docs-site checklists.
