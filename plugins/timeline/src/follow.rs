@@ -1,16 +1,28 @@
-//! Live companion session (`tx timeline follow [--key NAME] [--open]`): a separate `tx` process
-//! that attaches a real nested tmux client and switches it whenever the linked timeline's cursor
-//! moves, treating local agents and remote `<host>:<agent>` agents identically.
+//! Live companion session (`tx timeline follow [--key NAME] [--interactive] [--open]`): a
+//! separate `tx` process linked to the timeline's focused lane for both local agents and remote
+//! `<host>:<agent>` agents.
+//!
+//! By default it renders a clean, flicker-free live view of the focused session's conversation
+//! with the bottom Claude / Codex / Antigravity input box stripped, instant scrollback
+//! (`j`/`k`, `Ctrl-u`/`Ctrl-d`, mouse wheel, `G`), and `i`/`Enter` to drop into live interactive
+//! `tmux attach-session` whenever needed (`prefix d` returns to the stripped view). Passing
+//! `--interactive` keeps a nested `tmux attach-session` client attached at all times.
 
 use std::ffi::CStr;
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use tx_client::show::Show;
 use tx_client::tmux::{
@@ -20,6 +32,7 @@ use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 
 use crate::focus::{self, FocusEntry};
+use crate::strip;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 /// Brief settle delay when switching between local or already-proxied sessions during key-repeat.
@@ -28,6 +41,7 @@ const LOCAL_DEBOUNCE: Duration = Duration::from_millis(80);
 const REMOTE_OPEN_DWELL: Duration = Duration::from_millis(350);
 const SWITCH_RETRY_DELAY: Duration = Duration::from_millis(30);
 const DETACH_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MOUSE_WHEEL_LINES: usize = 3;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -59,64 +73,37 @@ fn stdin_tty_path() -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Raw stdin guard used ONLY while no nested `tmux attach-session` child is running.
-/// Restores original termios immediately on drop so tmux inherits a normal terminal.
-struct IdleRawStdin {
-    fd: RawFd,
-    original: libc::termios,
-}
+/// Terminal guard active ONLY while the follower itself owns the TTY (stripped viewer or status
+/// screens). Dropping it restores cooked mode and leaves the alternate screen cleanly before
+/// handing the TTY to a child `tmux attach-session`.
+struct ViewerTerminal;
 
-impl IdleRawStdin {
-    fn enter() -> Option<Self> {
-        let fd = libc::STDIN_FILENO;
-        // SAFETY: standard POSIX termios queries on stdin.
-        unsafe {
-            if libc::isatty(fd) == 0 {
-                return None;
-            }
-            let mut original: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut original) != 0 {
-                return None;
-            }
-            let mut raw = original;
-            libc::cfmakeraw(&mut raw);
-            if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
-                return None;
-            }
-            Some(Self { fd, original })
+impl ViewerTerminal {
+    fn enter() -> io::Result<Option<Self>> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Ok(None);
         }
-    }
-
-    /// Waits up to `timeout` for a single byte from stdin while idle.
-    fn poll_key(&self, timeout: Duration) -> Option<u8> {
-        let mut poll_fd = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: polling valid stdin fd.
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, millis) };
-        if ready <= 0 || (poll_fd.revents & libc::POLLIN) == 0 {
-            return None;
-        }
-        let mut byte = 0u8;
-        // SAFETY: reading 1 byte after POLLIN on stdin.
-        let count = unsafe { libc::read(self.fd, (&mut byte as *mut u8).cast(), 1) };
-        (count == 1).then_some(byte)
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        write!(stdout, "\x1b[?1049h\x1b[?25l")?;
+        execute!(stdout, EnableMouseCapture)?;
+        stdout.flush()?;
+        Ok(Some(Self))
     }
 }
 
-impl Drop for IdleRawStdin {
+impl Drop for ViewerTerminal {
     fn drop(&mut self) {
-        // SAFETY: restoring previously fetched termios on stdin.
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
-        }
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, DisableMouseCapture);
+        let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
     }
 }
 
-/// Ensures `@tx-follow-pane`, `@tx-follow-channel` and `@tx-follow-target` are cleaned up on exit.
+/// Ensures transient follow options are cleaned up on exit without wiping `@tx-follow-channel`
+/// from a managed `timeline-follow` session during a pane respawn.
 struct PaneCleanup<'a> {
     ui: &'a Ui,
     own_pane: Option<String>,
@@ -158,6 +145,7 @@ struct ActiveAttach {
 pub fn open_session(
     core: &TxCore,
     key: Option<&str>,
+    interactive: bool,
     detach: bool,
     show: Show,
 ) -> Result<Option<String>, String> {
@@ -170,6 +158,9 @@ pub fn open_session(
         arguments.extend(["timeline".to_owned(), "follow".to_owned()]);
         if let Some(channel) = normalized_key {
             arguments.extend(["--key".to_owned(), channel.to_owned()]);
+        }
+        if interactive {
+            arguments.push("--interactive".to_owned());
         }
         let program = tx_core::sdk::tx_bin().to_string_lossy().into_owned();
         views::open(
@@ -214,14 +205,14 @@ pub fn open_session(
 }
 
 /// Runs the foreground follower loop in the current pane/terminal.
-pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
+pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()> {
     install_signal_handlers();
 
     let ui = Ui::from_core(core);
     let own_pane = ui.current_pane_id();
     let own_session = ui.current_session_name();
-    let own_tty = stdin_tty_path()
-        .or_else(|| ui.display_message("#{pane_tty}", own_pane.as_deref()));
+    let own_tty =
+        stdin_tty_path().or_else(|| ui.display_message("#{pane_tty}", own_pane.as_deref()));
 
     let tx_program = tx_core::sdk::tx_bin();
     let tx_arguments = core.config().cli_arguments();
@@ -251,6 +242,7 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     let mut state = FollowerState {
         ui: &ui,
         key,
+        always_interactive: interactive,
         own_tty,
         own_session,
         owns_follow_session,
@@ -258,14 +250,18 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
         tx_arguments,
         channel_label,
         active: None,
-        idle_raw: None,
+        viewer_terminal: None,
+        published_target: None,
         last_seen_focus: None,
         focus_changed_at: None,
-        has_attached_once: false,
+        has_shown_once: false,
         detached_focus_key: None,
         pending_proxy: None,
         remote_error: None,
-        last_status_screen: None,
+        last_frame: None,
+        last_resized: None,
+        displayed_session: None,
+        scroll_offset: 0,
     };
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -275,13 +271,14 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     }
 
     state.detach_active();
-    state.idle_raw = None;
+    state.viewer_terminal = None;
     Ok(())
 }
 
 struct FollowerState<'a> {
     ui: &'a Ui,
     key: Option<&'a str>,
+    always_interactive: bool,
     own_tty: Option<String>,
     own_session: Option<String>,
     owns_follow_session: bool,
@@ -289,16 +286,19 @@ struct FollowerState<'a> {
     tx_arguments: Vec<String>,
     channel_label: String,
     active: Option<ActiveAttach>,
-    idle_raw: Option<IdleRawStdin>,
+    viewer_terminal: Option<ViewerTerminal>,
+    published_target: Option<String>,
     last_seen_focus: Option<FocusEntry>,
     focus_changed_at: Option<Instant>,
-    has_attached_once: bool,
-    /// Set when the operator manually detaches (`prefix d`) from a still-live session so we
-    /// don't immediately re-attach until focus changes or Enter is pressed.
+    has_shown_once: bool,
+    /// Set when the operator detaches (`prefix d`) in `--interactive` mode so we don't loop back.
     detached_focus_key: Option<(String, String)>,
     pending_proxy: Option<PendingProxy>,
     remote_error: Option<(String, String)>,
-    last_status_screen: Option<String>,
+    last_frame: Option<String>,
+    last_resized: Option<(String, u16, u16)>,
+    displayed_session: Option<String>,
+    scroll_offset: usize,
 }
 
 impl FollowerState<'_> {
@@ -306,11 +306,17 @@ impl FollowerState<'_> {
     fn step(&mut self) -> io::Result<bool> {
         // 1. Check whether an active nested tmux client exited on its own.
         if let Some(exited_session) = self.poll_active_exit()? {
-            self.clear_follow_target();
-            if self.ui.has_session(&exited_session)
-                && let Some(focus) = &self.last_seen_focus
-            {
-                self.detached_focus_key = Some((focus.sid.clone(), focus.name.clone()));
+            if self.always_interactive {
+                self.clear_follow_target();
+                if self.ui.has_session(&exited_session)
+                    && let Some(focus) = &self.last_seen_focus
+                {
+                    self.detached_focus_key = Some((focus.sid.clone(), focus.name.clone()));
+                }
+            } else {
+                // Returning from an on-demand interactive escape hatch (`i`/`Enter`) back into
+                // the clean stripped-text viewer.
+                self.last_frame = None;
             }
         }
 
@@ -331,40 +337,101 @@ impl FollowerState<'_> {
                 self.detached_focus_key = None;
                 self.pending_proxy = None;
                 self.remote_error = None;
+                self.scroll_offset = 0;
                 self.focus_changed_at = Some(Instant::now());
             }
             self.last_seen_focus = current_focus;
             self.publish_follow_sid();
         }
 
-        // 4. Reconcile active attachment / status screen with the focused lane.
+        // 4. Reconcile active attachment / stripped capture view / status screen with focus.
         self.reconcile()?;
 
-        // 5. Wait for the next tick (listening for idle keypresses only when no child owns stdin).
+        // 5. Wait for the next tick (handling viewer input only when no child tmux owns stdin).
         if self.active.is_some() {
             thread::sleep(POLL_INTERVAL);
             return Ok(false);
         }
 
-        if self.idle_raw.is_none() {
-            self.idle_raw = IdleRawStdin::enter();
-        }
-        let key_byte = match &self.idle_raw {
-            Some(raw) => raw.poll_key(POLL_INTERVAL),
-            None => {
-                thread::sleep(POLL_INTERVAL);
-                None
+        self.ensure_viewer_terminal()?;
+        if event::poll(POLL_INTERVAL)? {
+            if self.handle_viewer_event(event::read()?)? {
+                return Ok(true);
             }
-        };
-        match key_byte {
-            Some(b'q') | Some(0x03) => return Ok(true),
-            Some(b'\r') | Some(b'\n') if self.detached_focus_key.is_some() => {
-                self.detached_focus_key = None;
-                self.focus_changed_at = None;
+            while self.active.is_none() && event::poll(Duration::ZERO)? {
+                if self.handle_viewer_event(event::read()?)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn handle_viewer_event(&mut self, incoming: Event) -> io::Result<bool> {
+        let (_, rows) = terminal_dimensions();
+        let half_page = (rows / 2).max(1);
+        match incoming {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Char('q') => return Ok(true),
+                    KeyCode::Char('c') if control => return Ok(true),
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(1);
+                    }
+                    KeyCode::Char('d') if control => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                    }
+                    KeyCode::Char('u') if control => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                    }
+                    KeyCode::PageDown => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                    }
+                    KeyCode::PageUp => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                    }
+                    KeyCode::Char('G') => self.scroll_offset = 0,
+                    KeyCode::Char('g') => self.scroll_offset = usize::MAX / 2,
+                    KeyCode::Char('i') | KeyCode::Enter => {
+                        if self.always_interactive && self.detached_focus_key.is_some() {
+                            self.detached_focus_key = None;
+                            self.focus_changed_at = None;
+                        } else if let Some(target) = self.displayed_session.clone()
+                            && self.ui.has_session(&target)
+                        {
+                            self.attach_or_switch(&target)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.scroll_offset = self.scroll_offset.saturating_add(MOUSE_WHEEL_LINES);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(MOUSE_WHEEL_LINES);
+                }
+                _ => {}
+            },
+            Event::Resize(_, _) => {
+                self.last_frame = None;
             }
             _ => {}
         }
         Ok(false)
+    }
+
+    fn ensure_viewer_terminal(&mut self) -> io::Result<()> {
+        if self.viewer_terminal.is_none() {
+            self.viewer_terminal = ViewerTerminal::enter()?;
+            self.last_frame = None;
+        }
+        Ok(())
     }
 
     fn poll_active_exit(&mut self) -> io::Result<Option<String>> {
@@ -375,7 +442,7 @@ impl FollowerState<'_> {
             Some(_) => {
                 let session = active.session.clone();
                 self.active = None;
-                self.last_status_screen = None;
+                self.last_frame = None;
                 Ok(Some(session))
             }
             None => Ok(None),
@@ -408,6 +475,8 @@ impl FollowerState<'_> {
     fn reconcile(&mut self) -> io::Result<()> {
         let Some(entry) = self.last_seen_focus.clone() else {
             self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
             self.draw_status(
                 &self.channel_label.clone(),
                 "waiting for timeline focus",
@@ -417,8 +486,10 @@ impl FollowerState<'_> {
         };
 
         let focus_identity = (entry.sid.clone(), entry.name.clone());
-        if self.detached_focus_key.as_ref() == Some(&focus_identity) {
+        if self.always_interactive && self.detached_focus_key.as_ref() == Some(&focus_identity) {
             self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
             self.draw_status(
                 &entry.name,
                 "detached",
@@ -429,6 +500,8 @@ impl FollowerState<'_> {
 
         if !entry.live {
             self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
             let detail = if entry.meta.is_empty() {
                 "ended".to_owned()
             } else {
@@ -447,7 +520,7 @@ impl FollowerState<'_> {
             let proxy_session = tx_client::remote::proxy_session_name(host, agent);
             if self.ui.has_session(&proxy_session) {
                 if self.ready_for_local_switch() {
-                    self.attach_or_switch(&proxy_session)?;
+                    self.show_target(&proxy_session)?;
                 }
                 return Ok(());
             }
@@ -459,11 +532,9 @@ impl FollowerState<'_> {
                 .map(|(_, reason)| reason.clone())
             {
                 self.detach_active();
-                self.draw_status(
-                    &entry.name,
-                    &reason,
-                    "move cursor in timeline  ·  q quit",
-                )?;
+                self.displayed_session = None;
+                self.clear_follow_target();
+                self.draw_status(&entry.name, &reason, "move cursor in timeline  ·  q quit")?;
                 return Ok(());
             }
 
@@ -475,6 +546,8 @@ impl FollowerState<'_> {
             }
 
             self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
             self.draw_status(
                 &entry.name,
                 "connecting remote proxy...",
@@ -494,6 +567,8 @@ impl FollowerState<'_> {
         // Local agent session.
         if !self.ui.has_session(&entry.name) {
             self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
             self.draw_status(
                 &entry.name,
                 "session not running",
@@ -503,13 +578,125 @@ impl FollowerState<'_> {
         }
 
         if self.ready_for_local_switch() {
-            self.attach_or_switch(&entry.name)?;
+            self.show_target(&entry.name)?;
         }
         Ok(())
     }
 
+    fn show_target(&mut self, target_session: &str) -> io::Result<()> {
+        if self.own_session.as_deref() == Some(target_session) {
+            self.detach_active();
+            self.displayed_session = None;
+            self.clear_follow_target();
+            self.draw_status(
+                target_session,
+                "cannot follow own session",
+                "move cursor in timeline  ·  q quit",
+            )?;
+            return Ok(());
+        }
+
+        if self.always_interactive || self.active.is_some() {
+            return self.attach_or_switch(target_session);
+        }
+
+        self.render_stripped_target(target_session)
+    }
+
+    fn render_stripped_target(&mut self, target_session: &str) -> io::Result<()> {
+        self.ensure_viewer_terminal()?;
+        if self.displayed_session.as_deref() != Some(target_session) {
+            self.displayed_session = Some(target_session.to_owned());
+            self.scroll_offset = 0;
+            self.last_frame = None;
+        }
+        self.publish_follow_target(target_session);
+        self.has_shown_once = true;
+
+        let (columns, rows) = terminal_dimensions();
+        if columns == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        // Keep detached targets (especially newly opened remote proxies) sized to our pane width
+        // without disturbing sessions that are already open in another pane.
+        let resize_key = (target_session.to_owned(), columns as u16, rows as u16);
+        if self.last_resized.as_ref() != Some(&resize_key)
+            && !self.ui.session_attached(target_session)
+        {
+            self.ui.quiet(&[
+                "resize-window",
+                "-t",
+                &format!("={target_session}:"),
+                "-x",
+                &columns.to_string(),
+                "-y",
+                &rows.to_string(),
+            ]);
+            self.last_resized = Some(resize_key);
+        }
+
+        let scrollback_start = if self.scroll_offset > 0 {
+            "-2000"
+        } else {
+            "-300"
+        };
+        let Ok(captured) = self.ui.run(&[
+            "capture-pane",
+            "-p",
+            "-e",
+            "-N",
+            "-S",
+            scrollback_start,
+            "-t",
+            &format!("={target_session}:"),
+        ]) else {
+            return Ok(());
+        };
+
+        let lines = strip::prepare_lines(&captured);
+        let max_scroll = lines.len().saturating_sub(rows);
+        if self.scroll_offset > max_scroll {
+            self.scroll_offset = max_scroll;
+        }
+
+        let mut frame = String::with_capacity(columns * rows + 256);
+        frame.push_str("\x1b[H");
+        if self.scroll_offset == 0 {
+            let start = lines.len().saturating_sub(rows);
+            for row_index in 0..rows {
+                if let Some(line) = lines.get(start + row_index) {
+                    frame.push_str(&strip::clip_ansi(line, columns));
+                }
+                frame.push_str("\x1b[0m\x1b[K");
+                if row_index + 1 < rows {
+                    frame.push_str("\r\n");
+                }
+            }
+        } else {
+            let content_rows = rows.saturating_sub(1);
+            let end = lines.len().saturating_sub(self.scroll_offset);
+            let start = end.saturating_sub(content_rows);
+            for row_index in 0..content_rows {
+                if let Some(line) = lines.get(start + row_index) {
+                    frame.push_str(&strip::clip_ansi(line, columns));
+                }
+                frame.push_str("\x1b[0m\x1b[K\r\n");
+            }
+            let bar = format!(
+                "  ↑ {} lines  ·  G live  ·  i interact  ·  q quit",
+                self.scroll_offset
+            );
+            frame.push_str("\x1b[2m");
+            frame.push_str(&strip::clip_ansi(&bar, columns));
+            frame.push_str("\x1b[0m\x1b[K");
+        }
+
+        self.write_frame(frame)
+    }
+
     fn ready_for_local_switch(&self) -> bool {
-        if !self.has_attached_once {
+        if !self.has_shown_once {
             return true;
         }
         self.focus_changed_at
@@ -538,16 +725,6 @@ impl FollowerState<'_> {
     }
 
     fn attach_or_switch(&mut self, target_session: &str) -> io::Result<()> {
-        if self.own_session.as_deref() == Some(target_session) {
-            self.detach_active();
-            self.draw_status(
-                target_session,
-                "cannot follow own session",
-                "move cursor in timeline  ·  q quit",
-            )?;
-            return Ok(());
-        }
-
         if let Some(active) = &self.active
             && active.session == target_session
         {
@@ -572,16 +749,16 @@ impl FollowerState<'_> {
                 if let Some(active) = self.active.as_mut() {
                     active.session = target_session.to_owned();
                 }
+                self.displayed_session = Some(target_session.to_owned());
                 self.publish_follow_target(target_session);
                 return Ok(());
             }
-            // Fall back to a clean respawn if switch-client failed (e.g. client exited mid-race).
             self.detach_active();
         }
 
-        // Restore cooked terminal mode before handing the TTY to tmux.
-        self.idle_raw = None;
-        self.last_status_screen = None;
+        // Restore cooked terminal mode and leave alt-screen before handing the TTY to tmux.
+        self.viewer_terminal = None;
+        self.last_frame = None;
         let child = self
             .ui
             .command(&["attach-session", "-t", &format!("={target_session}")])
@@ -595,7 +772,8 @@ impl FollowerState<'_> {
             child,
             session: target_session.to_owned(),
         });
-        self.has_attached_once = true;
+        self.displayed_session = Some(target_session.to_owned());
+        self.has_shown_once = true;
         self.publish_follow_target(target_session);
         Ok(())
     }
@@ -619,8 +797,7 @@ impl FollowerState<'_> {
                 Ok(None) => thread::sleep(Duration::from_millis(15)),
             }
         }
-        self.clear_follow_target();
-        self.last_status_screen = None;
+        self.last_frame = None;
     }
 
     fn publish_follow_sid(&self) {
@@ -647,7 +824,11 @@ impl FollowerState<'_> {
         }
     }
 
-    fn publish_follow_target(&self, target_session: &str) {
+    fn publish_follow_target(&mut self, target_session: &str) {
+        if self.published_target.as_deref() == Some(target_session) {
+            return;
+        }
+        self.published_target = Some(target_session.to_owned());
         if self.owns_follow_session
             && let Some(session) = self.own_session.as_deref()
         {
@@ -658,7 +839,10 @@ impl FollowerState<'_> {
         self.ui.refresh_labels();
     }
 
-    fn clear_follow_target(&self) {
+    fn clear_follow_target(&mut self) {
+        if self.published_target.take().is_none() {
+            return;
+        }
         if self.owns_follow_session
             && let Some(session) = self.own_session.as_deref()
         {
@@ -668,17 +852,28 @@ impl FollowerState<'_> {
     }
 
     fn draw_status(&mut self, title: &str, detail: &str, hint: &str) -> io::Result<()> {
-        let rendered = format!("{title}\n{detail}\n{hint}");
-        if self.last_status_screen.as_deref() == Some(rendered.as_str()) {
+        self.ensure_viewer_terminal()?;
+        let frame = format!(
+            "\x1b[0m\x1b[2J\x1b[H\r\n  \x1b[1m{title}\x1b[0m\r\n  \x1b[2m{detail}\x1b[0m\r\n\r\n  \x1b[2m{hint}\x1b[0m\r\n"
+        );
+        self.write_frame(frame)
+    }
+
+    fn write_frame(&mut self, frame: String) -> io::Result<()> {
+        if self.last_frame.as_deref() == Some(frame.as_str()) {
             return Ok(());
         }
-        self.last_status_screen = Some(rendered);
         let mut stdout = io::stdout().lock();
-        // Reset terminal attributes, clear screen, move home, show cursor cleanly.
-        write!(
-            stdout,
-            "\x1b[0m\x1b[?1049l\x1b[2J\x1b[H\r\n  \x1b[1m{title}\x1b[0m\r\n  \x1b[2m{detail}\x1b[0m\r\n\r\n  \x1b[2m{hint}\x1b[0m\r\n"
-        )?;
-        stdout.flush()
+        stdout.write_all(frame.as_bytes())?;
+        stdout.flush()?;
+        self.last_frame = Some(frame);
+        Ok(())
+    }
+}
+
+fn terminal_dimensions() -> (usize, usize) {
+    match terminal::size() {
+        Ok((columns, rows)) if columns > 0 && rows > 0 => (usize::from(columns), usize::from(rows)),
+        _ => (80, 24),
     }
 }
