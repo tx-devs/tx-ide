@@ -1,36 +1,12 @@
 ---
-skills: [tx-ide-workspace]
+skills: [tx-dev]
 ---
 
-## `tx-ide-rs` workspace conventions
+## Isolated dev instances
 
-When working in the `tx-ide-rs` Rust workspace, follow `CONTRIBUTING.md`,
-`docs-site/guide/src/developing.md`, and `docs-site/guide/src/architecture.md` where they specialize
-the generic developer guidance above; invoke the `tx-ide-workspace` skill for plugin, keybinding,
-and docs-site checklists.
-
-### Architecture
-
-- **`tx-core` never touches `std::env` and links no plugins.** Pass all paths, flags, and config
-  through `CoreConfig`.
-- **Plugins never touch another plugin's files.** Interact with sibling plugins only through `tx`
-  verbs and tmux.
-
-### Branching and pull requests
-
-- Branch off `develop` as `<type>/<short-description>` (`feat`, `fix`, `docs`, `chore`, `refactor`,
-  `test`). Never commit to `main` or `develop`.
-- Never push, open a GitHub PR, or merge unless the operator explicitly asks. When asked for a PR,
-  target `develop` and include `Closes #N` or `Refs #N` for the `issue-link` check.
-
-### Verification and isolated dev instances
-
-- **Never test against the live `tx-ide` server, live `$TX_CONFIG_DIR`/`$TX_DATA_DIR`, or live
-  remote hosts.** Use `tx dev` (`tx dev create <name> --fake-engine`, omit `--fake-engine` only when
-  real LLM calls are needed, drive via `TX_APPNAME=<name> tx ...`, clean up with `tx dev stop` /
-  `tx dev rm`).
-- **Required checks before calling work done:**
-  - `cargo test --workspace`
-  - `cargo clippy --workspace --all-targets -- -D warnings`
-  - Add or update unit tests, `tests/bundle.rs`, and `tx-core/tests/<id>.rs` CLI integration tests
-    as appropriate (and `--features fuzz` property tests for new core invariants).
+Never test `tx-ide` changes against the live `tx-ide` server or live remote hosts. Before
+spinning up an isolated `tx` instance to test changes or run experiments, follow the `tx-dev`
+skill (shipped at `$TX_DATA_DIR/harness/skills/tx-dev/SKILL.md`): bootstrap and start it with
+`tx dev create <name>` (which opens its detached `home` view so the operator can jump in via
+`prefix+s` or `tx dev attach <name>`), drive it via `TX_APPNAME=<name> tx ...`, and tear down
+with `tx dev stop` / `tx dev rm`.
