@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tx_client::show::Show;
-use tx_client::tmux::{FOLLOW_CHANNEL_OPTION, FOLLOW_PANE_OPTION, FOLLOW_TARGET_OPTION, Ui};
+use tx_client::tmux::{
+    FOLLOW_CHANNEL_OPTION, FOLLOW_PANE_OPTION, FOLLOW_SID_OPTION, FOLLOW_TARGET_OPTION, Ui,
+};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 
@@ -132,6 +134,7 @@ impl Drop for PaneCleanup<'_> {
             && let Some(session) = self.own_session.as_deref()
         {
             self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
+            self.ui.unset_session_option(session, FOLLOW_SID_OPTION);
             self.ui.unset_session_option(session, FOLLOW_CHANNEL_OPTION);
         }
         if self.own_pane.is_some() || self.owns_follow_session {
@@ -332,6 +335,7 @@ impl FollowerState<'_> {
                 self.focus_changed_at = Some(Instant::now());
             }
             self.last_seen_focus = current_focus;
+            self.publish_follow_sid();
         }
 
         // 4. Reconcile active attachment / status screen with the focused lane.
@@ -624,6 +628,30 @@ impl FollowerState<'_> {
         }
         self.clear_follow_target();
         self.last_status_screen = None;
+    }
+
+    fn publish_follow_sid(&self) {
+        if !self.owns_follow_session {
+            return;
+        }
+        let Some(session) = self.own_session.as_deref() else {
+            return;
+        };
+        match &self.last_seen_focus {
+            Some(entry) => {
+                let token = if tx_client::remote::split_target(&entry.name).is_some()
+                    || entry.sid.is_empty()
+                {
+                    entry.name.as_str()
+                } else {
+                    entry.sid.as_str()
+                };
+                let _ = self
+                    .ui
+                    .set_session_option(session, FOLLOW_SID_OPTION, token);
+            }
+            None => self.ui.unset_session_option(session, FOLLOW_SID_OPTION),
+        }
     }
 
     fn publish_follow_target(&self, target_session: &str) {

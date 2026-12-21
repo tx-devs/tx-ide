@@ -34,6 +34,10 @@ pub const FOLLOW_TARGET_OPTION: &str = "@tx-follow-target";
 /// Pane/session option naming the timeline focus channel (`"default"` or `<key>`) followed by
 /// `tx timeline follow`, so pane borders display a distinct follow badge.
 pub const FOLLOW_CHANNEL_OPTION: &str = "@tx-follow-channel";
+/// Session option on a `timeline-follow` session naming the focused lane's agent id (or
+/// `<host>:<agent>` for remotes), kept even when the lane is ended so `prefix+A` still opens its
+/// artifacts.
+pub const FOLLOW_SID_OPTION: &str = "@tx-follow-sid";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).

@@ -23,7 +23,9 @@ use tx_client::render::{
     DIM_FG_ANSI, FG_ANSI, LOCATION_W, RESET_FG, location_text, tag_ansi, tag_hex,
 };
 use tx_client::show::Show;
-use tx_client::tmux::{FOLLOW_CHANNEL_OPTION, FOLLOW_TARGET_OPTION, Ui, shell_quote};
+use tx_client::tmux::{
+    FOLLOW_CHANNEL_OPTION, FOLLOW_SID_OPTION, FOLLOW_TARGET_OPTION, Ui, shell_quote,
+};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, View, ViewKind,
 };
@@ -331,7 +333,10 @@ impl Nav<'_> {
     }
 
     pub fn menu(&self, session: &str, client: &str) -> Result<i32, VerbError> {
-        if let Some(target) = self.ui.session_option(session, FOLLOW_TARGET_OPTION)
+        if let Some(target) = self
+            .ui
+            .session_option(session, FOLLOW_TARGET_OPTION)
+            .or_else(|| self.ui.session_option(session, FOLLOW_SID_OPTION))
             && target != session
         {
             return self.menu(&target, client);
