@@ -5,10 +5,11 @@
 //! hand edit of the file (the panel's `e`, or any editor) is picked up on the refresh tick. A
 //! change that can't be saved (a read-only config) is reported with the YAML to add by hand.
 //!
-//! Enter, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
-//! Enter focuses it (the pane already showing it, else opened from the pane the timeline was
+//! f, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
+//! f focuses it (the pane already showing it, else opened from the pane the timeline was
 //! opened in), a lets the operator pick a pane to attach it into (attach-to), p nest-attaches it
-//! in a full-screen popup. Run in a pane, the loop does it itself. The
+//! in a full-screen popup. Enter focuses the linked `timeline-peek` pane if one is attached
+//! (otherwise it does nothing). Run in a pane, the loop does it itself. The
 //! resident (viewed through a popup) cannot reach the outer client, so it leaves `<mode> <name>`
 //! in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _timeline-attach`, which runs
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
@@ -270,6 +271,10 @@ fn event_loop(
         if let Some(pick) = app.goto.take() {
             jump(app, pick, core, tmux, resident)?;
         }
+        if app.goto_peek {
+            app.goto_peek = false;
+            focus_peek(tmux, resident, focus_key)?;
+        }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
         }
@@ -369,6 +374,44 @@ fn jump(
     };
     if let Err(reason) = outcome {
         app.notice = Some(format!("{}: {reason}", lane.name));
+    }
+    Ok(())
+}
+
+/// Focuses the linked `timeline-peek[-<key>]` pane if it exists and is attached; otherwise
+/// does nothing (leaving the timeline right where it is).
+fn focus_peek(tmux: &Ui, resident: Option<&str>, focus_key: Option<&str>) -> io::Result<()> {
+    let peek_session = focus::peek_session_name(focus_key);
+    if !tmux.has_session(&peek_session) {
+        return Ok(());
+    }
+    match resident {
+        Some(session) => {
+            let client = tmux
+                .session_option(session, CLIENT_OPTION)
+                .or_else(|| tmux.display_message("#{client_name}", None));
+            let Some(client) = client else {
+                return Ok(());
+            };
+            let Some((_, outer_session)) = tmux.outer_client(&client) else {
+                return Ok(());
+            };
+            if tmux.pane_for_session(&peek_session, &outer_session).is_none() {
+                return Ok(());
+            }
+            if tmux
+                .set_session_option(session, GOTO_OPTION, &format!("focus {peek_session}"))
+                .is_ok()
+            {
+                detach_session(tmux, session)?;
+            }
+        }
+        None => {
+            let Some(client) = tmux.display_message("#{client_name}", None) else {
+                return Ok(());
+            };
+            let _ = tmux.focus_session(&client, &peek_session);
+        }
     }
     Ok(())
 }
