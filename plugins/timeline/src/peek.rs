@@ -26,7 +26,7 @@ use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use tx_client::show::Show;
 use tx_client::theme::active;
-use tx_client::tmux::{BADGE_OPTION, KILL_SELF_OPTION, SHOWS_OPTION, TRANSIENT_PANE_OPTION, Ui};
+use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 use tx_core::host::user_config::GlyphTier;
@@ -126,8 +126,8 @@ fn unset_session_option(ui: &Ui, session: &str, option: &str) {
     ui.quiet(&["set-option", "-u", "-t", &format!("={session}:"), option]);
 }
 
-/// Ensures transient peek options are cleaned up on exit without wiping `@tx-badge` or
-/// `@tx-kill-self` from a managed `timeline-peek` session during a pane respawn.
+/// Ensures transient peek options are cleaned up on exit without wiping `@tx-badge`
+/// from a managed `timeline-peek` session during a pane respawn.
 struct PaneCleanup<'a> {
     ui: &'a Ui,
     own_pane: Option<String>,
@@ -138,7 +138,6 @@ struct PaneCleanup<'a> {
 impl Drop for PaneCleanup<'_> {
     fn drop(&mut self) {
         if let Some(pane) = self.own_pane.as_deref() {
-            unset_pane_option(self.ui, pane, TRANSIENT_PANE_OPTION);
             unset_pane_option(self.ui, pane, BADGE_OPTION);
         }
         if self.owns_peek_session
@@ -205,8 +204,6 @@ pub fn open_session(
         let badge = badge_text(key);
         ui.set_session_option(&session_name, BADGE_OPTION, &badge)
             .map_err(|error| error.to_string())?;
-        ui.set_session_option(&session_name, KILL_SELF_OPTION, "1")
-            .map_err(|error| error.to_string())?;
     }
 
     if !detach && ui.inside() {
@@ -246,14 +243,12 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
     let owns_peek_session = own_session.as_deref() == Some(channel_label.as_str());
 
     if let Some(pane) = own_pane.as_deref() {
-        set_pane_option(&ui, pane, TRANSIENT_PANE_OPTION, "1");
         set_pane_option(&ui, pane, BADGE_OPTION, &badge);
     }
     if owns_peek_session
         && let Some(session) = own_session.as_deref()
     {
         let _ = ui.set_session_option(session, BADGE_OPTION, &badge);
-        let _ = ui.set_session_option(session, KILL_SELF_OPTION, "1");
     }
     if own_pane.is_some() || owns_peek_session {
         ui.refresh_labels();

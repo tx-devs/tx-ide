@@ -26,12 +26,6 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 pub const SHOWS_OPTION: &str = "@tx-shows";
 /// Pane or session option carrying a short label rendered as a flush-right chip on pane borders.
 pub const BADGE_OPTION: &str = "@tx-badge";
-/// Session option (`1`) telling `prefix+X` to close this managed session itself rather than
-/// dereferencing [`SHOWS_OPTION`] to kill the session it displays.
-pub const KILL_SELF_OPTION: &str = "@tx-kill-self";
-/// Pane option (`1`) marking a transient nested client pane so `attachment_map` and
-/// `focus_session` ignore it while navigation and border labels still see it.
-pub const TRANSIENT_PANE_OPTION: &str = "@tx-transient-pane";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).
@@ -342,22 +336,23 @@ impl Ui {
     }
 
     /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
-    /// Panes marked with [`TRANSIENT_PANE_OPTION`] are excluded from the attachment map.
     pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
-        let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{TRANSIENT_PANE_OPTION}}}"
-        );
         let (_, sections) = self.quiet_batch(&[
             &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
-            &["list-panes", "-a", "-F", &pane_format],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
+            ],
         ]);
         let targets = sections[0]
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .map(|(name, id)| (name.to_owned(), id.to_owned()))
             .collect();
-        let attachments = group_attachments(parse_attachment_join_filtered(&sections[1], &sections[2], true));
+        let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
         (targets, attachments)
     }
 
@@ -426,17 +421,9 @@ impl Ui {
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep
-    /// first-seen order. Transient panes ([`TRANSIENT_PANE_OPTION`]) are excluded so `focus`
-    /// and picker locations reflect pinned attachments.
+    /// first-seen order.
     pub fn attachment_map(&self) -> Vec<(String, Vec<Location>)> {
-        let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{TRANSIENT_PANE_OPTION}}}"
-        );
-        let (_, sections) = self.quiet_batch(&[
-            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
-            &["list-panes", "-a", "-F", &pane_format],
-        ]);
-        group_attachments(parse_attachment_join_filtered(&sections[0], &sections[1], true))
+        group_attachments(self.attachment_join())
     }
 
     /// Every pane surfacing `name`; empty when detached or attached from a bare terminal.
@@ -903,14 +890,6 @@ pub fn parse_attached_sessions(output: &str) -> HashSet<String> {
 /// `(inner session, hosting pane)` for every pane whose tty is a client's tty. A pane hosting
 /// its own session is dropped.
 pub fn parse_attachment_join(clients: &str, panes: &str) -> Vec<(String, Location)> {
-    parse_attachment_join_filtered(clients, panes, false)
-}
-
-fn parse_attachment_join_filtered(
-    clients: &str,
-    panes: &str,
-    skip_transient: bool,
-) -> Vec<(String, Location)> {
     let mut session_by_tty: HashMap<&str, &str> = HashMap::new();
     for line in clients.lines() {
         if let Some((tty, session)) = line.split_once('\t')
@@ -922,30 +901,16 @@ fn parse_attachment_join_filtered(
     let mut out = Vec::new();
     for line in panes.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        let (pane_tty, host, window_index, window_name, pane_id, pane_index) = match (
-            skip_transient,
-            fields.as_slice(),
-        ) {
-            (false, [pane_tty, host, window_index, window_name, pane_id, pane_index]) => (
-                pane_tty,
-                host,
-                window_index,
-                window_name,
-                pane_id,
-                pane_index,
-            ),
-            (
-                true,
-                [pane_tty, host, window_index, window_name, pane_id, pane_index, transient],
-            ) if *transient != "1" => (
-                pane_tty,
-                host,
-                window_index,
-                window_name,
-                pane_id,
-                pane_index,
-            ),
-            _ => continue,
+        let [
+            pane_tty,
+            host,
+            window_index,
+            window_name,
+            pane_id,
+            pane_index,
+        ] = fields.as_slice()
+        else {
+            continue;
         };
         if let Some(inner) = session_by_tty.get(pane_tty)
             && !inner.is_empty()
