@@ -197,11 +197,10 @@ impl Verb for PaneLabel {
                 tx_id.as_deref(),
                 pane_badge.as_deref(),
             )
-        } else if let Some(badge) = pane_badge.as_deref() {
+        } else if let Some(chips) = badge_chips(pane_badge.as_deref(), None) {
             format!(
-                "#[{}]waiting#[default] #[align=right]{}",
+                "#[{}]waiting#[default] #[align=right]{chips}",
                 theme.tmux_fg_style(Role::Muted),
-                badge_chip(badge),
             )
         } else {
             format!(
@@ -237,9 +236,27 @@ impl Verb for LabelProgram {
     }
 }
 
-/// Renders a generic pane/session `@tx-badge` as an accented pill chip.
-fn badge_chip(text: &str) -> String {
-    format!("#[#{{@tx-chip-style}}] {text} #[default]")
+/// Parses comma-separated `@tx-badge` values from pane and/or session options, deduplicates in
+/// order, and renders each as an accented pill chip.
+fn badge_chips(pane_badges: Option<&str>, session_badges: Option<&str>) -> Option<String> {
+    let mut items: Vec<&str> = Vec::new();
+    for raw in [pane_badges, session_badges].into_iter().flatten() {
+        for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            if !items.contains(&part) {
+                items.push(part);
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .into_iter()
+            .map(|text| format!("#[#{{@tx-chip-style}}] {text} #[default]"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
@@ -254,7 +271,7 @@ fn nested_label(
     pane_badge: Option<&str>,
 ) -> String {
     let session_badge = ui.session_option(inner, BADGE_OPTION);
-    let badge = pane_badge.or(session_badge.as_deref());
+    let chips = badge_chips(pane_badge, session_badge.as_deref());
     let shown = ui.session_option(inner, SHOWS_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
@@ -287,15 +304,15 @@ fn nested_label(
                 remote_label
             } else if let Some(shown) = shown.as_deref() {
                 format!("#[#{{?pane_active,bold,nobold}}]{shown}#[default]")
-            } else if badge.is_some() {
+            } else if chips.is_some() {
                 format!("#[{}]waiting#[default]", theme.tmux_fg_style(Role::Muted))
             } else {
                 format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
             }
         }
     };
-    match badge {
-        Some(text) => format!("{body} #[align=right]{}", badge_chip(text)),
+    match chips {
+        Some(chips) => format!("{body} #[align=right]{chips}"),
         None => body,
     }
 }
