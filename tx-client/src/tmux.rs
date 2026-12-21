@@ -24,20 +24,14 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 /// A view's session option naming the agent of this machine it stands for: tile headers and agent
 /// shortcuts treat the view as that agent.
 pub const SHOWS_OPTION: &str = "@tx-shows";
-/// Pane option (`1`) marking a transient peek pane (`tx timeline peek`) so `attachment_map`
-/// and `focus_session` ignore its nested client while navigation and border labels still see it.
-pub const PEEK_PANE_OPTION: &str = "@tx-peek-pane";
-/// Session option on a `timeline-peek` session naming the local tmux session currently shown
-/// inside it (a local agent or `<agent>@<host>` remote proxy) so outer pane borders display its
-/// live label without making `prefix+X` kill the peeked agent.
-pub const PEEK_TARGET_OPTION: &str = "@tx-peek-target";
-/// Pane/session option naming the timeline focus channel (`"default"` or `<key>`) watched by
-/// `tx timeline peek`, so pane borders display a distinct peek badge.
-pub const PEEK_CHANNEL_OPTION: &str = "@tx-peek-channel";
-/// Session option on a `timeline-peek` session naming the focused lane's agent id (or
-/// `<host>:<agent>` for remotes), kept even when the lane is ended so `prefix+A` still opens its
-/// artifacts.
-pub const PEEK_SID_OPTION: &str = "@tx-peek-sid";
+/// Pane or session option carrying a short label rendered as a flush-right chip on pane borders.
+pub const BADGE_OPTION: &str = "@tx-badge";
+/// Session option (`1`) telling `prefix+X` to close this managed session itself rather than
+/// dereferencing [`SHOWS_OPTION`] to kill the session it displays.
+pub const KILL_SELF_OPTION: &str = "@tx-kill-self";
+/// Pane option (`1`) marking a transient nested client pane so `attachment_map` and
+/// `focus_session` ignore it while navigation and border labels still see it.
+pub const TRANSIENT_PANE_OPTION: &str = "@tx-transient-pane";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).
@@ -308,18 +302,6 @@ impl Ui {
             .map(drop)
     }
 
-    pub fn unset_session_option(&self, name: &str, option: &str) {
-        self.quiet(&["set-option", "-u", "-t", &exact_session_pane(name), option]);
-    }
-
-    pub fn server_option(&self, option: &str) -> Option<String> {
-        non_empty(self.quiet(&["show-options", "-g", "-vq", option]).1.trim())
-    }
-
-    pub fn set_server_option(&self, option: &str, value: &str) -> Result<(), UiError> {
-        self.run(&["set-option", "-g", option, value]).map(drop)
-    }
-
     /// Runs several tmux commands in a single subprocess (`cmd1 ; sep ; cmd2 ; …`), returning one
     /// output section per command.
     pub fn quiet_batch(&self, commands: &[&[&str]]) -> (bool, Vec<String>) {
@@ -350,15 +332,6 @@ impl Ui {
         )
     }
 
-    pub fn set_pane_option(&self, pane: &str, option: &str, value: &str) -> Result<(), UiError> {
-        self.run(&["set-option", "-p", "-t", pane, option, value])
-            .map(drop)
-    }
-
-    pub fn unset_pane_option(&self, pane: &str, option: &str) {
-        self.quiet(&["set-option", "-p", "-u", "-t", pane, option]);
-    }
-
     /// Session name → `$N` id for every live session; empty when there is no server.
     pub fn live_targets(&self) -> HashMap<String, String> {
         let (_, out) = self.quiet(&["list-sessions", "-F", "#{session_name}\t#{session_id}"]);
@@ -369,10 +342,10 @@ impl Ui {
     }
 
     /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
-    /// Panes marked with [`PEEK_PANE_OPTION`] are excluded from the attachment map.
+    /// Panes marked with [`TRANSIENT_PANE_OPTION`] are excluded from the attachment map.
     pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
         let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{PEEK_PANE_OPTION}}}"
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{TRANSIENT_PANE_OPTION}}}"
         );
         let (_, sections) = self.quiet_batch(&[
             &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
@@ -384,7 +357,7 @@ impl Ui {
             .filter_map(|line| line.split_once('\t'))
             .map(|(name, id)| (name.to_owned(), id.to_owned()))
             .collect();
-        let attachments = group_attachments(parse_pinned_attachment_join(&sections[1], &sections[2]));
+        let attachments = group_attachments(parse_attachment_join_filtered(&sections[1], &sections[2], true));
         (targets, attachments)
     }
 
@@ -453,17 +426,17 @@ impl Ui {
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep
-    /// first-seen order. Transient peek panes ([`PEEK_PANE_OPTION`]) are excluded so `focus`
-    /// and picker locations reflect real attachments.
+    /// first-seen order. Transient panes ([`TRANSIENT_PANE_OPTION`]) are excluded so `focus`
+    /// and picker locations reflect pinned attachments.
     pub fn attachment_map(&self) -> Vec<(String, Vec<Location>)> {
         let pane_format = format!(
-            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{PEEK_PANE_OPTION}}}"
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{TRANSIENT_PANE_OPTION}}}"
         );
         let (_, sections) = self.quiet_batch(&[
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
             &["list-panes", "-a", "-F", &pane_format],
         ]);
-        group_attachments(parse_pinned_attachment_join(&sections[0], &sections[1]))
+        group_attachments(parse_attachment_join_filtered(&sections[0], &sections[1], true))
     }
 
     /// Every pane surfacing `name`; empty when detached or attached from a bare terminal.
@@ -476,15 +449,14 @@ impl Ui {
     }
 
     /// The session the agent shortcuts (prefix+e, f, u, X) act on from `pane`: the one nested in
-    /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) or
-    /// peeking a timeline lane ([`PEEK_TARGET_OPTION`]) stands for that target.
+    /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) stands
+    /// for that agent.
     pub fn session_in_pane(&self, pane_id: &str) -> Option<String> {
         let session = self
             .inner_for_pane(pane_id)
             .or_else(|| self.display_message("#{session_name}", Some(pane_id)))?;
         Some(
             self.session_option(&session, SHOWS_OPTION)
-                .or_else(|| self.session_option(&session, PEEK_TARGET_OPTION))
                 .unwrap_or(session),
         )
     }
@@ -931,50 +903,14 @@ pub fn parse_attached_sessions(output: &str) -> HashSet<String> {
 /// `(inner session, hosting pane)` for every pane whose tty is a client's tty. A pane hosting
 /// its own session is dropped.
 pub fn parse_attachment_join(clients: &str, panes: &str) -> Vec<(String, Location)> {
-    let mut session_by_tty: HashMap<&str, &str> = HashMap::new();
-    for line in clients.lines() {
-        if let Some((tty, session)) = line.split_once('\t')
-            && !tty.is_empty()
-        {
-            session_by_tty.insert(tty, session);
-        }
-    }
-    let mut out = Vec::new();
-    for line in panes.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [
-            pane_tty,
-            host,
-            window_index,
-            window_name,
-            pane_id,
-            pane_index,
-        ] = fields.as_slice()
-        else {
-            continue;
-        };
-        if let Some(inner) = session_by_tty.get(pane_tty)
-            && !inner.is_empty()
-            && inner != host
-        {
-            out.push((
-                (*inner).to_owned(),
-                Location {
-                    host: (*host).to_owned(),
-                    window_index: (*window_index).to_owned(),
-                    window_name: (*window_name).to_owned(),
-                    pane_id: (*pane_id).to_owned(),
-                    pane_index: (*pane_index).to_owned(),
-                },
-            ));
-        }
-    }
-    out
+    parse_attachment_join_filtered(clients, panes, false)
 }
 
-/// Like [`parse_attachment_join`], for 7-column pane rows carrying `#{@tx-peek-pane}`: skips
-/// transient peek panes (`"1"`) so `attachment_map` and `focus_session` only see pinned panes.
-fn parse_pinned_attachment_join(clients: &str, panes: &str) -> Vec<(String, Location)> {
+fn parse_attachment_join_filtered(
+    clients: &str,
+    panes: &str,
+    skip_transient: bool,
+) -> Vec<(String, Location)> {
     let mut session_by_tty: HashMap<&str, &str> = HashMap::new();
     for line in clients.lines() {
         if let Some((tty, session)) = line.split_once('\t')
@@ -986,21 +922,31 @@ fn parse_pinned_attachment_join(clients: &str, panes: &str) -> Vec<(String, Loca
     let mut out = Vec::new();
     for line in panes.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [
-            pane_tty,
-            host,
-            window_index,
-            window_name,
-            pane_id,
-            pane_index,
-            peek_flag,
-        ] = fields.as_slice()
-        else {
-            continue;
+        let (pane_tty, host, window_index, window_name, pane_id, pane_index) = match (
+            skip_transient,
+            fields.as_slice(),
+        ) {
+            (false, [pane_tty, host, window_index, window_name, pane_id, pane_index]) => (
+                pane_tty,
+                host,
+                window_index,
+                window_name,
+                pane_id,
+                pane_index,
+            ),
+            (
+                true,
+                [pane_tty, host, window_index, window_name, pane_id, pane_index, transient],
+            ) if *transient != "1" => (
+                pane_tty,
+                host,
+                window_index,
+                window_name,
+                pane_id,
+                pane_index,
+            ),
+            _ => continue,
         };
-        if *peek_flag == "1" {
-            continue;
-        }
         if let Some(inner) = session_by_tty.get(pane_tty)
             && !inner.is_empty()
             && inner != host

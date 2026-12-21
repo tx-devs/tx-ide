@@ -117,14 +117,19 @@ impl FocusEntry {
 /// Writes `entry` to the tmux server's global focus option (best effort when no server runs).
 pub fn publish(ui: &Ui, key: Option<&str>, entry: &FocusEntry) {
     let option = focus_option(key);
-    let _ = ui.set_server_option(&option, &entry.to_json_string());
+    let value = entry.to_json_string();
+    let _ = ui.run(&["set-option", "-g", &option, &value]);
 }
 
 /// Reads the currently published focus entry for `key`, if any.
 pub fn read(ui: &Ui, key: Option<&str>) -> Option<FocusEntry> {
     let option = focus_option(key);
-    let raw = ui.server_option(&option)?;
-    FocusEntry::from_json_str(&raw)
+    let (_, raw) = ui.quiet(&["show-options", "-g", "-vq", &option]);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    FocusEntry::from_json_str(trimmed)
 }
 
 #[cfg(test)]

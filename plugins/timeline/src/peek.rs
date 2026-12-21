@@ -25,11 +25,11 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use tx_client::show::Show;
-use tx_client::tmux::{
-    PEEK_CHANNEL_OPTION, PEEK_PANE_OPTION, PEEK_SID_OPTION, PEEK_TARGET_OPTION, Ui,
-};
+use tx_client::theme::active;
+use tx_client::tmux::{BADGE_OPTION, KILL_SELF_OPTION, SHOWS_OPTION, TRANSIENT_PANE_OPTION, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
+use tx_core::host::user_config::GlyphTier;
 
 use crate::focus::{self, FocusEntry};
 use crate::strip;
@@ -102,8 +102,32 @@ impl Drop for ViewerTerminal {
     }
 }
 
-/// Ensures transient peek options are cleaned up on exit without wiping `@tx-peek-channel`
-/// from a managed `timeline-peek` session during a pane respawn.
+fn badge_text(key: Option<&str>) -> String {
+    let glyph = if active().glyph_tier == GlyphTier::Ascii {
+        "<>"
+    } else {
+        "⇄"
+    };
+    match focus::normalize_key(key) {
+        Some(channel) => format!("{glyph} peek:{channel}"),
+        None => format!("{glyph} peek"),
+    }
+}
+
+fn set_pane_option(ui: &Ui, pane: &str, option: &str, value: &str) {
+    ui.quiet(&["set-option", "-p", "-t", pane, option, value]);
+}
+
+fn unset_pane_option(ui: &Ui, pane: &str, option: &str) {
+    ui.quiet(&["set-option", "-p", "-u", "-t", pane, option]);
+}
+
+fn unset_session_option(ui: &Ui, session: &str, option: &str) {
+    ui.quiet(&["set-option", "-u", "-t", &format!("={session}:"), option]);
+}
+
+/// Ensures transient peek options are cleaned up on exit without wiping `@tx-badge` or
+/// `@tx-kill-self` from a managed `timeline-peek` session during a pane respawn.
 struct PaneCleanup<'a> {
     ui: &'a Ui,
     own_pane: Option<String>,
@@ -114,14 +138,13 @@ struct PaneCleanup<'a> {
 impl Drop for PaneCleanup<'_> {
     fn drop(&mut self) {
         if let Some(pane) = self.own_pane.as_deref() {
-            self.ui.unset_pane_option(pane, PEEK_PANE_OPTION);
-            self.ui.unset_pane_option(pane, PEEK_CHANNEL_OPTION);
+            unset_pane_option(self.ui, pane, TRANSIENT_PANE_OPTION);
+            unset_pane_option(self.ui, pane, BADGE_OPTION);
         }
         if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            self.ui.unset_session_option(session, PEEK_TARGET_OPTION);
-            self.ui.unset_session_option(session, PEEK_SID_OPTION);
+            unset_session_option(self.ui, session, SHOWS_OPTION);
         }
         if self.own_pane.is_some() || self.owns_peek_session {
             self.ui.refresh_labels();
@@ -179,8 +202,10 @@ pub fn open_session(
         .map_err(|error| error.to_string())?;
         ui.set_session_option(&session_name, "status", "off")
             .map_err(|error| error.to_string())?;
-        let channel_value = normalized_key.unwrap_or(focus::DEFAULT_KEY);
-        ui.set_session_option(&session_name, PEEK_CHANNEL_OPTION, channel_value)
+        let badge = badge_text(key);
+        ui.set_session_option(&session_name, BADGE_OPTION, &badge)
+            .map_err(|error| error.to_string())?;
+        ui.set_session_option(&session_name, KILL_SELF_OPTION, "1")
             .map_err(|error| error.to_string())?;
     }
 
@@ -217,17 +242,18 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
     let tx_program = tx_core::sdk::tx_bin();
     let tx_arguments = core.config().cli_arguments();
     let channel_label = focus::peek_session_name(key);
-    let channel_value = focus::normalize_key(key).unwrap_or(focus::DEFAULT_KEY);
+    let badge = badge_text(key);
     let owns_peek_session = own_session.as_deref() == Some(channel_label.as_str());
 
     if let Some(pane) = own_pane.as_deref() {
-        let _ = ui.set_pane_option(pane, PEEK_PANE_OPTION, "1");
-        let _ = ui.set_pane_option(pane, PEEK_CHANNEL_OPTION, channel_value);
+        set_pane_option(&ui, pane, TRANSIENT_PANE_OPTION, "1");
+        set_pane_option(&ui, pane, BADGE_OPTION, &badge);
     }
     if owns_peek_session
         && let Some(session) = own_session.as_deref()
     {
-        let _ = ui.set_session_option(session, PEEK_CHANNEL_OPTION, channel_value);
+        let _ = ui.set_session_option(session, BADGE_OPTION, &badge);
+        let _ = ui.set_session_option(session, KILL_SELF_OPTION, "1");
     }
     if own_pane.is_some() || owns_peek_session {
         ui.refresh_labels();
@@ -307,7 +333,7 @@ impl PeekState<'_> {
         // 1. Check whether an active nested tmux client exited on its own.
         if let Some(exited_session) = self.poll_active_exit()? {
             if self.always_interactive {
-                self.clear_peek_target();
+                self.clear_shows();
                 if self.ui.has_session(&exited_session)
                     && let Some(focus) = &self.last_seen_focus
                 {
@@ -341,7 +367,6 @@ impl PeekState<'_> {
                 self.focus_changed_at = Some(Instant::now());
             }
             self.last_seen_focus = current_focus;
-            self.publish_peek_sid();
         }
 
         // 4. Reconcile active attachment / stripped capture view / status screen with focus.
@@ -476,7 +501,7 @@ impl PeekState<'_> {
         let Some(entry) = self.last_seen_focus.clone() else {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.clear_shows();
             self.draw_status(
                 &self.channel_label.clone(),
                 "waiting for timeline focus",
@@ -489,7 +514,7 @@ impl PeekState<'_> {
         if self.always_interactive && self.detached_focus_key.as_ref() == Some(&focus_identity) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.publish_shows_entry(&entry);
             self.draw_status(
                 &entry.name,
                 "detached",
@@ -501,7 +526,7 @@ impl PeekState<'_> {
         if !entry.live {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.publish_shows_entry(&entry);
             let detail = if entry.meta.is_empty() {
                 "ended".to_owned()
             } else {
@@ -533,7 +558,7 @@ impl PeekState<'_> {
             {
                 self.detach_active();
                 self.displayed_session = None;
-                self.clear_peek_target();
+                self.publish_shows_entry(&entry);
                 self.draw_status(&entry.name, &reason, "move cursor in timeline  ·  q quit")?;
                 return Ok(());
             }
@@ -547,7 +572,7 @@ impl PeekState<'_> {
 
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.publish_shows_entry(&entry);
             self.draw_status(
                 &entry.name,
                 "connecting remote proxy...",
@@ -568,7 +593,7 @@ impl PeekState<'_> {
         if !self.ui.has_session(&entry.name) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.publish_shows_entry(&entry);
             self.draw_status(
                 &entry.name,
                 "session not running",
@@ -587,7 +612,7 @@ impl PeekState<'_> {
         if self.own_session.as_deref() == Some(target_session) {
             self.detach_active();
             self.displayed_session = None;
-            self.clear_peek_target();
+            self.clear_shows();
             self.draw_status(
                 target_session,
                 "cannot peek own session",
@@ -610,7 +635,7 @@ impl PeekState<'_> {
             self.scroll_offset = 0;
             self.last_frame = None;
         }
-        self.publish_peek_target(target_session);
+        self.publish_shows(target_session);
         self.has_shown_once = true;
 
         let (columns, rows) = terminal_dimensions();
@@ -750,7 +775,7 @@ impl PeekState<'_> {
                     active.session = target_session.to_owned();
                 }
                 self.displayed_session = Some(target_session.to_owned());
-                self.publish_peek_target(target_session);
+                self.publish_shows(target_session);
                 return Ok(());
             }
             self.detach_active();
@@ -774,7 +799,7 @@ impl PeekState<'_> {
         });
         self.displayed_session = Some(target_session.to_owned());
         self.has_shown_once = true;
-        self.publish_peek_target(target_session);
+        self.publish_shows(target_session);
         Ok(())
     }
 
@@ -800,53 +825,38 @@ impl PeekState<'_> {
         self.last_frame = None;
     }
 
-    fn publish_peek_sid(&self) {
-        if !self.owns_peek_session {
-            return;
-        }
-        let Some(session) = self.own_session.as_deref() else {
-            return;
+    fn publish_shows_entry(&mut self, entry: &FocusEntry) {
+        let token = if tx_client::remote::split_target(&entry.name).is_some()
+            || entry.sid.is_empty()
+        {
+            entry.name.clone()
+        } else {
+            entry.sid.clone()
         };
-        match &self.last_seen_focus {
-            Some(entry) => {
-                let token = if tx_client::remote::split_target(&entry.name).is_some()
-                    || entry.sid.is_empty()
-                {
-                    entry.name.as_str()
-                } else {
-                    entry.sid.as_str()
-                };
-                let _ = self
-                    .ui
-                    .set_session_option(session, PEEK_SID_OPTION, token);
-            }
-            None => self.ui.unset_session_option(session, PEEK_SID_OPTION),
-        }
+        self.publish_shows(&token);
     }
 
-    fn publish_peek_target(&mut self, target_session: &str) {
-        if self.published_target.as_deref() == Some(target_session) {
+    fn publish_shows(&mut self, target: &str) {
+        if self.published_target.as_deref() == Some(target) {
             return;
         }
-        self.published_target = Some(target_session.to_owned());
+        self.published_target = Some(target.to_owned());
         if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            let _ = self
-                .ui
-                .set_session_option(session, PEEK_TARGET_OPTION, target_session);
+            let _ = self.ui.set_session_option(session, SHOWS_OPTION, target);
         }
         self.ui.refresh_labels();
     }
 
-    fn clear_peek_target(&mut self) {
+    fn clear_shows(&mut self) {
         if self.published_target.take().is_none() {
             return;
         }
         if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            self.ui.unset_session_option(session, PEEK_TARGET_OPTION);
+            unset_session_option(self.ui, session, SHOWS_OPTION);
         }
         self.ui.refresh_labels();
     }

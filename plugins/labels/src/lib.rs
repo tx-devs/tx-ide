@@ -12,7 +12,7 @@ use tx_core::{
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{PEEK_CHANNEL_OPTION, PEEK_TARGET_OPTION, SHOWS_OPTION, Ui};
+use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
 };
@@ -185,7 +185,7 @@ impl Verb for PaneLabel {
         let ui = Ui::from_core(core);
         let theme = active();
         let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
-        let pane_peek_channel = ui.pane_option(pane, PEEK_CHANNEL_OPTION);
+        let pane_badge = ui.pane_option(pane, BADGE_OPTION);
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
@@ -195,13 +195,13 @@ impl Verb for PaneLabel {
                 theme,
                 &inner_name,
                 tx_id.as_deref(),
-                pane_peek_channel.as_deref(),
+                pane_badge.as_deref(),
             )
-        } else if let Some(channel) = pane_peek_channel.as_deref() {
+        } else if let Some(badge) = pane_badge.as_deref() {
             format!(
                 "#[{}]waiting#[default] #[align=right]{}",
                 theme.tmux_fg_style(Role::Muted),
-                peek_badge(theme, channel),
+                badge_chip(badge),
             )
         } else {
             format!(
@@ -237,18 +237,9 @@ impl Verb for LabelProgram {
     }
 }
 
-/// Distinct pill/chip marking a timeline-peek pane so it never blends in with pinned panes.
-fn peek_badge(theme: &tx_client::theme::Theme, channel: &str) -> String {
-    let glyph = if theme.glyph_tier == tx_core::host::user_config::GlyphTier::Ascii {
-        "<>"
-    } else {
-        "⇄"
-    };
-    if channel.is_empty() || channel == "default" {
-        format!("#[#{{@tx-chip-style}}] {glyph} peek #[default]")
-    } else {
-        format!("#[#{{@tx-chip-style}}] {glyph} peek:{channel} #[default]")
-    }
+/// Renders a generic pane/session `@tx-badge` as an accented pill chip.
+fn badge_chip(text: &str) -> String {
+    format!("#[#{{@tx-chip-style}}] {text} #[default]")
 }
 
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
@@ -260,23 +251,19 @@ fn nested_label(
     theme: &tx_client::theme::Theme,
     inner: &str,
     tx_id: Option<&str>,
-    pane_peek_channel: Option<&str>,
+    pane_badge: Option<&str>,
 ) -> String {
-    let session_peek_channel = ui.session_option(inner, PEEK_CHANNEL_OPTION);
-    let peek_channel = pane_peek_channel.or(session_peek_channel.as_deref());
-    let peek_target = ui.session_option(inner, PEEK_TARGET_OPTION);
+    let session_badge = ui.session_option(inner, BADGE_OPTION);
+    let badge = pane_badge.or(session_badge.as_deref());
+    let shown = ui.session_option(inner, SHOWS_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
         .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok())
         .or_else(|| {
-            ui.session_option(inner, SHOWS_OPTION)
-                .and_then(|shown| core.resolve(&shown).and_then(|id| core.get_agent(&id)).ok())
-        })
-        .or_else(|| {
-            peek_target
+            shown
                 .as_deref()
-                .and_then(|shown| core.resolve(shown).and_then(|id| core.get_agent(&id)).ok())
+                .and_then(|target| core.resolve(target).and_then(|id| core.get_agent(&id)).ok())
         });
     let body = match session {
         Some(session) => {
@@ -293,20 +280,22 @@ fn nested_label(
         }
         None => {
             if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
-                peek_target
+                shown
                     .as_deref()
                     .and_then(|target| remote_proxy_label(core, ui, theme, target))
             }) {
                 remote_label
-            } else if peek_channel.is_some() {
+            } else if let Some(shown) = shown.as_deref() {
+                format!("#[#{{?pane_active,bold,nobold}}]{shown}#[default]")
+            } else if badge.is_some() {
                 format!("#[{}]waiting#[default]", theme.tmux_fg_style(Role::Muted))
             } else {
                 format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
             }
         }
     };
-    match peek_channel {
-        Some(channel) => format!("{body} #[align=right]{}", peek_badge(theme, channel)),
+    match badge {
+        Some(text) => format!("{body} #[align=right]{}", badge_chip(text)),
         None => body,
     }
 }
