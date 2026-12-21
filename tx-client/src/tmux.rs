@@ -31,6 +31,9 @@ pub const FOLLOW_PANE_OPTION: &str = "@tx-follow-pane";
 /// inside it (a local agent or `<agent>@<host>` remote proxy) so outer pane borders display its
 /// live label without making `prefix+X` kill the followed agent.
 pub const FOLLOW_TARGET_OPTION: &str = "@tx-follow-target";
+/// Pane/session option naming the timeline focus channel (`"default"` or `<key>`) followed by
+/// `tx timeline follow`, so pane borders display a distinct follow badge.
+pub const FOLLOW_CHANNEL_OPTION: &str = "@tx-follow-channel";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).

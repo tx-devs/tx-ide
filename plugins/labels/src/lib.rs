@@ -12,7 +12,7 @@ use tx_core::{
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{FOLLOW_TARGET_OPTION, SHOWS_OPTION, Ui};
+use tx_client::tmux::{FOLLOW_CHANNEL_OPTION, FOLLOW_TARGET_OPTION, SHOWS_OPTION, Ui};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
 };
@@ -185,10 +185,24 @@ impl Verb for PaneLabel {
         let ui = Ui::from_core(core);
         let theme = active();
         let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
+        let pane_follow_channel = ui.pane_option(pane, FOLLOW_CHANNEL_OPTION);
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            nested_label(core, &ui, theme, &inner_name, tx_id.as_deref())
+            nested_label(
+                core,
+                &ui,
+                theme,
+                &inner_name,
+                tx_id.as_deref(),
+                pane_follow_channel.as_deref(),
+            )
+        } else if let Some(channel) = pane_follow_channel.as_deref() {
+            format!(
+                "{} #[{}]waiting#[default]",
+                follow_badge(theme, channel),
+                theme.tmux_fg_style(Role::Muted),
+            )
         } else {
             format!(
                 "#[{}]{}#[default]",
@@ -223,6 +237,20 @@ impl Verb for LabelProgram {
     }
 }
 
+/// Distinct pill/chip marking a timeline-follow pane so it never blends in with pinned panes.
+fn follow_badge(theme: &tx_client::theme::Theme, channel: &str) -> String {
+    let glyph = if theme.glyph_tier == tx_core::host::user_config::GlyphTier::Ascii {
+        "<>"
+    } else {
+        "⇄"
+    };
+    if channel.is_empty() || channel == "default" {
+        format!("#[#{{@tx-chip-style}}] {glyph} follow #[default]")
+    } else {
+        format!("#[#{{@tx-chip-style}}] {glyph} follow:{channel} #[default]")
+    }
+}
+
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
 /// The state leads, so it is found at the left of a header however wide the pane is. The raw
 /// tmux name when the session has no record.
@@ -232,7 +260,10 @@ fn nested_label(
     theme: &tx_client::theme::Theme,
     inner: &str,
     tx_id: Option<&str>,
+    pane_follow_channel: Option<&str>,
 ) -> String {
+    let session_follow_channel = ui.session_option(inner, FOLLOW_CHANNEL_OPTION);
+    let follow_channel = pane_follow_channel.or(session_follow_channel.as_deref());
     let follow_target = ui.session_option(inner, FOLLOW_TARGET_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
@@ -247,26 +278,37 @@ fn nested_label(
                 .as_deref()
                 .and_then(|shown| core.resolve(shown).and_then(|id| core.get_agent(&id)).ok())
         });
-    let Some(session) = session else {
-        if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
-            follow_target
-                .as_deref()
-                .and_then(|target| remote_proxy_label(core, ui, theme, target))
-        }) {
-            return remote_label;
+    let body = match session {
+        Some(session) => {
+            let mut label = format!(
+                "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
+                state_mark(&session, theme),
+                session.name,
+                state_age(&session, events::now())
+            );
+            for tag in &session.tags {
+                label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+            }
+            label
         }
-        return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
+        None => {
+            if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
+                follow_target
+                    .as_deref()
+                    .and_then(|target| remote_proxy_label(core, ui, theme, target))
+            }) {
+                remote_label
+            } else if follow_channel.is_some() {
+                format!("#[{}]waiting#[default]", theme.tmux_fg_style(Role::Muted))
+            } else {
+                format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
+            }
+        }
     };
-    let mut label = format!(
-        "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
-        state_mark(&session, theme),
-        session.name,
-        state_age(&session, events::now())
-    );
-    for tag in &session.tags {
-        label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+    match follow_channel {
+        Some(channel) => format!("{} {body}", follow_badge(theme, channel)),
+        None => body,
     }
-    label
 }
 
 /// Pane header for a local tmux proxy session showing a remote agent: live remote agent state

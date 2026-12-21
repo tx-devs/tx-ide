@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tx_client::show::Show;
-use tx_client::tmux::{FOLLOW_PANE_OPTION, FOLLOW_TARGET_OPTION, Ui};
+use tx_client::tmux::{FOLLOW_CHANNEL_OPTION, FOLLOW_PANE_OPTION, FOLLOW_TARGET_OPTION, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 
@@ -114,20 +114,27 @@ impl Drop for IdleRawStdin {
     }
 }
 
-/// Ensures `@tx-follow-pane` and `@tx-follow-target` are always cleaned up on exit.
+/// Ensures `@tx-follow-pane`, `@tx-follow-channel` and `@tx-follow-target` are cleaned up on exit.
 struct PaneCleanup<'a> {
     ui: &'a Ui,
     own_pane: Option<String>,
     own_session: Option<String>,
+    owns_follow_session: bool,
 }
 
 impl Drop for PaneCleanup<'_> {
     fn drop(&mut self) {
         if let Some(pane) = self.own_pane.as_deref() {
             self.ui.unset_pane_option(pane, FOLLOW_PANE_OPTION);
+            self.ui.unset_pane_option(pane, FOLLOW_CHANNEL_OPTION);
         }
-        if let Some(session) = self.own_session.as_deref() {
+        if self.owns_follow_session
+            && let Some(session) = self.own_session.as_deref()
+        {
             self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
+            self.ui.unset_session_option(session, FOLLOW_CHANNEL_OPTION);
+        }
+        if self.own_pane.is_some() || self.owns_follow_session {
             self.ui.refresh_labels();
         }
     }
@@ -179,6 +186,9 @@ pub fn open_session(
         .map_err(|error| error.to_string())?;
         ui.set_session_option(&session_name, "status", "off")
             .map_err(|error| error.to_string())?;
+        let channel_value = normalized_key.unwrap_or(focus::DEFAULT_KEY);
+        ui.set_session_option(&session_name, FOLLOW_CHANNEL_OPTION, channel_value)
+            .map_err(|error| error.to_string())?;
     }
 
     if !detach && ui.inside() {
@@ -211,24 +221,37 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     let own_tty = stdin_tty_path()
         .or_else(|| ui.display_message("#{pane_tty}", own_pane.as_deref()));
 
+    let tx_program = tx_core::sdk::tx_bin();
+    let tx_arguments = core.config().cli_arguments();
+    let channel_label = focus::follow_session_name(key);
+    let channel_value = focus::normalize_key(key).unwrap_or(focus::DEFAULT_KEY);
+    let owns_follow_session = own_session.as_deref() == Some(channel_label.as_str());
+
     if let Some(pane) = own_pane.as_deref() {
         let _ = ui.set_pane_option(pane, FOLLOW_PANE_OPTION, "1");
+        let _ = ui.set_pane_option(pane, FOLLOW_CHANNEL_OPTION, channel_value);
+    }
+    if owns_follow_session
+        && let Some(session) = own_session.as_deref()
+    {
+        let _ = ui.set_session_option(session, FOLLOW_CHANNEL_OPTION, channel_value);
+    }
+    if own_pane.is_some() || owns_follow_session {
+        ui.refresh_labels();
     }
     let _cleanup = PaneCleanup {
         ui: &ui,
         own_pane: own_pane.clone(),
         own_session: own_session.clone(),
+        owns_follow_session,
     };
-
-    let tx_program = tx_core::sdk::tx_bin();
-    let tx_arguments = core.config().cli_arguments();
-    let channel_label = focus::follow_session_name(key);
 
     let mut state = FollowerState {
         ui: &ui,
         key,
         own_tty,
         own_session,
+        owns_follow_session,
         tx_program,
         tx_arguments,
         channel_label,
@@ -259,6 +282,7 @@ struct FollowerState<'a> {
     key: Option<&'a str>,
     own_tty: Option<String>,
     own_session: Option<String>,
+    owns_follow_session: bool,
     tx_program: PathBuf,
     tx_arguments: Vec<String>,
     channel_label: String,
@@ -603,19 +627,23 @@ impl FollowerState<'_> {
     }
 
     fn publish_follow_target(&self, target_session: &str) {
-        if let Some(session) = self.own_session.as_deref() {
+        if self.owns_follow_session
+            && let Some(session) = self.own_session.as_deref()
+        {
             let _ = self
                 .ui
                 .set_session_option(session, FOLLOW_TARGET_OPTION, target_session);
-            self.ui.refresh_labels();
         }
+        self.ui.refresh_labels();
     }
 
     fn clear_follow_target(&self) {
-        if let Some(session) = self.own_session.as_deref() {
+        if self.owns_follow_session
+            && let Some(session) = self.own_session.as_deref()
+        {
             self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
-            self.ui.refresh_labels();
         }
+        self.ui.refresh_labels();
     }
 
     fn draw_status(&mut self, title: &str, detail: &str, hint: &str) -> io::Result<()> {
