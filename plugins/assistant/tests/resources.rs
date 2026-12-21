@@ -110,11 +110,9 @@ fn latest_ended_is_the_newest_ended_assistant() {
     assert_eq!(latest_ended(&core).unwrap(), None);
     let older = "00000000-0000-4000-8000-000000000001";
     let newer = "00000000-0000-4000-8000-000000000002";
-    let newest = "00000000-0000-4000-8000-000000000003";
-    plant_ended(&core, older, &["COMMON", "TX-ASSISTANT"], None, 10.0);
-    plant_ended(&core, newer, &["COMMON", "TX-ASSISTANT"], None, 20.0);
-    plant_ended(&core, newest, &[], Some("tx-assistant"), 30.0);
-    // Newer still, but not an assistant: no tx-assistant definition or TX-ASSISTANT role.
+    plant_ended(&core, older, &[], Some("tx-assistant"), 10.0);
+    plant_ended(&core, newer, &[], Some("tx-assistant"), 20.0);
+    // Newer still, but not an assistant: developer definition.
     plant_ended(
         &core,
         "00000000-0000-4000-8000-000000000004",
@@ -124,6 +122,6 @@ fn latest_ended_is_the_newest_ended_assistant() {
     );
     assert_eq!(
         latest_ended(&core).unwrap().map(|id| id.to_string()),
-        Some(newest.to_owned())
+        Some(newer.to_owned())
     );
 }

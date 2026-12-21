@@ -13,7 +13,6 @@ use tx_core::{AgentId, ListFilter, LlmEngineState, TxCore};
 use crate::toggles::Listing;
 
 const ASSISTANT_DEFINITION: &str = "tx-assistant";
-const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
 const ASSISTANT_TAG: &str = "tx-system";
 
 /// One in-flight or completed question to `tx-assistant`.
@@ -153,11 +152,10 @@ fn find_assistant(core: &TxCore) -> Option<AgentId> {
     for id in ids {
         if let Ok(agent) = core.get_agent(&id)
             && agent.state != LlmEngineState::Ended
-            && (agent
+            && agent
                 .definition
                 .as_ref()
                 .is_some_and(|choice| choice.agent == ASSISTANT_DEFINITION)
-                || agent.roles.iter().any(|role| role == ASSISTANT_ROLE))
         {
             return Some(id);
         }
