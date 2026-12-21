@@ -135,7 +135,6 @@ impl Drop for PaneCleanup<'_> {
         {
             self.ui.unset_session_option(session, FOLLOW_TARGET_OPTION);
             self.ui.unset_session_option(session, FOLLOW_SID_OPTION);
-            self.ui.unset_session_option(session, FOLLOW_CHANNEL_OPTION);
         }
         if self.own_pane.is_some() || self.owns_follow_session {
             self.ui.refresh_labels();
