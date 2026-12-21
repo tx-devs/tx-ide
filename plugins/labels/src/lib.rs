@@ -12,7 +12,7 @@ use tx_core::{
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{SHOWS_OPTION, Ui};
+use tx_client::tmux::{FOLLOW_TARGET_OPTION, SHOWS_OPTION, Ui};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
 };
@@ -233,6 +233,7 @@ fn nested_label(
     inner: &str,
     tx_id: Option<&str>,
 ) -> String {
+    let follow_target = ui.session_option(inner, FOLLOW_TARGET_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
@@ -240,9 +241,18 @@ fn nested_label(
         .or_else(|| {
             ui.session_option(inner, SHOWS_OPTION)
                 .and_then(|shown| core.resolve(&shown).and_then(|id| core.get_agent(&id)).ok())
+        })
+        .or_else(|| {
+            follow_target
+                .as_deref()
+                .and_then(|shown| core.resolve(shown).and_then(|id| core.get_agent(&id)).ok())
         });
     let Some(session) = session else {
-        if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner) {
+        if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
+            follow_target
+                .as_deref()
+                .and_then(|target| remote_proxy_label(core, ui, theme, target))
+        }) {
             return remote_label;
         }
         return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");

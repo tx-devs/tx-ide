@@ -24,6 +24,13 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 /// A view's session option naming the agent of this machine it stands for: tile headers and agent
 /// shortcuts treat the view as that agent.
 pub const SHOWS_OPTION: &str = "@tx-shows";
+/// Pane option (`1`) marking a transient follower pane (`tx timeline follow`) so `attachment_map`
+/// and `focus_session` ignore its nested client while navigation and border labels still see it.
+pub const FOLLOW_PANE_OPTION: &str = "@tx-follow-pane";
+/// Session option on a `timeline-follow` session naming the local tmux session currently shown
+/// inside it (a local agent or `<agent>@<host>` remote proxy) so outer pane borders display its
+/// live label without making `prefix+X` kill the followed agent.
+pub const FOLLOW_TARGET_OPTION: &str = "@tx-follow-target";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).
@@ -294,6 +301,18 @@ impl Ui {
             .map(drop)
     }
 
+    pub fn unset_session_option(&self, name: &str, option: &str) {
+        self.quiet(&["set-option", "-u", "-t", &exact_session_pane(name), option]);
+    }
+
+    pub fn server_option(&self, option: &str) -> Option<String> {
+        non_empty(self.quiet(&["show-options", "-g", "-vq", option]).1.trim())
+    }
+
+    pub fn set_server_option(&self, option: &str, value: &str) -> Result<(), UiError> {
+        self.run(&["set-option", "-g", option, value]).map(drop)
+    }
+
     /// Runs several tmux commands in a single subprocess (`cmd1 ; sep ; cmd2 ; …`), returning one
     /// output section per command.
     pub fn quiet_batch(&self, commands: &[&[&str]]) -> (bool, Vec<String>) {
@@ -324,6 +343,15 @@ impl Ui {
         )
     }
 
+    pub fn set_pane_option(&self, pane: &str, option: &str, value: &str) -> Result<(), UiError> {
+        self.run(&["set-option", "-p", "-t", pane, option, value])
+            .map(drop)
+    }
+
+    pub fn unset_pane_option(&self, pane: &str, option: &str) {
+        self.quiet(&["set-option", "-p", "-u", "-t", pane, option]);
+    }
+
     /// Session name → `$N` id for every live session; empty when there is no server.
     pub fn live_targets(&self) -> HashMap<String, String> {
         let (_, out) = self.quiet(&["list-sessions", "-F", "#{session_name}\t#{session_id}"]);
@@ -334,23 +362,22 @@ impl Ui {
     }
 
     /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
+    /// Panes marked with [`FOLLOW_PANE_OPTION`] are excluded from the attachment map.
     pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
+        let pane_format = format!(
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{FOLLOW_PANE_OPTION}}}"
+        );
         let (_, sections) = self.quiet_batch(&[
             &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
-            &[
-                "list-panes",
-                "-a",
-                "-F",
-                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
-            ],
+            &["list-panes", "-a", "-F", &pane_format],
         ]);
         let targets = sections[0]
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .map(|(name, id)| (name.to_owned(), id.to_owned()))
             .collect();
-        let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
+        let attachments = group_attachments(parse_pinned_attachment_join(&sections[1], &sections[2]));
         (targets, attachments)
     }
 
@@ -419,9 +446,17 @@ impl Ui {
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep
-    /// first-seen order.
+    /// first-seen order. Transient follower panes ([`FOLLOW_PANE_OPTION`]) are excluded so `focus`
+    /// and picker locations reflect real attachments.
     pub fn attachment_map(&self) -> Vec<(String, Vec<Location>)> {
-        group_attachments(self.attachment_join())
+        let pane_format = format!(
+            "#{{pane_tty}}\t#{{session_name}}\t#{{window_index}}\t#{{window_name}}\t#{{pane_id}}\t#{{pane_index}}\t#{{{FOLLOW_PANE_OPTION}}}"
+        );
+        let (_, sections) = self.quiet_batch(&[
+            &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            &["list-panes", "-a", "-F", &pane_format],
+        ]);
+        group_attachments(parse_pinned_attachment_join(&sections[0], &sections[1]))
     }
 
     /// Every pane surfacing `name`; empty when detached or attached from a bare terminal.
@@ -910,6 +945,54 @@ pub fn parse_attachment_join(clients: &str, panes: &str) -> Vec<(String, Locatio
         else {
             continue;
         };
+        if let Some(inner) = session_by_tty.get(pane_tty)
+            && !inner.is_empty()
+            && inner != host
+        {
+            out.push((
+                (*inner).to_owned(),
+                Location {
+                    host: (*host).to_owned(),
+                    window_index: (*window_index).to_owned(),
+                    window_name: (*window_name).to_owned(),
+                    pane_id: (*pane_id).to_owned(),
+                    pane_index: (*pane_index).to_owned(),
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Like [`parse_attachment_join`], for 7-column pane rows carrying `#{@tx-follow-pane}`: skips
+/// transient follower panes (`"1"`) so `attachment_map` and `focus_session` only see pinned panes.
+fn parse_pinned_attachment_join(clients: &str, panes: &str) -> Vec<(String, Location)> {
+    let mut session_by_tty: HashMap<&str, &str> = HashMap::new();
+    for line in clients.lines() {
+        if let Some((tty, session)) = line.split_once('\t')
+            && !tty.is_empty()
+        {
+            session_by_tty.insert(tty, session);
+        }
+    }
+    let mut out = Vec::new();
+    for line in panes.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [
+            pane_tty,
+            host,
+            window_index,
+            window_name,
+            pane_id,
+            pane_index,
+            follow_flag,
+        ] = fields.as_slice()
+        else {
+            continue;
+        };
+        if *follow_flag == "1" {
+            continue;
+        }
         if let Some(inner) = session_by_tty.get(pane_tty)
             && !inner.is_empty()
             && inner != host

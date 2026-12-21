@@ -33,6 +33,7 @@ use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
 use super::app::App;
+use super::focus::{self, FocusEntry};
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
@@ -124,13 +125,15 @@ pub fn initial_window(saved: &Values, run: &Values) -> f64 {
 }
 
 /// `run` holds the values the flags give for this run. `resident` is the tmux session name of
-/// a popup-hosted timeline: q and Enter detach it instead of quitting.
+/// a popup-hosted timeline: q and Enter detach it instead of quitting. `focus_key` names the
+/// shared tmux focus channel (`None` / `"default"` -> `@tx-timeline-focus`).
 pub fn run(
     core: &TxCore,
     mut builder: Builder,
     days: f64,
     run: Values,
     resident: Option<&str>,
+    focus_key: Option<&str>,
 ) -> io::Result<()> {
     let tmux = Ui::from_core(core);
     let mut store = store(core)?;
@@ -150,6 +153,7 @@ pub fn run(
             tmux: &tmux,
             store: &mut store,
             resident,
+            focus_key,
         },
     );
     let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -164,6 +168,23 @@ struct Context<'a> {
     tmux: &'a Ui,
     store: &'a mut Store,
     resident: Option<&'a str>,
+    focus_key: Option<&'a str>,
+}
+
+fn sync_focus(
+    app: &App,
+    tmux: &Ui,
+    focus_key: Option<&str>,
+    last_focus: &mut Option<FocusEntry>,
+) {
+    let Some(lane) = app.cursor_lane() else {
+        return;
+    };
+    let entry = FocusEntry::from_lane(lane);
+    if last_focus.as_ref() != Some(&entry) {
+        focus::publish(tmux, focus_key, &entry);
+        *last_focus = Some(entry);
+    }
 }
 
 fn event_loop(
@@ -178,9 +199,12 @@ fn event_loop(
         tmux,
         store,
         resident,
+        focus_key,
     } = context;
     terminal.draw(|frame| ui::render(app, frame))?;
     app.fit_initial();
+    let mut last_focus: Option<FocusEntry> = None;
+    sync_focus(app, tmux, focus_key, &mut last_focus);
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
@@ -203,6 +227,7 @@ fn event_loop(
             while event::poll(Duration::ZERO)? {
                 dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
             }
+            sync_focus(app, tmux, focus_key, &mut last_focus);
         }
         if let Some((sid, name, text)) = app.send_message.take() {
             let outcome = if tx_client::remote::split_target(&name).is_some() {
@@ -254,6 +279,7 @@ fn event_loop(
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
+                sync_focus(app, tmux, focus_key, &mut last_focus);
             }
             next_tick = Instant::now() + TICK;
         }
@@ -263,6 +289,8 @@ fn event_loop(
             detach_session(tmux, session)?;
             app.quit = false;
             pending_event = wait_while_detached(tmux, session)?;
+            last_focus = None;
+            sync_focus(app, tmux, focus_key, &mut last_focus);
             next_tick = Instant::now();
         }
     }
