@@ -584,13 +584,7 @@ impl FollowerState<'_> {
         self.last_status_screen = None;
         let child = self
             .ui
-            .command(&[
-                "attach-session",
-                "-f",
-                "ignore-size",
-                "-t",
-                &format!("={target_session}"),
-            ])
+            .command(&["attach-session", "-t", &format!("={target_session}")])
             .env_remove("TMUX")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
