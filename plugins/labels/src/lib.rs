@@ -199,9 +199,9 @@ impl Verb for PaneLabel {
             )
         } else if let Some(channel) = pane_follow_channel.as_deref() {
             format!(
-                "{} #[{}]waiting#[default]",
-                follow_badge(theme, channel),
+                "#[{}]waiting#[default] #[align=right]{}",
                 theme.tmux_fg_style(Role::Muted),
+                follow_badge(theme, channel),
             )
         } else {
             format!(
@@ -306,7 +306,7 @@ fn nested_label(
         }
     };
     match follow_channel {
-        Some(channel) => format!("{} {body}", follow_badge(theme, channel)),
+        Some(channel) => format!("{body} #[align=right]{}", follow_badge(theme, channel)),
         None => body,
     }
 }
