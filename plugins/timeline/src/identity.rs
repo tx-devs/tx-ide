@@ -99,11 +99,14 @@ impl LaneIdentity {
     }
 }
 
-/// Per-`focus_key` persistent store of manual lane importance levels.
+/// Per-`focus_key` persistent store of manual lane importance levels, fold states, and per-group
+/// lane ordering.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityStore {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, LaneIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_order: BTreeMap<String, Vec<String>>,
 }
 
 /// File path for a focus key's identity store under the timeline plugin's data directory.
@@ -175,6 +178,18 @@ impl IdentityStore {
     pub fn clear(&mut self, sid: &str) {
         self.sessions.remove(sid);
     }
+
+    pub fn group_order(&self, group: &str) -> Option<&[String]> {
+        self.group_order.get(group).map(Vec::as_slice)
+    }
+
+    pub fn set_group_order(&mut self, group: &str, order: Vec<String>) {
+        if order.is_empty() {
+            self.group_order.remove(group);
+        } else {
+            self.group_order.insert(group.to_owned(), order);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +202,7 @@ mod tests {
         let mut default_store = IdentityStore::default();
         default_store.set_level("sid-a", Some(Importance::Top));
         default_store.set_level("sid-b", Some(Importance::Low));
+        default_store.set_group_order("tx-ide", vec!["sid-b".into(), "sid-a".into()]);
         default_store.save(dir.path(), None).unwrap();
 
         let mut work_store = IdentityStore::default();
@@ -196,6 +212,10 @@ mod tests {
         let loaded_default = IdentityStore::load(dir.path(), None);
         assert_eq!(loaded_default.level_of("sid-a"), Some(Importance::Top));
         assert_eq!(loaded_default.level_of("sid-b"), Some(Importance::Low));
+        assert_eq!(
+            loaded_default.group_order("tx-ide"),
+            Some(&["sid-b".to_owned(), "sid-a".to_owned()][..])
+        );
 
         let loaded_work = IdentityStore::load(dir.path(), Some("work"));
         assert_eq!(loaded_work.level_of("sid-a"), Some(Importance::Mid));
