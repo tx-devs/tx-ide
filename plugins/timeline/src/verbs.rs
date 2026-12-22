@@ -33,7 +33,7 @@ const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
-usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--level 1|2|3] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
        tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]
        tx timeline level <session> [1|2|3|clear] [--key NAME]
        tx timeline health
@@ -93,8 +93,6 @@ pub struct Options {
     pub now: Option<f64>,
     /// Shared focus channel key (`--key NAME`); `None` uses the default channel.
     pub key: Option<String>,
-    /// Initial deepest visible importance level override (`--level 1|2|3`).
-    pub level: Option<String>,
     /// Emit extended remote-sync fields (`work`, `waiting`, `waiting_on`, `metadata`).
     pub extended: bool,
 }
@@ -109,7 +107,6 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         rows: DEFAULT_SNAPSHOT_ROWS,
         now: None,
         key: None,
-        level: None,
         extended: false,
     };
     let mut argv = argv.iter();
@@ -152,11 +149,6 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
             "--key" => {
                 focus::validate_key(value)?;
                 options.key = Some(value.clone());
-            }
-            "--level" => {
-                let parsed = Importance::parse(value)
-                    .ok_or_else(|| bad("expected 1, 2 or 3"))?;
-                options.level = Some(parsed.number().to_string());
             }
             _ => unreachable!("allowed flags are matched above"),
         }
@@ -330,7 +322,6 @@ impl Verb for Timeline {
             "--days",
             "--last",
             "--key",
-            "--level",
             "--snapshot",
             "--cols",
             "--rows",
@@ -350,9 +341,6 @@ impl Verb for Timeline {
         let mut flags = Values::new();
         if let Some(last) = options.last {
             flags.insert("window".to_owned(), Value::String(last));
-        }
-        if let Some(level) = options.level {
-            flags.insert("visible_level".to_owned(), Value::String(level));
         }
         if options.snapshot {
             let now = options.now.unwrap_or_else(tx_core::events::now);

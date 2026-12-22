@@ -33,11 +33,18 @@ pub enum RowItem {
     Lane(usize),
 }
 
-/// Display metadata for a single lane row with its resolved importance level.
+/// Display metadata for a single lane row with its resolved importance level and per-session
+/// fold state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneRow {
     pub index: usize,
     pub level: Importance,
+    /// Number of deeper lanes currently folded under this lane (0 when open or leaf).
+    pub hidden_children: usize,
+    /// Whether this lane has at least one deeper lane immediately beneath it in its group.
+    pub has_nested: bool,
+    /// Nearest preceding lane in the same group with a strictly shallower level, if any.
+    pub enclosing_parent: Option<usize>,
 }
 
 /// Group header or lane row with importance level metadata.
@@ -386,13 +393,9 @@ impl App {
         self.identity.get(&lane.sid)
     }
 
-    pub fn visible_level(&self) -> Importance {
-        self.settings.visible_level
-    }
-
     /// All filtered lanes in each group, ordered in parent-child order with resolved importance
-    /// levels (before `visible_level` filtering).
-    fn group_lane_rows(&self) -> Vec<(usize, Vec<LaneRow>)> {
+    /// levels (before per-session fold filtering).
+    fn group_lane_levels(&self) -> Vec<(usize, Vec<(usize, Importance)>)> {
         let mut groups = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
             let lanes: Vec<usize> = self
@@ -432,7 +435,7 @@ impl App {
         groups
     }
 
-    fn order_group_lanes(&self, lanes: &[usize]) -> Vec<LaneRow> {
+    fn order_group_lanes(&self, lanes: &[usize]) -> Vec<(usize, Importance)> {
         let by_sid: HashMap<&str, usize> = lanes
             .iter()
             .map(|&index| (self.payload.lanes[index].sid.as_str(), index))
@@ -474,14 +477,14 @@ impl App {
         default_level: Importance,
         children_of: &HashMap<usize, Vec<usize>>,
         visited: &mut HashSet<usize>,
-        out: &mut Vec<LaneRow>,
+        out: &mut Vec<(usize, Importance)>,
     ) {
         if !visited.insert(index) {
             return;
         }
         let sid = &self.payload.lanes[index].sid;
         let level = self.identity.level_of(sid).unwrap_or(default_level);
-        out.push(LaneRow { index, level });
+        out.push((index, level));
         let child_default = level.next_deeper();
         if let Some(children) = children_of.get(&index) {
             for &child in children {
@@ -490,39 +493,55 @@ impl App {
         }
     }
 
-    /// Total lanes per group before `visible_level` filtering, so headers show `(shown/total)`.
+    /// Total lanes per group before per-session fold filtering, so headers show `(shown/total)`.
     pub fn group_total_counts(&self) -> Vec<usize> {
         let mut totals = vec![0; self.payload.groups.len()];
-        for (group_index, lanes) in self.group_lane_rows() {
+        for (group_index, lanes) in self.group_lane_levels() {
             totals[group_index] = lanes.len();
         }
         totals
     }
 
-    /// Deepest importance level present across all filtered lanes.
-    fn max_present_level(&self) -> Importance {
-        self.group_lane_rows()
-            .into_iter()
-            .flat_map(|(_, lanes)| lanes.into_iter().map(|row| row.level))
-            .max()
-            .unwrap_or(Importance::Top)
-    }
-
-    /// Group headers and visible lanes after `visible_level` filtering (search shows all levels).
+    /// Group headers and visible lanes after per-session folding (search shows folded lanes too).
     pub fn row_entries(&self) -> Vec<RowEntry> {
-        let max_level = self.visible_level();
         let searching = !self.search.is_empty();
         let mut entries = Vec::new();
-        for (group_index, lanes) in self.group_lane_rows() {
-            let shown: Vec<LaneRow> = lanes
-                .into_iter()
-                .filter(|row| searching || row.level <= max_level)
-                .collect();
-            if shown.is_empty() {
-                continue;
-            }
+        for (group_index, lanes) in self.group_lane_levels() {
             entries.push(RowEntry::Group(group_index));
-            entries.extend(shown.into_iter().map(RowEntry::Lane));
+            let mut parent_stack: Vec<(usize, Importance)> = Vec::new();
+            let mut position = 0;
+            while position < lanes.len() {
+                let (index, level) = lanes[position];
+                while parent_stack
+                    .last()
+                    .is_some_and(|&(_, stack_level)| stack_level >= level)
+                {
+                    parent_stack.pop();
+                }
+                let enclosing_parent = parent_stack.last().map(|&(parent_index, _)| parent_index);
+                let mut nested_count = 0;
+                while position + 1 + nested_count < lanes.len()
+                    && lanes[position + 1 + nested_count].1 > level
+                {
+                    nested_count += 1;
+                }
+                let collapsed = nested_count > 0
+                    && !searching
+                    && self.identity.is_collapsed(&self.payload.lanes[index].sid);
+                entries.push(RowEntry::Lane(LaneRow {
+                    index,
+                    level,
+                    hidden_children: if collapsed { nested_count } else { 0 },
+                    has_nested: nested_count > 0,
+                    enclosing_parent,
+                }));
+                if collapsed {
+                    position += 1 + nested_count;
+                } else {
+                    parent_stack.push((index, level));
+                    position += 1;
+                }
+            }
         }
         entries
     }
@@ -773,30 +792,43 @@ impl App {
         }
     }
 
-    /// `h`: close one visible importance level (`3 → 2 → 1`), skipping empty levels above the
-    /// deepest level currently present so the first press always takes effect.
+    fn cursor_lane_row(&self) -> Option<LaneRow> {
+        let cursor = self.cursor?;
+        self.row_entries().into_iter().find_map(|entry| match entry {
+            RowEntry::Lane(row) if row.index == cursor => Some(row),
+            _ => None,
+        })
+    }
+
+    /// `h`: fold deeper lanes under the cursor lane only (or, if already folded or a leaf, fold
+    /// its enclosing shallower lane and move cursor there). Never affects other branches.
     fn close_level(&mut self) {
-        let effective = self.visible_level().min(self.max_present_level());
-        let next = match effective {
-            Importance::Low => Importance::Mid,
-            Importance::Mid | Importance::Top => Importance::Top,
+        let Some(row) = self.cursor_lane_row() else {
+            return;
         };
-        if next != self.visible_level() {
-            self.set_for_run("visible_level", next.number().to_string().into());
+        if row.has_nested && row.hidden_children == 0 {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, Some(true));
+            self.identity_dirty = true;
+        } else if let Some(parent_index) = row.enclosing_parent {
+            let parent_sid = self.payload.lanes[parent_index].sid.clone();
+            self.identity.set_collapsed(&parent_sid, Some(true));
+            self.cursor = Some(parent_index);
+            self.identity_dirty = true;
+            self.ensure_cursor_row_visible();
         }
     }
 
-    /// `l`: open one deeper importance level (`1 → 2 → 3`) up to the deepest level present.
+    /// `l`: unfold deeper lanes under the cursor lane only. Never affects other branches.
     fn open_level(&mut self) {
-        let max_present = self.max_present_level();
-        if self.visible_level() >= max_present {
+        let Some(row) = self.cursor_lane_row() else {
             return;
-        }
-        let next = match self.visible_level() {
-            Importance::Top => Importance::Mid,
-            Importance::Mid | Importance::Low => Importance::Low,
         };
-        self.set_for_run("visible_level", next.number().to_string().into());
+        if row.hidden_children > 0 {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, None);
+            self.identity_dirty = true;
+        }
     }
 
     fn set_cursor_importance(&mut self, importance: Importance) {
@@ -807,10 +839,6 @@ impl App {
         let target = self.payload.lanes[index].target();
         self.identity.set_level(&sid, Some(importance));
         self.identity_dirty = true;
-        // Keep the lane visible if the operator just moved it to a deeper level than currently open.
-        if importance > self.visible_level() {
-            self.set_for_run("visible_level", importance.number().to_string().into());
-        }
         self.status = Some(format!(
             "{target}: level {} ({})",
             importance.number(),
@@ -1146,14 +1174,6 @@ impl App {
             scale.trim_end_matches('0').trim_end_matches('.')
         );
         let mut flags: Vec<String> = Vec::new();
-        if self.visible_level() < self.max_present_level() {
-            let label = match self.visible_level() {
-                Importance::Top => "lvl:1",
-                Importance::Mid => "lvl:1-2",
-                Importance::Low => "lvl:all",
-            };
-            flags.push(label.to_owned());
-        }
         if let Some(host) = &self.host_filter {
             flags.push(format!("host:{host}"));
         }
@@ -1664,7 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn hl_closes_and_opens_importance_levels_and_search_shows_all() {
+    fn hl_folds_and_unfolds_only_the_selected_session_branch() {
         let mut world = payload();
         let mut child = lane("worker", "alpha", 40.0, 500.0);
         child.parent_sid = Some("sid-one".into());
@@ -1672,31 +1692,36 @@ mod tests {
         let mut grandchild = lane("subworker", "alpha", 60.0, 500.0);
         grandchild.parent_sid = Some("sid-worker".into());
         grandchild.parent_name = Some("worker".into());
+        let mut beta_child = lane("beta-worker", "beta", 80.0, 550.0);
+        beta_child.parent_sid = Some("sid-two".into());
+        beta_child.parent_name = Some("two".into());
         world.lanes.push(child);
         world.lanes.push(grandchild);
+        world.lanes.push(beta_child);
 
         let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
         app.geometry.canvas = Rect::new(20, 3, 60, 10);
         app.geometry.lanes = Rect::new(0, 3, 80, 10);
         app.fit_initial();
 
-        // All 3 levels visible by default: one (L1), worker (L2), subworker (L3), two (L1).
-        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1]);
-        assert_eq!(app.visible_level(), Importance::Low);
+        // Visible: alpha [one(0), worker(2), subworker(3)], beta [two(1), beta-worker(4)].
+        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1, 4]);
 
-        // `h` closes level 3 first -> shows L1 + L2.
+        // `h` on `one` folds ONLY alpha's nested lanes; beta stays completely open.
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
-        assert_eq!(app.visible_level(), Importance::Mid);
-        assert_eq!(app.visible_lanes(), vec![0, 2, 1]);
-        assert!(app.hint_line().contains("lvl:1-2"));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+        assert!(app.identity.is_collapsed("sid-one"));
+        assert!(!app.identity.is_collapsed("sid-two"));
 
-        // `h` again closes level 2 -> shows only top-level L1 lanes.
-        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
-        assert_eq!(app.visible_level(), Importance::Top);
-        assert_eq!(app.visible_lanes(), vec![0, 1]);
-        assert!(app.hint_line().contains("lvl:1"));
+        // Pressing `2` on `beta-worker` (or `two`) never unfolds `one`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.cursor, Some(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert!(app.identity.is_collapsed("sid-one"));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('0')));
 
-        // Search still finds hidden deeper-level lanes.
+        // Search still finds folded lanes inside `one`.
         app.handle_key(KeyEvent::from(KeyCode::Char('/')));
         for character in "subworker".chars() {
             app.handle_key(KeyEvent::from(KeyCode::Char(character)));
@@ -1704,45 +1729,39 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.visible_lanes(), vec![3]);
         app.handle_key(KeyEvent::from(KeyCode::Esc));
-        assert_eq!(app.visible_lanes(), vec![0, 1]);
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
 
-        // `l` opens level 2, then level 3.
+        // `l` on `one` unfolds ONLY `one`.
+        app.cursor = Some(0);
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
-        assert_eq!(app.visible_level(), Importance::Mid);
-        assert_eq!(app.visible_lanes(), vec![0, 2, 1]);
-        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
-        assert_eq!(app.visible_level(), Importance::Low);
-        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1]);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1, 4]);
+
+        // `h` on `worker` (L2) folds ONLY `subworker` (L3); `one` and beta stay open.
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+
+        // Another `h` on already-folded `worker` folds its enclosing `one` and moves cursor to `one`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.cursor, Some(0));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
     }
 
     #[test]
-    fn number_keys_set_lane_levels_and_skip_empty_levels_on_h() {
+    fn number_keys_only_change_cursor_lane_level() {
         let mut app = app();
-        // Start with only L1 lanes; move `two` to L2 -> `h` immediately drops straight to L1.
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         app.handle_key(KeyEvent::from(KeyCode::Char('2')));
         assert_eq!(app.identity.level_of("sid-two"), Some(Importance::Mid));
         assert!(app.identity_dirty);
         assert!(app.status_line().contains("level 2"));
 
-        // `h` jumps straight from default visible_level=3 to 1 because max present is 2.
-        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
-        assert_eq!(app.visible_level(), Importance::Top);
-        assert_eq!(app.visible_lanes(), vec![0]);
-
-        // `l` re-opens level 2 immediately.
-        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
-        assert_eq!(app.visible_level(), Importance::Mid);
-        assert_eq!(app.visible_lanes(), vec![0, 1]);
-
-        // Pressing `3` while visible_level is 2 keeps the lane visible by bumping visible_level.
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         app.handle_key(KeyEvent::from(KeyCode::Char('3')));
         assert_eq!(app.identity.level_of("sid-two"), Some(Importance::Low));
-        assert_eq!(app.visible_level(), Importance::Low);
-        assert_eq!(app.visible_lanes(), vec![0, 1]);
 
-        // `0` restores automatic level.
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert_eq!(app.identity.level_of("sid-two"), Some(Importance::Top));
+
         app.handle_key(KeyEvent::from(KeyCode::Char('0')));
         assert_eq!(app.identity.level_of("sid-two"), None);
     }

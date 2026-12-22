@@ -10,7 +10,6 @@ settings:
   engine_icons: true             # show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name
   attached_marker: true          # show the attached marker (◫) beside lanes that have an attached tmux client
   host_column: false             # show a plain host column (local / remote host) beside lane names when remotes exist
-  visible_level: "3"             # deepest importance level shown on startup: 1 (top only), 2, or 3 (all); h/l closes and opens levels
   arrows: true                   # message and spawn arrows between lanes; false: only a selected one shows
   keys:
     open: T                      # prefix+T: the timeline in a popup

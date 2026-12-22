@@ -178,39 +178,12 @@ fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
     assert!(work_all.contains("● lead"), "{work_all}");
     assert!(work_all.contains("○     ▸ worker"), "{work_all}");
 
-    // Closing to level 2 hides level 3 `worker` under `--key work` and shows `ALPHA (1/2)`.
-    let work_level2 = stdout(&utc(
-        &cli,
-        &[
-            "timeline",
-            "--snapshot",
-            "--key",
-            "work",
-            "--level",
-            "2",
-            "--days",
-            "1",
-            "--last",
-            "4h",
-            "--cols",
-            "120",
-            "--rows",
-            "20",
-            "--now",
-            &now,
-        ],
-    ));
-    assert!(work_level2.contains("ALPHA (1/2)"), "{work_level2}");
-    assert!(!work_level2.contains("worker"), "{work_level2}");
-
     // Default focus key remains independent (`worker` stays at automatic level 2).
-    let default_level2 = stdout(&utc(
+    let default_all = stdout(&utc(
         &cli,
         &[
             "timeline",
             "--snapshot",
-            "--level",
-            "2",
             "--days",
             "1",
             "--last",
@@ -223,5 +196,5 @@ fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
             &now,
         ],
     ));
-    assert!(default_level2.contains("○   ▸ worker"), "{default_level2}");
+    assert!(default_all.contains("○   ▸ worker"), "{default_all}");
 }

@@ -82,6 +82,15 @@ fn level_prefix(level: Importance, ascii: bool) -> String {
     format!("{pad}{glyph} ")
 }
 
+/// Suffix appended when deeper lanes are folded under this lane (` (+2)`).
+fn collapsed_suffix(hidden_children: usize) -> String {
+    if hidden_children > 0 {
+        format!(" (+{hidden_children})")
+    } else {
+        String::new()
+    }
+}
+
 fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
     let entries = app.row_entries();
     let visible_rows: Vec<LaneRow> = entries
@@ -105,7 +114,9 @@ fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
     let max_text_width = visible_rows
         .iter()
         .map(|&row| {
-            level_prefix(row.level, ascii).width() + app.payload.lanes[row.index].name.width()
+            level_prefix(row.level, ascii).width()
+                + app.payload.lanes[row.index].name.width()
+                + collapsed_suffix(row.hidden_children).width()
         })
         .max()
         .unwrap_or(0);
@@ -744,6 +755,7 @@ fn draw_lane(
 
     if layout.name_room > 0 {
         let prefix = level_prefix(row.level, ascii);
+        let suffix = collapsed_suffix(row.hidden_children);
         let mut cursor_x = app.geometry.lanes.x + layout.name_offset;
         let mut remaining = layout.name_room;
         if !prefix.is_empty() && remaining > 0 {
@@ -757,8 +769,25 @@ fn draw_lane(
             remaining = remaining.saturating_sub(prefix_width);
         }
         if remaining > 0 {
-            let name = truncate_middle(&lane.name, remaining, glyphs.ellipsis);
-            buffer.set_stringn(cursor_x, y, &name, remaining, name_style);
+            let suffix_width = suffix.width();
+            let show_suffix = suffix_width > 0 && remaining > suffix_width + 3;
+            let name_budget = if show_suffix {
+                remaining - suffix_width
+            } else {
+                remaining
+            };
+            let name = truncate_middle(&lane.name, name_budget, glyphs.ellipsis);
+            let drawn_name = name.width().min(name_budget);
+            buffer.set_stringn(cursor_x, y, &name, drawn_name, name_style);
+            if show_suffix {
+                buffer.set_stringn(
+                    cursor_x + drawn_name as u16,
+                    y,
+                    &suffix,
+                    suffix_width,
+                    theme.style(Role::Muted),
+                );
+            }
         }
     }
 
@@ -1429,19 +1458,19 @@ mod tests {
     }
 
     #[test]
-    fn renders_level_indentation_without_top_level_toggle_icon_and_hl_toggles_depth() {
+    fn renders_level_indentation_without_top_level_toggle_icon_and_per_session_hl_fold() {
         use crate::model::{Day, Group, Lane, Payload};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         use ratatui::crossterm::event::{KeyCode, KeyEvent};
         use tx_client::settings::Values;
 
-        let make_lane = |name: &str, parent_sid: Option<&str>, parent_name: Option<&str>| Lane {
+        let make_lane = |name: &str, group: &str, parent_sid: Option<&str>, parent_name: Option<&str>| Lane {
             sid: format!("sid-{name}"),
             name: name.into(),
             host: None,
-            group: "tx-ide".into(),
-            tags: vec!["tx-ide".into()],
+            group: group.into(),
+            tags: vec![group.into()],
             parent_sid: parent_sid.map(str::to_owned),
             parent_name: parent_name.map(str::to_owned),
             meta: "claude · working · 2 msgs".into(),
@@ -1472,20 +1501,28 @@ mod tests {
                 label: "Mon Dec 21".into(),
                 weekend: false,
             }],
-            groups: vec![Group {
-                key: "tx-ide".into(),
-                cube: 210,
-            }],
+            groups: vec![
+                Group {
+                    key: "tx-ide".into(),
+                    cube: 210,
+                },
+                Group {
+                    key: "ops".into(),
+                    cube: 167,
+                },
+            ],
             lanes: vec![
-                make_lane("lead-session", None, None),
-                make_lane("mid-worker", Some("sid-lead-session"), Some("lead-session")),
-                make_lane("deep-worker", Some("sid-mid-worker"), Some("mid-worker")),
+                make_lane("lead-session", "tx-ide", None, None),
+                make_lane("mid-worker", "tx-ide", Some("sid-lead-session"), Some("lead-session")),
+                make_lane("deep-worker", "tx-ide", Some("sid-mid-worker"), Some("mid-worker")),
+                make_lane("deploy-lead", "ops", None, None),
+                make_lane("canary", "ops", Some("sid-deploy-lead"), Some("deploy-lead")),
             ],
             edges: Vec::new(),
         };
 
         let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
-        let mut terminal = Terminal::new(TestBackend::new(130, 14)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(130, 16)).unwrap();
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         app.fit_initial();
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
@@ -1499,29 +1536,21 @@ mod tests {
         assert!(all_open.contains("●   ▸ mid-worker"), "{all_open}");
         assert!(all_open.contains("●     ▸ deep-worker"), "{all_open}");
 
-        // `h` closes level 3 -> group header shows (2/3), footer shows lvl:1-2.
+        // `h` on `lead-session` folds ONLY TX-IDE; OPS stays open.
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
-        let two_levels = buffer_text(terminal.backend().buffer());
-        assert!(two_levels.contains("TX-IDE (2/3)"), "{two_levels}");
-        assert!(two_levels.contains("●   ▸ mid-worker"), "{two_levels}");
-        assert!(!two_levels.contains("deep-worker"), "{two_levels}");
-        assert!(two_levels.contains("lvl:1-2"), "{two_levels}");
+        let folded_one = buffer_text(terminal.backend().buffer());
+        assert!(folded_one.contains("TX-IDE (1/3)"), "{folded_one}");
+        assert!(folded_one.contains("● lead-session (+2)"), "{folded_one}");
+        assert!(!folded_one.contains("mid-worker"), "{folded_one}");
+        assert!(folded_one.contains("OPS (2)"), "{folded_one}");
+        assert!(folded_one.contains("●   ▸ canary"), "{folded_one}");
 
-        // `h` again closes level 2 -> only top-level row remains with (1/3) and lvl:1.
-        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
-        terminal.draw(|frame| render(&mut app, frame)).unwrap();
-        let top_only = buffer_text(terminal.backend().buffer());
-        assert!(top_only.contains("TX-IDE (1/3)"), "{top_only}");
-        assert!(top_only.contains("● lead-session"), "{top_only}");
-        assert!(!top_only.contains("mid-worker"), "{top_only}");
-        assert!(top_only.contains("lvl:1"), "{top_only}");
-
-        // `l` opens back up one level at a time.
+        // `l` on `lead-session` unfolds it back.
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let reopened = buffer_text(terminal.backend().buffer());
-        assert!(reopened.contains("TX-IDE (2/3)"), "{reopened}");
+        assert!(reopened.contains("TX-IDE (3)"), "{reopened}");
         assert!(reopened.contains("●   ▸ mid-worker"), "{reopened}");
     }
 }

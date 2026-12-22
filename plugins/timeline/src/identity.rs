@@ -29,9 +29,6 @@ pub enum Importance {
     Low,
 }
 
-pub const VISIBLE_LEVELS: [&str; 3] = ["1", "2", "3"];
-pub const DEFAULT_VISIBLE_LEVEL: &str = "3";
-
 impl Importance {
     pub fn number(self) -> u8 {
         match self {
@@ -87,16 +84,18 @@ impl Importance {
     }
 }
 
-/// Manual level override for a single lane (`sid`).
+/// Manual level and per-session fold state for a single lane (`sid`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<Importance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
 }
 
 impl LaneIdentity {
     pub fn is_empty(&self) -> bool {
-        self.level.is_none()
+        self.level.is_none() && self.collapsed.is_none()
     }
 }
 
@@ -150,9 +149,24 @@ impl IdentityStore {
         self.sessions.get(sid).and_then(|entry| entry.level)
     }
 
+    pub fn is_collapsed(&self, sid: &str) -> bool {
+        self.sessions
+            .get(sid)
+            .and_then(|entry| entry.collapsed)
+            .unwrap_or(false)
+    }
+
     pub fn set_level(&mut self, sid: &str, level: Option<Importance>) {
         let entry = self.sessions.entry(sid.to_owned()).or_default();
         entry.level = level;
+        if entry.is_empty() {
+            self.sessions.remove(sid);
+        }
+    }
+
+    pub fn set_collapsed(&mut self, sid: &str, collapsed: Option<bool>) {
+        let entry = self.sessions.entry(sid.to_owned()).or_default();
+        entry.collapsed = collapsed.filter(|value| *value);
         if entry.is_empty() {
             self.sessions.remove(sid);
         }
