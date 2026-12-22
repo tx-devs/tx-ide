@@ -1063,6 +1063,9 @@ impl App {
         let Some(index) = self.cursor else {
             return;
         };
+        let old_level = self
+            .cursor_lane_row()
+            .map_or(Importance::Top, |row| row.level);
         let sid = self.payload.lanes[index].sid.clone();
         let target = self.payload.lanes[index].target();
         if importance > Importance::Top {
@@ -1084,8 +1087,51 @@ impl App {
                 return;
             }
         }
+        // When outdenting (raising to a shallower level), move this lane (and any existing deeper
+        // children of its own) below all remaining lanes that stay nested under its old parent so
+        // it never accidentally captures following siblings as its children.
+        if importance < old_level {
+            let group_lanes = self
+                .group_lane_levels()
+                .into_iter()
+                .find(|(_, lanes)| lanes.iter().any(|&(lane_index, _)| lane_index == index));
+            if let Some((group_index, mut lanes)) = group_lanes
+                && let Some(cursor_pos) = lanes.iter().position(|&(lane_index, _)| lane_index == index)
+            {
+                let mut own_block_end = cursor_pos + 1;
+                while own_block_end < lanes.len() && lanes[own_block_end].1 > old_level {
+                    own_block_end += 1;
+                }
+                let mut parent_block_end = own_block_end;
+                while parent_block_end < lanes.len() && lanes[parent_block_end].1 > importance {
+                    parent_block_end += 1;
+                }
+                if parent_block_end > own_block_end {
+                    // Step down any manually-leveled deeper children moving with this lane so
+                    // they preserve their relative depth beneath it.
+                    let shift = old_level.number() - importance.number();
+                    for &(child_index, child_level) in &lanes[cursor_pos + 1..own_block_end] {
+                        let child_sid = &self.payload.lanes[child_index].sid;
+                        if self.identity.level_of(child_sid).is_some()
+                            && let Some(adjusted) =
+                                Importance::from_number(child_level.number().saturating_sub(shift).max(1))
+                        {
+                            self.identity.set_level(child_sid, Some(adjusted));
+                        }
+                    }
+                    lanes[cursor_pos..parent_block_end].rotate_left(own_block_end - cursor_pos);
+                    let group_key = self.payload.groups[group_index].key.clone();
+                    let new_order: Vec<String> = lanes
+                        .iter()
+                        .map(|&(lane_index, _)| self.payload.lanes[lane_index].sid.clone())
+                        .collect();
+                    self.identity.set_group_order(&group_key, new_order);
+                }
+            }
+        }
         self.identity.set_level(&sid, Some(importance));
         self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
         self.status = Some(format!(
             "{target}: level {} ({})",
             importance.number(),
@@ -2029,7 +2075,8 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity.level_of("sid-third"), Some(Importance::Low));
 
-        // Outdenting `second` with `H` back to L1 clamps `third` to L2 (never L3 directly below L1).
+        // Outdenting `second` with `H` drops it below `third`? No: `third` is `second`'s own L3
+        // child, so `third` stays under `second` and clamps to L2 (never L3 directly below L1).
         app.cursor = Some(2);
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(app.identity.level_of("sid-second"), Some(Importance::Top));
@@ -2042,6 +2089,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(third_row.level, Importance::Mid);
+    }
+
+    #[test]
+    fn outdenting_middle_sibling_drops_below_remaining_siblings_without_capturing_them() {
+        let mut world = payload();
+        let mut w1 = lane("worker-1", "alpha", 20.0, 500.0);
+        w1.parent_sid = Some("sid-one".into());
+        w1.parent_name = Some("one".into());
+        let mut w2 = lane("worker-2", "alpha", 30.0, 500.0);
+        w2.parent_sid = Some("sid-one".into());
+        w2.parent_name = Some("one".into());
+        let mut w3 = lane("worker-3", "alpha", 40.0, 500.0);
+        w3.parent_sid = Some("sid-one".into());
+        w3.parent_name = Some("one".into());
+        let next_lead = lane("lead-next", "alpha", 50.0, 500.0);
+        world.lanes.push(w1); // index 2
+        world.lanes.push(w2); // index 3
+        world.lanes.push(w3); // index 4
+        world.lanes.push(next_lead); // index 5
+
+        let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
+        app.geometry.canvas = Rect::new(20, 3, 60, 10);
+        app.geometry.lanes = Rect::new(0, 3, 80, 10);
+        app.fit_initial();
+
+        // Initial alpha order: one(0), worker-1(2), worker-2(3), worker-3(4), lead-next(5).
+        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 4, 5, 1]);
+
+        // Outdent middle L2 sibling `worker-2`(3) to L1 with `H`:
+        // it drops below `worker-3`(4) and before `lead-next`(5), never capturing `worker-3`.
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 3, 5, 1]);
+        assert_eq!(app.cursor, Some(3));
+
+        // Folding `one`(0) folds both `worker-1`(2) and `worker-3`(4), leaving `worker-2`(3) visible.
+        app.cursor = Some(0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 3, 5, 1]);
     }
 
     #[test]
