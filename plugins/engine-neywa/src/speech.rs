@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use tx_core::{Tmux, TxCore, events};
 
 use crate::live::{self, Said};
-use crate::{NeywaAdapter, ServerHealth, Settings, curl, server_health};
+use crate::{NeywaAdapter, ServerHealth, curl, server_health};
 
 /// The program that records.
 pub const RECORDER_BIN: &str = "ffmpeg";
@@ -63,18 +63,16 @@ const MESSAGE_MILLISECONDS: &str = "4000";
 /// How much of what was heard a message repeats.
 const HEARD_CHARACTERS: usize = 80;
 
-/// The speech model to ask: the one the settings name, else the one the server holds.
-pub fn speech_model<'a>(settings: &'a Settings, health: &'a ServerHealth) -> Option<&'a str> {
-    settings.speech_model.as_deref().or_else(|| {
-        health
-            .loaded_models
-            .iter()
-            .find(|(slot, entry)| {
-                let kind = entry.model_kind.as_deref().unwrap_or(slot);
-                kind == "stt" || kind.ends_with("_stt")
-            })
-            .map(|(_, entry)| entry.model.as_str())
-    })
+/// The speech model a server holds.
+fn held_speech_model(health: ServerHealth) -> Option<String> {
+    health
+        .loaded_models
+        .into_iter()
+        .find(|(slot, entry)| {
+            let kind = entry.model_kind.as_deref().unwrap_or(slot);
+            kind == "stt" || kind.ends_with("_stt")
+        })
+        .map(|(_, entry)| entry.model)
 }
 
 /// The text the server at `base_url` hears in the audio `file` (`POST
@@ -121,22 +119,25 @@ impl NeywaAdapter {
     /// the one it holds.
     pub fn hear(&self, base_url: &str, file: &Path) -> Result<String, String> {
         let settings = &self.settings;
-        let health = match &settings.speech_model {
-            Some(_) => ServerHealth::default(),
+        // An empty name is none, as it is in a form left blank.
+        let named = settings.speech_model.clone();
+        let model = match named.filter(|name| !name.trim().is_empty()) {
+            Some(named) => named,
             None => {
-                server_health(base_url, &settings.api_key).map_err(|error| error.to_string())?
+                let health = server_health(base_url, &settings.api_key)
+                    .map_err(|error| error.to_string())?;
+                held_speech_model(health).ok_or_else(|| {
+                    format!(
+                        "neywa: {base_url} holds no speech model: name one in \
+                         plugins.engine-neywa.settings.speech_model"
+                    )
+                })?
             }
         };
-        let model = speech_model(settings, &health).ok_or_else(|| {
-            format!(
-                "neywa: {base_url} holds no speech model: name one in \
-                 plugins.engine-neywa.settings.speech_model"
-            )
-        })?;
         transcribe(
             base_url,
             &settings.api_key,
-            model,
+            &model,
             settings.speech_language.as_deref(),
             file,
         )
@@ -687,25 +688,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_speech_model_is_the_one_named_else_the_one_in_memory() {
+    fn the_speech_model_a_server_holds_is_the_one_of_its_speech_slot() {
         let health: ServerHealth = serde_json::from_str(
             r#"{"loaded_model":"org/qwen4",
                 "loaded_models":{"stt":{"model":"org/granite","model_kind":"audio_stt"},
                                  "text_generation":{"model":"org/qwen4","model_kind":"text_generation"}}}"#,
         )
         .unwrap();
-        let mut settings = Settings {
-            speech_model: None,
-            ..Settings::default()
-        };
-        assert_eq!(speech_model(&settings, &health), Some("org/granite"));
-        settings.speech_model = Some("org/whisper".to_owned());
-        assert_eq!(speech_model(&settings, &health), Some("org/whisper"));
+        assert_eq!(held_speech_model(health).as_deref(), Some("org/granite"));
 
         let text_only: ServerHealth =
             serde_json::from_str(r#"{"loaded_model":"org/qwen4"}"#).unwrap();
-        settings.speech_model = None;
-        assert_eq!(speech_model(&settings, &text_only), None);
+        assert_eq!(held_speech_model(text_only), None);
     }
 
     #[test]
