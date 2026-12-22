@@ -157,9 +157,23 @@ impl<'a> PickerEntry<'a> {
         crate::remote::split_target(name).map_or(name, |(_, agent)| agent)
     }
 
-    /// The host running this entry: `"local"` for local records/views, else the remote host name.
+    /// The host running this entry: `"local"` for local records/views, else the remote host name
+    /// (derived from `<host>:<agent>` on agents or `@tx-view-bound` on remote proxy/artifact views).
     pub fn host(self) -> &'a str {
-        crate::remote::split_target(self.name()).map_or("local", |(host, _)| host)
+        match self {
+            PickerEntry::Agent(session) => {
+                crate::remote::split_target(&session.name).map_or("local", |(host, _)| host)
+            }
+            PickerEntry::View(view) => view
+                .bound
+                .as_deref()
+                .and_then(|bound| {
+                    crate::remote::parse_remote_artifact_bound(bound)
+                        .map(|(host, _)| host)
+                        .or_else(|| crate::remote::split_target(bound).map(|(host, _)| host))
+                })
+                .unwrap_or("local"),
+        }
     }
 
     pub fn tags(self) -> &'a [String] {
