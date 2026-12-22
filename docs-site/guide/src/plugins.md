@@ -223,8 +223,10 @@ engine it has a verb for the server itself:
   the pane follows: a word heard differently once more is known is taken back and typed anew.
   At the end the recording is transcribed once more, whole, and that is what stands. The pane
   stays yours: before each change it is checked that the cursor stands right behind what was
-  typed. If you have edited the line, moved the cursor or sent it, nothing more is changed, and
-  the whole text is in tmux's paste buffer at the end (prefix+]). A program that hides the
+  typed. If you have edited the line, moved the cursor, sent it or closed the pane, nothing more
+  is changed, and the whole text is in tmux's paste buffer at the end (prefix+]). A recording
+  that cannot be finished is kept, and the message names its file. Editors and pagers, where a
+  letter is a command, are not talked to. A program that hides the
   cursor gets the text once, at the end. For the
   tx-assistant nothing is shown before the end.
 

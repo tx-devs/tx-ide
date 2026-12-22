@@ -8,6 +8,10 @@ use tx_core::{Tmux, TxCore};
 const MESSAGE_MILLISECONDS: &str = "4000";
 /// How deep sessions are shown in panes of others, at the most.
 const NESTING_LIMIT: usize = 8;
+/// Editors and pagers: outside of an insert mode a letter is a command.
+const COMMANDED: [&str; 7] = ["nvim", "vim", "vi", "less", "more", "man", "most"];
+/// The programs of tx's that text is typed into: the input box, and an agent on another host.
+const TYPED_INTO: [&str; 2] = ["tx-input-box", "tx-remote"];
 
 /// Runs `tx` with `arguments` on this IDE: what it printed, or its complaint.
 pub fn tx(core: &TxCore, arguments: &[&str]) -> Result<String, String> {
@@ -66,7 +70,8 @@ pub fn shown(core: &TxCore, field: &str, value: &str) -> Option<Shown> {
 }
 
 /// Whether what is typed into `pane` is text. One of tx's own screens takes each letter for a
-/// key, and some of those stop agents. A pane that shows a session is asked about that one's.
+/// key, and some of those stop agents; an editor may delete lines. A pane that shows a session
+/// is asked about that one's.
 pub fn takes_text(core: &TxCore, pane: &str) -> bool {
     let mut pane = pane.to_owned();
     for _ in 0..NESTING_LIMIT {
@@ -77,8 +82,10 @@ pub fn takes_text(core: &TxCore, pane: &str) -> bool {
         let (terminal, program) = answer.split_once('\t').unwrap_or_default();
         match shown(core, "client_tty", terminal) {
             Some(nested) => pane = nested.pane,
-            // An agent on another host is behind a program of tx's.
-            None => return !program.starts_with("tx-") || program == "tx-remote",
+            None => {
+                return TYPED_INTO.contains(&program)
+                    || !(program.starts_with("tx-") || COMMANDED.contains(&program));
+            }
         }
     }
     true
@@ -92,6 +99,8 @@ pub fn bound(core: &TxCore, action: &str) -> Option<String> {
 
 /// `text` on the message line of the tmux client `client`.
 pub fn tell(core: &TxCore, client: &str, text: &str) {
+    // As it is: tmux would read a format, or a date, into it.
+    let text = text.replace('#', "##").replace('%', "%%");
     let message = ["display-message", "-c", client, "-d", MESSAGE_MILLISECONDS];
-    let _ = run(core, &[&message[..], &[text]].concat());
+    let _ = run(core, &[&message[..], &[&text]].concat());
 }

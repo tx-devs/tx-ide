@@ -24,8 +24,8 @@
 //! The recorder is `ffmpeg`, its samples read from a pipe. Nothing listens until the key is
 //! pressed, and an agent only ever gets text.
 
-use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::fs::{File, TryLockError};
+use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -48,6 +48,7 @@ const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(120);
 /// In the run directory: the recording under way, what the recorder said, how the recording
 /// is asked to end, and for the moment it takes to transcribe one whole, the recording.
 const STATE_FILE: &str = "neywa-talk.json";
+const LOCK_FILE: &str = "neywa-talk.lock";
 const LOG_FILE: &str = "neywa-talk.log";
 const STOP_FILE: &str = "neywa-talk.stop";
 const AUDIO_FILE: &str = "neywa-talk.wav";
@@ -130,12 +131,25 @@ pub fn transcribe(
     Ok(heard.text.trim().to_owned())
 }
 
+/// The name in a setting. An empty one is none, as it is in a form left blank.
+fn named(setting: Option<&str>) -> Option<&str> {
+    setting.filter(|name| !name.trim().is_empty())
+}
+
 impl Settings {
-    /// The speech model the settings name. An empty name is none, as it is in a form left blank.
+    /// The model that transcribes a file whole.
     pub fn named_speech_model(&self) -> Option<&str> {
-        self.speech_model
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
+        named(self.speech_model.as_deref())
+    }
+
+    /// The model that transcribes while it is fed.
+    pub fn named_live_model(&self) -> Option<&str> {
+        named(self.live_speech_model.as_deref())
+    }
+
+    /// The one `talk` needs: what a server is started with, and what `setup` downloads.
+    pub fn talk_model(&self) -> Option<&str> {
+        self.named_live_model().or(self.named_speech_model())
     }
 }
 
@@ -193,9 +207,25 @@ struct Recording {
     listening: bool,
 }
 
+/// The recording under way. A state file counts while its `talk` holds the lock: one that was
+/// killed leaves the file behind, and no lock.
 fn under_way(run: &Path) -> Option<Recording> {
     let bytes = std::fs::read(run.join(STATE_FILE)).ok()?;
+    if claim(run).ok()?.is_some() {
+        return None;
+    }
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The right to record, for as long as the file is held; none while another has it. Of two
+/// presses at once, one records.
+fn claim(run: &Path) -> Result<Option<File>, String> {
+    let lock = File::create(run.join(LOCK_FILE)).map_err(|error| error.to_string())?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.to_string()),
+    }
 }
 
 fn note(run: &Path, recording: &Recording) -> Result<(), String> {
@@ -206,30 +236,6 @@ fn note(run: &Path, recording: &Recording) -> Result<(), String> {
     std::fs::write(&draft, text)
         .and_then(|()| std::fs::rename(&draft, &file))
         .map_err(|error| error.to_string())
-}
-
-/// Makes `recording` the one under way, unless there is one: of two presses at once, one records.
-fn claim(run: &Path, recording: &Recording) -> Result<bool, String> {
-    let draft = run.join(format!("{STATE_FILE}.{}", recording.pid));
-    let text = serde_json::to_vec(recording).expect("a recording is JSON");
-    std::fs::write(&draft, text).map_err(|error| error.to_string())?;
-    let claimed = std::fs::hard_link(&draft, run.join(STATE_FILE));
-    let _ = std::fs::remove_file(&draft);
-    match claimed {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-/// Whether there is a process `pid`.
-fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 /// What the recorder last said under `run`: why it could not record.
@@ -264,25 +270,11 @@ fn end(run: &Path, ending: Ending) -> bool {
     let Some(recording) = under_way(run) else {
         return false;
     };
-    // Its files are its own to remove, unless it is gone: then there is nothing to end.
-    let gone = || {
-        let _ = std::fs::remove_file(run.join(STATE_FILE));
-        let _ = std::fs::remove_file(run.join(STOP_FILE));
-    };
-    if !alive(recording.pid) {
-        gone();
-        return false;
-    }
     let _ = std::fs::write(run.join(STOP_FILE), ending.word());
     let asked = Instant::now();
-    // The next recording may already have its state there when this one is done.
-    while under_way(run).is_some_and(|now| now.pid == recording.pid) {
-        if !alive(recording.pid) {
-            gone();
-        }
-        if asked.elapsed() > STOP_LIMIT {
-            break;
-        }
+    // Its files are its own to remove, and the next recording may already have some there.
+    while under_way(run).is_some_and(|now| now.pid == recording.pid) && asked.elapsed() < STOP_LIMIT
+    {
         thread::sleep(STOP_POLL);
     }
     true
@@ -368,6 +360,9 @@ pub fn talk(
         return Ok(None);
     }
     std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
+    let Some(_lock) = claim(run)? else {
+        return Ok(None);
+    };
     let request = run.join(STOP_FILE);
     let _ = std::fs::remove_file(&request);
     let mut recording = Recording {
@@ -376,9 +371,7 @@ pub fn talk(
         listener: listener.clone(),
         listening: false,
     };
-    if !claim(run, &recording)? {
-        return Ok(None);
-    }
+    note(run, &recording)?;
     bar::take_down_left(core);
     let announce = || {
         recording.listening = true;
@@ -386,7 +379,8 @@ pub fn talk(
     };
     let outcome = match listener {
         Listener::Pane(pane) if !takes_text(core, pane) => Err(
-            "neywa: this screen would take your words for keys: talk in an agent's pane".to_owned(),
+            "neywa: this program would take your words for keys: talk in an agent's pane"
+                .to_owned(),
         ),
         _ => {
             let bar = Bar::new(core, client, listener, directions(core, listener));
@@ -627,18 +621,17 @@ fn listen<'scope, 'env>(
     adapter: &'env NeywaAdapter,
     core: &'env TxCore,
     listener: &Listener,
-    mut bar: Bar<'_>,
-    mut announce: impl FnMut(),
+    bar: Bar<'_>,
+    announce: impl FnMut(),
     request: &Path,
 ) -> Result<Outcome, String> {
-    let run = &core.config().directories.run;
     let settings = &adapter.settings;
     let base_url = settings.base_url.trim_end_matches('/');
     // Started now, a server is up by the time a recording ends.
     local::wake(core, settings, base_url)?;
-    let (reports, heard_events) = mpsc::channel();
+    let (reports, heard) = mpsc::channel();
     let kept = Arc::new(Mutex::new(Vec::new()));
-    let (session, sink, sample_rate) = match &settings.live_speech_model {
+    let (session, sink, sample_rate) = match settings.named_live_model() {
         Some(model) => {
             local::wait(core, settings, base_url)?;
             let (sender, sample_rate) = open_live(base_url, settings, model, &reports)?;
@@ -652,157 +645,223 @@ fn listen<'scope, 'env>(
         let asking = scope.spawn(move || preview(adapter, core, &kept, &recorded, &reports));
         (recording, asking)
     });
+    let run = &core.config().directories.run;
     let open = || record(run, &settings.microphone, sample_rate, &sink, &reports);
-    let mut recorder = open()?;
-    let mut garbled = 0;
-
-    let mut typist = match listener {
-        Listener::Pane(pane) => Some(Typist::new(core, pane)),
-        Listener::Assistant => None,
+    let mut listening = Listening {
+        run,
+        microphone: &settings.microphone,
+        request,
+        recorder: open()?,
+        session: session.as_ref(),
+        text: String::new(),
+        typist: match listener {
+            Listener::Pane(pane) => Some(Typist::new(core, pane)),
+            Listener::Assistant => None,
+        },
+        bar,
     };
-    let since = Instant::now();
-    let mut text = String::new();
-    let mut ending = None;
-    let mut ended = since;
-    let outcome = loop {
-        if ending.is_none() {
-            ending = match std::fs::read_to_string(request).as_deref() {
-                Ok("commit") => Some(Ending::Commit),
-                Ok("cancel") => Some(Ending::Cancel),
-                _ => None,
-            };
-            match ending {
-                // The audio ends with the recorder, and the utterance with the audio.
-                Some(Ending::Commit) => {
-                    ended = Instant::now();
-                    let _ = recorder.kill();
-                    bar.transcribing();
-                }
-                Some(Ending::Cancel) => break Ok(false),
-                None if since.elapsed() > RECORDING_LIMIT => {
-                    break Err(format!(
-                        "neywa: recording dropped: nobody ended it in {} minutes",
-                        RECORDING_LIMIT.as_secs() / 60
-                    ));
-                }
-                None => {}
-            }
-        } else if ended.elapsed() > TRANSCRIBE_LIMIT {
-            break Err(format!(
-                "neywa: live transcription failed: {base_url} did not finish in {} seconds",
-                TRANSCRIBE_LIMIT.as_secs()
-            ));
-        }
-        bar.tick();
-        match heard_events.recv_timeout(STOP_POLL) {
-            Ok(Heard::Loudness(loudness)) => bar.heard(loudness),
-            Ok(Heard::Said(Said::Delta(delta))) => {
-                let delta = unbroken(&delta);
-                let piece = match text.is_empty() {
-                    true => delta.trim_start(),
-                    false => delta.as_str(),
-                };
-                text.push_str(piece);
-                if let Some(Err(complaint)) = typist.as_mut().map(|typist| typist.follow(&text)) {
-                    break Err(complaint);
-                }
-            }
-            Ok(Heard::SoFar(so_far)) => {
-                text = so_far;
-                if let Some(Err(complaint)) = typist.as_mut().map(|typist| typist.follow(&text)) {
-                    break Err(complaint);
-                }
-            }
-            Ok(Heard::Said(Said::Completed)) => break Ok(true),
-            Ok(Heard::Said(Said::Failed(detail))) => {
-                break Err(format!("neywa: live transcription failed: {detail}"));
-            }
-            Ok(Heard::Said(Said::Other)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(Heard::Listening) => {
-                announce();
-                bar.recording();
-            }
-            // It is opened again: what it garbled was held back, and is lost with it.
-            Ok(Heard::Garbled) => {
-                garbled += 1;
-                let _ = recorder.kill();
-                let _ = recorder.wait();
-                if garbled == RECORDER_TRIES {
-                    break Err(format!(
-                        "neywa: {RECORDER_BIN} garbled what it recorded from {:?}, {garbled} times of {garbled}",
-                        settings.microphone
-                    ));
-                }
-                recorder = match open() {
-                    Ok(recorder) => recorder,
-                    Err(complaint) => break Err(complaint),
-                };
-            }
-            Ok(Heard::Silence) if ending.is_some() => match &session {
-                // The server transcribes what is left, and completes.
-                Some(sender) => {
-                    if let Err(error) = sender.send(&live::commit()) {
-                        break Err(format!("neywa: live transcription failed: {error}"));
-                    }
-                }
-                None => break Ok(true),
-            },
-            Ok(Heard::Silence) => break Err(complaint(run)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err("neywa: the recording ended without a word".to_owned());
-            }
-        }
-    };
-    let _ = recorder.kill();
-    let _ = recorder.wait();
+    let ended = listening.until_ended(&heard, open, announce);
+    let _ = listening.recorder.kill();
+    let _ = listening.recorder.wait();
     if let Some(sender) = &session {
-        if outcome != Ok(true) {
+        if ended != Ok(Ending::Commit) {
             let _ = sender.send(&live::cancel());
         }
         sender.close();
     }
-    if !outcome? {
-        // Dropped: what was typed is taken back.
-        let taken_back = typist.map(|mut typist| typist.finish("")).transpose()?;
-        return Ok(Outcome {
-            said: match taken_back {
-                Some(false) => "recording dropped; the pane has changed, and keeps what was typed",
-                _ => "recording dropped",
-            }
-            .to_owned(),
-            seen: taken_back == Some(true),
-        });
+    let Listening {
+        text, typist, bar, ..
+    } = listening;
+    if ended == Ok(Ending::Cancel) {
+        return Ok(dropped(typist));
     }
     // The server is asked one thing at a time.
     if let Some((recording, asking)) = previews {
         drop(recording);
         asking.join().expect("no preview panics");
     }
-    let whole = match session {
-        Some(_) => text.trim_end().to_owned(),
-        None => {
-            let samples = std::mem::take(&mut *kept.lock().expect("no recorder panics"));
-            match samples.is_empty() {
-                true => String::new(),
-                false => unbroken(&hear_whole(adapter, core, &wav(&samples, sample_rate))?),
+    let samples = std::mem::take(&mut *kept.lock().expect("no recorder panics"));
+    let recorded = (!samples.is_empty()).then(|| wav(&samples, sample_rate));
+    let whole = match (ended, recorded) {
+        (Err(complaint), Some(recorded)) => return Err(keep(run, &recorded, &complaint)),
+        (Err(complaint), None) if text.is_empty() => return Err(complaint),
+        // A live session's audio is gone, and what came of it is not.
+        (Err(complaint), None) => {
+            ide::run(core, &["set-buffer", "--", &text])?;
+            return Err(format!("{complaint}; prefix+] pastes what was heard"));
+        }
+        (Ok(_), Some(recorded)) => unbroken(&hear_whole(adapter, core, &recorded)?),
+        (Ok(_), None) => text.trim_end().to_owned(),
+    };
+    let outcome = give(core, typist, &whole);
+    drop(bar);
+    outcome
+}
+
+/// A recording that is listened to.
+struct Listening<'a> {
+    run: &'a Path,
+    microphone: &'a str,
+    /// The file that a later press leaves.
+    request: &'a Path,
+    recorder: Child,
+    session: Option<&'a live::Sender>,
+    /// What was heard so far.
+    text: String,
+    typist: Option<Typist<'a>>,
+    bar: Bar<'a>,
+}
+
+impl Listening<'_> {
+    /// Takes in what is `heard` until a press has ended the recording, and the last of it is in.
+    fn until_ended(
+        &mut self,
+        heard: &mpsc::Receiver<Heard>,
+        open: impl Fn() -> Result<Child, String>,
+        mut announce: impl FnMut(),
+    ) -> Result<Ending, String> {
+        let since = Instant::now();
+        let mut committed = None;
+        let mut garbled = 0;
+        loop {
+            match committed {
+                None => match self.requested() {
+                    // The audio ends with the recorder, and the utterance with the audio.
+                    Some(Ending::Commit) => {
+                        committed = Some(Instant::now());
+                        let _ = self.recorder.kill();
+                        self.bar.transcribing();
+                    }
+                    Some(Ending::Cancel) => return Ok(Ending::Cancel),
+                    None if since.elapsed() > RECORDING_LIMIT => {
+                        return Err(format!(
+                            "neywa: nobody ended the recording in {} minutes",
+                            RECORDING_LIMIT.as_secs() / 60
+                        ));
+                    }
+                    None => {}
+                },
+                Some(committed) if committed.elapsed() > TRANSCRIBE_LIMIT => {
+                    return Err(format!(
+                        "neywa: live transcription failed: the server did not finish in {} seconds",
+                        TRANSCRIBE_LIMIT.as_secs()
+                    ));
+                }
+                Some(_) => {}
+            }
+            self.bar.tick();
+            match heard.recv_timeout(STOP_POLL) {
+                Ok(Heard::Loudness(loudness)) => self.bar.heard(loudness),
+                Ok(Heard::Said(Said::Delta(delta))) => {
+                    let delta = unbroken(&delta);
+                    self.text.push_str(match self.text.is_empty() {
+                        true => delta.trim_start(),
+                        false => &delta,
+                    });
+                    self.show();
+                }
+                Ok(Heard::SoFar(so_far)) => {
+                    self.text = so_far;
+                    self.show();
+                }
+                Ok(Heard::Said(Said::Completed)) => return Ok(Ending::Commit),
+                Ok(Heard::Said(Said::Failed(detail))) => {
+                    return Err(format!("neywa: live transcription failed: {detail}"));
+                }
+                Ok(Heard::Said(Said::Other)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(Heard::Listening) => {
+                    announce();
+                    self.bar.recording();
+                }
+                // It is opened again: what it garbled was held back, and is lost with it.
+                Ok(Heard::Garbled) => {
+                    garbled += 1;
+                    let _ = self.recorder.kill();
+                    let _ = self.recorder.wait();
+                    if garbled == RECORDER_TRIES {
+                        return Err(format!(
+                            "neywa: {RECORDER_BIN} garbled what it recorded from {:?}, {garbled} times of {garbled}",
+                            self.microphone
+                        ));
+                    }
+                    self.recorder = open()?;
+                }
+                Ok(Heard::Silence) if committed.is_some() => match self.session {
+                    // The server transcribes what is left, and completes.
+                    Some(sender) => sender
+                        .send(&live::commit())
+                        .map_err(|error| format!("neywa: live transcription failed: {error}"))?,
+                    None => return Ok(Ending::Commit),
+                },
+                Ok(Heard::Silence) => return Err(complaint(self.run)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("neywa: the recording ended without a word".to_owned());
+                }
             }
         }
-    };
-    let mut said = heard(&whole);
+    }
+
+    fn requested(&self) -> Option<Ending> {
+        match std::fs::read_to_string(self.request).as_deref() {
+            Ok("commit") => Some(Ending::Commit),
+            Ok("cancel") => Some(Ending::Cancel),
+            _ => None,
+        }
+    }
+
+    fn show(&mut self) {
+        if let Some(typist) = &mut self.typist {
+            typist.follow(&self.text);
+        }
+    }
+}
+
+/// Takes back what was typed.
+fn dropped(typist: Option<Typist<'_>>) -> Outcome {
+    let taken_back = typist.map(|mut typist| typist.finish(""));
+    Outcome {
+        said: match taken_back {
+            Some(false) => "recording dropped; the pane has changed, and keeps what was typed",
+            _ => "recording dropped",
+        }
+        .to_owned(),
+        seen: taken_back == Some(true),
+    }
+}
+
+/// Gives the text of a whole recording to the pane, or the tx-assistant. One that the pane has
+/// no place for any more can be pasted.
+fn give(core: &TxCore, typist: Option<Typist<'_>>, whole: &str) -> Result<Outcome, String> {
+    let mut said = heard(whole);
     let mut seen = false;
     match typist {
         Some(mut typist) => {
-            let stands = typist.finish(&whole)?;
+            let stands = typist.finish(whole);
             if !stands {
-                ide::run(core, &["set-buffer", "--", &whole])?;
+                ide::run(core, &["set-buffer", "--", whole])?;
                 said.push_str(" (the pane has changed: prefix+] pastes it)");
             }
             seen = stands && !whole.is_empty();
         }
         None if whole.is_empty() => {}
-        None => ask(core, &whole)?,
+        None => ask(core, whole)?,
     }
     Ok(Outcome { said, seen })
+}
+
+/// Leaves `recording`, a WAV file's bytes, under `run` for another try: `complaint`, and where
+/// it is.
+fn keep(run: &Path, recording: &[u8], complaint: &str) -> String {
+    let audio = run.join(AUDIO_FILE);
+    match std::fs::write(&audio, recording) {
+        Ok(()) => kept_at(&audio, complaint),
+        Err(error) => format!("{complaint}; the recording is lost: {error}"),
+    }
+}
+
+fn kept_at(audio: &Path, complaint: &str) -> String {
+    let audio = audio.display();
+    format!("{complaint}; it is kept for `tx neywa transcribe {audio}`")
 }
 
 /// What is heard in `recording`, a WAV file's bytes. The server takes a file: it is one under
@@ -810,10 +869,8 @@ fn listen<'scope, 'env>(
 fn hear_whole(adapter: &NeywaAdapter, core: &TxCore, recording: &[u8]) -> Result<String, String> {
     let audio = core.config().directories.run.join(AUDIO_FILE);
     std::fs::write(&audio, recording).map_err(|error| error.to_string())?;
-    let text = hear_once_ready(adapter, core, &audio).map_err(|error| {
-        let audio = audio.display();
-        format!("{error}; it is kept for `tx neywa transcribe {audio}`")
-    })?;
+    let text =
+        hear_once_ready(adapter, core, &audio).map_err(|complaint| kept_at(&audio, &complaint))?;
     let _ = std::fs::remove_file(&audio);
     Ok(text)
 }
@@ -842,6 +899,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_live_model_is_the_one_that_talk_needs_and_a_blank_one_is_none() {
+        let mut settings = Settings::default();
+        let whole = settings.speech_model.clone();
+        settings.live_speech_model = Some(" ".to_owned());
+        assert_eq!(settings.talk_model(), whole.as_deref());
+        settings.live_speech_model = Some("org/streaming".to_owned());
+        assert_eq!(settings.talk_model(), Some("org/streaming"));
+    }
+
+    #[test]
     fn the_speech_model_a_server_holds_is_the_one_of_its_speech_slot() {
         let health: ServerHealth = serde_json::from_str(
             r#"{"loaded_model":"org/qwen4",
@@ -856,46 +923,51 @@ mod tests {
         assert_eq!(held_speech_model(text_only), None);
     }
 
-    #[test]
-    fn the_press_that_ends_a_recording_leaves_the_next_ones_state_alone() {
-        let run = tempfile::tempdir().unwrap();
-        let recording = |pid| Recording {
+    fn recording(pid: u32) -> Recording {
+        Recording {
             pid,
             started_at: 1.0,
             listener: Listener::Assistant,
             listening: true,
-        };
-        let mut ending = Command::new("sleep").arg("60").spawn().unwrap();
-        note(run.path(), &recording(ending.id())).unwrap();
-        let next = std::process::id();
+        }
+    }
+
+    #[test]
+    fn the_press_that_ends_a_recording_leaves_the_next_ones_state_alone() {
+        let run = tempfile::tempdir().unwrap();
+        let _lock = claim(run.path()).unwrap().unwrap();
+        note(run.path(), &recording(1)).unwrap();
         let ended = thread::scope(|scope| {
             let press = scope.spawn(|| end(run.path(), Ending::Commit));
             while !run.path().join(STOP_FILE).exists() {
                 thread::sleep(Duration::from_millis(5));
             }
             // The one asked is done, and another starts before the press has looked again.
-            note(run.path(), &recording(next)).unwrap();
+            note(run.path(), &recording(2)).unwrap();
             press.join().unwrap()
         });
-        ending.kill().unwrap();
-        ending.wait().unwrap();
         assert!(ended);
-        assert_eq!(under_way(run.path()).unwrap().pid, next);
+        assert_eq!(under_way(run.path()).unwrap().pid, 2);
     }
 
     #[test]
-    fn of_two_presses_at_once_one_records() {
+    fn of_two_presses_at_once_one_records_and_a_killed_ones_state_counts_for_nothing() {
         let run = tempfile::tempdir().unwrap();
-        let recording = |pid| Recording {
-            pid,
-            started_at: 1.0,
-            listener: Listener::Assistant,
-            listening: false,
-        };
-        assert_eq!(claim(run.path(), &recording(1)), Ok(true));
-        assert_eq!(claim(run.path(), &recording(2)), Ok(false));
-        assert_eq!(under_way(run.path()).unwrap().pid, 1);
-        assert_eq!(std::fs::read_dir(run.path()).unwrap().count(), 1);
+        assert!(!end(run.path(), Ending::Commit), "nothing was started");
+        let lock = claim(run.path()).unwrap();
+        assert!(lock.is_some());
+        assert!(claim(run.path()).unwrap().is_none());
+        // Of a process that runs, but holds no lock: its number was given out again.
+        note(run.path(), &recording(std::process::id())).unwrap();
+        assert!(under_way(run.path()).is_some());
+        drop(lock);
+        // A program that another test starts just now has the lock too, until it runs.
+        let since = Instant::now();
+        while under_way(run.path()).is_some() && since.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!end(run.path(), Ending::Cancel));
+        assert!(!run.path().join(STOP_FILE).exists());
     }
 
     #[test]
@@ -926,28 +998,6 @@ mod tests {
         assert_eq!(doubled.verdict(16_000, at(300), 16_000), None);
         assert_eq!(doubled.verdict(16_000, at(600), 16_000), None);
         assert_eq!(doubled.verdict(2_000, at(760), 16_000), Some(false));
-    }
-
-    #[test]
-    fn there_is_nothing_to_end_with_no_recording_or_one_whose_talk_is_gone() {
-        let run = tempfile::tempdir().unwrap();
-        assert!(!end(run.path(), Ending::Commit));
-        let gone = Command::new("true").spawn().unwrap();
-        let pid = gone.id();
-        gone.wait_with_output().unwrap();
-        note(
-            run.path(),
-            &Recording {
-                pid,
-                started_at: 1.0,
-                listener: Listener::Assistant,
-                listening: true,
-            },
-        )
-        .unwrap();
-        assert!(!end(run.path(), Ending::Cancel));
-        assert!(!run.path().join(STATE_FILE).exists());
-        assert!(!run.path().join(STOP_FILE).exists());
     }
 
     #[test]

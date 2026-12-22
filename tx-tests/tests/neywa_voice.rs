@@ -920,6 +920,36 @@ fn a_bar_shows_that_the_microphone_is_open_and_holds_nothing_back() {
         assert_eq!(screen().contains("my footer"), footer);
     }
 
+    // It goes where its client goes, and a session that is renamed gets its own back.
+    let before = options();
+    let recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
+    assert!(cli.wait_for(10, || screen().contains("● REC")));
+    assert!(
+        cli.tmux(&["rename-session", "-t", "=probe", "renamed"])
+            .status
+            .success()
+    );
+    assert!(
+        cli.tmux(&["switch-client", "-c", &client, "-t", "=other"])
+            .status
+            .success()
+    );
+    assert!(
+        cli.wait_for(5, || screen().contains("typed in the pane you started in")),
+        "{}",
+        screen()
+    );
+    assert_eq!(cli.tmux_out(&["show-options", "-t", "=renamed:"]), before);
+    said(press(&cli, &path, &["--cancel", &client]).output().unwrap());
+    said(recording.wait_with_output().unwrap());
+    assert_eq!(cli.tmux_out(&["show-options", "-t", "=other:"]), "");
+    for command in [
+        ["rename-session", "-t", "=renamed", "probe"].as_slice(),
+        ["switch-client", "-c", &client, "-t", "=probe"].as_slice(),
+    ] {
+        assert!(cli.tmux(command).status.success());
+    }
+
     // One that was killed leaves its bar up; the next press takes it down.
     let before = options();
     let mut recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
@@ -968,6 +998,18 @@ fn a_screen_of_tx_that_would_take_words_for_keys_is_not_talked_to() {
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(String::from_utf8_lossy(&refused.stderr).contains("take your words for keys"));
     }
+    // In a pager, as in an editor, a letter is a command.
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "pager", "less /etc/hosts"])
+            .status
+            .success()
+    );
+    let shown = |format| cli.tmux_out(&["display-message", "-p", "-t", "=pager:", format]);
+    assert!(cli.wait_for(5, || shown("#{pane_current_command}") == "less"));
+    let refused = press(&cli, &path, &[&shown("#{pane_id}"), "nobody"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     let _ = cli.tmux(&["kill-server"]);
 }
 
@@ -1011,5 +1053,75 @@ fn a_pane_its_user_has_changed_is_left_alone_and_the_text_can_be_pasted() {
         assert!(cli.wait_for(5, || shown().is_empty()));
     }
     assert_eq!(cli.tmux_out(&["show-buffer"]), "spawn a developer.");
+
+    // Blanks are a change too, though none can be seen.
+    let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
+    assert!(cli.wait_for(10, || shown().ends_with("spawn a developer")));
+    assert!(
+        cli.tmux(&["send-keys", "-t", &pane, "-l", "   "])
+            .status
+            .success()
+    );
+    said(press(&cli, &path, &[&pane, "nobody"]).output().unwrap());
+    let outcome = said(recording.wait_with_output().unwrap());
+    assert!(outcome.ends_with("prefix+] pastes it)\n"), "{outcome}");
+    assert_eq!(shown(), "spawn a developer");
+    let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn what_was_said_outlives_the_pane_and_the_recorder() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    configured(&cli, &serve_speech("spawn a developer.").0);
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let pane = echo_pane(&cli);
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "other", "cat"])
+            .status
+            .success()
+    );
+    let shown = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
+    assert!(cli.wait_for(10, || shown() == "spawn a developer"));
+    assert!(cli.tmux(&["kill-pane", "-t", &pane]).status.success());
+    said(press(&cli, &path, &["other", "nobody"]).output().unwrap());
+    assert_eq!(
+        said(recording.wait_with_output().unwrap()),
+        "heard: spawn a developer. (the pane has changed: prefix+] pastes it)\n"
+    );
+    assert_eq!(cli.tmux_out(&["show-buffer"]), "spawn a developer.");
+
+    // A microphone that is unplugged ends its recorder.
+    let unplugged = cli.dir.path().join("unplugged");
+    let recorder = format!(
+        "while [ ! -e '{}' ]; do printf 'abcdef'; sleep 0.05; done; echo 'no such device' >&2; exit 1",
+        unplugged.display()
+    );
+    let path = cli.shim_path(&[("ffmpeg", &recorder)]);
+    let recording = press(&cli, &path, &["--assistant", "nobody"])
+        .spawn()
+        .unwrap();
+    listening(&cli);
+    thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::write(&unplugged, "").unwrap();
+    let output = recording.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let complaint = String::from_utf8_lossy(&output.stderr).into_owned();
+    let audio = cli.state().join("neywa-talk.wav");
+    assert!(
+        complaint.contains("no such device")
+            && complaint.ends_with(&format!(
+                "; it is kept for `tx neywa transcribe {}`\n",
+                audio.display()
+            )),
+        "{complaint}"
+    );
+    assert_eq!(
+        cli.ok(&["neywa", "transcribe", audio.to_str().unwrap()]),
+        "spawn a developer.\n"
+    );
     let _ = cli.tmux(&["kill-server"]);
 }

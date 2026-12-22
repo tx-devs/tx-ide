@@ -2049,6 +2049,7 @@ dependencies = [
  "tempfile",
  "tx-core",
  "tx-engine-claude",
+ "unicode-width",
 ]
 
 [[package]]
