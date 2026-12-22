@@ -854,7 +854,8 @@ pub(crate) fn popup_args(
         let minimum = bottom + area.status;
         // A nested attach can be tmux's current client during the outer resize.
         // Look up the original client in the client loop and target it explicitly.
-        let condition = "#{L:#{?#{==:#{client_pid},PID},#{<:#{client_height},MINIMUM},}}"
+        // `e|<` compares numbers; a plain `<` compares text, where 103 rows are fewer than 31.
+        let condition = "#{L:#{?#{==:#{client_pid},PID},#{e|<:#{client_height},MINIMUM},}}"
             .replace("PID", &pid.to_string())
             .replace("MINIMUM", &minimum.to_string());
         let command = format!(
