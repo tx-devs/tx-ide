@@ -825,3 +825,132 @@ fn setup_without_homebrew_says_where_to_get_it() {
          either: install Homebrew (https://brew.sh), then run `tx neywa setup` again\n"
     );
 }
+
+/// While the microphone is open the terminal says so, and shows what is typed under it: a real
+/// client, on a session without a status line and on one that has its own.
+#[test]
+fn a_bar_shows_that_the_microphone_is_open_and_holds_nothing_back() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let (base_url, _) = serve_speech("spawn a developer");
+    configured(&cli, &base_url);
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let pane = echo_pane(&cli);
+    cli.in_outer_pane(&format!(
+        "env -u TMUX tmux -S {} attach -t probe",
+        cli.sock().display()
+    ));
+    // Another session, used since, on a terminal of its own.
+    let attach = format!(
+        "env -u TMUX tmux -S {} attach -t other",
+        cli.sock().display()
+    );
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "other", "cat"])
+            .status
+            .success()
+    );
+    let second = std::process::Command::new("tmux")
+        .arg("-S")
+        .arg(cli.outer_sock())
+        .args(["new-session", "-d", "-s", "second", &attach])
+        .status()
+        .unwrap();
+    assert!(second.success());
+    assert!(cli.wait_for(5, || {
+        !cli.tmux_out(&["list-clients", "-t", "=other"]).is_empty()
+    }));
+    let client = || cli.tmux_out(&["list-clients", "-t", "=probe", "-F", "#{client_name}"]);
+    assert!(cli.wait_for(5, || !client().is_empty()));
+    let client = client();
+    let screen = || {
+        let shown = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(cli.outer_sock())
+            .args(["capture-pane", "-p", "-t", "=outer:"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&shown.stdout).into_owned()
+    };
+    let options = || cli.tmux_out(&["show-options", "-t", "=probe:"]);
+
+    for status in ["off", "on"] {
+        assert!(
+            cli.tmux(&["set-option", "-g", "status", status])
+                .status
+                .success()
+        );
+        let before = options();
+        let recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
+        assert!(
+            cli.wait_for(10, || {
+                let screen = screen();
+                screen.contains("● REC 0:0") && screen.contains("spawn a developer")
+            }),
+            "{}",
+            screen()
+        );
+        assert!(screen().contains("typed here"));
+        said(press(&cli, &path, &["--cancel", &client]).output().unwrap());
+        said(recording.wait_with_output().unwrap());
+        assert!(
+            cli.wait_for(5, || !screen().contains("REC")),
+            "{}",
+            screen()
+        );
+        assert!(cli.wait_for(5, || !screen().contains("spawn a developer")));
+        assert_eq!(options(), before);
+    }
+
+    // One that was killed leaves its bar up; the next press takes it down.
+    let before = options();
+    let mut recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
+    assert!(cli.wait_for(10, || screen().contains("● REC")));
+    recording.kill().unwrap();
+    recording.wait().unwrap();
+    assert!(screen().contains("● REC"));
+    said(press(&cli, &path, &["--cancel", &client]).output().unwrap());
+    assert_eq!(options(), before);
+    let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn a_screen_of_tx_that_would_take_words_for_keys_is_not_talked_to() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    configured(&cli, &serve_speech("stop everything").0);
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    cli.ok(&["update"]);
+    cli.ok(&["ui", "view", "open", "console"]);
+    // In the pane itself, and in a session that a pane shows.
+    let nested = format!(
+        "env -u TMUX tmux -S {} attach -t console",
+        cli.sock().display()
+    );
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "view", &nested])
+            .status
+            .success()
+    );
+    assert!(cli.wait_for(5, || !cli.tmux_out(&["list-clients"]).is_empty()));
+    for session in ["=console:", "=view:"] {
+        assert!(cli.wait_for(5, || {
+            cli.tmux_out(&[
+                "display-message",
+                "-p",
+                "-t",
+                "=console:",
+                "#{pane_current_command}",
+            ]) == "tx-home"
+        }));
+        let pane = cli.tmux_out(&["display-message", "-p", "-t", session, "#{pane_id}"]);
+        let refused = press(&cli, &path, &[&pane, "nobody"]).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("take your words for keys"));
+    }
+    let _ = cli.tmux(&["kill-server"]);
+}

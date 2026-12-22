@@ -293,9 +293,11 @@ impl Verb for Neywa {
                     }
                 };
                 match said {
-                    Ok(Some(said)) => {
-                        speech::tell(core, client, &said);
-                        written(io, format!("{said}\n"))?;
+                    Ok(Some(outcome)) => {
+                        if !outcome.seen {
+                            speech::tell(core, client, &outcome.said);
+                        }
+                        written(io, format!("{}\n", outcome.said))?;
                     }
                     // The recording was asked to end: the call that listens says how.
                     Ok(None) => {}

@@ -21,6 +21,7 @@
 //! - a status line under Claude Code's prompt ([`STATUS_LINE_COMMAND`]) that names the engine,
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
+pub mod bar;
 pub mod live;
 pub mod local;
 pub mod models;

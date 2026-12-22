@@ -204,8 +204,20 @@ engine it has a verb for the server itself:
   prompt to be read, mended and sent. That is any agent's prompt, whatever its
   engine. Started with prefix+V instead, the text is asked of the tx-assistant, which is how tx
   itself is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v
-  drops the recording and takes back what was typed. The key that starts says where the text goes; either one ends it. The
-  outcome (`● recording…`, `heard: …`, or what went wrong) shows on tmux's message line.
+  drops the recording and takes back what was typed. The key that starts says where the text goes; either one ends it.
+
+  While the microphone is open, a bar stands in place of the status line of the terminal the key
+  was pressed in, and follows it to another view:
+
+  ```text
+   ● REC 0:07  ▁▂▅▇▆▃▁▁▄▇▅▂  typed here · prefix+v ends it · prefix+C-v drops it
+  ```
+
+  The meter shows how loud you are heard. After three seconds of no sound at all it asks whether
+  the microphone is muted or not allowed: macOS hands a program it does not trust silence. The
+  bar says `◌ opening the microphone` until what you say is heard, about a second, and
+  `… transcribing` after the last press. What went wrong is a message on the same line. One of
+  tx's own screens (the home, the timeline) takes letters for keys, so there prefix+v refuses.
 
   **While you speak.** The server is asked about twice a second for what was said so far, and
   the pane follows: a word heard differently once more is known is taken back and typed anew.
@@ -233,7 +245,7 @@ engine it has a verb for the server itself:
   transcription fails the file stays, until the next recording: the message names it, for
   `tx neywa transcribe`.
 
-  The message that it records (`● recording…`, `● listening…`) comes about a second after
+  `● REC` comes about a second after
   the key: what the recorder gives first is held back while its pace is taken, and is heard
   all the same. ffmpeg now and then takes a microphone's samples for another format than they
   are in and hands on twice the bytes, of noise (seen with a USB headset, about one opening
