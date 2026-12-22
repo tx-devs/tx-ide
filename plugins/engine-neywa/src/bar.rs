@@ -49,8 +49,10 @@ enum Stage {
 /// The loudest of `samples`, 16-bit ones.
 pub fn loudness(samples: &[u8]) -> u16 {
     samples
-        .chunks_exact(2)
-        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+        .as_chunks()
+        .0
+        .iter()
+        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
         .max()
         .unwrap_or(0)
 }
