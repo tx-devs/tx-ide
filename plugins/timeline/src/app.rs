@@ -306,6 +306,9 @@ impl App {
                 .enumerate()
                 .filter(|(_, lane)| lane.group == group.key)
                 .filter(|(_, lane)| {
+                    if self.settings.always_show_live && lane.live {
+                        return true;
+                    }
                     let latest = lane
                         .activities
                         .iter()
@@ -522,6 +525,9 @@ impl App {
             }
             KeyCode::Char('s') => self.show_sys = !self.show_sys,
             KeyCode::Char('i') => self.hide_idle = !self.hide_idle,
+            KeyCode::Char('v') => {
+                self.set_for_run("always_show_live", (!self.settings.always_show_live).into());
+            }
             KeyCode::Char('C') => self.panel = Some(Panel::default()),
             KeyCode::Char('/') => self.searching = true,
             _ => {}
@@ -826,6 +832,7 @@ impl App {
         let flags = [
             (self.show_sys, "sys"),
             (self.hide_idle, "no-idle"),
+            (self.settings.always_show_live, "live"),
             (self.follow, "follow"),
         ]
         .iter()
@@ -834,7 +841,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i/v n now C cfg q   {zoom} {flags}"
         )
     }
 }
@@ -1213,5 +1220,56 @@ mod tests {
         app.payload.lanes[0].live = false;
         app.handle_key(KeyEvent::from(KeyCode::Char('A')));
         assert_eq!(app.artifacts.take(), Some(0));
+    }
+
+    #[test]
+    fn always_show_live_keeps_idle_live_lanes_outside_window_and_v_toggles_it() {
+        let mut world = payload();
+        world.groups.push(Group {
+            key: "⇄ remote:vps-test".into(),
+            cube: 45,
+        });
+        let mut old_live = lane("old-live", "alpha", 10.0, 20.0);
+        old_live.work.clear();
+        old_live.segs = vec![(10.0, 20.0)];
+        let mut old_ended = lane("old-ended", "alpha", 10.0, 20.0);
+        old_ended.live = false;
+        old_ended.kill = Some(25.0);
+        let mut remote_idle = lane("vps-test:idle-worker", "⇄ remote:vps-test", 0.0, 0.0);
+        remote_idle.work.clear();
+        remote_idle.segs = vec![(0.0, 1.0)];
+        world.lanes.push(old_live);
+        world.lanes.push(old_ended);
+        world.lanes.push(remote_idle);
+
+        let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
+        app.geometry.canvas = Rect::new(20, 3, 60, 10);
+        app.geometry.lanes = Rect::new(0, 3, 80, 10);
+        app.fit_initial();
+
+        assert!(app.settings.always_show_live);
+        assert!(app.hint_line().contains("s/i/v"));
+        assert!(app.hint_line().contains("live"));
+        // Lanes 0, 1 (recent), 2 (old_live), 4 (remote_idle) are visible; 3 (old_ended) is hidden.
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+
+        // Pressing `v` toggles always_show_live off for this run without touching saved settings.
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        assert!(!app.settings.always_show_live);
+        assert!(app.saved.is_empty());
+        assert_eq!(
+            app.run_notes().get("always_show_live").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+
+        // Pressing `v` again restores all live lanes.
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        assert!(app.settings.always_show_live);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+
+        // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
     }
 }

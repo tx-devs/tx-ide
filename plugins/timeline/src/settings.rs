@@ -18,6 +18,7 @@ pub const DEFAULT_WINDOW: &str = "30m";
 pub struct Settings {
     /// Minutes.
     pub window: f64,
+    pub always_show_live: bool,
     pub hide_ended: bool,
     pub engine_icons: bool,
     pub attached_marker: bool,
@@ -38,6 +39,14 @@ pub fn declarations() -> Vec<Setting> {
             description: "How far back the view reaches from now (--last overrides it for a run).",
             kind: Kind::Choice(names(&WINDOWS)),
             default: json!(DEFAULT_WINDOW),
+        },
+        Setting {
+            key: "always_show_live",
+            section: "lanes",
+            label: "Always show live lanes",
+            description: "Show every live agent even when its last activity is outside the time window (v toggles for this run).",
+            kind: Kind::Toggle,
+            default: json!(true),
         },
         Setting {
             key: "hide_ended",
@@ -105,6 +114,7 @@ impl Settings {
             .ok_or_else(|| bad("window", "a duration like 30m, 2h or 1d", get("window")))?;
         Ok(Self {
             window,
+            always_show_live: toggle("always_show_live")?,
             hide_ended: toggle("hide_ended")?,
             engine_icons: toggle("engine_icons")?,
             attached_marker: toggle("attached_marker")?,
@@ -135,6 +145,7 @@ mod tests {
             settings,
             Ok(Settings {
                 window: 120.0,
+                always_show_live: true,
                 hide_ended: false,
                 engine_icons: true,
                 attached_marker: true,
