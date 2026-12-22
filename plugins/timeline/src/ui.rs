@@ -71,15 +71,16 @@ fn host_column_width(app: &App) -> u16 {
 }
 
 /// Prefix for indented importance levels: top level (`Level 1`) has no indentation and no toggle
-/// icon; deeper levels indent 2 columns per step and only show a disclosure triangle (`▾` open /
-/// `▸` folded) when there are actually deeper lanes nested beneath them.
+/// icon; every deeper level reserves exactly `2 * depth` columns so siblings stay vertically
+/// aligned whether or not a disclosure triangle (`▾` open / `▸` folded) is drawn in the slot
+/// immediately preceding the name.
 fn level_prefix(row: LaneRow, ascii: bool) -> String {
     let depth = row.level.indent_depth();
     if depth == 0 {
         return String::new();
     }
-    let pad = "  ".repeat(depth);
     if row.has_nested {
+        let pad = "  ".repeat(depth - 1);
         let glyph = if row.hidden_children > 0 {
             if ascii { ">" } else { "▸" }
         } else if ascii {
@@ -89,7 +90,7 @@ fn level_prefix(row: LaneRow, ascii: bool) -> String {
         };
         format!("{pad}{glyph} ")
     } else {
-        pad
+        "  ".repeat(depth)
     }
 }
 
@@ -1538,13 +1539,14 @@ mod tests {
         app.fit_initial();
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
 
-        // Top level has NO toggle icon; L2 with L3 child shows `▾`; L3 leaf and L2 leaf have no icon.
+        // Top level has NO toggle icon (name col 2); L2 always aligns name at col 4 (`▾ ` when it
+        // has children, `  ` when leaf); L3 aligns name at col 6 (`    `).
         let all_open = buffer_text(terminal.backend().buffer());
         assert!(all_open.contains("TX-IDE (3)"), "{all_open}");
         assert!(all_open.contains("● lead-session"), "{all_open}");
         assert!(!all_open.contains("● ▸ lead-session"), "{all_open}");
         assert!(!all_open.contains("● ▾ lead-session"), "{all_open}");
-        assert!(all_open.contains("●   ▾ mid-worker"), "{all_open}");
+        assert!(all_open.contains("● ▾ mid-worker"), "{all_open}");
         assert!(all_open.contains("●     deep-worker"), "{all_open}");
         assert!(!all_open.contains("▸ deep-worker"), "{all_open}");
         assert!(all_open.contains("●   canary"), "{all_open}");
@@ -1556,7 +1558,7 @@ mod tests {
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_mid = buffer_text(terminal.backend().buffer());
         assert!(folded_mid.contains("TX-IDE (2/3)"), "{folded_mid}");
-        assert!(folded_mid.contains("●   ▸ mid-worker (+1)"), "{folded_mid}");
+        assert!(folded_mid.contains("● ▸ mid-worker (+1)"), "{folded_mid}");
         assert!(!folded_mid.contains("deep-worker"), "{folded_mid}");
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
 
@@ -1576,6 +1578,6 @@ mod tests {
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let reopened = buffer_text(terminal.backend().buffer());
         assert!(reopened.contains("TX-IDE (3)"), "{reopened}");
-        assert!(reopened.contains("●   ▾ mid-worker"), "{reopened}");
+        assert!(reopened.contains("● ▾ mid-worker"), "{reopened}");
     }
 }
