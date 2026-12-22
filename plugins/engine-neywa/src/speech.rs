@@ -694,14 +694,18 @@ mod tests {
                                  "text_generation":{"model":"org/qwen4","model_kind":"text_generation"}}}"#,
         )
         .unwrap();
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            speech_model: None,
+            ..Settings::default()
+        };
         assert_eq!(speech_model(&settings, &health), Some("org/granite"));
         settings.speech_model = Some("org/whisper".to_owned());
         assert_eq!(speech_model(&settings, &health), Some("org/whisper"));
 
         let text_only: ServerHealth =
             serde_json::from_str(r#"{"loaded_model":"org/qwen4"}"#).unwrap();
-        assert_eq!(speech_model(&Settings::default(), &text_only), None);
+        settings.speech_model = None;
+        assert_eq!(speech_model(&settings, &text_only), None);
     }
 
     #[test]

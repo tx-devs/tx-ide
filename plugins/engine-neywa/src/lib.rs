@@ -66,6 +66,9 @@ pub const RECOMMENDED_APC_MEMORY_GB: f64 = 16.0;
 pub const PLUGIN_ID: &str = "engine-neywa";
 /// The system's default audio input, in ffmpeg's `avfoundation` words.
 pub const DEFAULT_MICROPHONE: &str = ":default";
+/// What `transcribe` and `talk` ask unless told otherwise: Cohere Transcribe 2 Nano, open weights
+/// that the server fetches (0.6 GB) and loads when it is first asked.
+pub const DEFAULT_SPEECH_MODEL: &str = "mlx-community/cohere-transcribe-2.0-nano-8bit";
 pub const CURL_BIN: &str = "curl";
 /// Seconds the server has to answer metadata requests (`/v1/models`, `/health`, `/v1/settings`).
 pub const SERVER_TIMEOUT_SECONDS: &str = "5";
@@ -133,7 +136,7 @@ pub struct Settings {
     pub preload: bool,
     /// The speech model `transcribe` and `talk` ask; none: the one the server holds.
     pub speech_model: Option<String>,
-    /// The language spoken, as the server takes it (`en`, `pl`); none: the model's own guess.
+    /// The language spoken, as the server takes it (`en`, `pl`); none: the model's own default.
     pub speech_language: Option<String>,
     /// A speech model that transcribes while it is fed (a streaming one): with it `talk` types
     /// what is said while it is said. None: `talk` records first and transcribes then.
@@ -155,7 +158,7 @@ impl Default for Settings {
             autocompact_pct: None,
             auto_start: false,
             preload: true,
-            speech_model: None,
+            speech_model: Some(DEFAULT_SPEECH_MODEL.to_owned()),
             speech_language: None,
             live_speech_model: None,
             microphone: DEFAULT_MICROPHONE.to_owned(),

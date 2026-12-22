@@ -206,11 +206,18 @@ fn configured(cli: &Cli, base_url: &str) {
     ));
 }
 
+/// [`configured`], with no speech model named: the one the server holds is asked.
+fn configured_for_the_held_model(cli: &Cli, base_url: &str) {
+    cli.write_yaml(&format!(
+        "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      speech_language: en\n      speech_model: null\n"
+    ));
+}
+
 #[test]
 fn a_file_is_sent_to_the_speech_model_the_server_holds_and_its_text_printed() {
     let cli = Cli::new();
     let (base_url, seen) = serve_speech("  Run the tests, please. ");
-    configured(&cli, &base_url);
+    configured_for_the_held_model(&cli, &base_url);
     let audio = cli.dir.path().join("a \"clip\".wav");
     std::fs::write(&audio, "RIFF-the-sound").unwrap();
 
@@ -318,11 +325,16 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
             seen.iter()
                 .map(|(request, _)| request.as_str())
                 .collect::<Vec<_>>(),
-            ["GET /health", "POST /v1/audio/transcriptions"]
+            ["POST /v1/audio/transcriptions"]
         );
-        // A WAV file of what the recorder gave.
-        assert!(seen[1].1.contains("RIFF") && seen[1].1.contains("WAVEfmt "));
-        assert!(seen[1].1.contains("abcdefabcdef"), "{}", seen[1].1);
+        // A WAV file of what the recorder gave, for the speech model tx ships with.
+        let form = &seen[0].1;
+        assert!(form.contains("RIFF") && form.contains("WAVEfmt "));
+        assert!(form.contains("abcdefabcdef"), "{form}");
+        assert!(
+            form.contains("\r\n\r\nmlx-community/cohere-transcribe-2.0-nano-8bit\r\n"),
+            "{form}"
+        );
     }
 
     // A recording that is dropped is sent nowhere.
@@ -349,7 +361,7 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         ),
         "nothing was being recorded\n"
     );
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 1);
     cli.fails(&["neywa", "talk"], 2);
     let _ = cli.tmux(&["kill-server"]);
 }

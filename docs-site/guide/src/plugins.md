@@ -168,8 +168,24 @@ engine it has a verb for the server itself:
 - `tx neywa models | load <model> | unload [--server URL]`: what the server holds, by hand; the
   `tune` plugin's menu (prefix+M) is the screen over these ([Tune](tune.md#models)).
 - `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
-  (`POST /v1/audio/transcriptions`): the model named by `settings.speech_model`, else the speech
-  model the server holds; `settings.speech_language` names the language.
+  (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
+  Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
+  the speech model the server holds. `settings.speech_language` names the language (`en`,
+  `pl`); without it the model's own default holds, which for Cohere Transcribe is English.
+- **The speech model.** Cohere Transcribe 2 has open weights (Apache 2.0) and runs on the
+  model server like the text model; no audio leaves the machine and no API key is needed. The
+  server needs `mlx-audio` 0.6.10 or newer. Without Nativ, this is a server for speech alone:
+
+  ```sh
+  uv tool install mlx-vlm
+  mlx_vlm.server --host 127.0.0.1 --port 8080 \
+    --stt-model mlx-community/cohere-transcribe-2.0-nano-8bit
+  ```
+
+  `--host` matters: without it the server listens on every network interface. Nano (0.45B
+  parameters, about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an
+  M2. It is weaker on very short utterances in languages other than English;
+  `mlx-community/cohere-transcribe-2.0-8bit` is the 2B model, a 2.6 GB download.
 - **Push to talk.** prefix+v starts recording the microphone; prefix+v again stops, has the
   recording transcribed, and types what was heard into the pane the key was pressed in, where
   it waits at the prompt to be read, mended and sent. That is any agent's prompt, whatever its
@@ -184,7 +200,8 @@ engine it has a verb for the server itself:
   server sends it. The key again ends the utterance, and the last words follow; prefix+C-v
   takes back what was typed. It needs a speech model that transcribes while it is fed, a
   streaming one, such as `mlx-community/nemotron-3.5-asr-streaming-0.6b`: the server refuses
-  the others (`Model does not support live-input STT`), and the press says so. The server
+  the others (`Model does not support live-input STT`), and the press says so. Cohere
+  Transcribe is one of those: it hears a recording whole, after the second press. The server
   holds one speech model beside the text model, so the agents' model stays in memory, while
   another speech model in use (Nativ's own dictation) is swapped with this one on demand. An
   utterance is two minutes at most, the server's limit. Nothing is written to disk.
