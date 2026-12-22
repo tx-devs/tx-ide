@@ -235,7 +235,7 @@ fn sample(run: &Path, base_url: &str, now: f64) -> std::io::Result<Sample> {
 }
 
 /// The tmux option that says a running agent is on a model server. The status line asks for
-/// the segment only while it is set (`plugins/ide/conf/tmux.conf`), so that an IDE with no
+/// the segment only while it is set (`plugins/ui/conf/tmux.conf`), so that an IDE with no
 /// local model runs nothing for it.
 pub const IN_USE_OPTION: &str = "@tx-model-servers";
 

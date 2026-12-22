@@ -157,7 +157,7 @@ other model   helper wants mlx-community/Qwen3.6-27B-8bit: each of its turns mak
 `load_percent`, `decode_tok_s`, `prefill_tok_s`, `last_prompt_tokens`, `peak_memory_gb`,
 `last_request_at`, `context_limit`, `in_flight`, `cache_share`, `sampled_at`.
 
-**In the status line.** `--status` prints the servers as one segment, which the `ide` plugin's
+**In the status line.** `--status` prints the servers as one segment, which the `ui` plugin's
 status line shows left of the system resources while the `tune` plugin is on:
 
 ```text

@@ -8,10 +8,10 @@
 #   prefix+M          (`keys.models`) the menu of the model server's models (`tx tune models`) in
 #                     a popup: load one, unload them all
 #   @tx-model-stats   how the model servers of the running agents are doing (`tx tune stats
-#                     --status`), shown by the ide's status-right
+#                     --status`), shown by the ui plugin's status-right
 #
 # `#{E:@tx-model-stats}` expands the option on every redraw, and tmux runs the `#()` in it at
-# most once per `status-interval`. The ide's status-right expands it only while
+# most once per `status-interval`. The ui plugin's status-right expands it only while
 # `@tx-model-servers` is set, which `tx tune stats` does: set by an agent's own status line
 # (`--line`) and by asking by hand, unset by `--status` once no running agent is on a server.
 # An IDE with no local model runs nothing for the segment.
