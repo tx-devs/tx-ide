@@ -288,7 +288,6 @@ fn event_loop(
                 Ok(()) => app.status = Some(sent_confirmation(&name)),
                 Err(error) => app.notice = Some(error),
             }
-            dirty = true;
         }
         if let Some((key, value)) = app.save.take() {
             let outcome = match &value {
@@ -302,7 +301,6 @@ fn event_loop(
                     app.report(vec![error.to_string(), store.by_hand(key, value.as_ref())])
                 }
             }
-            dirty = true;
         }
         if app.edit_config {
             app.edit_config = false;
@@ -314,20 +312,16 @@ fn event_loop(
                 }
                 Err(error) => app.report(vec![error.to_string()]),
             }
-            dirty = true;
         }
         if let Some(pick) = app.goto.take() {
             jump(app, pick, core, tmux, resident);
-            dirty = true;
         }
         if app.goto_peek {
             app.goto_peek = false;
             focus_peek(app, core, tmux, resident, focus_key);
-            dirty = true;
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
-            dirty = true;
         }
         let tick_due = Instant::now() >= next_tick;
         let current_remote_fingerprint = tx_client::remote::cache_fingerprint(core);

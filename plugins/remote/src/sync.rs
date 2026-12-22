@@ -194,10 +194,6 @@ pub fn apply_sync_event(
             }
             true
         }
-        ssh::ArtifactSyncEvent::AgentEnded { id } => {
-            let _ = remove_cached_agent(core, host_name, &id);
-            true
-        }
         ssh::ArtifactSyncEvent::Revision {
             id,
             revision,

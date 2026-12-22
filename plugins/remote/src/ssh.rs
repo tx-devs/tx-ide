@@ -522,9 +522,6 @@ pub enum ArtifactSyncEvent {
     LiveAgents(Vec<RemoteAgent>),
     EndedAgents(Vec<RemoteAgent>),
     AgentRecord(Box<Agent>),
-    AgentEnded {
-        id: String,
-    },
     Record {
         id: String,
         stamp: String,
@@ -817,30 +814,31 @@ fifo=$(mktemp -u "${{TMPDIR:-/tmp}}/tx-art-fifo.XXXXXX") || exit 1
 mkfifo "$fifo" || exit 1
 exec 4<>"$fifo"
 
-(
-  while [ -z "$core_log" ] || [ ! -f "$core_log" ]; do
-    if [ -z "$core_log" ]; then
+tail_when_ready() {{
+  target_path="$1"
+  initial_lines="$2"
+  kind="$3"
+  while [ -z "$target_path" ] || [ ! -f "$target_path" ]; do
+    if [ -z "$target_path" ]; then
       found=$(discover_store_dir || true)
-      [ -n "$found" ] && core_log="$(dirname "$(dirname "$found")")/log.jsonl" && core_start_lines=0
+      if [ -n "$found" ]; then
+        if [ "$kind" = "core" ]; then
+          target_path="$(dirname "$(dirname "$found")")/log.jsonl"
+        else
+          target_path="$found/.log.jsonl"
+        fi
+        initial_lines=0
+      fi
     fi
-    [ -f "$core_log" ] && break
+    [ -f "$target_path" ] && break
     sleep 0.25
   done
-  exec tail -F -n "+$((core_start_lines + 1))" "$core_log" 2>/dev/null
-) >&4 &
-core_tail_pid=$!
+  exec tail -F -n "+$((initial_lines + 1))" "$target_path" 2>/dev/null
+}}
 
-(
-  while [ -z "$log_file" ] || [ ! -f "$log_file" ]; do
-    if [ -z "$store_dir" ]; then
-      store_dir=$(discover_store_dir || true)
-      [ -n "$store_dir" ] && log_file="$store_dir/.log.jsonl" && start_lines=0
-    fi
-    [ -f "$log_file" ] && break
-    sleep 0.25
-  done
-  exec tail -F -n "+$((start_lines + 1))" "$log_file" 2>/dev/null
-) >&4 &
+tail_when_ready "$core_log" "$core_start_lines" core >&4 &
+core_tail_pid=$!
+tail_when_ready "$log_file" "$start_lines" art >&4 &
 art_tail_pid=$!
 
 (cat <&3 >/dev/null 2>&1; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null) &
@@ -851,16 +849,12 @@ while IFS= read -r log_line; do
   meta_part=${{log_line%%,\"msg\":*}}
   event_type=$(printf '%s\n' "$meta_part" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
   case "$event_type" in
-    state-changed|created|forked|respawned|renamed|tagged|engine-data-changed)
+    state-changed|created|forked|respawned|renamed|tagged|engine-data-changed|exited|stopped)
       event_agent_id=$(printf '%s\n' "$meta_part" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
       if [ -n "$event_agent_id" ]; then
         emit_agent_record "$event_agent_id"
         seen_actors="${{seen_actors}}${{event_agent_id}},"
       fi
-      ;;
-    exited|stopped)
-      event_agent_id=$(printf '%s\n' "$meta_part" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-      [ -n "$event_agent_id" ] && printf 'AGENT_ENDED\t%s\n' "$event_agent_id"
       ;;
     artifact-create|artifact-modify|artifact-unarchive|artifact-group)
       event_actor=$(printf '%s\n' "$meta_part" | sed -n 's/.*"actor":"\([^"]*\)".*/\1/p')
@@ -937,17 +931,6 @@ pub fn read_next_sync_event<R: BufRead>(
                         detail: format!("AGENT json: {error}"),
                     })?;
                 Ok(Some(ArtifactSyncEvent::AgentRecord(Box::new(agent))))
-            }
-            ["AGENT_ENDED", id] => {
-                if id.parse::<tx_core::AgentId>().is_err() {
-                    return Err(SshError::Malformed {
-                        host: host_name.to_owned(),
-                        detail: format!("invalid AGENT_ENDED id {id:?}"),
-                    });
-                }
-                Ok(Some(ArtifactSyncEvent::AgentEnded {
-                    id: (*id).to_owned(),
-                }))
             }
             ["RECORD", id, stamp, length_text] => {
                 if !is_valid_artifact_id(id) {
@@ -1494,15 +1477,5 @@ mod tests {
         // Path traversal in filename or artifact id is rejected.
         let mut bad = io::Cursor::new(b"REV\tart-1\t0\t../evil\t1\nx".as_slice());
         assert!(read_next_sync_event("vps", &mut bad).is_err());
-
-        let mut ended_stream = io::Cursor::new(b"AGENT_ENDED\tagent-42\n".as_slice());
-        assert_eq!(
-            read_next_sync_event("vps", &mut ended_stream).unwrap(),
-            Some(ArtifactSyncEvent::AgentEnded {
-                id: "agent-42".to_owned(),
-            })
-        );
-        let mut bad_ended = io::Cursor::new(b"AGENT_ENDED\t../evil\n".as_slice());
-        assert!(read_next_sync_event("vps", &mut bad_ended).is_err());
     }
 }
