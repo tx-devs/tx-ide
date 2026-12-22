@@ -70,34 +70,22 @@ fn host_column_width(app: &App) -> u16 {
     longest.clamp(MIN_HOST_COLUMN_WIDTH, MAX_HOST_COLUMN_WIDTH) + 1
 }
 
-/// Prefix for indented importance levels: top level (`Level 1`) has no indentation and no toggle
-/// icon; every deeper level reserves exactly `depth` columns (1 column per level) so siblings stay
-/// tightly aligned whether or not a disclosure triangle (`▾` open / `▸` folded) is drawn in the
-/// single cell immediately preceding the name.
-fn level_prefix(row: LaneRow, ascii: bool) -> String {
-    let depth = row.level.indent_depth();
-    if depth == 0 {
-        return String::new();
-    }
-    if row.has_nested {
-        let pad = " ".repeat(depth - 1);
-        let glyph = if row.hidden_children > 0 {
-            if ascii { ">" } else { "▸" }
-        } else if ascii {
-            "v"
-        } else {
-            "▾"
-        };
-        format!("{pad}{glyph}")
-    } else {
-        " ".repeat(depth)
-    }
+/// Pure indentation prefix for importance levels: 0 spaces for Level 1 (top level), 2 spaces for
+/// Level 2, 4 spaces for Level 3. No icon is placed on the left so every sibling at the same level
+/// starts on the exact same column regardless of whether deeper sessions sit beneath it.
+fn level_indent(level: Importance) -> String {
+    "  ".repeat(level.indent_depth())
 }
 
-/// Suffix appended when deeper lanes are folded under this lane (` (+2)`).
-fn collapsed_suffix(hidden_children: usize) -> String {
-    if hidden_children > 0 {
-        format!(" (+{hidden_children})")
+/// Trailing indicator placed after the lane name when deeper sessions sit beneath it:
+/// ` ▸ +N` when folded (at any level), ` ▾` when open on an indented level (never on top level).
+fn nested_suffix(row: LaneRow, ascii: bool) -> String {
+    if row.hidden_children > 0 {
+        let glyph = if ascii { ">" } else { "▸" };
+        format!(" {glyph} +{}", row.hidden_children)
+    } else if row.has_nested && row.level > Importance::Top {
+        let glyph = if ascii { "v" } else { "▾" };
+        format!(" {glyph}")
     } else {
         String::new()
     }
@@ -126,9 +114,9 @@ fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
     let max_text_width = visible_rows
         .iter()
         .map(|&row| {
-            level_prefix(row, ascii).width()
+            level_indent(row.level).width()
                 + app.payload.lanes[row.index].name.width()
-                + collapsed_suffix(row.hidden_children).width()
+                + nested_suffix(row, ascii).width()
         })
         .max()
         .unwrap_or(0);
@@ -766,19 +754,14 @@ fn draw_lane(
     };
 
     if layout.name_room > 0 {
-        let prefix = level_prefix(row, ascii);
-        let suffix = collapsed_suffix(row.hidden_children);
+        let indent = level_indent(row.level);
+        let suffix = nested_suffix(row, ascii);
         let mut cursor_x = app.geometry.lanes.x + layout.name_offset;
         let mut remaining = layout.name_room;
-        if !prefix.is_empty() && remaining > 0 {
-            let prefix_width = prefix.width().min(remaining);
-            let prefix_style = match row.level {
-                Importance::Mid => theme.style(Role::Info).add_modifier(Modifier::DIM),
-                _ => theme.style(Role::Muted),
-            };
-            buffer.set_stringn(cursor_x, y, &prefix, prefix_width, prefix_style);
-            cursor_x += prefix_width as u16;
-            remaining = remaining.saturating_sub(prefix_width);
+        if !indent.is_empty() && remaining > 0 {
+            let indent_width = indent.width().min(remaining);
+            cursor_x += indent_width as u16;
+            remaining = remaining.saturating_sub(indent_width);
         }
         if remaining > 0 {
             let suffix_width = suffix.width();
@@ -792,12 +775,17 @@ fn draw_lane(
             let drawn_name = name.width().min(name_budget);
             buffer.set_stringn(cursor_x, y, &name, drawn_name, name_style);
             if show_suffix {
+                let suffix_style = if row.hidden_children > 0 {
+                    theme.style(Role::Info)
+                } else {
+                    theme.style(Role::Info).add_modifier(Modifier::DIM)
+                };
                 buffer.set_stringn(
                     cursor_x + drawn_name as u16,
                     y,
                     &suffix,
                     suffix_width,
-                    theme.style(Role::Muted),
+                    suffix_style,
                 );
             }
         }
@@ -1539,26 +1527,25 @@ mod tests {
         app.fit_initial();
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
 
-        // Top level has NO toggle icon (0 cols); L2 uses 1 col (`▾` when it has children, ` ` when
-        // leaf); L3 uses 2 cols (`  `).
+        // Pure left indentation (0 / 2 / 4 spaces); trailing `▾` / `▸ +N` indicator on the right so
+        // siblings at the same level always share the exact same left column.
         let all_open = buffer_text(terminal.backend().buffer());
         assert!(all_open.contains("TX-IDE (3)"), "{all_open}");
         assert!(all_open.contains("● lead-session"), "{all_open}");
-        assert!(!all_open.contains("● ▸lead-session"), "{all_open}");
-        assert!(!all_open.contains("● ▾lead-session"), "{all_open}");
-        assert!(all_open.contains("● ▾mid-worker"), "{all_open}");
-        assert!(all_open.contains("●   deep-worker"), "{all_open}");
-        assert!(!all_open.contains("▸deep-worker"), "{all_open}");
-        assert!(all_open.contains("●  canary"), "{all_open}");
-        assert!(!all_open.contains("▸canary"), "{all_open}");
+        assert!(!all_open.contains("lead-session ▾"), "{all_open}");
+        assert!(all_open.contains("●   mid-worker ▾"), "{all_open}");
+        assert!(all_open.contains("●     deep-worker"), "{all_open}");
+        assert!(!all_open.contains("deep-worker ▾"), "{all_open}");
+        assert!(all_open.contains("●   canary"), "{all_open}");
+        assert!(!all_open.contains("canary ▾"), "{all_open}");
 
-        // `h` on `mid-worker` folds `deep-worker` and switches `▾` -> `▸ (+1)`.
+        // `h` on `mid-worker` folds `deep-worker` and switches trailing `▾` -> `▸ +1`.
         app.cursor = Some(1);
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_mid = buffer_text(terminal.backend().buffer());
         assert!(folded_mid.contains("TX-IDE (2/3)"), "{folded_mid}");
-        assert!(folded_mid.contains("● ▸mid-worker (+1)"), "{folded_mid}");
+        assert!(folded_mid.contains("●   mid-worker ▸ +1"), "{folded_mid}");
         assert!(!folded_mid.contains("deep-worker"), "{folded_mid}");
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
 
@@ -1568,16 +1555,16 @@ mod tests {
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_one = buffer_text(terminal.backend().buffer());
         assert!(folded_one.contains("TX-IDE (1/3)"), "{folded_one}");
-        assert!(folded_one.contains("● lead-session (+2)"), "{folded_one}");
+        assert!(folded_one.contains("● lead-session ▸ +2"), "{folded_one}");
         assert!(!folded_one.contains("mid-worker"), "{folded_one}");
         assert!(folded_one.contains("OPS (2)"), "{folded_one}");
-        assert!(folded_one.contains("●  canary"), "{folded_one}");
+        assert!(folded_one.contains("●   canary"), "{folded_one}");
 
         // `l` on `lead-session` unfolds it back.
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let reopened = buffer_text(terminal.backend().buffer());
         assert!(reopened.contains("TX-IDE (3)"), "{reopened}");
-        assert!(reopened.contains("● ▾mid-worker"), "{reopened}");
+        assert!(reopened.contains("●   mid-worker ▾"), "{reopened}");
     }
 }

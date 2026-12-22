@@ -7,12 +7,12 @@ BETA (1)                                                   ┊                  
 ○ reviewer      ✳                            ─·······································▾─···········│
 INFRA (2)                                                  ┊                                      │
 × infra         ✳                                          ┊                   •×                 │
-×  infra-child  ·                                          ┊                   ▾×                 │
+×   infra-child ·                                          ┊                   ▾×                 │
 TX-SYSTEM (1)                                              ┊                                      │
 ○ tx-assistant  ✳                                          ┊                      ─···············│
 ALPHA (2)                                                  ┊                                      │
 ● lead          ✳                                          ┊                                •────▴│●
-○  worker       ⬡                                          ┊                                ▾────•│
+○   worker      ⬡                                          ┊                                ▾────•│
                                                                                                   │
                                                                                                   │
                                                                                                   │
