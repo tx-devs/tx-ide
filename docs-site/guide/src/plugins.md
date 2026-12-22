@@ -280,8 +280,9 @@ agent (when no pane shows it, the timeline stays open and says so), Enter goes t
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
 session attached into a pane. The peek follows the timeline you last used a key or the mouse in.
-`C` opens its settings panel: the window, whether lanes whose agents have all ended
-hide, and whether message arrows draw; it opens over the bottom of
+`C` opens its settings panel: the window, whether inactive live agents outside the window hide
+(`hide_inactive`), whether lanes whose agents have all ended
+hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to
