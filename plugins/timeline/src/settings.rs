@@ -43,15 +43,15 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "always_show_live",
             section: "lanes",
-            label: "Always show live lanes",
-            description: "Show every live agent even when its last activity is outside the time window (v toggles for this run).",
+            label: "Live",
+            description: "Always show every live agent even when its last activity is outside the time window (v toggles for this run).",
             kind: Kind::Toggle,
             default: json!(true),
         },
         Setting {
             key: "hide_ended",
             section: "lanes",
-            label: "Hide ended lanes",
+            label: "Hide ended",
             description: "Hide lanes whose agents have all ended (the × lanes).",
             kind: Kind::Toggle,
             default: json!(false),
@@ -59,7 +59,7 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "engine_icons",
             section: "lanes",
-            label: "Engine icons",
+            label: "Icons",
             description: "Show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name.",
             kind: Kind::Toggle,
             default: json!(true),
@@ -67,7 +67,7 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "attached_marker",
             section: "lanes",
-            label: "Attached marker",
+            label: "Attached",
             description: "Show the attached marker (◫) beside lanes that have an attached tmux client.",
             kind: Kind::Toggle,
             default: json!(true),
@@ -75,7 +75,7 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "arrows",
             section: "details",
-            label: "Message arrows",
+            label: "Arrows",
             description: "Draw message and spawn arrows between lanes (a selected one always shows).",
             kind: Kind::Toggle,
             default: json!(true),
