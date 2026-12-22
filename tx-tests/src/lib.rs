@@ -20,17 +20,22 @@ pub fn workspace_root() -> &'static Path {
         .expect("tx-tests lives under the workspace root")
 }
 
-/// `<target>/<profile>`: where Cargo places built binaries for the current test process.
+/// `<target>/<profile>`: where Cargo places built binaries for the current test process. The
+/// process itself runs from `deps/` in there, or, with a Cargo that keeps a directory per
+/// package, from `build/<package>/<hash>/out/`.
 pub fn binaries_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let executable = std::env::current_exe().expect("current test executable path");
-        let parent = executable.parent().expect("test executable parent");
-        if parent.file_name() == Some(OsStr::new("deps")) {
-            parent.parent().expect("profile dir").to_path_buf()
-        } else {
-            parent.to_path_buf()
-        }
+        executable
+            .ancestors()
+            .find(|directory| {
+                directory.file_name() == Some(OsStr::new("deps"))
+                    || directory.file_name() == Some(OsStr::new("build"))
+            })
+            .and_then(Path::parent)
+            .expect("a test executable is under its profile's directory")
+            .to_path_buf()
     })
 }
 
