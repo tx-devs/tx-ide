@@ -306,7 +306,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, lane)| lane.group == group.key)
                 .filter(|(_, lane)| {
-                    if self.settings.always_show_live && lane.live {
+                    if !self.settings.hide_inactive && lane.live {
                         return true;
                     }
                     let latest = lane
@@ -526,7 +526,7 @@ impl App {
             KeyCode::Char('s') => self.show_sys = !self.show_sys,
             KeyCode::Char('i') => self.hide_idle = !self.hide_idle,
             KeyCode::Char('v') => {
-                self.set_for_run("always_show_live", (!self.settings.always_show_live).into());
+                self.set_for_run("hide_inactive", (!self.settings.hide_inactive).into());
             }
             KeyCode::Char('C') => self.panel = Some(Panel::default()),
             KeyCode::Char('/') => self.searching = true,
@@ -832,7 +832,7 @@ impl App {
         let flags = [
             (self.show_sys, "sys"),
             (self.hide_idle, "no-idle"),
-            (self.settings.always_show_live, "live"),
+            (self.settings.hide_inactive, "no-inactive"),
             (self.follow, "follow"),
         ]
         .iter()
@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn always_show_live_keeps_idle_live_lanes_outside_window_and_v_toggles_it() {
+    fn hide_inactive_controls_live_lanes_outside_window_and_v_toggles_it() {
         let mut world = payload();
         world.groups.push(Group {
             key: "⇄ remote:vps-test".into(),
@@ -1247,25 +1247,26 @@ mod tests {
         app.geometry.lanes = Rect::new(0, 3, 80, 10);
         app.fit_initial();
 
-        assert!(app.settings.always_show_live);
+        assert!(!app.settings.hide_inactive);
         assert!(app.hint_line().contains("s/i/v"));
-        assert!(app.hint_line().contains("live"));
+        assert!(!app.hint_line().contains("no-inactive"));
         // Lanes 0, 1 (recent), 2 (old_live), 4 (remote_idle) are visible; 3 (old_ended) is hidden.
         assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
 
-        // Pressing `v` toggles always_show_live off for this run without touching saved settings.
+        // Pressing `v` toggles hide_inactive on for this run without touching saved settings.
         app.handle_key(KeyEvent::from(KeyCode::Char('v')));
-        assert!(!app.settings.always_show_live);
+        assert!(app.settings.hide_inactive);
+        assert!(app.hint_line().contains("no-inactive"));
         assert!(app.saved.is_empty());
         assert_eq!(
-            app.run_notes().get("always_show_live").map(String::as_str),
-            Some("off")
+            app.run_notes().get("hide_inactive").map(String::as_str),
+            Some("on")
         );
         assert_eq!(app.visible_lanes(), vec![0, 1]);
 
         // Pressing `v` again restores all live lanes.
         app.handle_key(KeyEvent::from(KeyCode::Char('v')));
-        assert!(app.settings.always_show_live);
+        assert!(!app.settings.hide_inactive);
         assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
 
         // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.

@@ -18,7 +18,7 @@ pub const DEFAULT_WINDOW: &str = "30m";
 pub struct Settings {
     /// Minutes.
     pub window: f64,
-    pub always_show_live: bool,
+    pub hide_inactive: bool,
     pub hide_ended: bool,
     pub engine_icons: bool,
     pub attached_marker: bool,
@@ -41,12 +41,12 @@ pub fn declarations() -> Vec<Setting> {
             default: json!(DEFAULT_WINDOW),
         },
         Setting {
-            key: "always_show_live",
+            key: "hide_inactive",
             section: "lanes",
-            label: "Live",
-            description: "Always show every live agent even when its last activity is outside the time window (v toggles for this run).",
+            label: "Hide inactive",
+            description: "Hide live agents whose last activity is outside the time window (v toggles for this run).",
             kind: Kind::Toggle,
-            default: json!(true),
+            default: json!(false),
         },
         Setting {
             key: "hide_ended",
@@ -59,7 +59,7 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "engine_icons",
             section: "lanes",
-            label: "Icons",
+            label: "Engine icons",
             description: "Show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name.",
             kind: Kind::Toggle,
             default: json!(true),
@@ -67,8 +67,8 @@ pub fn declarations() -> Vec<Setting> {
         Setting {
             key: "attached_marker",
             section: "lanes",
-            label: "Attached",
-            description: "Show the attached marker (◫) beside lanes that have an attached tmux client.",
+            label: "Attached icons",
+            description: "Show the attached icon (◫) beside lanes that have an attached tmux client.",
             kind: Kind::Toggle,
             default: json!(true),
         },
@@ -114,7 +114,7 @@ impl Settings {
             .ok_or_else(|| bad("window", "a duration like 30m, 2h or 1d", get("window")))?;
         Ok(Self {
             window,
-            always_show_live: toggle("always_show_live")?,
+            hide_inactive: toggle("hide_inactive")?,
             hide_ended: toggle("hide_ended")?,
             engine_icons: toggle("engine_icons")?,
             attached_marker: toggle("attached_marker")?,
@@ -145,7 +145,7 @@ mod tests {
             settings,
             Ok(Settings {
                 window: 120.0,
-                always_show_live: true,
+                hide_inactive: false,
                 hide_ended: false,
                 engine_icons: true,
                 attached_marker: true,
