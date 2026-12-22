@@ -53,9 +53,9 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-board-open 'b'\n\
      set -g @tx-key-chat-fork 'f'\n\
      set -g @tx-key-edit-edit 'e'\n\
-     set -g @tx-key-engine-neywa-talk 'v'\n\
-     set -g @tx-key-engine-neywa-talk_assistant 'V'\n\
-     set -g @tx-key-engine-neywa-talk_cancel 'C-v'\n\
+     set -g @tx-key-engine-neywa-talk ''\n\
+     set -g @tx-key-engine-neywa-talk_assistant ''\n\
+     set -g @tx-key-engine-neywa-talk_cancel ''\n\
      set -g @tx-key-graph-open 'g'\n\
      set -g @tx-key-home-open 'm'\n\
      set -g @tx-key-input-box-open ''\n\
@@ -68,7 +68,7 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-switch-open 'P'\n\
      set -g @tx-key-timeline-open 'T'\n\
      set -g @tx-key-tune-open 'u'\n\
-     set -g @tx-key-tune-models 'M'\n\
+     set -g @tx-key-tune-models ''\n\
      set -g @tx-key-usage-open 'U'\n";
 
 /// The composed conf. The config and data directories are one here, so `<config>/tmux.conf` is
@@ -334,8 +334,8 @@ fn update_materialises_resources() {
         ("spawn", "keys=n"),
         ("artifacts", "keys=A"),
         ("timeline", "keys=T"),
-        ("tune", "keys=u"),
-        ("engine-neywa", "keys=v V C-v"),
+        ("tune", "keys=u\t"),
+        ("engine-neywa", "keys=\t"),
         ("graph", "keys=g"),
         ("usage", "keys=U"),
         ("home", "keys=m"),
@@ -1351,7 +1351,7 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
         "plugins:\n  picker: { settings: { keys: { open: p } } }\n  \
          kill: { settings: { keys: { kill: null } } }\n  \
          ui: { settings: { keys: { pane_left: M-h, select_pane: C-M-, \
-         split_below: null, split_right: y } } }\n",
+         split_below: null, split_right: v } } }\n",
     );
     let out = cli.ok(&["update"]);
     assert!(out.contains("reloaded"), "{out:?}");
@@ -1365,7 +1365,7 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
     );
     assert!(bound("prefix", "-").contains("delete-buffer"));
     assert!(bound("prefix", "|").is_empty());
-    assert!(bound("prefix", "y").contains("split-window -h"));
+    assert!(bound("prefix", "v").contains("split-window -h"));
     assert!(bound("root", "M-h").contains("tmux-nav"));
     assert!(bound("prefix", "M-h").contains("send-prefix"));
     assert!(!bound("root", "C-h").contains("tmux-nav"));
@@ -1378,6 +1378,25 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
     let config = cli.ok(&["config"]);
     assert!(config.contains("open: p"), "{config}");
     assert!(config.contains("pane_left: M-h"), "{config}");
+    cli.tmux(&["kill-server"]);
+}
+
+/// The keys for a local model server are bound once the settings name them, as the guide has it.
+#[test]
+fn the_keys_of_a_local_model_server_are_bound_once_they_are_named() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    cli.write_yaml(
+        "plugins:\n  tune: { settings: { keys: { models: M } } }\n  \
+         engine-neywa: { settings: { keys: { talk: v, talk_assistant: V, talk_cancel: C-v } } }\n",
+    );
+    cli.ok(&["update"]);
+    start_server(&cli);
+    let bound = |key: &str| cli.tmux_out(&["list-keys", "-T", "prefix", key]);
+    assert!(cli.wait_for(5, || bound("v").contains("neywa talk '#{pane_id}'")));
+    assert!(bound("V").contains("neywa talk --assistant"));
+    assert!(bound("C-v").contains("neywa talk --cancel"));
+    assert!(cli.wait_for(5, || bound("M").contains("tune models --open")));
     cli.tmux(&["kill-server"]);
 }
 

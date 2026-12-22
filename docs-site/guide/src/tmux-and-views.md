@@ -263,10 +263,6 @@ replace `l` for last-window only if you install them.
 | prefix+g | the resident agent graph in a popup | `graph` · `open` |
 | prefix+U | each engine's usage limits in a popup | `usage` · `open` |
 | prefix+u | the tune screen for the agent in the pane | `tune` · `open` |
-| prefix+M | the menu of the model server's models: load one, unload them all | `tune` · `models` |
-| prefix+v | push to talk: record, and again to type what was heard into the pane | `engine-neywa` · `talk` |
-| prefix+V | the same, and what was heard is asked of the tx-assistant | `engine-neywa` · `talk_assistant` |
-| prefix+C-v | drop the recording | `engine-neywa` · `talk_cancel` |
 | prefix+Q | `tx nuke`: stop every agent, restart the server, a new assistant, after a confirmation | `nuke` · `nuke` |
 | prefix+b | the resident GitHub issue board of the pane's checkout in a popup | `board` · `open` |
 | prefix+P | the plugins, to switch on and off, in a popup | `switch` · `open` |
@@ -277,6 +273,10 @@ replace `l` for last-window only if you install them.
 | C-u C-d | page an agent's scrollback (elsewhere the key itself) | `ui` · `scroll_up`, `scroll_down` |
 | C-Tab C-S-Tab | next / previous window | `ui` · `window_next`, `window_previous` |
 | M-1 … M-9 | select pane 1-9 | `ui` · `select_pane` (`M-`: modifiers only, the digit is added) |
+
+The keys for a local model server have no default: `engine-neywa` · `talk`, `talk_assistant` and
+`talk_cancel` ([push to talk](plugins.md#engines)), and `tune` · `models`
+([the model menu](tune.md#models)).
 
 Several of these replace what tmux binds there by default (`/` describe a key, `f` find window,
 `m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys).

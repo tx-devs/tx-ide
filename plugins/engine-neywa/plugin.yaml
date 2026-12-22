@@ -21,9 +21,9 @@ settings:
                                  # mlx-community/nemotron-3.5-asr-streaming-0.6b: `talk` types
                                  # while you speak; null: it records first and transcribes then
   keys:
-    talk: v                      # prefix+v: record; again: what was heard is typed into the pane
-    talk_assistant: V            # prefix+V: the same, asked of the tx-assistant
-    talk_cancel: C-v             # prefix+C-v: drop the recording
+    talk: null                   # `v`: prefix+v records; again: types what was heard into the pane
+    talk_assistant: null         # `V`: the same, asked of the tx-assistant
+    talk_cancel: null            # `C-v`: drop the recording
 verbs:
   - name: neywa
     usage: "neywa models | load <model> | unload | transcribe <file> | talk   a model server by hand: its models, and speech turned into text"

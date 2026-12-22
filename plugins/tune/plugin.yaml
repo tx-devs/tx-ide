@@ -5,7 +5,7 @@ tier: ui
 settings:
   keys:
     open: u                      # prefix+u: the tune screen for the agent in the pane
-    models: M                    # prefix+M: the menu of the model server's models
+    models: null                 # `M`: prefix+M is the menu of the model server's models
 
 verbs:
   - name: tune

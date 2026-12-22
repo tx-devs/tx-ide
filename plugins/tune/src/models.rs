@@ -1,7 +1,7 @@
 //! `tx tune models`: a menu over what a model server holds.
 //!
 //! The `neywa` engine has the commands (`tx neywa models | load | unload`); this is the screen
-//! over them, in a popup (prefix+M). It lists the models the server serves, marks the ones in
+//! over them, in a popup (`keys.models`). It lists the models the server serves, marks the ones in
 //! memory, names the running agents on each, and loads the selected one or unloads them all.
 //! A load takes as long as the model is big, so its command runs beside the screen, which keeps
 //! showing how far the server is.
@@ -416,7 +416,7 @@ fn open_popup(core: &TxCore, client: &str) -> Result<i32, VerbError> {
     Ok(0)
 }
 
-/// `tx tune models [--server URL]`, and `tx tune models --open <client>` (prefix+M).
+/// `tx tune models [--server URL]`, and `tx tune models --open <client>` (`keys.models`).
 pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
     let server = match argv {
         [] => None,

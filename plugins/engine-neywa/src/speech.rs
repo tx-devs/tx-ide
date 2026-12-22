@@ -488,7 +488,10 @@ fn listen(
     let run = &core.config().directories.run;
     let settings = &adapter.settings;
     let base_url = settings.base_url.trim_end_matches('/');
-    let drops = tx_core::keys::label(core, crate::PLUGIN_ID, "talk_cancel");
+    let drops = match tx_core::keys::label(core, crate::PLUGIN_ID, "talk_cancel") {
+        unbound if unbound == crate::PLUGIN_ID => String::new(),
+        key => format!(", {key} drops it"),
+    };
     let (reports, heard_events) = mpsc::channel();
     let kept = Arc::new(Mutex::new(Vec::new()));
     let (session, sink, sample_rate, started) = match &settings.live_speech_model {
@@ -516,14 +519,14 @@ fn listen(
                 Some(sender.clone()),
                 Sink::Server(sender),
                 sample_rate,
-                format!("● listening: the key again ends it, {drops} drops it"),
+                format!("● listening: the key again ends it{drops}"),
             )
         }
         None => (
             None,
             Sink::Memory(Arc::clone(&kept)),
             WHOLE_SAMPLE_RATE,
-            format!("● recording: the key again sends it, {drops} drops it"),
+            format!("● recording: the key again sends it{drops}"),
         ),
     };
     let open = || record(run, &settings.microphone, sample_rate, &sink, &reports);

@@ -3,6 +3,8 @@
 # tx key plugin `engine-neywa`: push to talk, transcribed by the model server (`tx neywa talk`).
 # Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 #
+# None of its keys is bound until the settings name one. With `v`, `V` and `C-v`:
+#
 #   prefix+v     (`keys.talk`) start recording; again: stop, and what was heard is typed into
 #                the pane the key was pressed in, where it waits to be sent. With a live speech
 #                model (`live_speech_model`) it is typed while it is said.

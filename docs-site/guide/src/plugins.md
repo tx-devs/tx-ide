@@ -166,7 +166,7 @@ status line under the prompt that names the engine, the model and the server's f
 engine it has a verb for the server itself:
 
 - `tx neywa models | load <model> | unload [--server URL]`: what the server holds, by hand; the
-  `tune` plugin's menu (prefix+M) is the screen over these ([Tune](tune.md#models)).
+  `tune` plugin's menu is the screen over these ([Tune](tune.md#models)).
 - `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
   (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
   Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
@@ -186,7 +186,16 @@ engine it has a verb for the server itself:
   parameters, about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an
   M2. It is weaker on very short utterances in languages other than English;
   `mlx-community/cohere-transcribe-2.0-8bit` is the 2B model, a 2.6 GB download.
-- **Push to talk.** prefix+v starts recording the microphone; prefix+v again stops, has the
+- **Push to talk.** It has no keys until you give it some, then run `tx update`:
+
+  ```yaml
+  plugins:
+    engine-neywa:
+      settings:
+        keys: { talk: v, talk_assistant: V, talk_cancel: C-v }
+  ```
+
+  With these, prefix+v starts recording the microphone; prefix+v again stops, has the
   recording transcribed, and types what was heard into the pane the key was pressed in, where
   it waits at the prompt to be read, mended and sent. That is any agent's prompt, whatever its
   engine. Started with prefix+V instead, the text is asked of the tx-assistant, which is how tx

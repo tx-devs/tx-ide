@@ -5,8 +5,8 @@
 #
 #   prefix+u          (`keys.open`) the tune screen (`tx tune ui`) in a popup for the agent in the
 #                     active pane (nested session first)
-#   prefix+M          (`keys.models`) the menu of the model server's models (`tx tune models`) in
-#                     a popup: load one, unload them all
+#   `keys.models`     (unbound until the settings name a key) the menu of the model server's
+#                     models (`tx tune models`) in a popup: load one, unload them all
 #   @tx-model-stats   how the model servers of the running agents are doing (`tx tune stats
 #                     --status`), shown by the ui plugin's status-right
 #

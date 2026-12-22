@@ -198,8 +198,10 @@ and with the `tune` plugin off there is no line.
 
 ## models
 
-`tx tune models` (prefix+M, the `keys.models` setting) is a menu over what a local model server
-holds: the models it serves, the ones in memory marked, and the running agents on each.
+`tx tune models` is a menu over what a local model server
+holds: the models it serves, the ones in memory marked, and the running agents on each. It opens
+in a popup with the key you give it (`plugins.tune.settings.keys.models: M`, for prefix+M); it
+has none by default.
 
 ```text
 http://127.0.0.1:8095
