@@ -788,6 +788,20 @@ fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answer
         format!("{installed}hf download {model} xet-off=1\n")
     );
 
+    // With a live model that one is downloaded, and tried.
+    let (live, sessions) = serve_live(&[], "");
+    cli.write_yaml(&format!(
+        "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{live}\"\n      live_speech_model: org/streaming\n"
+    ));
+    let ready = said(run(&["neywa", "setup"]));
+    assert!(ready.contains("✓ it transcribes"), "{ready}");
+    let downloads = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        downloads.ends_with("hf download org/streaming xet-off=1\n"),
+        "{downloads}"
+    );
+    assert_eq!(sessions.lock().unwrap()[0].model, "org%2Fstreaming");
+
     // One that ends as it starts is said to, and what mends it. The one that runs is at another
     // address, and is not waited for.
     let gone = TcpListener::bind("127.0.0.1:0")

@@ -21,7 +21,7 @@ use tx_core::program::on_path;
 use tx_core::{TxCore, VerbIo};
 
 use crate::ide::{self, bound, tx};
-use crate::speech::{RECORDER_BIN, hear_silence};
+use crate::speech::{RECORDER_BIN, try_out};
 use crate::{
     NATIV_APP, NeywaAdapter, Settings, is_localhost_url, server_health, try_auto_start_nativ,
 };
@@ -32,10 +32,10 @@ const SERVER_PACKAGE: &str = "mlx-vlm";
 const SERVER_BIN: &str = "mlx_vlm.server";
 /// The first release of `mlx-audio` that reads Cohere Transcribe 2, which `mlx-vlm` alone does
 /// not ask for.
-const AUDIO_REQUIREMENT: &str = "mlx-audio>=0.6.10";
+const AUDIO_RELEASE: &str = "0.6.10";
 const AUDIO_CHECK: &str = "import importlib.metadata as metadata, sys\n\
-    version = metadata.version('mlx-audio').split('.')[:3]\n\
-    sys.exit(tuple(int(part) for part in version if part.isdigit()) < (0, 6, 10))";
+    numbers = lambda version: [int(part) for part in version.split('.')[:3] if part.isdigit()]\n\
+    sys.exit(numbers(metadata.version('mlx-audio')) < numbers(sys.argv[1]))";
 /// How long a server may take until it can be asked, after it was started: its first start is the slowest.
 pub const START_LIMIT: Duration = Duration::from_secs(50);
 const START_POLL: Duration = Duration::from_millis(100);
@@ -129,8 +129,7 @@ fn server_command(server: &Path, settings: &Settings, base_url: &str) -> Option<
     let (host, port) = authority.rsplit_once(':')?;
     let mut command = vec![server.display().to_string()];
     command.extend(["--host", host, "--port", port].map(str::to_owned));
-    let live = settings.live_speech_model.as_deref();
-    if let Some(model) = live.or(settings.named_speech_model()) {
+    if let Some(model) = settings.talk_model() {
         command.extend(["--stt-model".to_owned(), model.to_owned()]);
     }
     Some(command)
@@ -138,9 +137,10 @@ fn server_command(server: &Path, settings: &Settings, base_url: &str) -> Option<
 
 /// What to do about a server that does not stay up.
 fn mend() -> String {
+    let requirement = requirement();
     format!(
         "If it does so again, its installation is broken: run \
-         `uv tool install --reinstall {SERVER_PACKAGE} --with '{AUDIO_REQUIREMENT}'`"
+         `uv tool install --reinstall {SERVER_PACKAGE} --with '{requirement}'`"
     )
 }
 
@@ -215,30 +215,29 @@ fn brew(io: &mut VerbIo<'_>, program: &str) -> Result<(), String> {
     run(io, Command::new("brew").args(["install", program]))
 }
 
+fn requirement() -> String {
+    format!("mlx-audio>={AUDIO_RELEASE}")
+}
+
 fn hears_cohere(python: &Path) -> bool {
     Command::new(python)
-        .args(["-c", AUDIO_CHECK])
+        .args(["-c", AUDIO_CHECK, AUDIO_RELEASE])
         .output()
         .is_ok_and(|checked| checked.status.success())
 }
 
 /// Installs the server, or brings it up to date where it is too old for the speech model.
 fn install_server(io: &mut VerbIo<'_>) -> Result<(), String> {
+    let requirement = requirement();
     let Some(python) = installed("python") else {
         say(io, &format!("{SERVER_PACKAGE} is missing:"))?;
-        let install = [
-            "tool",
-            "install",
-            SERVER_PACKAGE,
-            "--with",
-            AUDIO_REQUIREMENT,
-        ];
+        let install = ["tool", "install", SERVER_PACKAGE, "--with", &requirement];
         return run(io, Command::new("uv").args(install));
     };
     if hears_cohere(&python) {
         return say(io, &format!("✓ {SERVER_PACKAGE}"));
     }
-    say(io, &format!("{SERVER_PACKAGE} needs {AUDIO_REQUIREMENT}:"))?;
+    say(io, &format!("{SERVER_PACKAGE} needs {requirement}:"))?;
     // An upgrade keeps what else its user has put in the environment.
     run(
         io,
@@ -248,7 +247,7 @@ fn install_server(io: &mut VerbIo<'_>) -> Result<(), String> {
         true => Ok(()),
         false => Err(format!(
             "neywa: setup stopped: {SERVER_PACKAGE} is held at an older version: run \
-             `uv tool install --upgrade {SERVER_PACKAGE} --with '{AUDIO_REQUIREMENT}'`"
+             `uv tool install --upgrade {SERVER_PACKAGE} --with '{requirement}'`"
         )),
     }
 }
@@ -269,7 +268,7 @@ pub fn setup(adapter: &NeywaAdapter, core: &TxCore, io: &mut VerbIo<'_>) -> Resu
         }
         brew(io, "uv")?;
         install_server(io)?;
-        if let Some(model) = settings.named_speech_model() {
+        if let Some(model) = settings.talk_model() {
             say(io, &format!("{model}:"))?;
             let hugging_face = installed("hf")
                 .ok_or("neywa: setup stopped: the server's environment has no `hf`")?;
@@ -284,7 +283,7 @@ pub fn setup(adapter: &NeywaAdapter, core: &TxCore, io: &mut VerbIo<'_>) -> Resu
     }
     say(io, &format!("Trying {base_url} …"))?;
     wake(core, settings, base_url)?;
-    hear_silence(adapter, core)?;
+    try_out(adapter, core)?;
     say(io, "✓ it transcribes")?;
     match bound(core, "talk") {
         None => say(

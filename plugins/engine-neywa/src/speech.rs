@@ -882,8 +882,18 @@ fn hear_once_ready(adapter: &NeywaAdapter, core: &TxCore, audio: &Path) -> Resul
     adapter.hear(base_url, audio)
 }
 
-/// Has the server of the settings transcribe a second of silence: whether speech works.
-pub fn hear_silence(adapter: &NeywaAdapter, core: &TxCore) -> Result<(), String> {
+/// Tries what `talk` needs of the server of the settings: a live session, or without a live
+/// model a second of silence transcribed.
+pub fn try_out(adapter: &NeywaAdapter, core: &TxCore) -> Result<(), String> {
+    if let Some(model) = adapter.settings.named_live_model() {
+        let base_url = adapter.settings.base_url.trim_end_matches('/');
+        local::wait(core, &adapter.settings, base_url)?;
+        let (reports, _heard) = mpsc::channel();
+        let (sender, _) = open_live(base_url, &adapter.settings, model, &reports)?;
+        let _ = sender.send(&live::cancel());
+        sender.close();
+        return Ok(());
+    }
     let run = &core.config().directories.run;
     std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
     let silence = vec![0; WHOLE_SAMPLE_RATE as usize * 2];
