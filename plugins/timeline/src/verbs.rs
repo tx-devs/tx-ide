@@ -17,7 +17,7 @@ use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use crate::focus;
-use crate::identity::{IdentityLevel, IdentityStore, Importance};
+use crate::identity::{IdentityStore, Importance};
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
 use crate::peek;
 use crate::{PLUGIN_ID, run};
@@ -33,15 +33,14 @@ const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
-usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--identity compact|label|full] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--level 1|2|3] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
        tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]
-       tx timeline label <session> [--key NAME] [--label TEXT] [--level 1|2|3|focus|normal|low|none] [--clear]
+       tx timeline level <session> [1|2|3|clear] [--key NAME]
        tx timeline health
 ";
 const PEEK_USAGE: &str =
     "usage: tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
-const LABEL_USAGE: &str =
-    "usage: tx timeline label <session> [--key NAME] [--label TEXT] [--level 1|2|3|focus|normal|low|none] [--clear]\n";
+const LEVEL_USAGE: &str = "usage: tx timeline level <session> [1|2|3|clear] [--key NAME]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -94,8 +93,8 @@ pub struct Options {
     pub now: Option<f64>,
     /// Shared focus channel key (`--key NAME`); `None` uses the default channel.
     pub key: Option<String>,
-    /// Initial lane identification level override (`--identity compact|label|full`).
-    pub identity: Option<String>,
+    /// Initial deepest visible importance level override (`--level 1|2|3`).
+    pub level: Option<String>,
     /// Emit extended remote-sync fields (`work`, `waiting`, `waiting_on`, `metadata`).
     pub extended: bool,
 }
@@ -110,7 +109,7 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         rows: DEFAULT_SNAPSHOT_ROWS,
         now: None,
         key: None,
-        identity: None,
+        level: None,
         extended: false,
     };
     let mut argv = argv.iter();
@@ -154,10 +153,10 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
                 focus::validate_key(value)?;
                 options.key = Some(value.clone());
             }
-            "--identity" => {
-                let parsed = IdentityLevel::parse(value)
-                    .ok_or_else(|| bad("expected compact, label or full"))?;
-                options.identity = Some(parsed.as_str().to_owned());
+            "--level" => {
+                let parsed = Importance::parse(value)
+                    .ok_or_else(|| bad("expected 1, 2 or 3"))?;
+                options.level = Some(parsed.number().to_string());
             }
             _ => unreachable!("allowed flags are matched above"),
         }
@@ -212,32 +211,28 @@ pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LabelOptions {
+pub struct LevelOptions {
     pub target: String,
     pub key: Option<String>,
-    pub label: Option<String>,
+    /// `None` = inspect only, `Some(None)` = clear override, `Some(Some(level))` = set level.
     pub level: Option<Option<Importance>>,
-    pub clear: bool,
 }
 
-pub fn parse_label_options(argv: &[String]) -> Result<LabelOptions, String> {
+pub fn parse_level_options(argv: &[String]) -> Result<LevelOptions, String> {
     let Some((target, rest)) = argv.split_first() else {
         return Err("expected a session name or id".to_owned());
     };
     if target.starts_with('-') {
         return Err(format!("expected a session name or id, got '{target}'"));
     }
-    let mut options = LabelOptions {
+    let mut options = LevelOptions {
         target: target.clone(),
         key: None,
-        label: None,
         level: None,
-        clear: false,
     };
     let mut iter = rest.iter();
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--clear" => options.clear = true,
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
             "--key" => {
                 let value = iter
                     .next()
@@ -245,26 +240,20 @@ pub fn parse_label_options(argv: &[String]) -> Result<LabelOptions, String> {
                 focus::validate_key(value)?;
                 options.key = Some(value.clone());
             }
-            "--label" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "argument --label: expected a value".to_owned())?;
-                options.label = Some(value.clone());
-            }
-            "--level" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "argument --level: expected a value".to_owned())?;
-                let parsed = if matches!(value.trim().to_ascii_lowercase().as_str(), "none" | "0" | "clear") {
+            value if !value.starts_with('-') && options.level.is_none() => {
+                let parsed = if matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "clear" | "none" | "0" | "auto"
+                ) {
                     None
                 } else {
                     Some(Importance::parse(value).ok_or_else(|| {
-                        format!("argument --level: expected 1|2|3|focus|normal|low|none, got '{value}'")
+                        format!("invalid level '{value}': expected 1, 2, 3 or clear")
                     })?)
                 };
                 options.level = Some(parsed);
             }
-            _ => return Err(format!("unknown argument '{flag}'")),
+            _ => return Err(format!("unknown argument '{arg}'")),
         }
     }
     Ok(options)
@@ -291,7 +280,7 @@ impl Verb for Timeline {
         if self.resident {
             "_timeline-resident [--last DURATION] [--key NAME]   the popup's resident timeline; q detaches (internal)"
         } else {
-            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | label <session> | health   swimlanes of session activity (q quits)"
+            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | level <session> | health   swimlanes of session activity (q quits)"
         }
     }
 
@@ -327,21 +316,21 @@ impl Verb for Timeline {
             peek::run(core, options.key.as_deref()).map_err(failed)?;
             return Ok(0);
         }
-        if !self.resident && argv.first().map(String::as_str) == Some("label") {
-            let options = match parse_label_options(&argv[1..]) {
+        if !self.resident && argv.first().map(String::as_str) == Some("level") {
+            let options = match parse_level_options(&argv[1..]) {
                 Ok(options) => options,
                 Err(message) => {
-                    say(io.stderr, &format!("tx timeline label: {message}\n{LABEL_USAGE}"))?;
+                    say(io.stderr, &format!("tx timeline level: {message}\n{LEVEL_USAGE}"))?;
                     return Ok(2);
                 }
             };
-            return label_session(core, io, options);
+            return level_session(core, io, options);
         }
         let allowed = [
             "--days",
             "--last",
             "--key",
-            "--identity",
+            "--level",
             "--snapshot",
             "--cols",
             "--rows",
@@ -362,8 +351,8 @@ impl Verb for Timeline {
         if let Some(last) = options.last {
             flags.insert("window".to_owned(), Value::String(last));
         }
-        if let Some(identity) = options.identity {
-            flags.insert("identity_level".to_owned(), Value::String(identity));
+        if let Some(level) = options.level {
+            flags.insert("visible_level".to_owned(), Value::String(level));
         }
         if options.snapshot {
             let now = options.now.unwrap_or_else(tx_core::events::now);
@@ -650,40 +639,23 @@ impl Verb for TimelineJson {
 }
 
 /// Resolves `<target>` (local agent name/id, remote `<host>:<name>`, or raw lane `sid`) and
-/// reads or updates its per-`focus_key` manual lane identity.
-fn label_session(
+/// reads or updates its per-`focus_key` importance level.
+fn level_session(
     core: &TxCore,
     io: &mut VerbIo<'_>,
-    options: LabelOptions,
+    options: LevelOptions,
 ) -> Result<i32, VerbError> {
     let sid = resolve_lane_sid(core, &options.target)?;
     let data_dir = core.config().plugin_data_dir(PLUGIN_ID);
     let mut store = IdentityStore::load(&data_dir, options.key.as_deref());
-    let mutates = options.clear || options.label.is_some() || options.level.is_some();
-    if mutates {
-        if options.clear {
-            store.clear(&sid);
-        }
-        if let Some(label) = options.label {
-            store.set_label(&sid, Some(label));
-        }
-        if let Some(level) = options.level {
-            store.set_level(&sid, level);
-        }
+    if let Some(level) = options.level {
+        store.set_level(&sid, level);
         store.save(&data_dir, options.key.as_deref()).map_err(failed)?;
     }
-    match store.get(&sid) {
-        Some(entry) => {
-            let level = entry
-                .level
-                .map_or("none".to_owned(), |level| format!("{} ({})", level.number(), level.name()));
-            let label = entry.label.as_deref().unwrap_or("");
-            writeln!(io.stdout, "{sid}\t{level}\t{label}").map_err(failed)?;
-        }
-        None => {
-            writeln!(io.stdout, "{sid}\tnone\t").map_err(failed)?;
-        }
-    }
+    let display = store
+        .level_of(&sid)
+        .map_or("auto".to_owned(), |level| format!("{} ({})", level.number(), level.label()));
+    writeln!(io.stdout, "{sid}\t{display}").map_err(failed)?;
     Ok(0)
 }
 

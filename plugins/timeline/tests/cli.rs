@@ -135,8 +135,8 @@ fn usage_mistakes_exit_2() {
         &["timeline", "--last", "soon"][..],
         &["timeline", "--bogus"],
         &["timeline", "health", "x"],
-        &["timeline", "label"],
-        &["timeline", "label", "lead", "--level", "bogus"],
+        &["timeline", "level"],
+        &["timeline", "level", "lead", "bogus"],
         &["_timeline-json", "--snapshot"],
         &["_timeline-attach", "x"],
     ] {
@@ -145,37 +145,49 @@ fn usage_mistakes_exit_2() {
 }
 
 #[test]
-fn timeline_label_persists_per_focus_key_and_renders_in_snapshot() {
+fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
     let cli = Cli::with_plugins(&["timeline", "engine-claude", "engine-codex"]);
     let world = seed(&cli);
     let now = world["now"].to_string();
 
     let updated = stdout(&utc(
         &cli,
+        &["timeline", "level", "worker", "3", "--key", "work"],
+    ));
+    assert!(updated.contains("3 (level 3)"), "{updated}");
+
+    let work_all = stdout(&utc(
+        &cli,
         &[
             "timeline",
-            "label",
-            "lead",
+            "--snapshot",
             "--key",
             "work",
-            "--label",
-            "core refactor",
+            "--days",
+            "1",
+            "--last",
+            "4h",
+            "--cols",
+            "120",
+            "--rows",
+            "20",
+            "--now",
+            &now,
+        ],
+    ));
+    assert!(work_all.contains("● lead"), "{work_all}");
+    assert!(work_all.contains("○     ▸ worker"), "{work_all}");
+
+    // Closing to level 2 hides level 3 `worker` under `--key work` and shows `ALPHA (1/2)`.
+    let work_level2 = stdout(&utc(
+        &cli,
+        &[
+            "timeline",
+            "--snapshot",
+            "--key",
+            "work",
             "--level",
-            "1",
-        ],
-    ));
-    assert!(updated.contains("1 (focus)"), "{updated}");
-    assert!(updated.contains("core refactor"), "{updated}");
-
-    let work_snapshot = stdout(&utc(
-        &cli,
-        &[
-            "timeline",
-            "--snapshot",
-            "--key",
-            "work",
-            "--identity",
-            "full",
+            "2",
             "--days",
             "1",
             "--last",
@@ -188,18 +200,17 @@ fn timeline_label_persists_per_focus_key_and_renders_in_snapshot() {
             &now,
         ],
     ));
-    assert!(work_snapshot.contains("[L1] core refactor"), "{work_snapshot}");
-    assert!(work_snapshot.contains("↳ worker"), "{work_snapshot}");
-    assert!(work_snapshot.contains("id:full"), "{work_snapshot}");
+    assert!(work_level2.contains("ALPHA (1/2)"), "{work_level2}");
+    assert!(!work_level2.contains("worker"), "{work_level2}");
 
-    // Default focus key remains independent from `--key work`.
-    let default_snapshot = stdout(&utc(
+    // Default focus key remains independent (`worker` stays at automatic level 2).
+    let default_level2 = stdout(&utc(
         &cli,
         &[
             "timeline",
             "--snapshot",
-            "--identity",
-            "full",
+            "--level",
+            "2",
             "--days",
             "1",
             "--last",
@@ -212,5 +223,5 @@ fn timeline_label_persists_per_focus_key_and_renders_in_snapshot() {
             &now,
         ],
     ));
-    assert!(!default_snapshot.contains("core refactor"), "{default_snapshot}");
+    assert!(default_level2.contains("○   ▸ worker"), "{default_level2}");
 }

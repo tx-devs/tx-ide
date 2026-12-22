@@ -66,7 +66,6 @@ pub struct FocusEntry {
     pub state: String,
     pub meta: String,
     pub level: Option<u8>,
-    pub label: Option<String>,
     pub parent: Option<String>,
 }
 
@@ -83,7 +82,6 @@ impl FocusEntry {
             state: lane.state.clone(),
             meta: lane.meta.clone(),
             level: identity.and_then(|entry| entry.level).map(|level| level.number()),
-            label: identity.and_then(|entry| entry.label.clone()),
             parent: lane.parent_name.clone(),
         }
     }
@@ -97,9 +95,6 @@ impl FocusEntry {
         object.insert("meta".into(), json!(self.meta));
         if let Some(level) = self.level {
             object.insert("level".into(), json!(level));
-        }
-        if let Some(label) = &self.label {
-            object.insert("label".into(), json!(label));
         }
         if let Some(parent) = &self.parent {
             object.insert("parent".into(), json!(parent));
@@ -136,11 +131,6 @@ impl FocusEntry {
                 .get("level")
                 .and_then(Value::as_u64)
                 .and_then(|value| u8::try_from(value).ok()),
-            label: object
-                .get("label")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned),
             parent: object
                 .get("parent")
                 .and_then(Value::as_str)
@@ -320,7 +310,6 @@ mod tests {
             state: state.to_owned(),
             meta: String::new(),
             level: None,
-            label: None,
             parent: None,
         };
         let (idle, working, other) = (
@@ -345,7 +334,6 @@ mod tests {
             state: "working".to_owned(),
             meta: "claude · working · 4 msgs".to_owned(),
             level: Some(1),
-            label: Some("backtest".to_owned()),
             parent: Some("lead".to_owned()),
         };
         let encoded = entry.to_json_string();
@@ -362,7 +350,6 @@ mod tests {
             state: state.to_owned(),
             meta: String::new(),
             level: None,
-            label: None,
             parent: None,
         }
     }

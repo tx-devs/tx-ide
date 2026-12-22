@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tx_client::settings::{Kind, Setting, Values, value_of};
 use tx_core::keys::KEYS;
 
-use crate::identity::{DEFAULT_IDENTITY_LEVEL, IDENTITY_LEVELS, IdentityLevel};
+use crate::identity::{DEFAULT_VISIBLE_LEVEL, Importance, VISIBLE_LEVELS};
 use crate::verbs::parse_duration_minutes;
 
 pub const WINDOWS: [&str; 10] = [
@@ -25,7 +25,7 @@ pub struct Settings {
     pub engine_icons: bool,
     pub attached_marker: bool,
     pub host_column: bool,
-    pub identity_level: IdentityLevel,
+    pub visible_level: Importance,
     pub arrows: bool,
 }
 
@@ -93,12 +93,12 @@ pub fn declarations() -> Vec<Setting> {
             default: json!(false),
         },
         Setting {
-            key: "identity_level",
+            key: "visible_level",
             section: "lanes",
-            label: "Lane identity",
-            description: "Initial lane identification level: compact, label, or full (H/L steps back and out).",
-            kind: Kind::Choice(names(&IDENTITY_LEVELS)),
-            default: json!(DEFAULT_IDENTITY_LEVEL),
+            label: "Visible levels",
+            description: "Deepest importance level shown on startup: 1 (top only), 2, or 3 (all); h/l closes and opens levels.",
+            kind: Kind::Choice(names(&VISIBLE_LEVELS)),
+            default: json!(DEFAULT_VISIBLE_LEVEL),
         },
         Setting {
             key: "arrows",
@@ -140,10 +140,10 @@ impl Settings {
             .as_str()
             .and_then(parse_duration_minutes)
             .ok_or_else(|| bad("window", "a duration like 30m, 2h or 1d", get("window")))?;
-        let identity_level = get("identity_level")
+        let visible_level = get("visible_level")
             .as_str()
-            .and_then(IdentityLevel::parse)
-            .ok_or_else(|| bad("identity_level", "compact, label or full", get("identity_level")))?;
+            .and_then(Importance::parse)
+            .ok_or_else(|| bad("visible_level", "1, 2 or 3", get("visible_level")))?;
         Ok(Self {
             window,
             hide_inactive: toggle("hide_inactive")?,
@@ -152,7 +152,7 @@ impl Settings {
             engine_icons: toggle("engine_icons")?,
             attached_marker: toggle("attached_marker")?,
             host_column: toggle("host_column")?,
-            identity_level,
+            visible_level,
             arrows: toggle("arrows")?,
         })
     }
@@ -186,7 +186,7 @@ mod tests {
                 engine_icons: true,
                 attached_marker: true,
                 host_column: false,
-                identity_level: IdentityLevel::Compact,
+                visible_level: Importance::Low,
                 arrows: false,
             })
         );

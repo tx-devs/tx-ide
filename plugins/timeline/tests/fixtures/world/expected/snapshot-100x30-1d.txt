@@ -2,17 +2,17 @@
                               -21h      -18h      -15h      -12h     -9h       -6h       -3h      │
                      ─────────┬─────────┬─────────┬────────┳┬────────┬─────────┬─────────┬────────│
 SCRATCH (1)                                                ┊                                      │
-×   scratch@Oct10 ✳           ━··×                         ┊                                      │
+× scratch@Oct10   ✳           ━··×                         ┊                                      │
 BETA (1)                                                   ┊                                      │
-○   reviewer      ✳                            ─······································▾─··········│
+○ reviewer        ✳                            ─······································▾─··········│
 INFRA (2)                                                  ┊                                      │
-× ▾ infra         ✳                                        ┊                   •─×                │
-×   ↳ infra-child ·                                        ┊                   ▾×                 │
+× infra           ✳                                        ┊                   •─×                │
+×   ▸ infra-child ·                                        ┊                   ▾×                 │
 TX-SYSTEM (1)                                              ┊                                      │
-○   tx-assistant  ✳                                        ┊                      ─···············│
+○ tx-assistant    ✳                                        ┊                      ─···············│
 ALPHA (2)                                                  ┊                                      │
-● ▾ lead          ✳                                        ┊                                ─•───▴│●
-○   ↳ worker      ⬡                                        ┊                                 ▾───•│
+● lead            ✳                                        ┊                                ─•───▴│●
+○   ▸ worker      ⬡                                        ┊                                 ▾───•│
                                                                                                   │
                                                                                                   │
                                                                                                   │
@@ -27,4 +27,4 @@ ALPHA (2)                                                  ┊                  
                                                                                                   │
                                                                                                   │
 claude-haiku-4 · effort — · ctx — · scratch@Oct10 · claude · killed · 2 msgs · 0 messages
-h/l pan  [] zoom  j/k  ⏎ peek  f/a/p  m message  A artifacts  e/H/L id  tab  /  s/i  n  C cfg  q   1
+h/l lvl  1-3 set  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  m message  A artifacts  tab  /  s/i  n  C cf
