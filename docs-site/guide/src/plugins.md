@@ -199,31 +199,35 @@ engine it has a verb for the server itself:
         keys: { talk: v, talk_assistant: V, talk_cancel: C-v }
   ```
 
-  With these, prefix+v starts recording the microphone; prefix+v again stops, has the
-  recording transcribed, and types what was heard into the pane the key was pressed in, where
-  it waits at the prompt to be read, mended and sent. That is any agent's prompt, whatever its
+  With these, prefix+v starts recording the microphone, and what you say is typed into the
+  pane the key was pressed in while you say it; prefix+v again stops, and the text waits at the
+  prompt to be read, mended and sent. That is any agent's prompt, whatever its
   engine. Started with prefix+V instead, the text is asked of the tx-assistant, which is how tx
   itself is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v
-  drops the recording. The key that starts says where the text goes; either one ends it. The
+  drops the recording and takes back what was typed. The key that starts says where the text goes; either one ends it. The
   outcome (`● recording…`, `heard: …`, or what went wrong) shows on tmux's message line.
 
-  **Live.** With `settings.live_speech_model` the text is typed *while* you speak: the
-  microphone goes to the server as it is recorded (a WebSocket session on
-  `/v1/audio/transcriptions/realtime`), and each piece of text is typed into the pane as the
-  server sends it. The key again ends the utterance, and the last words follow; prefix+C-v
-  takes back what was typed. It needs a speech model that transcribes while it is fed, a
-  streaming one, such as `mlx-community/nemotron-3.5-asr-streaming-0.6b`: the server refuses
-  the others (`Model does not support live-input STT`), and the press says so. Cohere
-  Transcribe is one of those: it hears a recording whole, after the second press. The server
-  holds one speech model beside the text model, so the agents' model stays in memory, while
-  another speech model in use (Nativ's own dictation) is swapped with this one on demand. An
-  utterance is two minutes at most, the server's limit. Nothing is written to disk.
+  **While you speak.** The server is asked about twice a second for what was said so far, and
+  the pane follows: a word heard differently once more is known is taken back and typed anew.
+  At the end the recording is transcribed once more, whole, and that is what stands. Do not
+  type into the pane meanwhile: what is taken back is taken from the end of the line. For the
+  tx-assistant nothing is shown before the end.
+
+  **A streaming speech model.** With `settings.live_speech_model` the microphone goes to the
+  server as it is recorded instead (a WebSocket session on
+  `/v1/audio/transcriptions/realtime`), and each piece of text is typed as the server sends it.
+  It needs a model that transcribes while it is fed, such as
+  `mlx-community/nemotron-3.5-asr-streaming-0.6b`: the server refuses the others, Cohere
+  Transcribe among them (`Model does not support live-input STT`), and the press says so. The
+  server holds one speech model beside the text model, so the agents' model stays in memory,
+  while another speech model in use (Nativ's own dictation) is swapped with this one on demand.
+  An utterance is two minutes at most, the server's limit. Nothing is written to disk.
 
   The recorder is `ffmpeg`, on `settings.microphone`: `:default`, or
   `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
-  from. A recording that is not live is kept in memory, is a file in the run directory
+  from. A recording is kept in memory, is a file in the run directory
   while the server transcribes it, and is dropped if nobody ends it in ten minutes;
   nothing listens before the key is pressed, and an agent only ever gets text. If the
   transcription fails the file stays, until the next recording: the message names it, for

@@ -17,9 +17,9 @@ settings:
   speech_model: mlx-community/cohere-transcribe-2.0-nano-8bit   # what transcribes: Cohere
                                  # Transcribe 2 Nano; null: the speech model the server holds
   speech_language: null          # the language spoken (`en`, `pl`); null: the model's own default
-  live_speech_model: null        # a streaming speech model, such as
-                                 # mlx-community/nemotron-3.5-asr-streaming-0.6b: `talk` types
-                                 # while you speak; null: it records first and transcribes then
+  live_speech_model: null        # a streaming speech model for `talk`, such as
+                                 # mlx-community/nemotron-3.5-asr-streaming-0.6b; null:
+                                 # speech_model is asked again and again while you speak
   keys:
     talk: null                   # `v`: prefix+v records; again: types what was heard into the pane
     talk_assistant: null         # `V`: the same, asked of the tx-assistant

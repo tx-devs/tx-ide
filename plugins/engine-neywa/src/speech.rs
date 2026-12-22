@@ -11,10 +11,13 @@
 //! - To the tx-assistant (`--assistant`), it is asked (`tx assistant ask`): how tx itself is
 //!   steered by voice.
 //!
-//! With a live speech model in the settings (`live_speech_model`, one that transcribes while
-//! it is fed: [`crate::live`]) the text is typed while it is said. Without one the recording
-//! is kept in memory and transcribed whole at the end, as a file that is deleted once it has
-//! been, and only then.
+//! The text is typed into the pane while it is said. A speech model that hears a file whole,
+//! as Cohere Transcribe does, is asked again and again for what was said so far
+//! ([`preview`]): it is quick enough, and what it takes back is taken back in the pane. The
+//! recording is kept in memory, and is a file only while it is transcribed; at the end it is
+//! transcribed once more, whole, and that is what stands. With a live speech model in the
+//! settings (`live_speech_model`, one that transcribes while it is fed: [`crate::live`]) the
+//! microphone goes to that instead.
 //!
 //! The recorder is `ffmpeg`, its samples read from a pipe. Nothing listens until the key is
 //! pressed, and an agent only ever gets text.
@@ -45,6 +48,10 @@ const STOP_FILE: &str = "neywa-talk.stop";
 const AUDIO_FILE: &str = "neywa-talk.wav";
 /// And what `setup` tries the server with.
 const SILENCE_FILE: &str = "neywa-silence.wav";
+/// And what was said so far.
+const PREVIEW_FILE: &str = "neywa-preview.wav";
+/// Between two transcriptions of what was said so far; longer where one takes longer.
+const PREVIEW_PAUSE: Duration = Duration::from_millis(400);
 /// How often a recording looks for that, and how long the one who asked waits for it: longer
 /// than the recording can take, which is [`local::START_LIMIT`], [`TRANSCRIBE_LIMIT`] and then
 /// giving the text on.
@@ -258,6 +265,64 @@ fn unbroken(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
+/// Makes of `typed`, which stands in the pane, `text`: from where they part, one is taken back
+/// and the other typed.
+fn retype(core: &TxCore, pane: &str, typed: &str, text: &str) -> Result<(), String> {
+    let same = typed
+        .chars()
+        .zip(text.chars())
+        .take_while(|(before, now)| before == now)
+        .count();
+    let stale = typed.chars().count() - same;
+    if stale > 0 {
+        tmux_command(
+            core,
+            &["send-keys", "-t", pane, "-N", &stale.to_string(), "BSpace"],
+        );
+    }
+    let new: String = text.chars().skip(same).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    tmux(core)
+        .send_keys_literal(pane, &new)
+        .map_err(|error| error.to_string())
+}
+
+/// Has what is `kept` of a recording transcribed over and over, and reports it, until the
+/// other end of `recording` is dropped. A transcription that fails is passed over: the one at
+/// the end says what is wrong.
+fn preview(
+    adapter: &NeywaAdapter,
+    core: &TxCore,
+    kept: &Mutex<Vec<u8>>,
+    recording: &mpsc::Receiver<()>,
+    reports: &mpsc::Sender<Heard>,
+) {
+    let base_url = adapter.settings.base_url.trim_end_matches('/');
+    let audio = core.config().directories.run.join(PREVIEW_FILE);
+    let mut pause = PREVIEW_PAUSE;
+    let mut ready = false;
+    while recording.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
+        ready = ready || local::ready(core, &adapter.settings, base_url);
+        let samples = kept.lock().expect("no recorder panics").clone();
+        if !ready || samples.is_empty() {
+            continue;
+        }
+        let asked = Instant::now();
+        let text = std::fs::write(&audio, wav(&samples, WHOLE_SAMPLE_RATE))
+            .map_err(|error| error.to_string())
+            .and_then(|()| adapter.hear(base_url, &audio));
+        let _ = std::fs::remove_file(&audio);
+        if let Ok(text) = text {
+            // The model ends the sentence it is given; this one is not over.
+            let so_far = unbroken(text.trim_end_matches('.'));
+            let _ = reports.send(Heard::SoFar(so_far));
+        }
+        pause = PREVIEW_PAUSE.max(asked.elapsed());
+    }
+}
+
 /// Asks `text` of the tx-assistant.
 fn ask(core: &TxCore, text: &str) -> Result<(), String> {
     local::tx(core, &["assistant", "ask", text]).map(drop)
@@ -304,7 +369,7 @@ pub fn talk(
         let _ = note(run, &recording);
         tell(core, client, started);
     };
-    let outcome = listen(adapter, core, listener, announce, &request);
+    let outcome = thread::scope(|scope| listen(scope, adapter, core, listener, announce, &request));
     let _ = std::fs::remove_file(run.join(STATE_FILE));
     outcome.map(Some)
 }
@@ -322,6 +387,8 @@ pub fn cancel(core: &TxCore) -> Option<String> {
 enum Heard {
     /// The server said something.
     Said(Said),
+    /// What was said so far.
+    SoFar(String),
     /// The recorder records at the pace of time: what it records is kept from here on.
     Listening,
     /// The recorder does not: what it gives is not what was said.
@@ -476,12 +543,14 @@ fn wav(samples: &[u8], sample_rate: u32) -> Vec<u8> {
 /// heard to `listener`. What to tell the one who spoke.
 ///
 /// With a live speech model the microphone goes to the server as it is recorded, and each
-/// piece of text that comes back is typed into the listener's pane as it comes (for the
-/// tx-assistant it is asked whole, at the end). Without one the recording is kept, and
-/// transcribed and given whole at the end. `announce` is called once what is said is heard.
-fn listen(
-    adapter: &NeywaAdapter,
-    core: &TxCore,
+/// piece of text that comes back is typed into the listener's pane as it comes. Without one
+/// the recording is kept, the pane shows what [`preview`] hears of it, and at the end it is
+/// transcribed whole. The tx-assistant is asked once, at the end. `announce` is called once
+/// what is said is heard.
+fn listen<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    adapter: &'env NeywaAdapter,
+    core: &'env TxCore,
     listener: &Listener,
     mut announce: impl FnMut(&str),
     request: &Path,
@@ -533,6 +602,12 @@ fn listen(
             format!("● recording: the key again sends it{drops}"),
         ),
     };
+    let previews = (session.is_none() && matches!(listener, Listener::Pane(_))).then(|| {
+        let (recording, recorded) = mpsc::channel();
+        let (kept, reports) = (Arc::clone(&kept), reports.clone());
+        let asking = scope.spawn(move || preview(adapter, core, &kept, &recorded, &reports));
+        (recording, asking)
+    });
     let open = || record(run, &settings.microphone, sample_rate, &sink, &reports);
     let mut recorder = open()?;
     let mut garbled = 0;
@@ -584,6 +659,14 @@ fn listen(
                 }
                 text.push_str(piece);
             }
+            Ok(Heard::SoFar(so_far)) => {
+                if let Listener::Pane(pane) = listener
+                    && let Err(complaint) = retype(core, pane, &text, &so_far)
+                {
+                    break Err(complaint);
+                }
+                text = so_far;
+            }
             Ok(Heard::Said(Said::Completed)) => break Ok(true),
             Ok(Heard::Said(Said::Failed(detail))) => {
                 break Err(format!("neywa: live transcription failed: {detail}"));
@@ -629,21 +712,19 @@ fn listen(
         }
         sender.close();
     }
+    // The server is asked one thing at a time, and no file of a preview is left behind.
+    if let Some((recording, asking)) = previews {
+        drop(recording);
+        asking.join().expect("no preview panics");
+    }
     if !outcome? {
         // Dropped: what was typed is taken back.
-        let typed = text.chars().count();
-        if let Listener::Pane(pane) = listener
-            && typed > 0
-        {
-            tmux_command(
-                core,
-                &["send-keys", "-t", pane, "-N", &typed.to_string(), "BSpace"],
-            );
+        if let Listener::Pane(pane) = listener {
+            retype(core, pane, &text, "")?;
         }
         return Ok("recording dropped".to_owned());
     }
-    let typed = session.is_some() && matches!(listener, Listener::Pane(_));
-    let text = match session {
+    let whole = match session {
         Some(_) => text.trim_end().to_owned(),
         None => {
             let samples = std::mem::take(&mut *kept.lock().expect("no recorder panics"));
@@ -653,15 +734,12 @@ fn listen(
             }
         }
     };
-    if !text.is_empty() && !typed {
-        match listener {
-            Listener::Pane(pane) => tmux
-                .send_keys_literal(pane, &text)
-                .map_err(|error| error.to_string())?,
-            Listener::Assistant => ask(core, &text)?,
-        }
+    match listener {
+        Listener::Pane(pane) => retype(core, pane, &text, &whole)?,
+        Listener::Assistant if whole.is_empty() => {}
+        Listener::Assistant => ask(core, &whole)?,
     }
-    Ok(heard(&text))
+    Ok(heard(&whole))
 }
 
 /// What is heard in `recording`, a WAV file's bytes. The server takes a file: it is one under

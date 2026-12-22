@@ -145,20 +145,20 @@ fn mend() -> String {
     )
 }
 
-/// Waits until the server at `base_url` can be asked. One that [`wake`] started answers before
-/// it has its model in memory, and refuses to transcribe until then.
+/// Whether the server at `base_url` can be asked. One that [`wake`] started answers before it
+/// has its model in memory, and refuses to transcribe until then.
+pub fn ready(core: &TxCore, settings: &Settings, base_url: &str) -> bool {
+    answers(base_url)
+        && (!running(core)
+            || server_health(base_url, &settings.api_key)
+                .is_ok_and(|health| health.preload_in_progress != Some(true)))
+}
+
+/// Waits until the server at `base_url` can be asked ([`ready`]).
 pub fn wait(core: &TxCore, settings: &Settings, base_url: &str) -> Result<(), String> {
     let since = Instant::now();
-    loop {
-        let started_here = running(core);
-        if answers(base_url)
-            && (!started_here
-                || server_health(base_url, &settings.api_key)
-                    .is_ok_and(|health| health.preload_in_progress != Some(true)))
-        {
-            return Ok(());
-        }
-        if !started_here {
+    while !ready(core, settings, base_url) {
+        if !running(core) {
             return Err(format!(
                 "neywa: the model server at {base_url} has ended. {}",
                 mend()
@@ -173,6 +173,7 @@ pub fn wait(core: &TxCore, settings: &Settings, base_url: &str) -> Result<(), St
         }
         thread::sleep(START_POLL);
     }
+    Ok(())
 }
 
 fn say(io: &mut VerbIo<'_>, text: &str) -> Result<(), String> {

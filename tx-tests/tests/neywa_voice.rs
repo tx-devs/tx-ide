@@ -15,14 +15,16 @@ type Requests = Arc<Mutex<Vec<(String, String)>>>;
 /// A model server that holds a speech model and hears `heard` in whatever it is sent: the
 /// request lines it got, and the bodies of the transcriptions.
 fn serve_speech(heard: &'static str) -> (String, Requests) {
-    serve_speech_on(TcpListener::bind("127.0.0.1:0").unwrap(), heard)
+    serve_speech_on(TcpListener::bind("127.0.0.1:0").unwrap(), vec![heard])
 }
 
-fn serve_speech_on(listener: TcpListener, heard: &'static str) -> (String, Requests) {
+/// [`serve_speech`] at `listener`, hearing the next of `heard` each time and then the last again.
+fn serve_speech_on(listener: TcpListener, heard: Vec<&'static str>) -> (String, Requests) {
     let address = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::clone(&seen);
     thread::spawn(move || {
+        let mut heard = heard.into_iter().peekable();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -61,7 +63,13 @@ fn serve_speech_on(listener: TcpListener, heard: &'static str) -> (String, Reque
                         "text_generation": { "model": "org/qwen4", "model_kind": "text_generation" },
                     },
                 }),
-                "POST /v1/audio/transcriptions" => json!({ "text": heard }),
+                "POST /v1/audio/transcriptions" => {
+                    let text = *heard.peek().unwrap();
+                    if heard.len() > 1 {
+                        heard.next();
+                    }
+                    json!({ "text": text })
+                },
                 other => panic!("unexpected request {other:?}"),
             }
             .to_string();
@@ -303,43 +311,50 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         return;
     }
     let cli = Cli::new();
-    let (base_url, seen) = serve_speech("spawn a\ndeveloper");
+    let (base_url, seen) = serve_speech_on(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec!["Spawner.", "Spawn a\ndeveloper."],
+    );
     configured(&cli, &base_url);
     let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
     let pane = echo_pane(&cli);
     let state = cli.state().join("neywa-talk.json");
     let audio = cli.state().join("neywa-talk.wav");
 
-    // The press that starts stays, and records: nothing is sent, and nothing is on disk.
+    // The press that starts stays, and what was said so far stands in the pane while it does;
+    // what the server takes back is taken back there. The sentence is not over yet.
+    let shown = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
     let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
-    listening(&cli);
-    assert!(seen.lock().unwrap().is_empty() && !audio.exists());
+    assert!(
+        cli.wait_for(10, || shown() == "Spawn a developer"),
+        "{:?}",
+        shown()
+    );
+    assert!(state.exists() && !audio.exists());
 
-    // The press that ends it has nothing to say. The one that recorded sends the recording,
-    // whole and once, and what was heard stands in the pane, typed and not sent.
+    // The press that ends it has nothing to say. The one that recorded sends the recording
+    // once more, whole, and what was heard stands in the pane, typed and not sent.
     assert_eq!(
         said(press(&cli, &path, &[&pane, "nobody"]).output().unwrap()),
         ""
     );
     assert_eq!(
         said(recording.wait_with_output().unwrap()),
-        "heard: spawn a developer\n"
+        "heard: Spawn a developer.\n"
     );
-    assert!(cli.wait_for(5, || {
-        cli.tmux_out(&["capture-pane", "-p", "-t", &pane]) == "spawn a developer"
-    }));
+    assert!(cli.wait_for(5, || shown() == "Spawn a developer."));
     assert!(!state.exists() && !audio.exists());
+    assert!(!cli.state().join("neywa-preview.wav").exists());
     assert!(!cli.state().join("neywa-talk.stop").exists());
     {
         let seen = seen.lock().unwrap();
-        assert_eq!(
+        assert!(seen.len() >= 3);
+        assert!(
             seen.iter()
-                .map(|(request, _)| request.as_str())
-                .collect::<Vec<_>>(),
-            ["POST /v1/audio/transcriptions"]
+                .all(|(request, _)| request == "POST /v1/audio/transcriptions")
         );
         // A WAV file of what the recorder gave, for the speech model tx ships with.
-        let form = &seen[0].1;
+        let form = &seen.last().unwrap().1;
         assert!(form.contains("RIFF") && form.contains("WAVEfmt "));
         assert!(form.contains("abcdefabcdef"), "{form}");
         assert!(
@@ -350,9 +365,9 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         );
     }
 
-    // A recording that is dropped is sent nowhere.
+    // A recording that is dropped takes what it typed with it.
     let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
-    listening(&cli);
+    assert!(cli.wait_for(10, || shown() == "Spawn a developer.Spawn a developer"));
     assert_eq!(
         said(
             press(&cli, &path, &["--cancel", "nobody"])
@@ -365,7 +380,9 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         said(recording.wait_with_output().unwrap()),
         "recording dropped\n"
     );
+    assert!(cli.wait_for(5, || shown() == "Spawn a developer."));
     assert!(!state.exists() && !audio.exists());
+    assert!(!cli.state().join("neywa-preview.wav").exists());
     assert_eq!(
         said(
             press(&cli, &path, &["--cancel", "nobody"])
@@ -374,7 +391,6 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         ),
         "nothing was being recorded\n"
     );
-    assert_eq!(seen.lock().unwrap().len(), 1);
     cli.fails(&["neywa", "talk"], 2);
     let _ = cli.tmux(&["kill-server"]);
 }
@@ -723,7 +739,7 @@ fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answer
             while !served.exists() {
                 thread::sleep(std::time::Duration::from_millis(20));
             }
-            serve_speech_on(TcpListener::bind(address).unwrap(), "hello")
+            serve_speech_on(TcpListener::bind(address).unwrap(), vec!["hello"])
         }
     });
     let ready = said(run(&["neywa", "setup"]));

@@ -141,8 +141,8 @@ pub struct Settings {
     pub speech_model: Option<String>,
     /// The language spoken, as the server takes it (`en`, `pl`); none: the model's own default.
     pub speech_language: Option<String>,
-    /// A speech model that transcribes while it is fed (a streaming one): with it `talk` types
-    /// what is said while it is said. None: `talk` records first and transcribes then.
+    /// A speech model that transcribes while it is fed (a streaming one), for `talk`. None:
+    /// `talk` asks `speech_model` again and again for what was said so far.
     pub live_speech_model: Option<String>,
     /// The audio input `talk` records, as ffmpeg's `avfoundation` names it: `:default`, or
     /// `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`.
