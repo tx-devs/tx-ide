@@ -178,9 +178,9 @@ fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
     assert!(work_all.contains("● lead"), "{work_all}");
     // Under `--key work`, `worker` was promoted to top level (no indentation).
     assert!(work_all.contains("○ worker"), "{work_all}");
-    assert!(!work_all.contains("○   worker"), "{work_all}");
+    assert!(!work_all.contains("○  worker"), "{work_all}");
 
-    // Default focus key remains independent (`worker` stays indented at automatic level 2, no toggle icon on leaf).
+    // Default focus key remains independent (`worker` stays indented 1 col at automatic level 2, no toggle icon on leaf).
     let default_all = stdout(&utc(
         &cli,
         &[
@@ -198,6 +198,6 @@ fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
             &now,
         ],
     ));
-    assert!(default_all.contains("○   worker"), "{default_all}");
-    assert!(!default_all.contains("▸ worker"), "{default_all}");
+    assert!(default_all.contains("○  worker"), "{default_all}");
+    assert!(!default_all.contains("▸worker"), "{default_all}");
 }
