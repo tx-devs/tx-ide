@@ -35,18 +35,18 @@ use crate::{NeywaAdapter, ServerHealth, curl, server_health};
 
 /// The program that records.
 pub const RECORDER_BIN: &str = "ffmpeg";
-/// Seconds the server has to transcribe one recording.
-const TRANSCRIBE_TIMEOUT_SECONDS: &str = "120";
+/// How long the server has to transcribe one recording, or the rest of a live one.
+const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(120);
 /// In the run directory: the recording under way, what the recorder said, how the recording
 /// is asked to end, and for the moment it takes to transcribe one whole, the recording.
 const STATE_FILE: &str = "neywa-talk.json";
 const LOG_FILE: &str = "neywa-talk.log";
 const STOP_FILE: &str = "neywa-talk.stop";
 const AUDIO_FILE: &str = "neywa-talk.wav";
-/// How often a recording looks for that, and how long the one who asked waits for it: the
-/// server may have a last piece to transcribe, or all of it.
+/// How often a recording looks for that, and how long the one who asked waits for it: longer
+/// than the recording can take, which is [`TRANSCRIBE_LIMIT`] and then giving the text on.
 const STOP_POLL: Duration = Duration::from_millis(50);
-const STOP_POLLS: u32 = 2400;
+const STOP_LIMIT: Duration = Duration::from_secs(180);
 /// How a recorder's pace is taken: its first bytes are let by, then those of one window are
 /// counted; more than this many times what the sample rate makes is not what was said. And
 /// how often it is opened again before `talk` gives up.
@@ -98,7 +98,7 @@ pub fn transcribe(
     let mut command = Command::new(crate::CURL_BIN);
     command
         .args(["--silent", "--show-error", "--fail-with-body", "--max-time"])
-        .arg(TRANSCRIBE_TIMEOUT_SECONDS)
+        .arg(TRANSCRIBE_LIMIT.as_secs().to_string())
         .args(["--header", "@-", "--form"])
         .arg(format!("file=@\"{name}\""))
         .arg("--form-string")
@@ -171,11 +171,13 @@ fn under_way(run: &Path) -> Option<Recording> {
 }
 
 fn note(run: &Path, recording: &Recording) -> Result<(), String> {
-    std::fs::write(
-        run.join(STATE_FILE),
-        serde_json::to_vec(recording).expect("a recording is JSON"),
-    )
-    .map_err(|error| error.to_string())
+    // Written whole and moved into place: another press never sees half of it.
+    let file = run.join(STATE_FILE);
+    let draft = file.with_extension(format!("{}.tmp", recording.pid));
+    let text = serde_json::to_vec(recording).expect("a recording is JSON");
+    std::fs::write(&draft, text)
+        .and_then(|()| std::fs::rename(&draft, &file))
+        .map_err(|error| error.to_string())
 }
 
 /// Whether there is a process `pid`.
@@ -228,14 +230,16 @@ fn end(run: &Path, ending: Ending) -> bool {
     }
     let request = run.join(STOP_FILE);
     let _ = std::fs::write(&request, ending.word());
-    let mut polls = 0;
-    // It removes its state when it is done.
-    while state.exists() && alive(recording.pid) && polls < STOP_POLLS {
+    let asked = Instant::now();
+    // It removes its state when it is done; the next recording may already have its own there.
+    let noted = || under_way(run).is_some_and(|now| now.pid == recording.pid);
+    while noted() && alive(recording.pid) && asked.elapsed() < STOP_LIMIT {
         thread::sleep(STOP_POLL);
-        polls += 1;
     }
     let _ = std::fs::remove_file(&request);
-    let _ = std::fs::remove_file(&state);
+    if noted() {
+        let _ = std::fs::remove_file(&state);
+    }
     true
 }
 
@@ -530,6 +534,7 @@ fn listen(
     let since = Instant::now();
     let mut text = String::new();
     let mut ending = None;
+    let mut ended = since;
     let outcome = loop {
         if ending.is_none() {
             ending = match std::fs::read_to_string(request).as_deref() {
@@ -539,7 +544,10 @@ fn listen(
             };
             match ending {
                 // The audio ends with the recorder, and the utterance with the audio.
-                Some(Ending::Commit) => drop(recorder.kill()),
+                Some(Ending::Commit) => {
+                    ended = Instant::now();
+                    let _ = recorder.kill();
+                }
                 Some(Ending::Cancel) => break Ok(false),
                 None if since.elapsed() > RECORDING_LIMIT => {
                     break Err(format!(
@@ -549,6 +557,11 @@ fn listen(
                 }
                 None => {}
             }
+        } else if ended.elapsed() > TRANSCRIBE_LIMIT {
+            break Err(format!(
+                "neywa: live transcription failed: {base_url} did not finish in {} seconds",
+                TRANSCRIBE_LIMIT.as_secs()
+            ));
         }
         match heard_events.recv_timeout(STOP_POLL) {
             Ok(Heard::Said(Said::Delta(delta))) => {
@@ -700,6 +713,33 @@ mod tests {
         let text_only: ServerHealth =
             serde_json::from_str(r#"{"loaded_model":"org/qwen4"}"#).unwrap();
         assert_eq!(held_speech_model(text_only), None);
+    }
+
+    #[test]
+    fn the_press_that_ends_a_recording_leaves_the_next_ones_state_alone() {
+        let run = tempfile::tempdir().unwrap();
+        let recording = |pid| Recording {
+            pid,
+            started_at: 1.0,
+            listener: Listener::Assistant,
+            listening: true,
+        };
+        let mut ending = Command::new("sleep").arg("60").spawn().unwrap();
+        note(run.path(), &recording(ending.id())).unwrap();
+        let next = std::process::id();
+        let ended = thread::scope(|scope| {
+            let press = scope.spawn(|| end(run.path(), Ending::Commit));
+            while !run.path().join(STOP_FILE).exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // The one asked is done, and another starts before the press has looked again.
+            note(run.path(), &recording(next)).unwrap();
+            press.join().unwrap()
+        });
+        ending.kill().unwrap();
+        ending.wait().unwrap();
+        assert!(ended);
+        assert_eq!(under_way(run.path()).unwrap().pid, next);
     }
 
     #[test]
