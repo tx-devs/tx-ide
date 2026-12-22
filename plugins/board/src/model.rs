@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::Value;
-use tx_core::{Agent, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, TxCore};
 
 use crate::github::{Issue, Repository};
 
@@ -195,6 +195,8 @@ impl ColumnKind {
 /// An agent on an issue, as the card shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CardAgent {
+    #[serde(skip_serializing)]
+    pub id: String,
     pub name: String,
     pub state: LlmEngineState,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -215,9 +217,14 @@ pub struct Card {
 }
 
 impl Card {
-    /// The agent Enter / a / p show: the first running one.
+    /// The agent Enter / f / a / p show: the first running one.
     pub fn live_agent(&self) -> Option<&CardAgent> {
         self.agents.iter().find(|agent| agent.running())
+    }
+
+    /// The agent `A` opens artifacts for: the first running one, else the newest ended one.
+    pub fn artifacts_agent(&self) -> Option<&CardAgent> {
+        self.agents.first()
     }
 }
 
@@ -312,10 +319,10 @@ fn agents_of(issue: &Issue, agents: &[Agent]) -> Vec<CardAgent> {
     found
         .into_iter()
         .map(|agent| CardAgent {
+            id: agent.id.to_string(),
             name: agent.name.clone(),
             state: agent.state,
-            waiting: agent.state == LlmEngineState::Idle
-                && agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: agent.needs_operator(),
         })
         .collect()
 }

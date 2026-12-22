@@ -1,7 +1,7 @@
 api: 1
 id: tune
 description: What shapes an agent — measured, and switched on and off by name.
-tier: ide
+tier: ui
 settings:
   keys:
     open: u                      # prefix+u: the tune screen for the agent in the pane
@@ -15,5 +15,5 @@ verbs:
 
 resources:
   - keys/tune.tmux
-  - harness/roles/TX-ASSISTANT.d/tune.md
+  - harness/agents/tx-assistant.d/tune.md
   - harness/skills/tx-tune/SKILL.md

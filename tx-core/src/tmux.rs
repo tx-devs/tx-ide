@@ -5,17 +5,22 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PASTE_BUFFER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::agent::AgentId;
 use crate::plugin::external::PLUGIN_GIVEN_ENV;
 
 /// The session option that links a tmux session to its record.
 pub const TX_ID_OPTION: &str = "@tx-id";
-/// `1` on every view: a session tx-client owns, never one of an agent. `tmux.conf` and the key
-/// plugins test for it.
+/// The session option pinning the agent's own pane (`%N`) so helper windows inside the same
+/// session (such as `input-box`) never redirect `tx send`, `tx interrupt` or `tx where`.
+pub const AGENT_PANE_OPTION: &str = "@tx-agent-pane";
+/// Legacy marker shared by views and non-agent processes. The kind distinguishes them.
 pub const VIEW_OPTION: &str = "@tx-view";
 
 #[derive(Debug, thiserror::Error)]
@@ -49,7 +54,8 @@ pub struct LiveTable {
     by_id: HashMap<AgentId, Live>,
 }
 
-const LIST_FORMAT: &str = "#{@tx-id}\t#{session_id}\t#{pane_id}";
+const LIST_FORMAT: &str =
+    "#{@tx-id}\t#{session_id}\t#{?@tx-agent-pane,#{@tx-agent-pane},#{pane_id}}";
 
 impl LiveTable {
     /// Parses `list-sessions -F LIST_FORMAT` output. Sessions without a `@tx-id` are not ours.
@@ -230,7 +236,7 @@ impl Tmux {
     }
 
     /// A call that must succeed.
-    fn run(&self, args: &[OsString]) -> Result<String, TmuxError> {
+    pub(crate) fn run(&self, args: &[OsString]) -> Result<String, TmuxError> {
         let output = self.output(args)?;
         if !output.status.success() {
             return Err(TmuxError::Failed {
@@ -291,14 +297,23 @@ impl Tmux {
             .map(drop)
     }
 
-    /// Links the session named exactly `name` to `id`. Session scope only.
+    /// Links the session named exactly `name` to `id` and records its initial pane (`@tx-agent-pane`).
+    /// Session scope only.
     pub fn set_tx_id(&self, name: &str, id: &AgentId) -> Result<(), TmuxError> {
+        let target = exact_for_pane_target(name);
         self.run(&[
             "set-option".into(),
             "-t".into(),
-            exact_for_pane_target(name).into(),
+            target.clone().into(),
             TX_ID_OPTION.into(),
             id.as_str().into(),
+            ";".into(),
+            "set-option".into(),
+            "-F".into(),
+            "-t".into(),
+            target.into(),
+            AGENT_PANE_OPTION.into(),
+            "#{pane_id}".into(),
         ])
         .map(drop)
     }
@@ -346,6 +361,66 @@ impl Tmux {
         Ok(())
     }
 
+    /// Pastes `text` verbatim into `pane` through a private named tmux buffer (`load-buffer -` +
+    /// `paste-buffer -d -p -r`). When the pane enables bracketed paste mode (`?2004h`, as TUI
+    /// engines do), tmux wraps the bytes in `\x1b[200~...\x1b[201~` and `-r` preserves `\n`, so
+    /// multi-line and large messages arrive intact without triggering premature submit; plain
+    /// shells receive the raw bytes verbatim.
+    pub fn paste_text(&self, pane: &str, text: &str) -> Result<(), TmuxError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let sequence = PASTE_BUFFER_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let buffer_name = format!("tx-msg-{}-{sequence}", std::process::id());
+        let load_args: [OsString; 4] = [
+            "load-buffer".into(),
+            "-b".into(),
+            buffer_name.clone().into(),
+            "-".into(),
+        ];
+        let mut child = self
+            .command(&load_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| TmuxError::Spawn {
+                binary: self.binary.to_string_lossy().into_owned(),
+                source,
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(|source| TmuxError::Spawn {
+            binary: self.binary.to_string_lossy().into_owned(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Err(TmuxError::Failed {
+                args: load_args
+                    .iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let paste_result = self.run(&[
+            "paste-buffer".into(),
+            "-d".into(),
+            "-p".into(),
+            "-r".into(),
+            "-b".into(),
+            buffer_name.clone().into(),
+            "-t".into(),
+            pane.into(),
+        ]);
+        if paste_result.is_err() {
+            let _ = self.run(&["delete-buffer".into(), "-b".into(), buffer_name.into()]);
+        }
+        paste_result.map(drop)
+    }
+
     pub fn send_enter(&self, pane: &str) -> Result<(), TmuxError> {
         self.send_key(pane, "Enter")
     }
@@ -354,6 +429,19 @@ impl Tmux {
     pub fn send_key(&self, pane: &str, key: &str) -> Result<(), TmuxError> {
         self.run(&["send-keys".into(), "-t".into(), pane.into(), key.into()])
             .map(drop)
+    }
+
+    /// Exits copy-mode or view-mode on `pane` if active; no-op otherwise.
+    pub fn cancel_mode(&self, pane: &str) -> Result<(), TmuxError> {
+        self.run(&[
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            pane.into(),
+            "#{pane_in_mode}".into(),
+            format!("send-keys -t {pane} -X cancel").into(),
+        ])
+        .map(drop)
     }
 
     /// The only liveness signal. No server (or one quitting) → an empty table; any other failure →

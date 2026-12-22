@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-use tx_core::LlmEngineState;
+use tx_core::{LlmEngineState, WaitingOn};
 
 /// A repository's main checkout: its directory name and path.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,8 @@ pub struct AgentRow {
     pub state: LlmEngineState,
     /// Idle on the operator: an approval, a question, a plan to accept.
     pub waiting: bool,
+    /// Background shells/subagents awaited while `state == Waiting`.
+    pub waiting_on: Option<WaitingOn>,
     /// Last activity, else creation, epoch seconds.
     pub age_at: f64,
     pub branch: Option<String>,
@@ -339,7 +341,7 @@ impl Home {
             input: None,
             popup: false,
             loose_views: Project {
-                name: "views".into(),
+                name: "processes".into(),
                 path: PathBuf::new(),
             },
             themed: false,
@@ -611,9 +613,14 @@ impl Home {
                 }
             }
             KeyCode::Char('r') => return self.resume(),
-            KeyCode::Char('a') => {
+            KeyCode::Char('A') => {
                 if let Some(agent) = self.cursor_agent() {
-                    return Outcome::Run(Action::Artifacts(agent.id.clone()));
+                    let target = if tx_client::remote::split_target(&agent.name).is_some() {
+                        agent.name.clone()
+                    } else {
+                        agent.id.clone()
+                    };
+                    return Outcome::Run(Action::Artifacts(target));
                 }
             }
             KeyCode::Char('b') if self.themed => return Outcome::NextTheme,
@@ -1013,6 +1020,7 @@ pub(crate) mod tests {
             tag: "agent".into(),
             state,
             waiting: false,
+            waiting_on: None,
             age_at,
             branch: None,
             chats: 1,
@@ -1137,7 +1145,7 @@ pub(crate) mod tests {
                 "agent docs-site",
                 "project tx-system",
                 "agent tx-assistant",
-                "project views",
+                "project processes",
                 "views scratch",
             ]
         );
@@ -1535,7 +1543,7 @@ pub(crate) mod tests {
                 "agent docs-site",
                 "project tx-system",
                 "agent tx-assistant",
-                "project views",
+                "project processes",
                 "views scratch",
             ],
             "filter `s` still applied (fixer gone), the unfold kept"
@@ -1628,8 +1636,9 @@ pub(crate) mod tests {
     fn the_verb_keys_run_their_actions() {
         let mut home = Home::new(context());
         home.select_session("fixer");
+        assert_eq!(home.key(KeyCode::Char('a')), Outcome::Stay);
         assert_eq!(
-            home.key(KeyCode::Char('a')),
+            home.key(KeyCode::Char('A')),
             Outcome::Run(Action::Artifacts("w1".into()))
         );
         assert_eq!(home.key(KeyCode::Char('r')), Outcome::Stay, "running");
@@ -1646,7 +1655,7 @@ pub(crate) mod tests {
             Outcome::Run(Action::Resume("a2".into()))
         );
         home.select_session("build-watch");
-        assert_eq!(home.key(KeyCode::Char('a')), Outcome::Stay, "views row");
+        assert_eq!(home.key(KeyCode::Char('A')), Outcome::Stay, "views row");
 
         let mut stopped = Home::new(Context {
             assistant: AssistantState::Stopped { id: "s1".into() },
@@ -1656,6 +1665,21 @@ pub(crate) mod tests {
             stopped.key(KeyCode::Char('r')),
             Outcome::Run(Action::Resume("s1".into())),
             "the stopped assistant"
+        );
+
+        let mut remote_context = context();
+        remote_context.agents.push(AgentRow {
+            id: "remote-uuid-1".into(),
+            name: "studio:worker".into(),
+            tag: "remote:studio".into(),
+            ..agent("remote-uuid-1", "studio:worker", LlmEngineState::Idle, 995.0, 0)
+        });
+        let mut remote_home = Home::new(remote_context);
+        remote_home.select_session("studio:worker");
+        assert_eq!(remote_home.key(KeyCode::Char('a')), Outcome::Stay);
+        assert_eq!(
+            remote_home.key(KeyCode::Char('A')),
+            Outcome::Run(Action::Artifacts("studio:worker".into()))
         );
     }
 

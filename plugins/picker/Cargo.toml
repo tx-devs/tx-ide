@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "tx-core plugin: prefix+t, the fzf session picker."
+description = "tx-core plugin: prefix+t, the fzf process picker."
 
 # The plugin as its own program: what `plugin.yaml` names for its verbs.
 [[bin]]
@@ -16,6 +16,10 @@ tx-core.workspace = true
 tx-client.workspace = true
 libc = "0.2"
 tempfile.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tx-tests.workspace = true
 
 [lints]
 workspace = true

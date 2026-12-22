@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use tx_client::tmux::Ui;
 use tx_client::views::ViewKind;
 use tx_core::{
-    Agent, CoreError, IdleReason, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo,
+    Agent, CoreError, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo,
 };
 
 use crate::model::{AgentRow, AssistantState, Context, KeyHint, Project, ViewRow};
@@ -70,7 +70,7 @@ pub fn key_hint(plugin: &str, text: &str, table: Option<&serde_json::Value>) -> 
 }
 
 const ASSISTANT_TAG: &str = "tx-system";
-const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
+const ASSISTANT_DEFINITION: &str = "tx-assistant";
 const ASSISTANT_PLUGIN: &str = "assistant";
 const ASSISTANT_FAILURE_FILE: &str = "warm.failed";
 
@@ -107,7 +107,8 @@ pub fn context(
             name: agent.name.clone(),
             tag: agent.tags.first().cloned().unwrap_or_default(),
             state: agent.state,
-            waiting: agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: agent.needs_operator(),
+            waiting_on: agent.waiting_on,
             age_at: agent.last_activity_at.unwrap_or(agent.created_at),
             branch: cache.branch(&agent.working_directory),
             chats: cache.chats(agent.id.as_str()),
@@ -139,7 +140,7 @@ pub fn context(
             Some(index) => index,
             None => {
                 projects.push(Project {
-                    name: entry.remote_tag.clone(),
+                    name: entry.host.clone(),
                     path: remote_project_path,
                 });
                 projects.len() - 1
@@ -154,9 +155,10 @@ pub fn context(
         rows.push(AgentRow {
             id: display.id.to_string(),
             name: entry.target.clone(),
-            tag: entry.remote_tag.clone(),
+            tag: entry.agent.tags.first().cloned().unwrap_or_default(),
             state: entry.agent.state,
-            waiting: entry.agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: entry.agent.needs_operator(),
+            waiting_on: entry.agent.waiting_on,
             age_at: entry
                 .agent
                 .last_activity_at
@@ -171,7 +173,7 @@ pub fn context(
         .unwrap_or_default()
         .into_iter()
         .filter(|view| {
-            view.kind != ViewKind::Home
+            !view.kind.is_attachable()
                 && !(view.kind == ViewKind::Remote
                     && view
                         .bound
@@ -348,7 +350,10 @@ fn records(core: &TxCore, filter: &ListFilter, live: bool) -> Result<Vec<Agent>,
 
 fn is_assistant(agent: &Agent) -> bool {
     agent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
-        && agent.roles.iter().any(|role| role == ASSISTANT_ROLE)
+        && agent
+            .definition
+            .as_ref()
+            .is_some_and(|choice| choice.agent == ASSISTANT_DEFINITION)
 }
 
 /// The assistant's state from the records of tag `tx-system` (or more) and the failure file

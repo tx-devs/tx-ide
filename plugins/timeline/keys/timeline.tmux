@@ -2,8 +2,8 @@
 # keys: open
 # tx key plugin `timeline`: attaches the resident timeline in a popup (`_timeline-open`);
 # q detaches it while the resident (and its transcript cache) stays warm. On a lane, through
-# tx-client's `show`: Enter focuses the pane showing its agent, a picks a pane to attach it into
-# (attach-to, the `tx-attach-to` table in keys/ide.tmux), p opens it in a popup. Meant for the
+# tx-client's `show`: f focuses the pane showing its agent (Enter the peek pane), a picks a pane to attach it into
+# (attach-to, the `tx-attach-to` table in keys/ui.tmux), p opens it in a popup. Meant for the
 # home view.
 # Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 #

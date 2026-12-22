@@ -59,6 +59,7 @@ pub fn state_style(state: LlmEngineState, waiting: bool) -> Style {
     }
     match state {
         LlmEngineState::Working => theme.style(Role::Working),
+        LlmEngineState::Waiting => theme.style(Role::Info),
         LlmEngineState::Starting | LlmEngineState::Idle | LlmEngineState::Ended => {
             theme.style(Role::Muted)
         }
@@ -72,6 +73,7 @@ fn state_mark(state: LlmEngineState, waiting: bool) -> &'static str {
     }
     match state {
         LlmEngineState::Working => glyphs.working,
+        LlmEngineState::Waiting => glyphs.waiting,
         LlmEngineState::Starting => glyphs.starting,
         LlmEngineState::Idle => glyphs.idle,
         LlmEngineState::Ended => glyphs.ended,
@@ -377,9 +379,10 @@ fn help_lines() -> Vec<Line<'static>> {
         ("L", "the issue's labels: space ticks, Enter applies, Esc cancels"),
         ("s", "start a developer agent on the issue (tagged issue-<n>), in this checkout"),
         (
-            "Enter  a  p",
-            "show the agent working on it: focus its pane, attach it into a pane, popup",
+            "Enter  f  a  p",
+            "show the agent working on it: open it, focus its pane, attach it into a pane, popup",
         ),
+        ("A", "the agent's artifacts"),
         ("o", "open the issue in the browser"),
         ("c  n", "comment on the issue; file a new issue (gh opens your editor)"),
         ("x", "close the issue, or reopen a closed one"),

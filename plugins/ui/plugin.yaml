@@ -1,0 +1,82 @@
+api: 1
+id: ui
+description: "The tmux IDE: the server config `tx update` composes and terminal views."
+tier: ui
+needs: [tmux]
+settings:
+  default_view: home             # the view `tx view attach` lands on without a name
+  voice: null                    # dictation command for `M` (null: auto-detect Handy, false: disable, or command/argv)
+  keys:
+    # After the prefix (C-a). Set an action to null to release its key.
+    send_prefix: C-a             # send the active prefix to the program or nested tmux client
+    split_right: "|"             # split side by side in the pane's working directory
+    split_below: "-"             # split top and bottom in the pane's working directory
+    views: s                     # switch views and local tx instances
+    # Without the prefix. Set an action to null to pass its key to the program.
+    pane_left: C-h               # the pane (or nvim split) to the left; the prefix, then C-h, sends C-h itself
+    pane_down: C-j               # the pane below; the prefix, then C-j, sends C-j itself
+    pane_up: C-k                 # the pane above; the prefix, then C-k, sends C-k itself
+    pane_right: C-l              # the pane to the right; the prefix, then C-l, sends C-l itself
+    scroll_up: C-u               # PageUp in an agent pane (Claude Code, Codex); elsewhere C-u itself
+    scroll_down: C-d             # PageDown in an agent pane; elsewhere C-d itself
+    window_next: C-Tab           # the next window; the terminal must send C-Tab (extended keys)
+    window_previous: C-S-Tab     # the previous window
+    select_pane: M-              # M-1..9 select pane 1-9; modifiers only, the digit is added
+
+verbs:
+  - name: ui
+    usage: "ui view <attach|ls|open|close> | message <agent> | artifacts <agent>   manage views, messages and artifacts"
+    bin: tx-ui
+    args: [ui]
+  - name: view
+    usage: "view ls | open NAME | attach [NAME] | close NAME   manage terminal layouts (prefix+s)"
+    bin: tx-ui
+    args: [view]
+  - name: _resource
+    usage: "_resource NAME   print a plugin resource (internal)"
+    bin: tx-ui
+    args: [_resource]
+  - name: _theme-apply
+    usage: "_theme-apply [dark|light]   regenerate and source theme.tmux and theme.lua (internal)"
+    bin: tx-ui
+    args: [_theme-apply]
+  - name: _show-session
+    usage: "_show-session <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+    bin: tx-ui
+    args: [_show-session]
+  - name: _attach-to-pane
+    usage: "_attach-to-pane <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
+    bin: tx-ui
+    args: [_attach-to-pane]
+  - name: _refresh-screen-tags
+    usage: "_refresh-screen-tags   number attached terminal windows (internal)"
+    bin: tx-ui
+    args: [_refresh-screen-tags]
+  - name: _focus-adjacent-screen
+    usage: "_focus-adjacent-screen {L|R} <pane> [<client_tty>]   focus the next terminal window (internal)"
+    bin: tx-ui
+    args: [_focus-adjacent-screen]
+  # Older running servers still have these commands in their bindings.
+  - name: _show
+    usage: "_show <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+    bin: tx-ui
+    args: [_show]
+  - name: _attach-into
+    usage: "_attach-into <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
+    bin: tx-ui
+    args: [_attach-into]
+  - name: _screen
+    usage: "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
+    bin: tx-ui
+    args: [_screen]
+
+update:
+  bin: tx-ui
+  args: [--tx-update]
+
+resources:
+  - conf/tmux.conf
+  - keys/ui.tmux
+  - bin/tmux-nav
+  - bin/tmux-system-resources
+  - harness/roles/COMMON.d/navigation.md

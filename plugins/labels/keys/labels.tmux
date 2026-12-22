@@ -5,7 +5,7 @@
 # tx key plugin `labels`: lists sessions with their names and tags (choose-tree), and
 # each pane border carries the nested session's label. Run by `run-shell` from the server's
 # tmux.conf, which `tx update` writes. The border's look (style, lines, indicators) is the
-# `ide` plugin's; this fragment owns only the format and the hook that turns borders on in views.
+# `ui` plugin's; this fragment owns only the format and the hook that turns borders on in views.
 #
 # Composes a tmux.conf fragment and source-file's it, so tmux's own parser handles multi-command
 # binds correctly. The user's own <config>/tmux.conf is sourced after every
@@ -41,7 +41,7 @@ LABEL=$($TX _label-program 2>/dev/null) || LABEL=""
 
 cat >>"$CONF" <<EOF2
 set -g pane-border-format " #[#{?pane_active,#{@tx-accent-style},#{@tx-muted-style}}]#P#[default] #($LABEL #{@tx-arguments} _pane-label #D #{@tx-label-rev}) "
-set-hook -g after-new-window "if-shell -F '#{@tx-view}' 'setw pane-border-status top'"
+set-hook -g after-new-window "if-shell -F '#{&&:#{@tx-view},#{!=:#{@tx-view-kind},remote}}' 'setw pane-border-status top'"
 EOF2
 
 if [ -n "$KEY" ]; then

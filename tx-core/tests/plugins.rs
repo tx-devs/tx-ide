@@ -410,6 +410,7 @@ fn a_proxy_verb_starts_the_plugins_program_and_hands_back_what_it_said() {
             ("TX_BIN".to_owned(), "/x/tx".to_owned()),
             ("TX_APPNAME".to_owned(), "tx-test".to_owned()),
         ],
+        clear_tx_env: false,
         trace: Some(trace.clone()),
     };
     let core = external_core(&h, &entries, context, Vec::new());
@@ -581,7 +582,7 @@ while IFS= read -r line; do
   case "$line" in
     '{"method":"configure"'*) echo '{"ok":{"configured":true}}' ;;
     '{"method":"start"'*|'{"method":"resume"'*|'{"method":"fork"'*) echo '{"ok":{"program":"sleep","args":["600"]}}' ;;
-    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle","idle_reason":"finished"}}' ;;
+    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle"}}' ;;
     *) echo '{"ok":null}' ;;
   esac
 done"#;
@@ -708,6 +709,7 @@ fn an_agent_runs_on_an_engine_that_is_its_own_program() {
     let trace = h.dir.path().join("trace");
     let context = ExecContext {
         environment: Vec::new(),
+        clear_tx_env: false,
         trace: Some(trace.clone()),
     };
     let data = h.config().plugin_data_dir("engine-fake");

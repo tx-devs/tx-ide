@@ -84,7 +84,7 @@ pub struct Manifest {
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Core,
-    Ide,
+    Ui,
     #[default]
     Extra,
 }
@@ -93,7 +93,7 @@ impl Tier {
     pub fn as_str(self) -> &'static str {
         match self {
             Tier::Core => "core",
-            Tier::Ide => "ide",
+            Tier::Ui => "ui",
             Tier::Extra => "extra",
         }
     }
@@ -145,6 +145,10 @@ pub struct ManifestEngine {
     pub models: Vec<String>,
     /// The `effort` values the new-agent form offers; none: the engine has no effort.
     pub efforts: Vec<String>,
+    /// Environment variable that relocates this engine's home/config directory (for example
+    /// `CLAUDE_CONFIG_DIR` or `CODEX_HOME`). `None` when the engine only reads `$HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env: Option<String>,
 }
 
 /// The `engine` section as it is written: `ext_key` may be left out.
@@ -168,6 +172,8 @@ struct EngineKeys {
     models: Vec<String>,
     #[serde(default)]
     efforts: Vec<String>,
+    #[serde(default)]
+    config_dir_env: Option<String>,
 }
 
 impl From<EngineKeys> for ManifestEngine {
@@ -183,6 +189,7 @@ impl From<EngineKeys> for ManifestEngine {
             notes: keys.notes,
             models: keys.models,
             efforts: keys.efforts,
+            config_dir_env: keys.config_dir_env,
         }
     }
 }
@@ -471,6 +478,18 @@ impl Manifest {
                     "engine: interrupt is either a method or a fixed answer, not both".to_owned(),
                 );
             }
+            if let Some(variable) = &engine.config_dir_env {
+                let valid = !variable.is_empty()
+                    && !variable.as_bytes()[0].is_ascii_digit()
+                    && variable
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                if !valid {
+                    return Err(format!(
+                        "engine config_dir_env {variable:?} must match [A-Za-z_][A-Za-z0-9_]*"
+                    ));
+                }
+            }
         }
         if let Some(on_event) = &self.on_event {
             check_bin("on-event", &on_event.bin)?;
@@ -544,7 +563,7 @@ api: 1
 id: kill
 description: Stop the agent or close the view in the active pane, after a y/n prompt.
 tier: core
-requires: [ide]
+requires: [ui]
 needs: [fzf]
 settings: { editor: nvim }
 verbs:
@@ -570,7 +589,7 @@ on-event:
   bin: notify
   timeout: 7
 update:
-  bin: tx-ide
+  bin: tx-ui
   args: [--tx-update]
 resources:
   - keys/kill.tmux
@@ -598,7 +617,7 @@ resources:
     fn every_section_is_read() {
         let manifest = read("kill", FULL).unwrap();
         assert_eq!(manifest.tier, Tier::Core);
-        assert_eq!(manifest.requires, ["ide"]);
+        assert_eq!(manifest.requires, ["ui"]);
         assert_eq!(manifest.needs, ["fzf"]);
         assert_eq!(manifest.settings, serde_json::json!({"editor": "nvim"}));
         assert_eq!(
@@ -652,14 +671,14 @@ resources:
         assert_eq!(
             manifest.update,
             Some(ManifestProgram {
-                bin: "tx-ide".into(),
+                bin: "tx-ui".into(),
                 args: vec!["--tx-update".into()],
             })
         );
         assert_eq!(manifest.resources.len(), 3);
         assert_eq!(
             manifest.bins(),
-            ["tx-kill", "tx-engine-claude", "notify", "tx-ide"]
+            ["tx-kill", "tx-engine-claude", "notify", "tx-ui"]
         );
     }
 
@@ -1056,5 +1075,29 @@ resources:
         )
         .unwrap();
         assert_eq!(manifest.verbs[0].name, "create");
+    }
+
+    #[test]
+    fn engine_config_dir_env_is_optional_and_validated() {
+        let valid = read(
+            "hello",
+            &format!(
+                "{MINIMAL}engine:\n  kind: fake\n  bin: eng\n  config_dir_env: CLAUDE_CONFIG_DIR\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            valid.engine.unwrap().config_dir_env.as_deref(),
+            Some("CLAUDE_CONFIG_DIR")
+        );
+        for bad in ["\"\"", "1BAD", "BAD-NAME", "BAD NAME"] {
+            let message = refused(&format!(
+                "{MINIMAL}engine:\n  kind: fake\n  bin: eng\n  config_dir_env: {bad}\n"
+            ));
+            assert!(
+                message.contains("engine config_dir_env"),
+                "{bad}: {message}"
+            );
+        }
     }
 }

@@ -1,44 +1,60 @@
 # Plugins catalogue
 
-Every plugin tx ships, with its verbs and key. Each is a directory under `<data>/shipped/` with
-a manifest and its program; `tx` links none of them. Verbs starting with `_` are internal: key
-bindings, hooks and popups call them. `tx plugins` lists the installed ones in plugin order (by
-id) with their status; the `plugins:` block of `<config>/config.yaml` switches them. Which of
-them an install has is decided by tier: the preset `headless` installs tier `core`, `ide` adds
-tier `ide`, and `full`, the default, adds tier `extra`.
+Each plugin has a manifest under `<data>/shipped/`. Run `tx plugins` to see which ones are
+active. The table groups them by task. Installation uses the tier column. The headless preset
+includes core, the ui preset adds ui, and full adds extra. Commands starting with `_` are
+internal helpers used by keys, hooks and popups.
 
-| Plugin | Tier | Program |
-|---|---|---|
-| `engine-claude` | core | `tx-engine-claude` |
-| `engine-codex` | core | `tx-engine-codex` |
-| `engine-cursor` | core | `tx-engine-cursor` |
-| `engine-antigravity` | core | `tx-engine-antigravity` |
-| `artifacts` | core | `tx-artifacts` |
-| `chat` | core | `tx-chat` |
-| `kill` | core | `tx-kill` |
-| `labels` | core | `tx-labels` |
-| `setup` | core | `tx-setup` |
-| `assistant` | ide | `tx-assistant` |
-| `attention` | ide | `tx-attention` |
-| `board` | ide | `tx-board` |
-| `switch` | ide | `tx-switch` |
-| `keymap` | ide | `tx-keymap` |
-| `edit` | ide | `tx-edit` |
-| `graph` | ide | `tx-graph` |
-| `home` | ide | `tx-home` |
-| `home-themes` | ide | none: hosted by `tx-home` |
-| `ide` | ide | `tx-ide` |
-| `layouts` | ide | `tx-layouts` |
-| `nuke` | ide | `tx-nuke` |
-| `picker` | ide | `tx-picker` |
-| `spawn` | ide | `tx-spawn` |
-| `timeline` | ide | `tx-timeline` |
-| `tune` | ide | `tx-tune` |
-| `usage` | ide | `tx-usage` |
-| `engine-neywa` | extra | `tx-engine-neywa` |
-| `mockup` | extra | `tx-mockup` |
-| `tour` | extra | `tx-tour` |
-| `tutor` | extra | `tx-tutor` |
+| Task | Plugin | Tier | Program |
+|---|---|---|---|
+| Workspace | `ui` | ui | `tx-ui` |
+|  | `home` | ui | `tx-home` |
+|  | `home-themes` | ui | Hosted by `tx-home` |
+|  | `layouts` | ui | `tx-layouts` |
+|  | `labels` | core | `tx-labels` |
+| Navigation | `picker` | ui | `tx-picker` |
+| Agent management | `spawn` | ui | `tx-spawn` |
+|  | `edit` | ui | `tx-edit` |
+|  | `kill` | core | `tx-kill` |
+|  | `nuke` | ui | `tx-nuke` |
+|  | `chat` | core | `tx-chat` |
+|  | `assistant` | ui | `tx-assistant` |
+| Monitoring | `attention` | ui | `tx-attention` |
+|  | `timeline` | ui | `tx-timeline` |
+|  | `graph` | ui | `tx-graph` |
+|  | `board` | ui | `tx-board` |
+|  | `usage` | ui | `tx-usage` |
+| Editing and review | `nvim` | ui | Resources only |
+|  | `tour` | extra | `tx-tour` |
+| Deliverables | `artifacts` | core | `tx-artifacts` |
+|  | `mockup` | extra | `tx-mockup` |
+| Engines and agent configuration | `engine-claude` | core | `tx-engine-claude` |
+|  | `engine-codex` | core | `tx-engine-codex` |
+|  | `engine-cursor` | core | `tx-engine-cursor` |
+|  | `engine-antigravity` | core | `tx-engine-antigravity` |
+|  | `engine-neywa` | extra | `tx-engine-neywa` |
+|  | `harness-tx` | core | Resources only |
+|  | `tune` | ui | `tx-tune` |
+| Connections and setup | `remote` | ui | `tx-remote` |
+|  | `setup` | core | `tx-setup` |
+|  | `switch` | ui | `tx-switch` |
+|  | `keymap` | ui | `tx-keymap` |
+|  | `tutor` | extra | `tx-tutor` |
+
+Session placement, pane navigation and screen switching live inside `ui`. The picker and
+attention jump choose which session to show. Their switches remain independent.
+
+### How agents learn about plugins
+
+An active plugin can publish a short role fragment under `harness/roles/COMMON.d/` and
+grant a skill from `harness/skills/`. The ui plugin explains session placement and uses the
+existing tx-sessions skill. The nvim plugin grants tx-nvim, tour grants tx-code-tours, and
+artifacts grants tx-artifacts and tx-diff-review. Run `tx harness show developer --resolved`
+to inspect the prompt and grants. Definitions without COMMON and explicit role overrides
+can omit these instructions. Running agents pick up prompt changes on their next launch.
+
+The harness-tx plugin supplies the standard agent definitions and MCP configuration.
+The remote plugin supplies SSH connections, proxy sessions and the tx-remote skill.
 
 ## Engines
 
@@ -58,7 +74,7 @@ sections of the first engine that can list MCP tools (`tools`; here Codex, throu
 
 **`engine-claude`** registers the Claude Code adapter. It launches a minimal session,
 `claude --session-id <tx id> --strict-mcp-config --setting-sources "" --tools
-Bash,Read,Edit,Write --append-system-prompt <profile> --dangerously-skip-permissions …`
+Bash,Read,Edit,Write --append-system-prompt-file <profile path> --dangerously-skip-permissions …`
 (or `--resume`, or `--resume … --fork-session` for a fork): the profile is appended to Claude
 Code's own system prompt, and no setting source is read, so no user or project settings, CLAUDE.md,
 auto-memory, MCP servers, claude.ai connectors, or synced or bundled skills reach the session.
@@ -132,8 +148,8 @@ launch. Name a base
 model (`gemini-4-neon`) and let `effort` pick its tier. agy also runs the Claude models, billed
 per token through Antigravity, so set a Gemini model when `agent.model` names a Claude one. Escape interrupts a turn.
 
-A fork copies the source's conversation database under the new agent's id with the `sqlite3`
-CLI, as agy's own `/fork` does. `archive` keeps the transcript and, once the agent ended, a SQLite backup of the
+A fork copies the source's conversation database under the new agent's id using bundled SQLite,
+as agy's own `/fork` does. `archive` keeps the transcript and, once the agent ended, a SQLite backup of the
 conversation's `.db`. `restore` puts them back before a resume.
 
 Some things cannot be kept out of an Antigravity agent. An agent's own MCP servers come only
@@ -196,26 +212,27 @@ through `_fork-pane` (a popup asks for the name). Its library holds the transcri
 timeline and the home use. Tier `core`; its verbs run as the program `tx-chat`
 (`plugins/chat/plugin.yaml`).
 
-**`ide`** (`plugins/ide`, package `tx-ide`): its updater (run by `tx update`), `ui attach` and
-`ui view open | ls | close`. Tier `ide` (it needs `tmux` and `nvim`); its program is `tx-ide`
-(`plugins/ide/plugin.yaml`): its verbs run as that program and `tx update` runs its updater as
-`tx-ide --tx-update`.
+**`ui`** (`plugins/ui`, package `tx-ui`): its updater (run by `tx update`), `ui attach` and
+`ui view attach | ls | open | close` (also `tx view`). Core provides `tx process` independently. Tier `ui` (it needs `tmux`). Its program is `tx-ui`
+(`plugins/ui/plugin.yaml`): its verbs run as that program and `tx update` runs its updater as
+`tx-ui --tx-update`.
 The updater composes the server config, `<data>/tmux.conf`: it runs the key fragments
-`tx update` published under `<data>/keys` (`ide`'s first, the others by name), names the `tx`
+`tx update` published under `<data>/keys` (`ui`'s first, the others by name), names the `tx`
 binary (`@tx-bin`, and `TX_BIN` in the server's environment, which a plugin program started from
 a key runs tx with), and reloads a running server, unbinding what a fragment that is gone had
-declared. It writes no resources: `tx update` publishes them itself, the `ide`'s like
+declared. It writes no resources: `tx update` publishes them itself, the `ui`'s like
 every plugin's. It publishes the theme and status line, the navigation keys (`C-h`/`C-j`/`C-k`/`C-l` across nested sessions,
-`C-u`/`C-d` to page an agent's scrollback), helper scripts and the nvim runtime every nvim view
-gets.
+`C-u`/`C-d` to page an agent's scrollback), screen switching and the attach-to table.
+Prefix+s opens the [view and instance tree](tmux-and-views.md#switching-views-and-local-instances).
+The key overrides remain under `plugins.ui.settings.keys`.
 When the plugin is disabled, or leaves the shipped plugins, `tx update` retires it: the same
 program, told `TX_PLUGIN_RETIRE=1`, writes core's default `tmux.conf` back, takes out of a running
 server every key, option and hook recorded in `<data>/keys/.installed`, and removes the record
 (see [The tmux layer and views](tmux-and-views.md#tx-update-composing-the-configuration)).
 `ui attach` hands the `home` view's pane to the `home` plugin through its verb `_home-install`,
-which from `tx-ide` runs the program `tx-home`.
+which from `tx-ui` runs the program `tx-home`.
 
-**`labels`**: `whoami` prints the session the terminal runs in. prefix+s refreshes labels and opens
+**`labels`**: `whoami` prints the session the terminal runs in. prefix+S refreshes labels and opens
 tmux's session tree. Its fragment draws the pane-border label: the nested session's name and tags,
 with a green bar while the agent works and the age since its last activity while idle, behind a
 `▲` when it is idle on you (an approval, a question, a plan to accept).
@@ -223,8 +240,8 @@ Tier `core`; its program is `tx-labels` (`plugins/labels/plugin.yaml`). The
 fragment asks `_label-program` once, when the server's configuration loads, and has tmux run that
 program for the border label directly, not through `tx`.
 
-**`kill`**: `kill <name>` stops an agent through core or closes a view by name. prefix+X does the
-same for the active pane after a confirmation, and refuses the `home` base.
+**`kill`**: `kill <name>` stops an agent through core, closes a program or closes a view by name.
+Prefix+X asks for confirmation before stopping the active process and protects views.
 Tier `core`; its program is `tx-kill`.
 
 **`nuke`**: `nuke` starts the IDE again from scratch: every running agent is stopped through
@@ -235,35 +252,36 @@ and plugin keys. prefix+Q does the same after a confirmation. Inside the IDE the
 the server it kills: the terminal client is detached with `detach-client -E` and runs the
 internal `_nuke-run` in its place. `--dry-run` prints what would be stopped and closed.
 `install --upgrade` offers it when `tx update` says running agents need a respawn.
-Tier `ide` (it requires `ide`); its program is `tx-nuke`.
+Tier `ui` (it requires `ui`); its program is `tx-nuke`.
 
-**`picker`**: `pick` is the fzf session picker on prefix+t: running agents and views in one list,
+**`picker`**: `pick` is the fzf process picker on prefix+t. It lists running agents and other programs,
 newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
-tag. A pick is shown as a timeline lane is: Enter focuses it (the pane already showing it, else
-nested into the launching view's pane, else the terminal switched to it), a picks a pane to attach
-it into, p opens it in a full-screen popup (alt-a and alt-p while searching).
-Tier `ide` (it requires `ide` and needs `fzf`); its program is `tx-picker`. The picker's own verbs that fzf runs as children (the reload once a
+tag. Enter attaches the pick where the picker was opened (nested into the launching view's pane,
+else the terminal switched to it). As on a timeline lane, f focuses the pane already showing it, a
+picks a pane to attach it into, p opens it in a full-screen popup (alt-f, alt-a and alt-p while
+searching).
+Tier `ui` (it requires `ui` and needs `fzf`); its program is `tx-picker`. The picker's own verbs that fzf runs as children (the reload once a
 second, the Esc handler, the roles) run `tx-picker` directly, one process each, not through `tx`;
 `kill` and `_edit-tag` start with `tx`.
 
 **`edit`**: prefix+e opens a modal form for the session's name, tags and group (`ext.edit`).
-Tier `ide` (it requires `ide` and needs `fzf`); its program is `tx-edit`.
+Tier `ui` (it requires `ui` and needs `fzf`); its program is `tx-edit`.
 
 **`spawn`**: prefix+n opens the new-agent form (an embedded nvim form): name, tags, project
 (defaulting to the pane's directory), prompt, engine, model, effort and role, COMMON always
 included. `_new-agent` then creates the agent; the outcome lands on the status line.
-Tier `ide` (it requires `ide` and needs `nvim`); its program is `tx-spawn`. The form's engine list is every active engine.
+Tier `ui` (it requires `ui` and needs `nvim`); its program is `tx-spawn`. The form's engine list is every active engine.
 
 **`assistant`**: `assistant warm` starts the `tx-assistant` agent (Claude, `opus`, effort
 `medium`, roles COMMON and TX-ASSISTANT, tag `tx-system`) unless it is running, respawning a
 stopped one in place under a lock. It runs in a worktree of its own small repository under
 `<data>/plugins/assistant/home`. `assistant ask` delivers one line to it; prefix+/ is the key (see
 [Messaging](messaging.md)).
-Tier `ide`; it runs as the program `tx-assistant` (`plugins/assistant/plugin.yaml`), which
+Tier `ui`; it runs as the program `tx-assistant` (`plugins/assistant/plugin.yaml`), which
 starts the assistant through the Claude engine's program (`engine-claude`).
 
 **`mockup`**: `mockup start --project DIR | show | wait | stop`. An agent writes a JSON screen
-description; a ratatui viewer renders it in a per-agent `mockup-<agent>` view, and `show`
+description; a ratatui viewer renders it in a per-agent `mockup-<agent>` process, and `show`
 switches the operator there and back. Used while brainstorming, through the `tx-mockup` skill.
 Its verbs run as the program `tx-mockup` (`plugins/mockup/plugin.yaml`).
 No key.
@@ -277,28 +295,41 @@ Tier `extra`; it ships as a bundle (`plugins/tutor/plugin.yaml`) and runs as the
 
 **`artifacts`**: `artifact create | modify | ls | show | diff | open | path | archive | close | …`
 keeps durable, versioned deliverables under `<data>/plugins/artifacts/`. A `document` opens in an
-editor view, a `diff` in a diffview view (rebuilt in a temporary worktree when the original is
-gone). Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
+editor process using `plugins.artifacts.settings.editor`. A `diff` opens in Diffview, rebuilding
+a temporary checkout if necessary. Without the nvim runtime or Diffview, or when using
+another editor, it opens the saved patch as text. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
-session's effort group. prefix+a lists the artifacts an agent touched, plus its parent and
+session's effort group. prefix+A lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
-over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then, as on a timeline
-lane, Enter focuses its view, a picks a pane to attach it into (attach-to, starting on that pane)
+over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then
+Enter opens its editor, and as on a timeline lane f focuses the pane already showing it, a picks a pane to attach it into (attach-to, starting on that pane)
 and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
+**`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
+binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it (the shipped Neovim config also binds `q` and `<M-q>`).
+The runtime includes focus and return helpers for the operator’s own diffview.nvim
+installation. Turning off tour leaves these features available. Changes affect new editors.
+
 **`tour`**: `tour create <stops.lua> --title T` registers a code tour as an artifact of kind
-`tour`; `tour open <id>` starts a `tour` view, nvim in the worktree walking the stops as
-diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour. No key. Tier
+`tour`; `tour open <id>` starts a `tour` process, nvim in the worktree walking the stops as
+diagnostics and a quickfix list; `artifact open` and prefix+A run it for a tour. No key. Tier
 `extra`. Its verb runs as the program `tx-tour` (`plugins/tour/plugin.yaml`).
+It supplies `tx-tour.lua` and requires artifacts, ui and nvim. `tx harness check --plugins tour`
+reports missing dependencies. Switching off nvim leaves tour selected and can prevent
+rendering. Use `:TourClear` to clear the current walkthrough. The older JSON loader,
+`:TourApply` and its `<leader>aT` toggle have been retired.
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
-(q detaches, it stays warm). On a lane, as in prefix+a: Enter focuses its agent,
-a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
+(q detaches, it stays warm). On a lane, f focuses the pane showing its
+agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
+`timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup.
-`C` opens its settings panel: the window, whether lanes whose agents have all ended
-hide, and whether message arrows draw; it opens over the bottom of
+popup. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
+session attached into a pane. The peek follows the timeline you last used a key or the mouse in.
+`C` opens its settings panel: the window, whether inactive live agents outside the window hide
+(`hide_inactive`), whether lanes whose agents have all ended
+hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to
@@ -307,14 +338,14 @@ of the file stay as they are), and a hand edit of that block is picked up while 
 the file can't be written (a read-only config), the panel shows the error and the YAML to add by
 hand, and the value stays as it was. `--last`
 changes only the running timeline; the panel marks it "this run: …".
-Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
+Tier `ui`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
 
 **`tune`**: `tune probe <definition>` starts the engine as tx would for that agent definition,
 against a stand-in endpoint that records the requests and answers with a stub, and prints what is
 sent, part by part: no model, no cost. `tune diagnose <agent>` reads a real agent's session: how
 large its prompts grew, how much came from cache, how long steps took, how much was thinking,
 whether a step ended with nothing done. Both are read-only and take `--json`; see
-[Tune](tune.md). No key. Tier `ide`. Its verb runs as the program `tx-tune`
+[Tune](tune.md). No key. Tier `ui`. Its verb runs as the program `tx-tune`
 (`plugins/tune/plugin.yaml`).
 
 **`board`**: `board` draws the GitHub issue board of the checkout you are in, through `gh`. The
@@ -328,12 +359,12 @@ as you type to the issues in hand (`label:bug -label:wip assignee:sok no:assigne
 milestone:0.2 is:open "free text"`; Enter keeps the filter, Esc clears it; the header counts
 what it hides). `L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,
-tagged and prompted with it; Enter, a and p show the agent working on it as the timeline shows a
-lane; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
+tagged and prompted with it; Enter opens the agent working on it, f, a and p show it as the timeline shows a
+lane, and `A` opens its artifacts; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
 editor in the view), `x` closes or reopens, `m` assigns you or unassigns you, `r` fetches now
 (every 60 s otherwise), `?` lists the keys. prefix+b opens the resident board of the pane's checkout in a popup (q detaches, it
-stays warm; one resident per repository). `--snapshot` prints one frame as text. Tier `ide` (it
-requires `ide` and needs `gh` and `git`). `gh` must be signed in (`gh auth login`); without
+stays warm; one resident per repository). `--snapshot` prints one frame as text. Tier `ui` (it
+requires `ui` and needs `gh` and `git`). `gh` must be signed in (`gh auth login`); without
 `gh`, or signed out, the board says so where the columns would be, with the command that fixes
 it, and `r` retries. Its verbs run as the program `tx-board`
 (`plugins/board/plugin.yaml`).
@@ -342,7 +373,7 @@ it, and `r` retries. Its verbs run as the program `tx-board`
 file's comments and layout, then runs `tx update`, which publishes or retires the plugin.
 `switch` alone lists the plugins: space flips one, Enter applies, q cancels. prefix+P opens it
 in a popup. When `config.yaml` can't be written (a read-only config), both print the error and
-the lines to add by hand, and the popup stays open until Enter. Tier `ide` (it requires `ide`); its program is `tx-switch`.
+the lines to add by hand, and the popup stays open until Enter. Tier `ui` (it requires `ui`); its program is `tx-switch`.
 
 **`keymap`**: prefix+? draws a keyboard of the prefix shortcuts in a popup, at the picker's size
 and place. A key is blue when a tx plugin binds it (the owners come from `<data>/keys/.installed`),
@@ -351,7 +382,7 @@ says the shifted key is bound too. Pressing a key, or clicking it, shows how to 
 the prefix, its description (the bind's `-N` note, else its command) and its owner. Tab switches
 the mode (base, shift, control, option), Shift-Tab the keyboard (mac, windows), which renames the
 modifiers and the keystrokes; Esc closes it. A plugin describes its keys by binding them with
-`bind -N "<what it does>"`. Tier `ide` (it requires `ide`); its program is `tx-keymap`.
+`bind -N "<what it does>"`. Tier `ui` (it requires `ui`); its program is `tx-keymap`.
 
 **`attention`**: the agents that need you. An agent is marked when it stops on you (an approval,
 a question, a plan to accept), and when it finishes a turn it worked on and you started it: it has
@@ -372,8 +403,8 @@ a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `c
 desktop notification is the terminal's own, the escape sequence OSC 9 written to the terminal
 client, so it needs no helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm.
 For any other terminal, or a phone, set `command`: it is run by `sh` instead, with one JSON line
-on standard input, `{"id":…,"name":…,"need":"waiting"|"finished","text":…}`. Tier `ide` (it
-requires `ide`); its program is `tx-attention`.
+on standard input, `{"id":…,"name":…,"need":"waiting"|"finished","text":…}`. Tier `ui` (it
+requires `ui`); its program is `tx-attention`.
 
 **`graph`**: `graph` draws the agents as a graph: columns by lineage depth, dashed edges for
 lineage, and solid edges for the messages agents (and you, the node "you") sent each other in the
@@ -381,9 +412,9 @@ window (`--last`, default 1h), brighter the busier, with the count on the edge. 
 agents active in the window and the ancestors that connect them are shown; `--tag` and `--group`
 narrow it, and `g` cycles the group. It is live: each new message travels its edge as a pulse.
 From 130 columns a sidebar shows the selected agent. Keys act through `tx`: `s` sends a line as
-you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `a` opens its artifacts, Enter
-jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
-stays warm). `--snapshot` prints one frame as text. Tier `ide`. It ships as a bundle
+you, `F` forks, `x` stops (after `y`), `r` respawns an ended agent, `A` opens its artifacts, `f`
+focuses the pane showing it, Enter opens it (that pane, else here); `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
+stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.
 
 **`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
@@ -393,22 +424,22 @@ refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigr
 usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
 used". Readings are cached under the plugin's data directory, so the screen draws at once and
 asks each stale engine (older than a minute) in parallel; `r` asks again, q quits. `--json`
-prints the readings. prefix+U opens it in a popup. Tier `ide` (it requires `ide`); its program is
+prints the readings. prefix+U opens it in a popup. Tier `ui` (it requires `ui`); its program is
 `tx-usage`.
 
 **`home`**: `home` opens the session manager in a popup; prefix+m is its key, and it is the floor
 of the `home` view. See [Startup and the home](home.md).
-Tier `ide` (it requires `ide` and needs `git`); it ships as a bundle (`plugins/home/plugin.yaml`)
+Tier `ui` (it requires `ui` and needs `git`); it ships as a bundle (`plugins/home/plugin.yaml`)
 and runs as the program `tx-home`, which also hosts `home-themes`.
 
 **`home-themes`**: the animated backdrops of the home, chosen by `settings.theme` (default
 `koi`); `b` in the home cycles them, and the choice is kept in `<data>/plugins/home-themes/theme`.
-Tier `ide` (it requires `home`). Its bundle is a manifest alone
+Tier `ui` (it requires `home`). Its bundle is a manifest alone
 (`plugins/home-themes/plugin.yaml`): it has no program of its own. The home's program `tx-home`
 hosts it and registers it when it is installed and enabled; without it the home is plain. No
 verb, no key.
 
-**`layouts`** (tier `ide`; program `tx-layouts`):
+**`layouts`** (tier `ui`; program `tx-layouts`):
 `layout ls | open NAME | save NAME | path NAME | check NAME` opens a saved pane layout, one YAML file per
 layout under `<config>/layouts/` (see [Files and directories](files.md)), as one view. `ls` lists
 the names, and `path NAME` prints the file to edit, existing or not. `check NAME` reads and
@@ -465,7 +496,7 @@ name>`, a shell `{}`, and each pane's `split`,
 on any terminal size. No model or effort is written; add them by hand.
 
 **`setup`**: `setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]` chooses
-which of the shipped plugins an install takes: by preset (`headless`, `ide`, `full`, or one of
+which of the shipped plugins an install takes: by preset (`headless`, `ui`, `full`, or one of
 yours in `<config>/presets/`), by id, or on a terminal from a checklist. It records the result in
 `<data>/shipped/.selection`, which `tx update --bundles` lays out (see
 [Files and directories](files.md)); it never writes `config.yaml`. It is the program `tx-setup`

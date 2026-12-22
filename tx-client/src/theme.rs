@@ -74,16 +74,16 @@ impl Polarity {
             Self::Unknown => return Ok(()),
         };
         let path = data_dir.join(POLARITY_FILE);
-        std::fs::create_dir_all(path.parent().expect("the file is under plugins/ide"))?;
+        std::fs::create_dir_all(path.parent().expect("the file is under plugins/ui"))?;
         std::fs::write(path, name)
     }
 }
 
 /// Where the terminal's last reported background is kept, relative to the data directory. tmux
 /// knows it only once a client has attached and its terminal has answered; a screen that starts
-/// before that, or outside tmux, reads it from here. It is the `ide` plugin's own data: `tx update`
+/// before that, or outside tmux, reads it from here. It is the `ui` plugin's own data: `tx update`
 /// prunes `<data>/conf`, where the generated theme files are.
-pub const POLARITY_FILE: &str = "plugins/ide/terminal-background";
+pub const POLARITY_FILE: &str = "plugins/ui/terminal-background";
 
 /// Colour depth available to a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,12 +158,14 @@ pub fn popup_title(name: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyphs {
     pub working: &'static str,
+    pub waiting: &'static str,
     pub starting: &'static str,
     pub needs_you: &'static str,
     pub idle: &'static str,
     pub ended: &'static str,
     pub failed: &'static str,
     pub operator: &'static str,
+    pub attached: &'static str,
     pub separator: &'static str,
     pub empty: &'static str,
     pub prompt: &'static str,
@@ -173,12 +175,14 @@ pub struct Glyphs {
 
 pub const UNICODE_GLYPHS: Glyphs = Glyphs {
     working: "●",
+    waiting: "◷",
     starting: "◌",
     needs_you: "▲",
     idle: "○",
     ended: "×",
     failed: "×",
     operator: "◇",
+    attached: "◫",
     separator: "·",
     empty: "—",
     prompt: "›",
@@ -188,12 +192,14 @@ pub const UNICODE_GLYPHS: Glyphs = Glyphs {
 
 pub const ASCII_GLYPHS: Glyphs = Glyphs {
     working: "*",
+    waiting: "w",
     starting: "~",
     needs_you: "!",
     idle: "o",
     ended: "x",
     failed: "X",
     operator: "@",
+    attached: "#",
     separator: ".",
     empty: "-",
     prompt: ">",
@@ -972,6 +978,16 @@ impl Theme {
         self.spec(role).color(self.depth)
     }
 
+    /// Surface background paired with primary text foreground (never setting `Role::Surface` as
+    /// foreground), or plain primary text where the theme has no fills.
+    pub fn surface_style(&self) -> Style {
+        let mut style = self.style(Role::Text);
+        if let Some(background) = self.color(Role::Surface).filter(|_| self.has_fills()) {
+            style = style.bg(background);
+        }
+        style
+    }
+
     /// The selected row of a list or a table: the theme's quiet fill, or reverse video where
     /// there is none (an unknown background, sixteen colours, no colour).
     pub fn selection_style(&self) -> Style {
@@ -1171,6 +1187,7 @@ impl Theme {
              set -g @tx-muted-style \"{muted}\"\n\
              set -g @tx-signal-style \"{signal}\"\n\
              set -g @tx-working-style \"{working}\"\n\
+             set -g @tx-info-style \"{info}\"\n\
              set -g @tx-attention-style \"{attention}\"\n\
              set -g @tx-header-style \"{header}\"\n\
              set -g @tx-header-active-style \"{header_active}\"\n\
@@ -1202,6 +1219,7 @@ impl Theme {
             picking = layout.picking,
             popup_border = self.tmux_fg_style(Role::RuleActive),
             working = self.tmux_fg_style(Role::Working),
+            info = self.tmux_fg_style(Role::Info),
         )
     }
 
@@ -1400,6 +1418,7 @@ mod tests {
                 theme.selection_style(),
                 Style::new().add_modifier(Modifier::REVERSED)
             );
+            assert_eq!(theme.surface_style(), Style::new());
             assert!(!theme.has_fills());
             assert_eq!(theme.fzf_color_arg(true), "--no-color");
         }
@@ -1412,6 +1431,7 @@ mod tests {
         assert_eq!(dark.color(Role::Signal), Some(Color::Yellow));
         assert_eq!(dark.color(Role::Working), Some(Color::Green));
         assert_eq!(dark.selection_style(), Style::new().bg(Color::Indexed(236)));
+        assert_eq!(dark.surface_style(), Style::new().bg(Color::Indexed(0)));
         assert!(dark.has_fills());
 
         // ANSI yellow on a light background is unreadable: reverse video carries the signal.
@@ -1423,9 +1443,11 @@ mod tests {
             light.selection_style(),
             Style::new().bg(Color::Indexed(254))
         );
+        assert_eq!(light.surface_style(), Style::new().bg(Color::Indexed(7)));
 
         let unknown = Theme::terminal(Polarity::Unknown, ColorDepth::Truecolor);
         assert!(!unknown.has_fills());
+        assert_eq!(unknown.surface_style(), Style::new());
         assert_eq!(
             unknown.selection_style(),
             Style::new().add_modifier(Modifier::REVERSED)

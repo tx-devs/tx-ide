@@ -1,13 +1,13 @@
 api: 1
 id: remote
 description: Remote agents over persistent stdio-over-SSH rendered natively in local tmux.
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [ssh, tmux]
 
 verbs:
   - name: remote
-    usage: "remote [ls|enable|disable|toggle|agents|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
+    usage: "remote [ls|enable|disable|toggle|agents|artifacts|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
     bin: tx-remote
     args: [remote]
   - name: _remote-proxy
@@ -15,9 +15,17 @@ verbs:
     bin: tx-remote
     args: [_remote-proxy]
   - name: _remote-sync
-    usage: "_remote-sync [--host <host>]   refresh local cache of remote agents (internal)"
+    usage: "_remote-sync [--host <host>] [--agent <agent>] [--artifacts-only]   refresh local cache of remote agents and artifacts (internal)"
     bin: tx-remote
     args: [_remote-sync]
+  - name: _remote-artifact-fetch
+    usage: "_remote-artifact-fetch <host> <artifact_id> [--if-changed]   fetch a remote artifact into local cache (internal)"
+    bin: tx-remote
+    args: [_remote-artifact-fetch]
+  - name: _remote-artifact-watch
+    usage: "_remote-artifact-watch <host>   stream real-time remote artifact updates into local mirror (internal)"
+    bin: tx-remote
+    args: [_remote-artifact-watch]
 
 resources:
   - harness/roles/COMMON.d/remote.md

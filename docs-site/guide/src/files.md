@@ -58,8 +58,8 @@ It writes there only when you run one of these:
 - `tx layout save <name>` writes `layouts/<name>.yaml`;
 - `tx tune apply` writes a changed agent definition to `harness/agents/<name>.md`;
 - `tx update`, once, on an install older than the update step: step 1 moves `definitions/` to
-  `harness/`, and step 3 writes `tmux.conf` with the `C-a` prefix, when an older IDE ran on
-  the machine and you have no such file;
+  `harness/`, step 4 moves `roles/` to `harness/roles/`, and step 5 renames `plugins.ide` to
+  `plugins.ui` in `config.yaml`;
 - `install --link-dotfiles` links `tmux.conf` to the repository's own.
 
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
@@ -92,8 +92,8 @@ writes).
 
 **`nvim/tx.lua`** is plain Lua, run last in every nvim that a tx view starts (an editor view
 whose program is `nvim`, a diff, a tour): after your own nvim config and after tx's runtime.
-tx's `<leader>aq` and `<leader>aQ` (questions for an agent) are set by then, so the file can
-replace or delete them. Plugins that your own config loads lazily still load after it, and a
+This override also runs when the nvim plugin is disabled. With the plugin enabled, the
+file can replace or delete the `<leader>aq` and `<leader>aQ` question mappings (or bind custom keys to `require("tx-ask").queue` and `.review`, as the shipped Neovim config does with `q` and `<M-q>`). Plugins that your own config loads lazily still load after it, and a
 tour sets its own keys (`]n`, `[n`, `<leader>cn`, `<leader>cN`, `<leader>cl`) when it opens,
 which is after the file too. An example:
 
@@ -105,7 +105,9 @@ vim.opt.relativenumber = true                             -- an option, for tx's
 vim.keymap.set("n", "<leader>w", "<cmd>write<cr>", { desc = "Save" })
 
 -- tx's own mappings are set by now, so one can be dropped or moved.
-vim.keymap.del({ "n", "x" }, "<leader>aQ")                -- tx-ask: queue a question
+if vim.g.tx_ask_loaded then
+  vim.keymap.del({ "n", "x" }, "<leader>aQ")
+end
 ```
 
 The file applies to newly opened nvim views: `tx update` does not reload it in an nvim that is
@@ -126,7 +128,7 @@ shipped/.stamp              the tx and the build they were laid out from
 roles/ harness/             core's roles, and its agent definitions, skills and MCP servers
 bin/ keys/ conf/ nvim/      helper scripts, key fragments, the theme, the nvim runtime
                             (these six: the published resources, written by `tx update`)
-tmux.conf                   the server's config, composed by the `ide` updater on `tx update`
+tmux.conf                   the server's config, composed by the `ui` updater on `tx update`
 update-version              the last update step run, written by `tx update`
 ```
 
@@ -144,12 +146,12 @@ only reads it. The `install` script runs both for you, `tx setup` to choose and 
 **Presets and the selection.** `tx setup --bundles DIR [--preset NAME | --plugins a,b,c |
 --upgrade] [--list]` chooses among the bundles of `DIR` that read (one that does not is named and
 left out) and is the only writer of `.selection`. A preset is a set of tiers and ids. Three
-ship: `headless` (the plugins of tier `core`), `ide` (`core` and `ide`) and `full` (all three
+ship: `headless` (the plugins of tier `core`), `ui` (`core` and `ui`) and `full` (all three
 tiers). Yours are `<config>/presets/<name>.yaml`, and one with a shipped name replaces it:
 
 ```yaml
 description: The IDE without the timeline and the graph
-tiers: [core, ide]
+tiers: [core, ui]
 plugins: [tour]          # added
 exclude: [timeline, graph]
 ```
@@ -169,7 +171,7 @@ found)` for each program of its `needs` that is not on `PATH`) and a last row of
 `~/.config/nvim`, `~/.tmux.conf` and the IDE keys (`<config>/tmux.conf`) to the checkout, unticked. It starts with `full` ticked.
 `j`/`k` or the arrows move, `g` and `G` jump to the first and last row, space toggles a row
 (ticking a plugin ticks what it requires, unticking one unticks what requires it), `1`, `2` and
-`3` tick exactly `headless`, `ide` and `full`, Enter accepts, and `q` or Escape leaves without
+`3` tick exactly `headless`, `ui` and `full`, Enter accepts, and `q` or Escape leaves without
 writing anything (exit 1). The header names the preset the ticks equal, or `custom`. With no
 plugin ticked Enter does not accept (the header says `nothing is selected`; the dotfiles row is
 no plugin). Without a terminal the selection is `full`. A run never records an empty selection:
@@ -191,6 +193,11 @@ stop it: its plugins are kept as a list and `"preset": null` is recorded, and so
 file does not read (named on stderr). Only an install that recorded nothing stops at a `full.yaml`
 that does not read, as every run that implies `full` does.
 
+The Neovim runtime moved from ide into nvim. Run `install --upgrade` to refresh the selection.
+The ide and full presets include nvim. A recorded explicit list containing ide gains nvim
+once if the old ide bundle supplied the runtime. Custom presets keep their exact selection.
+If yours names individual plugins, include nvim for editor integration and tours.
+
 Each file goes in through a temporary file and a rename, so a program that is running keeps the
 file it started from, and a file that did not change is left alone. A file a plugin no longer
 names is removed; so is the directory of a plugin that is no longer selected, after the plugin
@@ -202,8 +209,8 @@ pays for it during the update instead of on the first key; a shipped program ans
 "linked"}`: the shipped plugins link the same core as `tx`, so they must come from its build.
 
 **The published resources.** On every run `tx update` writes the six directories `bin`, `keys`,
-`conf`, `nvim`, `roles` and `harness` itself, so an install without the `ide` plugin has its
-roles and harness too. The `ide` updater then generates `conf/theme.tmux` and `conf/theme.lua`
+`conf`, `nvim`, `roles` and `harness` itself, so an install without the `ui` plugin has its
+roles and harness too. The `ui` updater then generates `conf/theme.tmux` and `conf/theme.lua`
 from `config.yaml`'s `theme:` section (and your own themes under `<config>/themes/<name>.yaml`),
 and tmux's `client-dark-theme` / `client-light-theme` hooks regenerate them through
 `tx _theme-apply` when the terminal's background changes (see
@@ -211,7 +218,7 @@ and tmux's `client-dark-theme` / `client-light-theme` hooks regenerate them thro
 active plugin's resources in plugin order (a plugin's `agents/…` lands under `roles/`). A later
 source replaces an earlier one of the same name, so a plugin of your own can replace a shipped
 role. `bin/` and `keys/` files are executable. A file in those directories that no source
-accounts for is removed (only `keys/.installed`, the `ide` updater's record, stays), so keep
+accounts for is removed (only `keys/.installed`, the `ui` updater's record, stays), so keep
 nothing of your own there; a symbolic link is removed itself and never followed, and when one of
 the six directories is itself a symbolic link `tx update` refuses, publishes nothing and runs no
 updater. It refuses the same way while `config.yaml` holds settings a plugin cannot take (an

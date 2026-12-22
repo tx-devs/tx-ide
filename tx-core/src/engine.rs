@@ -213,6 +213,10 @@ pub const CONVERSATION_ID_KEY: &str = "conversation_id";
 /// The key of every engine's data that holds where the CLI keeps the live transcript of the
 /// current conversation. Reserved, as [`CONVERSATION_ID_KEY`] is.
 pub const TRANSCRIPT_PATH_KEY: &str = "transcript_path";
+/// Optional reserved key in engine data holding the ids of shell tool calls currently in flight
+/// (foreground or background), so core can wait for running shell commands before delivering a
+/// peer message without starting an engine process.
+pub const ACTIVE_SHELLS_KEY: &str = "active_shells";
 
 /// The conversation a record's engine data names: the engine's own id for it and where the CLI
 /// keeps its live transcript. Readers (the timeline, `chat ls`) ask for it through
@@ -393,9 +397,9 @@ impl<'de> Deserialize<'de> for EngineKind {
     }
 }
 
-/// One coding-agent engine. Seven required methods; no I/O in `configure`, the three launch
-/// methods, `on_hook` or the three input methods. `archive` and `restore` are the two methods
-/// that touch the filesystem. `Send + Sync` so a core can be shared across threads.
+/// One coding-agent engine. Seven required methods; no I/O in `configure`, `start`, `resume`,
+/// `on_hook` or the three input methods. `fork`, `prepare`, `archive` and `restore` may touch the
+/// filesystem. `Send + Sync` so a core can be shared across threads.
 pub trait LlmEngine: Send + Sync {
     /// The kind this engine provides; stored in every record it launches, and the registry's
     /// key.
@@ -427,7 +431,7 @@ pub trait LlmEngine: Send + Sync {
 
     /// Branch the conversation of `source` (the engine reads `source.ext[ext_key]`) into
     /// `request.session`, whose data starts as a copy of the source's, and open it with
-    /// `prompt`. Pure.
+    /// `prompt`. May prepare the forked conversation on disk before returning the launch plan.
     fn fork(
         &self,
         request: &LaunchRequest<'_>,
@@ -945,7 +949,7 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state: LlmEngineState::Starting,
-            idle_reason: None,
+            waiting_on: None,
             created_at: 0.0,
             last_modified_at: 0.0,
             last_activity_at: None,

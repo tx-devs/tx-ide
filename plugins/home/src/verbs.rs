@@ -63,7 +63,7 @@ impl Verb for HomeVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "home   the tx-ide home: projects, their agents and views, the assistant (prefix+m)"
+        "home   the tx-ide home: projects, their agents and other processes, the assistant (prefix+m)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -440,24 +440,8 @@ fn open(core: &TxCore, ui: &Ui, pane: &str, client: &str) -> Result<i32, VerbErr
     let command = tx.shell(&[TUI_VERB, pane, "--popup", "--choice", &choice_path]);
     // -EE: a home that fails keeps its popup open, showing why.
     let title = tx_client::theme::popup_title("home");
-    ui.run(&[
-        "display-popup",
-        "-c",
-        client,
-        "-EE",
-        "-w",
-        "80%",
-        "-h",
-        "80%",
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-T",
-        &title,
-        &command,
-    ])
-    .map_err(failed)?;
+    ui.popup(client, "80%", "80%", "C", &["-EE", "-T", &title, &command])
+        .map_err(failed)?;
     let text = std::fs::read_to_string(&choice).unwrap_or_default();
     if let Some(action) = Action::decode(&text) {
         let performer = Performer {
@@ -491,24 +475,13 @@ struct Popup<'a> {
 
 fn popup(ui: &Ui, client: &str, spec: &Popup<'_>, command: &str) {
     let title = tx_client::theme::popup_title(spec.title);
-    let args = [
-        "display-popup",
-        "-c",
+    if let Err(error) = ui.popup(
         client,
-        "-E",
-        "-w",
         spec.width,
-        "-h",
         spec.height,
-        "-x",
-        "C",
-        "-y",
         spec.y,
-        "-T",
-        &title,
-        command,
-    ];
-    if let Err(error) = ui.run(&args) {
+        &["-E", "-T", &title, command],
+    ) {
         status(ui, client, &format!("tx home: {error}"));
     }
 }
@@ -584,6 +557,9 @@ impl Performer<'_> {
 
     /// The name of the agent with this id, for the row the TUI comes back on.
     fn name_of(&self, id: &str) -> Option<String> {
+        if tx_client::remote::split_target(id).is_some() {
+            return Some(id.to_owned());
+        }
         let agent_id = self.core.resolve(id).ok()?;
         self.core.get_agent(&agent_id).ok().map(|agent| agent.name)
     }
@@ -714,12 +690,24 @@ impl Performer<'_> {
                 let Some(client) = self.client() else {
                     return;
                 };
-                if let Err(error) = output(tx.command(&["_artifact-menu", id, client])) {
+                if let Err(error) = output(tx.command(&[
+                    "ui",
+                    "artifacts",
+                    id,
+                    "--client",
+                    client,
+                    "--pane",
+                    self.pane(),
+                ])) {
                     self.status(&format!("artifacts: {error}"));
                 }
             }
             Action::Timeline => {
                 self.back(None);
+                let arguments: Vec<&str> = match self.client() {
+                    Some(client) => vec!["_timeline-attach", self.pane(), client],
+                    None => vec!["_timeline-attach"],
+                };
                 self.popup(
                     &Popup {
                         width: "118",
@@ -727,7 +715,7 @@ impl Performer<'_> {
                         y: "1",
                         title: "timeline",
                     },
-                    &tx.shell(&["_timeline-attach"]),
+                    &tx.shell(&arguments),
                 );
             }
             Action::Warm => {

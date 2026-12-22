@@ -1,7 +1,7 @@
 //! Where `tx` keeps its files: the five XDG directories under `tx-ide` (or `$TX_APPNAME`).
 //! Every process runs in a sandbox: `HOME`, `TMPDIR` and
 //! every directory live under a temp root, and no `XDG_*` or `TX_*` of the caller leaks in.
-//! Agents run a fake `claude` (a shim that just stays alive).
+//! Agents run the stand-in `engine-fake` plugin.
 
 mod common_cli;
 
@@ -9,12 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use common_cli::{engine_clis_path, repository_at, shim_path_in};
+use common_cli::repository_at;
 
 struct Sandbox {
     root: tempfile::TempDir,
-    /// PATH with the fake `claude` first.
-    path: String,
 }
 
 impl Sandbox {
@@ -24,12 +22,16 @@ impl Sandbox {
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::create_dir_all(root.path().join("tmp")).unwrap();
-        let path = shim_path_in(&root.path().join("shim"), &[("claude", "exec sleep 30")]);
-        Self { root, path }
+        common_cli::install_fixture(&root.path().join("shipped"), "engine-fake");
+        Self { root }
     }
 
     fn path(&self) -> &Path {
         self.root.path()
+    }
+
+    fn shipped_root(&self) -> PathBuf {
+        self.path().join("shipped")
     }
 
     fn home(&self) -> PathBuf {
@@ -44,11 +46,11 @@ impl Sandbox {
             .env("HOME", self.home())
             .env("TMPDIR", self.path().join("tmp"))
             .env("USER", "u")
-            .env("PATH", &self.path)
             .env_remove("TMUX")
             .env_remove("TX_SESSION_ID")
             .env_remove("TX_TMUX_SOCKET")
-            .env_remove("TX_APPNAME");
+            .env_remove("TX_APPNAME")
+            .env_remove("TX_ORIGIN_APPNAME");
         for key in [
             "TX_CONFIG_DIR",
             "TX_DATA_DIR",
@@ -92,11 +94,11 @@ impl Sandbox {
         }
     }
 
-    /// The plugin roots the suites run with: the shared root of the shipped bundles, then the
-    /// sandbox's own `<config>/plugins`.
+    /// The plugin roots the sandbox runs with: its local synthetic root holding `engine-fake`,
+    /// then the sandbox's own `<config>/plugins`.
     fn plugin_dirs(&self, environment: &[(&str, &str)]) -> Vec<PathBuf> {
         vec![
-            common_cli::shipped().to_path_buf(),
+            self.shipped_root(),
             self.config_directory(environment).join("plugins"),
         ]
     }
@@ -138,7 +140,7 @@ impl Sandbox {
         std::fs::write(roles.join("COMMON.md"), "stand-in role\n").unwrap();
     }
 
-    /// `create NAME --cwd <repository> --engine claude --prompt start`, with the fake `claude`.
+    /// `create NAME --cwd <repository> --engine fake --prompt start`.
     fn create(&self, name: &str, environment: &[(&str, &str)]) -> String {
         self.install_default_roles("tx-ide");
         let work = self.repository();
@@ -149,7 +151,7 @@ impl Sandbox {
                 "--cwd",
                 work.to_str().unwrap(),
                 "--engine",
-                "claude",
+                "fake",
                 "--prompt",
                 "start",
             ],
@@ -159,8 +161,8 @@ impl Sandbox {
         .to_owned()
     }
 
-    /// An agent whose `claude` writes its environment to `env.txt` in its worktree, then the
-    /// parsed lines.
+    /// An agent whose `engine-fake` capture mode writes its environment to `env.txt` in its
+    /// worktree, then the parsed lines.
     fn session_environment(&self, environment: &[(&str, &str)]) -> Vec<(String, String)> {
         let application = environment
             .iter()
@@ -168,15 +170,6 @@ impl Sandbox {
             .map_or("tx-ide", |(_, value)| *value);
         self.install_default_roles(application);
         let work = self.repository();
-        let path = shim_path_in(
-            &self.path().join("probe-shim"),
-            &[(
-                "claude",
-                "env > env.txt.tmp && mv env.txt.tmp env.txt; exec sleep 30",
-            )],
-        );
-        let mut environment = environment.to_vec();
-        environment.push(("PATH", path.as_str()));
         self.ok(
             &[
                 "create",
@@ -184,14 +177,16 @@ impl Sandbox {
                 "--cwd",
                 work.to_str().unwrap(),
                 "--engine",
-                "claude",
+                "fake",
+                "--option",
+                "mode=capture",
                 "--prompt",
                 "start",
             ],
-            &environment,
+            environment,
         );
         let shown: serde_json::Value =
-            serde_json::from_str(&self.ok(&["show", "probe"], &environment)).unwrap();
+            serde_json::from_str(&self.ok(&["show", "probe"], environment)).unwrap();
         let worktree = PathBuf::from(shown["working_directory"].as_str().unwrap());
         let text = wait_for(&worktree.join("env.txt"));
         text.lines()
@@ -221,15 +216,10 @@ fn kill_server(socket: &Path) {
         .output();
 }
 
-fn tmux_available() -> bool {
-    Command::new("tmux").arg("-V").output().is_ok()
-}
-
 #[test]
 fn defaults_are_the_xdg_directories_under_tx_ide() {
-    if !tmux_available() {
-        return;
-    }
+    require_tmux!();
+    require_python3!();
     let sandbox = Sandbox::new();
     let config = sandbox.home().join(".config/tx-ide");
     common_cli::stand_in_definition(&config);
@@ -255,9 +245,8 @@ fn defaults_are_the_xdg_directories_under_tx_ide() {
 
 #[test]
 fn a_session_carries_every_directory_and_the_application_name() {
-    if !tmux_available() {
-        return;
-    }
+    require_tmux!();
+    require_python3!();
     let sandbox = Sandbox::new();
     let config = sandbox.home().join(".config/tx-qa-13");
     common_cli::stand_in_definition(&config);
@@ -287,6 +276,7 @@ fn a_session_carries_every_directory_and_the_application_name() {
         assert_eq!(PathBuf::from(get(key)), expected, "{key}");
     }
     assert_eq!(get("TX_APPNAME"), "tx-qa-13");
+    assert_eq!(get("TX_ORIGIN_APPNAME"), "tx-qa-13");
     // The `tx` that launched it, for the command lines its plugins build.
     assert_eq!(
         PathBuf::from(get("TX_BIN")),
@@ -360,42 +350,32 @@ fn an_invalid_application_name_is_refused_before_any_file() {
 #[test]
 fn the_config_file_lives_in_the_config_directory() {
     let sandbox = Sandbox::new();
-    // Every engine's CLI installed, so `tx engines` lists the kinds alone.
-    let path = engine_clis_path(sandbox.path());
+    common_cli::write_plugin(
+        &sandbox.shipped_root(),
+        "engine-beta",
+        "api: 1\nid: engine-beta\ndescription: Synthetic second engine.\n\
+         engine:\n  kind: beta\n  bin: engine-beta\n",
+        &[("engine-beta", "exit 0")],
+    );
     let write = |directory: &Path| {
         std::fs::create_dir_all(directory).unwrap();
         std::fs::write(
             directory.join("config.yaml"),
-            "plugins:\n  engine-codex: { enabled: false }\n",
+            "plugins:\n  engine-beta: { enabled: false }\n",
         )
         .unwrap();
     };
     write(&sandbox.home().join(".config/tx-ide"));
-    assert_eq!(
-        sandbox.ok(&["engines"], &[("PATH", path.as_str())]),
-        "antigravity\nclaude\ncursor\nneywa\n"
-    );
+    assert_eq!(sandbox.ok(&["engines"], &[]), "fake\n");
     let xdg = sandbox.path().join("xdg-config");
     assert_eq!(
-        sandbox.ok(
-            &["engines"],
-            &[
-                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
-                ("PATH", path.as_str())
-            ],
-        ),
-        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
+        sandbox.ok(&["engines"], &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())]),
+        "beta\nfake\n"
     );
     write(&xdg.join("tx-ide"));
     assert_eq!(
-        sandbox.ok(
-            &["engines"],
-            &[
-                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
-                ("PATH", path.as_str())
-            ],
-        ),
-        "antigravity\nclaude\ncursor\nneywa\n"
+        sandbox.ok(&["engines"], &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())]),
+        "fake\n"
     );
 }
 
@@ -462,4 +442,35 @@ fn the_plugin_roots_default_to_the_shipped_directory_then_the_users_own() {
         ),
         [pair("fourth", "shipped"), pair("third", "user")]
     );
+}
+
+#[test]
+fn changing_tx_appname_inside_a_session_ignores_inherited_live_directories() {
+    let sandbox = Sandbox::new();
+    let live_config = sandbox.home().join(".config/tx-ide");
+    let live_data = sandbox.home().join(".local/share/tx-ide");
+    let live_state = sandbox.home().join(".local/state/tx-ide");
+    let live_cache = sandbox.home().join(".cache/tx-ide");
+    let live_run = sandbox.path().join("tmp/tx-ide.u");
+    let live_socket = live_run.join("tmux.sock");
+    let test_config = sandbox.home().join(".config/tx-other");
+    std::fs::create_dir_all(&live_config).unwrap();
+    std::fs::create_dir_all(&test_config).unwrap();
+    let inherited = [
+        ("TX_ORIGIN_APPNAME", "tx-ide"),
+        ("TX_APPNAME", "tx-other"),
+        ("TX_CONFIG_DIR", live_config.to_str().unwrap()),
+        ("TX_DATA_DIR", live_data.to_str().unwrap()),
+        ("TX_STATE_DIR", live_state.to_str().unwrap()),
+        ("TX_CACHE_DIR", live_cache.to_str().unwrap()),
+        ("TX_RUN_DIR", live_run.to_str().unwrap()),
+        ("TX_TMUX_SOCKET", live_socket.to_str().unwrap()),
+        ("TX_SESSION_ID", "00000000-0000-4000-8000-000000000001"),
+    ];
+    let config_path = sandbox.ok(&["config", "--path"], &inherited);
+    assert_eq!(
+        PathBuf::from(config_path.trim()),
+        test_config.join("config.yaml")
+    );
+    assert!(!live_data.exists());
 }

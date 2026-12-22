@@ -1,7 +1,8 @@
 //! The UI-side tmux helper. Every call is `tmux -S <socket> -f <conf> …` against the core's
 //! private server; the core's own `Tmux` is never reached into. Parsers are pure.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,9 +21,15 @@ const BINARY: &str = "tmux";
 /// view's runtimepath by `views::open`.
 pub const NVIM_RESOURCE: &str = "nvim";
 const LABEL_REV_OPTION: &str = "@tx-label-rev";
+/// A view's session option naming the agent of this machine it stands for: tile headers and agent
+/// shortcuts treat the view as that agent.
+pub const SHOWS_OPTION: &str = "@tx-shows";
+/// Pane or session option carrying a comma-separated list of short labels rendered as flush-right
+/// chips on pane borders.
+pub const BADGE_OPTION: &str = "@tx-badge";
 const STATUS_MILLISECONDS: &str = "5000";
 
-/// The popup palette (the picker's and prefix+a's).
+/// The popup palette (the picker's and prefix+A's).
 pub use crate::palette::{ACCENT_HEX, BG_DEEP_HEX, DIM_FG_HEX, FG_HEX, WORKING_HEX};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +40,10 @@ pub enum UiError {
     Spawn(std::io::Error),
     #[error("no terminal client to switch")]
     NoClient,
+    #[error("invalid popup dimension: {0}")]
+    InvalidDimension(String),
+    #[error("terminal too small for a popup")]
+    PopupTooSmall,
 }
 
 impl UiError {
@@ -59,6 +70,22 @@ pub struct Location {
     pub pane_index: String,
 }
 
+/// The outer terminal client and view session that a (possibly nested) client ultimately renders
+/// into, plus the pane in that view hosting the nested chain when the starting client was nested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OuterClient {
+    pub client: String,
+    pub session: String,
+    pub hosting_pane: Option<String>,
+}
+
+/// Where [`Ui::focus_session`] goes: `pane` (a tmux target), and the terminal client to switch to
+/// it when it is outside the session that client is on.
+struct FocusTarget {
+    pane: String,
+    switch: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Ui {
     socket: PathBuf,
@@ -82,6 +109,14 @@ fn non_empty(value: &str) -> Option<String> {
 
 /// Inner session name → every pane surfacing it, in first-seen order.
 pub type AttachmentMap = Vec<(String, Vec<Location>)>;
+
+/// Usable window on one terminal client.
+pub struct PopupArea {
+    pub columns: usize,
+    pub rows: usize,
+    status: usize,
+    client_pid: u32,
+}
 
 impl Ui {
     /// Bound to the core's server. Like core's own tmux calls, its calls are made without the
@@ -122,7 +157,14 @@ impl Ui {
         }
     }
 
-    /// The directory every nvim view puts first on its runtimepath.
+    pub(crate) fn server(&self) -> tx_core::host::sessions::Server {
+        tx_core::host::sessions::Server::new(
+            tx_core::tmux::Tmux::new(BINARY, &self.socket, &self.conf).withholding(&self.withheld),
+            self.nvim_runtime.clone(),
+            self.nvim_user_file.clone(),
+        )
+    }
+
     /// The server's socket, as text for a shell command.
     pub(crate) fn socket_text(&self) -> String {
         self.socket.to_string_lossy().into_owned()
@@ -224,12 +266,16 @@ impl Ui {
         self.quiet(&["has-session", "-t", &format!("={name}")]).0
     }
 
-    /// Any view: a session tx-client owns, never a tx session a person can act on.
-    pub fn is_view(&self, name: &str) -> bool {
+    /// The historical marker covers layouts and programs managed without an agent record.
+    pub fn is_managed_session(&self, name: &str) -> bool {
         self.session_option(name, VIEW_OPTION).as_deref() == Some("1")
     }
 
-    fn view_kind(&self, name: &str) -> Option<ViewKind> {
+    pub fn is_view(&self, name: &str) -> bool {
+        self.is_managed_session(name) && self.view_kind(name).is_some_and(ViewKind::is_attachable)
+    }
+
+    pub fn view_kind(&self, name: &str) -> Option<ViewKind> {
         self.session_option(name, KIND_OPTION)?.parse().ok()
     }
 
@@ -241,7 +287,7 @@ impl Ui {
     /// A view whose shell panes may be replaced by a nested attach (the picker's Enter).
     pub fn hosts_nested_attaches(&self, name: &str) -> bool {
         self.view_kind(name)
-            .is_some_and(ViewKind::hosts_nested_attaches)
+            .is_some_and(crate::views::hosts_nested_attaches)
     }
 
     pub fn session_option(&self, name: &str, option: &str) -> Option<String> {
@@ -318,6 +364,13 @@ impl Ui {
         (targets, attachments)
     }
 
+    /// Every tmux session name that currently has at least one client attached (nested view pane,
+    /// popup, or direct bare terminal). Empty when there is no server or no clients.
+    pub fn attached_sessions(&self) -> HashSet<String> {
+        let (_, output) = self.quiet(&["list-clients", "-F", "#{?client_tty,#{client_session},}"]);
+        parse_attached_sessions(&output)
+    }
+
     /// Whether tmux currently has at least one client attached to `session`.
     pub fn session_attached(&self, session: &str) -> bool {
         let (ok, output) = self.quiet(&[
@@ -330,7 +383,7 @@ impl Ui {
         ok && output.trim().parse::<u64>().unwrap_or(0) > 0
     }
 
-    fn attachment_join(&self) -> Vec<(String, Location)> {
+    pub(crate) fn attachment_join(&self) -> Vec<(String, Location)> {
         let (_, sections) = self.quiet_batch(&[
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
             &[
@@ -390,6 +443,19 @@ impl Ui {
             .unwrap_or_default()
     }
 
+    /// The session the agent shortcuts (prefix+e, f, u, X) act on from `pane`: the one nested in
+    /// it (a home tile), else its own; a view standing for a local agent ([`SHOWS_OPTION`]) stands
+    /// for that agent.
+    pub fn session_in_pane(&self, pane_id: &str) -> Option<String> {
+        let session = self
+            .inner_for_pane(pane_id)
+            .or_else(|| self.display_message("#{session_name}", Some(pane_id)))?;
+        Some(
+            self.session_option(&session, SHOWS_OPTION)
+                .unwrap_or(session),
+        )
+    }
+
     /// Which inner session is nested in this pane (the join, inverted).
     pub fn inner_for_pane(&self, pane_id: &str) -> Option<String> {
         self.attachment_join()
@@ -440,21 +506,51 @@ impl Ui {
     pub fn terminal_client(&self) -> Result<String, UiError> {
         self.display_message("#{client_name}", None)
             .and_then(|client| self.outer_client(&client))
+            .or_else(|| self.outer_client(&self.client_for_pane(&self.current_pane_id()?)?))
             .map(|(client, _)| client)
             .ok_or(UiError::NoClient)
     }
 
     /// The real-terminal client that ultimately shows `client`, with its session.
     pub fn outer_client(&self, client: &str) -> Option<(String, String)> {
+        self.resolve_outer_client(client)
+            .map(|outer| (outer.client, outer.session))
+    }
+
+    /// The real-terminal client and view session that ultimately show `client`, together with the
+    /// hosting pane inside that view when `client` was nested.
+    pub fn resolve_outer_client(&self, client: &str) -> Option<OuterClient> {
         let (_, sections) = self.quiet_batch(&[
             &[
                 "list-clients",
                 "-F",
-                "#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity}",
+                "#{?client_tty,#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity},}",
             ],
-            &["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{pane_id}",
+            ],
         ]);
-        walk_to_outer_client(&sections[0], &sections[1], client)
+        walk_to_outer_client_with_pane(&sections[0], &sections[1], client)
+    }
+
+    /// The most recently active client attached to `pane`'s session.
+    pub fn client_for_pane(&self, pane: &str) -> Option<String> {
+        let session = self.display_message("#S", Some(pane))?;
+        let (_, clients) = self.quiet(&[
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{?client_tty,#{client_activity}\t#{client_name},}",
+        ]);
+        clients
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .max_by_key(|(activity, _)| activity.trim().parse::<i64>().unwrap_or(0))
+            .map(|(_, client)| client.to_owned())
     }
 
     /// `detach-client` of the client viewing `session` that was active last: the one whose key
@@ -561,24 +657,18 @@ impl Ui {
 
     /// Focus the pane showing session `name` for the terminal `client` is shown on. `client` may
     /// be a nested client, so the client to move is its outer one. A pane in the outer client's
-    /// session is selected in place; one in another plain session gets the outer client switched
-    /// to it; one in another view that hosts nested attaches (home, tutor) is reported, not
-    /// switched to. `Err` is the reason, for the user.
+    /// session is selected in place, also when the session shows in it through another nested one
+    /// (an agent in the peek session); one in another plain session gets the outer client switched
+    /// to it; one in another view that hosts nested attaches (home, tutor), or in a session that
+    /// is itself nested elsewhere, is reported, not switched to. `Err` is the reason, for the user.
     pub fn focus_session(&self, client: &str, name: &str) -> Result<(), String> {
-        let (outer, outer_session) = self
-            .outer_client(client)
-            .ok_or_else(|| "no terminal client to move".to_owned())?;
-        let pane = self
-            .pane_for_session(name, &outer_session)
-            .ok_or_else(|| "not attached to any pane".to_owned())?;
-        let host = pane.split(':').next().unwrap_or_default();
-        let focused = if host == outer_session {
-            self.select_window(&pane) && self.select_pane(&pane)
-        } else if self.hosts_nested_attaches(host) {
-            return Err(format!("attached in view {host}, not in {outer_session}"));
-        } else {
-            self.quiet(&["switch-client", "-c", &outer, "-t", &format!("={pane}")])
-                .0
+        let FocusTarget { pane, switch } = self.focus_target(client, name)?;
+        let focused = match switch {
+            Some(outer) => {
+                self.quiet(&["switch-client", "-c", &outer, "-t", &pane])
+                    .0
+            }
+            None => self.select_window(&pane) && self.select_pane(&pane),
         };
         if focused {
             Ok(())
@@ -587,14 +677,49 @@ impl Ui {
         }
     }
 
+    /// Whether [`Ui::focus_session`] has a pane to go to for `display_name` (`name` or
+    /// `<host>:<agent>`), moving nothing and opening no remote proxy. For a list in a popup, which
+    /// has to know before it closes. `Err` is the reason, for the user.
+    pub fn check_focus(&self, client: &str, display_name: &str) -> Result<(), String> {
+        self.focus_target(client, &tmux_session_name(display_name))
+            .map(drop)
+    }
+
+    fn focus_target(&self, client: &str, name: &str) -> Result<FocusTarget, String> {
+        let (outer, outer_session) = self
+            .outer_client(client)
+            .ok_or_else(|| "no terminal client to move".to_owned())?;
+        if let Some(pane) = self.hosting_pane_in(&outer_session, name) {
+            return Ok(FocusTarget { pane, switch: None });
+        }
+        let pane = self
+            .pane_for_session(name, "")
+            .ok_or_else(|| "not attached to any pane".to_owned())?;
+        let host = pane.split(':').next().unwrap_or_default();
+        if self.hosts_nested_attaches(host) || !self.attached_to(host).is_empty() {
+            return Err(format!("attached in view {host}, not in {outer_session}"));
+        }
+        Ok(FocusTarget {
+            pane: format!("={pane}"),
+            switch: Some(outer),
+        })
+    }
+
     /// Re-host `pane` on a nested attach of session `name`; what ran there ends. Never an
-    /// agent's own pane (its session carries `@tx-id`): that would end the agent behind core's
-    /// back. The home's floor pane gets the attach alone, so its TUI comes back when the attach
-    /// ends; any other pane falls back to a shell. `Err` is the reason, for the user.
+    /// agent's own pane (its session carries `@tx-id`), never a remote proxy's own pane
+    /// (`ViewKind::Remote`), and never a session nested into itself. The home's floor pane gets
+    /// the attach alone, so its TUI comes back when the attach ends; any other pane falls back to
+    /// a shell. `Err` is the reason, for the user.
     pub fn attach_into(&self, pane: &str, name: &str) -> Result<(), String> {
+        let session = self.display_message("#S", Some(pane)).unwrap_or_default();
         if self.display_message("#{@tx-id}", Some(pane)).is_some() {
-            let session = self.display_message("#S", Some(pane)).unwrap_or_default();
             return Err(format!("{session} is an agent's own pane"));
+        }
+        if !session.is_empty() && self.view_kind(&session) == Some(ViewKind::Remote) {
+            return Err(format!("{session} is a remote agent's own pane"));
+        }
+        if !session.is_empty() && session == name {
+            return Err(format!("cannot attach {name} into its own pane"));
         }
         let target = format!("={name}");
         let command = if self.pane_option(pane, HOME_FLOOR_OPTION).is_some() {
@@ -606,7 +731,55 @@ impl Ui {
             .map_err(|error| error.to_string())
     }
 
-    /// Opens a `width`×`height` popup on `client` running `command`; returns when it closes.
+    /// The window visible on this client, excluding its status rows. A shared window can
+    /// be larger than the client. `display-message -c` can expand another client's formats.
+    pub fn popup_area(&self, client: &str) -> Option<PopupArea> {
+        let (_, clients) = self.quiet(&[
+            "list-clients", "-F",
+            "#{client_name}\t#{client_width}\t#{client_height}\t#{window_width}\t#{window_height}\t#{status}\t#{client_pid}",
+        ]);
+        clients.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next()? == client).then_some(())?;
+            let columns: usize = fields.next()?.parse().ok()?;
+            let rows: usize = fields.next()?.parse().ok()?;
+            let width = fields.next()?.parse().ok()?;
+            let height = fields.next()?.parse().ok()?;
+            let status = match fields.next()? {
+                "off" => 0,
+                "on" => 1,
+                count => count.parse().ok()?,
+            };
+            Some(PopupArea {
+                columns: columns.min(width),
+                rows: rows.saturating_sub(status).min(height),
+                status,
+                client_pid: fields.next()?.parse().ok()?,
+            })
+        })
+    }
+
+    /// Fit a bordered popup to the firing client before asking tmux to display it.
+    /// `options` ends with the shell command and may include -EE, a title or a target pane.
+    pub fn popup(
+        &self,
+        client: &str,
+        width: &str,
+        height: &str,
+        y: &str,
+        options: &[&str],
+    ) -> Result<(), UiError> {
+        let area = self.popup_area(client).ok_or(UiError::NoClient)?;
+        let popup = popup_args(area, client, width, height, y, options)?;
+        let result = self.run(&popup.args());
+        // A failed display-popup skips any following tmux commands in the same list.
+        if let Some(cleanup) = popup.cleanup() {
+            self.run(&cleanup)?;
+        }
+        result.map(drop)
+    }
+
+    /// A centred popup with the shared theme's title.
     pub fn display_popup(
         &self,
         client: &str,
@@ -615,42 +788,100 @@ impl Ui {
         title: &str,
         command: &str,
     ) -> Result<(), UiError> {
-        let args = popup_args(client, width, height, title, command);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run(&args).map(drop)
+        self.popup(
+            client,
+            width,
+            height,
+            "C",
+            &["-E", "-T", &crate::theme::popup_title(title), command],
+        )
     }
 }
 
-/// The argv of a `width`×`height` popup centred on `client`. Its border and colours are the
-/// server's popup options, which the theme sets.
-pub fn popup_args(
+/// Percentages are relative to the usable window. A border needs at least one cell inside.
+fn dimension(request: &str, available: usize) -> Result<usize, UiError> {
+    if available < 3 {
+        return Err(UiError::PopupTooSmall);
+    }
+    let percent = request.strip_suffix('%');
+    let value = percent
+        .unwrap_or(request)
+        .parse::<usize>()
+        .map_err(|_| UiError::InvalidDimension(request.to_owned()))?;
+    let size = if percent.is_some() {
+        available * value.min(100) / 100
+    } else {
+        value
+    };
+    Ok(size.clamp(3, available))
+}
+
+pub(crate) struct PopupCommand {
+    words: Vec<String>,
+    hook: Option<String>,
+}
+
+impl PopupCommand {
+    pub fn args(&self) -> Vec<&str> {
+        self.words.iter().map(String::as_str).collect()
+    }
+
+    pub fn cleanup(&self) -> Option<[&str; 3]> {
+        self.hook.as_deref().map(|name| ["set-hook", "-gu", name])
+    }
+}
+
+pub(crate) fn popup_args(
+    area: PopupArea,
     client: &str,
     width: &str,
     height: &str,
-    title: &str,
-    command: &str,
-) -> Vec<String> {
-    let title = crate::theme::popup_title(title);
-    [
-        "display-popup",
-        "-c",
-        client,
-        "-E",
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-w",
-        width,
-        "-h",
-        height,
-        "-T",
-        &title,
-        command,
-    ]
-    .iter()
-    .map(|word| (*word).to_owned())
-    .collect()
+    y: &str,
+    options: &[&str],
+) -> Result<PopupCommand, UiError> {
+    let width = dimension(width, area.columns)?;
+    let height = dimension(height, area.rows)?;
+    // Numeric -y is the popup's bottom edge. A value smaller than its height pins it to the top.
+    let bottom = match y {
+        "C" => (area.rows + height) / 2,
+        _ => dimension(y, area.rows)?.max(height),
+    };
+    let mut words = Vec::new();
+    // tmux resizes an open popup against the entire terminal and has no in-place resize
+    // command. Dismiss only this client's popup if its bottom would overlap the status bar.
+    let hook = (area.status > 0).then(|| {
+        let name = format!("client-resized[{}]", std::process::id());
+        let pid = area.client_pid;
+        let minimum = bottom + area.status;
+        // A nested attach can be tmux's current client during the outer resize.
+        // Look up the original client in the client loop and target it explicitly.
+        // `e|<` compares numbers; a plain `<` compares text, where 103 rows are fewer than 31.
+        let condition = "#{L:#{?#{==:#{client_pid},PID},#{e|<:#{client_height},MINIMUM},}}"
+            .replace("PID", &pid.to_string())
+            .replace("MINIMUM", &minimum.to_string());
+        let command = format!(
+            r#"if-shell -F "{condition}" {{ display-popup -C -c {} }}"#,
+            shell_quote(client)
+        );
+        words.extend(["set-hook", "-g", &name, &command, ";"].map(str::to_owned));
+        name
+    });
+    words.extend(
+        [
+            "display-popup",
+            "-c",
+            client,
+            "-w",
+            &width.to_string(),
+            "-h",
+            &height.to_string(),
+            "-y",
+            &bottom.to_string(),
+        ]
+        .map(str::to_owned),
+    );
+    words.extend(options.iter().map(|word| (*word).to_owned()));
+    Ok(PopupCommand { words, hook })
 }
 
 /// The popup's attach command: this server's socket, `$TMUX` cleared, no fallback shell, so
@@ -661,6 +892,31 @@ pub fn popup_attach_command(socket: &str, session: &str) -> String {
         shell_quote(socket),
         shell_quote(session)
     )
+}
+
+/// Maps a display name (`name` or `<host>:<agent>`) to the local tmux session name
+/// (`name` or `<agent>@<host>`).
+pub fn tmux_session_name(display_name: &str) -> Cow<'_, str> {
+    match crate::remote::split_target(display_name) {
+        Some((host, agent)) => Cow::Owned(crate::remote::proxy_session_name(host, agent)),
+        None => Cow::Borrowed(display_name),
+    }
+}
+
+/// Whether `display_name` (a local session or `<host>:<agent>` remote target) currently has an
+/// attached client in `attached`.
+pub fn is_attached(display_name: &str, attached: &HashSet<String>) -> bool {
+    attached.contains(tmux_session_name(display_name).as_ref())
+}
+
+/// Session names from `list-clients -F '#{client_session}'`.
+pub fn parse_attached_sessions(output: &str) -> HashSet<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `(inner session, hosting pane)` for every pane whose tty is a client's tty. A pane hosting
@@ -731,6 +987,17 @@ fn group_attachments(join: Vec<(String, Location)>) -> Vec<(String, Vec<Location
 /// recently active client of that pane's session until the tty belongs to no pane. `None` when
 /// the chain ends without a terminal client (a view nested in itself loops until the cap).
 pub fn walk_to_outer_client(clients: &str, panes: &str, client: &str) -> Option<(String, String)> {
+    walk_to_outer_client_with_pane(clients, panes, client)
+        .map(|outer| (outer.client, outer.session))
+}
+
+/// Like [`walk_to_outer_client`], also returning the hosting pane id in the outer view session
+/// when `panes` includes a third `pane_id` column (`#{pane_tty}\t#{session_name}\t#{pane_id}`).
+pub fn walk_to_outer_client_with_pane(
+    clients: &str,
+    panes: &str,
+    client: &str,
+) -> Option<OuterClient> {
     let clients: Vec<(&str, &str, &str, i64)> = clients
         .lines()
         .filter_map(|line| {
@@ -741,16 +1008,32 @@ pub fn walk_to_outer_client(clients: &str, panes: &str, client: &str) -> Option<
             Some((*name, *tty, *session, activity.trim().parse().unwrap_or(0)))
         })
         .collect();
-    let pane_sessions: Vec<(&str, &str)> = panes
+    let pane_rows: Vec<(&str, &str, Option<&str>)> = panes
         .lines()
-        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                [tty, session] => Some((*tty, *session, None)),
+                [tty, session, pane_id] => {
+                    Some((*tty, *session, (!pane_id.is_empty()).then_some(*pane_id)))
+                }
+                _ => None,
+            }
+        })
         .collect();
     let mut current = clients.iter().find(|(name, ..)| *name == client)?;
+    let mut hosting_pane: Option<&str> = None;
     for _ in 0..16 {
-        let Some((_, hosting_session)) = pane_sessions.iter().find(|(tty, _)| *tty == current.1)
+        let Some((_, hosting_session, pane_id)) =
+            pane_rows.iter().find(|(tty, ..)| *tty == current.1)
         else {
-            return Some((current.0.to_owned(), current.2.to_owned()));
+            return Some(OuterClient {
+                client: current.0.to_owned(),
+                session: current.2.to_owned(),
+                hosting_pane: hosting_pane.map(str::to_owned),
+            });
         };
+        hosting_pane = *pane_id;
         current = clients
             .iter()
             .filter(|(.., session, _)| session == hosting_session)
@@ -810,6 +1093,83 @@ mod tests {
     }
 
     #[test]
+    fn outer_client_with_pane_tracks_outer_hosting_pane() {
+        let clients = "/dev/ttys001\t/dev/ttys001\tViews\t100\n\
+                       /dev/ttys002\t/dev/ttys002\tinner\t200\n\
+                       /dev/ttys003\t/dev/ttys003\tworker@vps\t300\n";
+        let panes = "/dev/ttys002\tViews\t%1\n\
+                     /dev/ttys003\tinner\t%5\n\
+                     /dev/ttys009\tworker@vps\t%9\n";
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys001"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: None,
+            })
+        );
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys002"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: Some("%1".to_owned()),
+            })
+        );
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys003"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: Some("%1".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn attach_into_protects_remote_proxy_and_self_nesting() {
+        let directory = tempfile::Builder::new()
+            .prefix("txai")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        if ui
+            .run(&["new-session", "-d", "-s", "worker@vps", "sleep", "60"])
+            .is_err()
+        {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        ui.set_session_option("worker@vps", VIEW_OPTION, "1")
+            .unwrap();
+        ui.set_session_option("worker@vps", KIND_OPTION, ViewKind::Remote.as_str())
+            .unwrap();
+        ui.run(&["new-session", "-d", "-s", "home", "sleep", "60"])
+            .unwrap();
+        let remote_pane = ui
+            .display_message("#{pane_id}", Some("=worker@vps:"))
+            .unwrap();
+        let home_pane = ui.display_message("#{pane_id}", Some("=home:")).unwrap();
+
+        let remote_error = ui.attach_into(&remote_pane, "home").unwrap_err();
+        let self_error = ui.attach_into(&home_pane, "home").unwrap_err();
+        ui.quiet(&["kill-server"]);
+
+        assert!(
+            remote_error.contains("remote agent's own pane"),
+            "{remote_error}"
+        );
+        assert!(self_error.contains("its own pane"), "{self_error}");
+    }
+
+    #[test]
     fn the_popup_attach_names_the_core_socket() {
         assert_eq!(
             popup_attach_command("/tmp/s p/tmux.sock", "plan-md"),
@@ -819,9 +1179,27 @@ mod tests {
 
     #[test]
     fn popups_are_centred_and_run_the_command_last() {
-        let args = popup_args("/dev/ttys1", "40", "10", " a ", "cmd");
-        assert_eq!(args[..4], ["display-popup", "-c", "/dev/ttys1", "-E"]);
-        assert_eq!(args.last().unwrap(), "cmd");
+        let area = PopupArea {
+            columns: 80,
+            rows: 19,
+            status: 1,
+            client_pid: 123,
+        };
+        let popup = popup_args(area, "/dev/ttys1", "40", "30", "C", &["-E", "cmd"]).unwrap();
+        let args = popup.args();
+        assert!(args.ends_with(&[
+            "display-popup",
+            "-c",
+            "/dev/ttys1",
+            "-w",
+            "40",
+            "-h",
+            "19",
+            "-y",
+            "19",
+            "-E",
+            "cmd"
+        ]));
     }
 
     fn ui() -> Ui {

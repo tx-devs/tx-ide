@@ -35,28 +35,29 @@ The usual way: a tour artifact the user opens whenever they want, in a bound nvi
 
 ```bash
 tx tour create /tmp/code-tour/stops.lua --title "<topic> tour" --cwd <worktree>   # prints the id
-tx artifact open <id>
 ```
 
-`tx tour create` checks that the file loads and returns a list. The view starts nvim in the
-worktree at stop 1. To revise the tour, edit `current.lua` under `tx artifact path <id>` in place
-and run `tx artifact modify <id>`; there is no `tour modify`.
+`tx tour create` checks that the file loads and returns a list. Tell the operator the tour title so
+they can open it via `prefix+A` (or `A` in any list); only run `tx artifact open <id>` if they
+explicitly ask you to open it. Opening starts nvim in the worktree at stop 1. To revise the tour,
+edit `current.lua` under `tx artifact path <id>` in place and run `tx artifact modify <id>`; there
+is no `tour modify`.
 
 ## Or apply it into a running nvim
 
 When the operator already has an nvim view open, apply the tour there over RPC instead. If none
-exists, read the `tx-sessions` skill and open one through `tx ui view open`. Never create or
+exists, read the `tx-sessions` skill and open one through `tx process open`. Never create or
 mutate views with raw tmux.
 
-Find the view's name with `tx ui view ls`, then inspect its pane read-only on tx's tmux server
-(`$TX_RUN_DIR/tmux.sock`) to find the nvim socket:
+Find the view with `tx process ls`. Read the socket that tx recorded for that editor,
+replacing VIEW with the exact view name.
 
 ```bash
-tmux_socket="$TX_RUN_DIR/tmux.sock"
-pane_process_id=$(tmux -S "$tmux_socket" list-panes -st <view-name> -F '#{pane_pid}' | head -1)
-nvim_process_id=$(pgrep -P "$pane_process_id" | head -1)
-socket_path=$(lsof -U -a -p "$nvim_process_id" | awk '{print $NF}' | grep nvim | head -1)
+socket_path=$(tmux -S "$TX_RUN_DIR/tmux.sock" show-options -qv -t '=VIEW:' @tx-nvim-socket)
 ```
+
+Confirm the socket belongs to the target editor. If the view specified its own `--listen`,
+use that socket instead. Check that the editor has the tour runtime before applying stops.
 
 Run the bundled helper with the socket and stop-data file:
 

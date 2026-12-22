@@ -1,4 +1,4 @@
-//! The Codex engine for tx-core: `codex [resume ID | fork ID] [-m <model>] [-c model_reasoning_effort=<effort>]
+//! The Codex engine for tx-core: `codex [resume ID] [-m <model>] [-c model_reasoning_effort=<effort>]
 //! [-c developer_instructions=<profile text>] [-c hooks.…] --disable apps [-c mcp_servers.…]
 //! [<tool switches>] --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust
 //! [prompt]`, with granted skills linked under `.agents/skills`. An agent gets exactly the MCP
@@ -20,13 +20,14 @@
 //! accepts) and merges them in before a launch reads them. `command` replaces the program
 //! started, [`CODEX_BIN`] by default, and keeps every argument: a wrapper that extends the launch.
 //!
-//! A resume continues `conversation_id`; a fork branches the source's `conversation_id`; both are
-//! refused when there is none yet. Codex picks its own id, so both keys come from the
-//! `SessionStart` payload, which Codex fires once the first prompt is submitted. A Start or
-//! Resume plan carries no engine data; a Fork plan returns the record's data without them, so the
-//! fork never shows the source's conversation while it waits for its own. A fork runs in the
-//! current directory (the fork's worktree) without asking: `-c tui.resume_cwd=current`. The data is rewritten only when the id differs; other keys of
-//! the object survive. Paths Codex reports are resolved (`/private/tmp/…` for `/tmp/…`).
+//! A resume continues `conversation_id`; a fork branches the source's `conversation_id` into the
+//! fork's worktree synchronously via `codex app-server --stdio` (`thread/fork`) and opens it with
+//! `codex resume <new-id> … <prompt>`; both are refused when there is no conversation yet. On a
+//! plain start Codex picks its own id, so both keys come from `SessionStart` once the first prompt
+//! is submitted. On a fork, `thread/fork` returns the new thread id (and rollout path when
+//! present), which the plan stores up front so the fork never references the source's conversation.
+//! `SessionStart` rewrites the data only when the id or path differs; other keys of the object
+//! survive. Paths Codex reports are resolved (`/private/tmp/…` for `/tmp/…`).
 //!
 //! `archive` keeps a copy of the rollout at `<archive>/<conversation_id>.jsonl` (Codex inlines
 //! everything in the rollout, so there are no sidecars); `restore` puts it back at exactly the
@@ -42,13 +43,14 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_core::engine::{
-    AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding, ToolsRequest,
+    ACTIVE_SHELLS_KEY, AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding,
+    ToolsRequest,
 };
 use tx_core::harness::{AUTHORIZATION_HEADER, McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile,
-    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, WaitingOn, WorkspaceAction,
+    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const CODEX_BIN: &str = "codex";
@@ -58,11 +60,6 @@ pub const MODEL_FLAG: &str = "-m";
 /// says the same.
 pub const MODELS: [&str; 4] = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"];
 pub const RESUME_SUBCOMMAND: &str = "resume";
-pub const FORK_SUBCOMMAND: &str = "fork";
-/// Answers the "Working directory · fork" prompt `codex fork` shows when the current directory
-/// differs from the session's: always the current one. What option 4 ("Always use current
-/// directory") saves under `[tui]` in `config.toml` (codex-cli 0.164.0); passed per launch.
-pub const FORK_CWD_OVERRIDE: &str = "tui.resume_cwd=current";
 pub const REASONING_EFFORT_KEY: &str = "model_reasoning_effort";
 pub const DEVELOPER_INSTRUCTIONS_KEY: &str = "developer_instructions";
 pub const BYPASS_APPROVALS_FLAG: &str = "--dangerously-bypass-approvals-and-sandbox";
@@ -71,6 +68,8 @@ pub const DISABLE_FLAG: &str = "--disable";
 /// The feature behind ChatGPT's apps and connectors: off on every launch, so an agent gets only
 /// the MCP servers it declares.
 pub const APPS_FEATURE: &str = "apps";
+/// Keeps Codex inline (no alternate screen) when `settings.inline` is true.
+pub const NO_ALT_SCREEN_FLAG: &str = "--no-alt-screen";
 /// The operator's own config, whose MCP servers every launch switches off.
 pub const CONFIG_FILE: &str = "config.toml";
 const MCP_TOOL_PREFIX: &str = "mcp__";
@@ -177,6 +176,8 @@ pub const TRANSCRIPT_PATH_KEY: &str = "transcript_path";
 pub const MODEL_KEY: &str = "model";
 pub const EFFORT_KEY: &str = "effort";
 pub const COMMAND_KEY: &str = "command";
+/// Subagent thread ids currently running under this Codex session (`SubagentStart` / `SubagentStop`).
+pub const ACTIVE_SUBAGENTS_KEY: &str = "active_subagents";
 
 /// A reasoning-effort tier, as `model_reasoning_effort` accepts them. The CLI passes the string
 /// through; the API refuses anything else (codex-cli 0.164.0: "Supported values are: 'none',
@@ -261,7 +262,7 @@ pub struct CodexOptions {
 }
 /// The hooks wired per launch, one `-c hooks.<Event>=…` each; each runs
 /// `<hook_command> <Event>`. Codex skips them without `--dangerously-bypass-hook-trust`.
-pub const HOOK_EVENTS: [&str; 8] = [
+pub const HOOK_EVENTS: [&str; 10] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -270,6 +271,8 @@ pub const HOOK_EVENTS: [&str; 8] = [
     "Stop",
     "Interrupt",
     "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
 ];
 
 /// The tool through which the model asks the operator a question and waits for the answer.
@@ -280,6 +283,16 @@ pub const QUESTION_TOOL: &str = "request_user_input";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexAdapter {
     pub codex_home: PathBuf,
+    /// When true, pass `--no-alt-screen` so Codex runs inline (preserving terminal scrollback).
+    pub inline: bool,
+}
+
+/// Settings for the `engine-codex` plugin (`config.yaml` under `plugins.engine-codex.settings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub inline: bool,
 }
 
 impl CodexAdapter {
@@ -289,16 +302,38 @@ impl CodexAdapter {
     fn plan(
         &self,
         request: &LaunchRequest<'_>,
-        mut args: Vec<String>,
+        args: Vec<String>,
         stored_data: Option<Value>,
         prompt: &str,
     ) -> Result<LaunchPlan, EngineError> {
+        let configured_servers = self.configured_servers()?;
+        let overrides = self.validated_mcp_overrides(request, &configured_servers)?;
+        Ok(self.build_plan(request, args, stored_data, prompt, overrides))
+    }
+
+    /// Validates profile constraints that can refuse a launch before any side effects occur.
+    fn validated_mcp_overrides(
+        &self,
+        request: &LaunchRequest<'_>,
+        configured_servers: &[String],
+    ) -> Result<Vec<String>, EngineError> {
         if let Some((name, provider)) = request.profile.provided_skills().first() {
             return Err(EngineError::Refused(format!(
                 "codex: skill {name:?} is provided by {} and does not exist on codex",
                 provider.as_str()
             )));
         }
+        mcp_overrides(request.profile, configured_servers)
+    }
+
+    fn build_plan(
+        &self,
+        request: &LaunchRequest<'_>,
+        mut args: Vec<String>,
+        stored_data: Option<Value>,
+        prompt: &str,
+        overrides: Vec<String>,
+    ) -> LaunchPlan {
         let data = engine_data(self, request.session);
         let option = |key: &str| data.get(key).and_then(Value::as_str);
         if let Some(model) = option(MODEL_KEY) {
@@ -322,7 +357,7 @@ impl CodexAdapter {
             }
         }
         args.extend([DISABLE_FLAG.to_owned(), APPS_FEATURE.to_owned()]);
-        for override_ in mcp_overrides(request.profile, &self.configured_servers()?)? {
+        for override_ in overrides {
             args.extend(["-c".to_owned(), override_]);
         }
         args.extend(tool_switches(request.profile));
@@ -330,6 +365,9 @@ impl CodexAdapter {
             BYPASS_APPROVALS_FLAG.to_owned(),
             BYPASS_HOOK_TRUST_FLAG.to_owned(),
         ]);
+        if self.inline {
+            args.push(NO_ALT_SCREEN_FLAG.to_owned());
+        }
         args.extend(
             data.get(ENGINE_ARGS_OPTION)
                 .and_then(Value::as_array)
@@ -346,7 +384,7 @@ impl CodexAdapter {
         for link in skill_links(SKILLS_DIR, request.profile.skill_dirs()) {
             plan = plan.workspace(link);
         }
-        Ok(plan)
+        plan
     }
 
     /// The MCP server names in `<codex home>/config.toml`; none without the file.
@@ -369,7 +407,13 @@ impl CodexAdapter {
     pub fn new(codex_home: impl Into<PathBuf>) -> Self {
         Self {
             codex_home: codex_home.into(),
+            inline: false,
         }
+    }
+
+    pub fn inline(mut self, inline: bool) -> Self {
+        self.inline = inline;
+        self
     }
 
     /// The conversation recorded for `session`; refused when there is none yet (Codex reports
@@ -462,22 +506,32 @@ impl LlmEngine for CodexAdapter {
         self.plan(request, args, None, "")
     }
 
-    /// The fork record's data starts as a copy of the source's, so the plan stores it minus
-    /// the source's conversation: the fork's own arrives on `SessionStart`.
+    /// Branches `source`'s conversation into `request.session.working_directory` synchronously via
+    /// `codex app-server --stdio` (`thread/fork`), then launches `codex resume <new-id> … <prompt>`.
+    /// Stores the fork's new `conversation_id` (and `transcript_path` when returned) up front so
+    /// the fork never references the source's conversation.
     fn fork(
         &self,
         request: &LaunchRequest<'_>,
         source: &Agent,
         prompt: &str,
     ) -> Result<LaunchPlan, EngineError> {
-        let args = vec![
-            FORK_SUBCOMMAND.to_owned(),
-            self.conversation_of(source, "fork")?.to_owned(),
-            "-c".to_owned(),
-            FORK_CWD_OVERRIDE.to_owned(),
-        ];
-        let fork_data = without_conversation(engine_data(self, request.session));
-        self.plan(request, args, Some(fork_data), prompt)
+        let source_thread_id = self.conversation_of(source, "fork")?;
+        let configured_servers = self.configured_servers()?;
+        let overrides = self.validated_mcp_overrides(request, &configured_servers)?;
+        let data = engine_data(self, request.session);
+        let option = |key: &str| data.get(key).and_then(Value::as_str);
+        let forked = app_server::fork_thread(&app_server::ForkThreadRequest {
+            program: option(COMMAND_KEY).unwrap_or(CODEX_BIN),
+            codex_home: &self.codex_home,
+            working_directory: &request.session.working_directory,
+            source_thread_id,
+            configured_servers: &configured_servers,
+            model: option(MODEL_KEY),
+        })?;
+        let fork_data = with_forked_conversation(data, &forked);
+        let args = vec![RESUME_SUBCOMMAND.to_owned(), forked.id];
+        Ok(self.build_plan(request, args, Some(fork_data), prompt, overrides))
     }
 
     /// Escape, as the status line says ("esc to interrupt"); Ctrl-C mid-turn opens a menu. The
@@ -496,31 +550,119 @@ impl LlmEngine for CodexAdapter {
             .to_vec()
     }
 
-    /// A turn stops on the operator (`Idle`, waiting) at an approval (`PermissionRequest`,
-    /// which tx's bypass flag keeps from firing) or at the model's question (`PreToolUse` of
-    /// [`QUESTION_TOOL`]); the next `PostToolUse` means they answered. Unverified: no Codex was
-    /// at hand, so both come from reading Codex 0.169's source, not from a captured payload.
-    /// `SessionEnd` changes nothing: Codex also fires it after 30 min idle while the process
-    /// lives, and its payload cannot tell the two apart; core ends the session when the process
-    /// is gone.
+    /// Hook-driven state machine for `codex-cli` (verified on 0.179.0):
+    /// - `PermissionRequest` / `PreToolUse(request_user_input)` → `Waiting` (`operator: true`).
+    /// - `SubagentStart` / `SubagentStop` track running subagents in `ext.codex.active_subagents`,
+    ///   so parent `Stop` while subagents run enters `Waiting { subagents: N }`, and the last
+    ///   `SubagentStop` while `Waiting` settles cleanly back to `Idle`.
+    /// - Subagent `PreToolUse`/`PostToolUse` carry `agent_id` and are ignored so subagent tool
+    ///   calls never flip a waiting parent back to `Working`.
+    /// - Foreground `Bash` tool calls (`tool_use_id` present) are tracked in `active_shells` for
+    ///   peer `tx send` shell-wait and cleared on `PostToolUse`, `Stop`, `Interrupt`, or
+    ///   `SessionStart` (Codex fires no hook when a yielded background terminal exits).
+    /// - `SessionEnd` changes nothing: Codex also fires it after 30 min idle while the process
+    ///   lives; core ends the session when the process is gone.
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
-        let asks = hook.payload.get("tool_name").and_then(Value::as_str) == Some(QUESTION_TOOL);
-        let change = match hook.name.as_str() {
-            "SessionStart" | "Stop" | "Interrupt" => LlmEngineChange::idle(IdleReason::Finished),
-            "PermissionRequest" => LlmEngineChange::idle(IdleReason::Waiting),
-            "PreToolUse" if asks => LlmEngineChange::idle(IdleReason::Waiting),
-            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
-                LlmEngineChange::to(LlmEngineState::Working)
+        let field = |key: &str| hook.payload.get(key).and_then(Value::as_str);
+        let current = engine_data(self, session);
+        let agent_id = field("agent_id").filter(|value| !value.is_empty());
+
+        match hook.name.as_str() {
+            "SessionStart" => {
+                let cleared = clear_tracking(current, true);
+                let base = cleared.as_ref().unwrap_or(current);
+                let engine_data = conversation_started(base, &hook.payload).or(cleared);
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::idle()
+                }
             }
+            "SubagentStart" => {
+                let Some(subagent_id) = agent_id else {
+                    return LlmEngineChange::NONE;
+                };
+                update_subagents(session, current, |subagents| {
+                    if !subagents.iter().any(|existing| existing == subagent_id) {
+                        subagents.push(subagent_id.to_owned());
+                    }
+                })
+            }
+            "SubagentStop" => {
+                let Some(subagent_id) = agent_id else {
+                    return LlmEngineChange::NONE;
+                };
+                update_subagents(session, current, |subagents| {
+                    subagents.retain(|existing| existing != subagent_id);
+                })
+            }
+            "PreToolUse" | "PostToolUse" if agent_id.is_some() => LlmEngineChange::NONE,
+            "PermissionRequest" => {
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                LlmEngineChange::waiting(Some(WaitingOn {
+                    operator: true,
+                    shells: 0,
+                    subagents,
+                }))
+            }
+            "PreToolUse" if field("tool_name") == Some(QUESTION_TOOL) => {
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                LlmEngineChange::waiting(Some(WaitingOn {
+                    operator: true,
+                    shells: 0,
+                    subagents,
+                }))
+            }
+            "PreToolUse" => {
+                let engine_data = if field("tool_name") == Some("Bash")
+                    && let Some(identifier) = field("tool_use_id").filter(|value| !value.is_empty())
+                {
+                    update_list(current, ACTIVE_SHELLS_KEY, |shells| {
+                        if !shells.iter().any(|existing| existing == identifier) {
+                            shells.push(identifier.to_owned());
+                        }
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
+            }
+            "PostToolUse" => {
+                let engine_data = if field("tool_name") == Some("Bash")
+                    && let Some(identifier) = field("tool_use_id").filter(|value| !value.is_empty())
+                {
+                    update_list(current, ACTIVE_SHELLS_KEY, |shells| {
+                        shells.retain(|existing| existing != identifier);
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
+            }
+            "UserPromptSubmit" => LlmEngineChange::to(LlmEngineState::Working),
+            "Stop" => {
+                let engine_data = clear_tracking(current, false);
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                let base_change = if subagents > 0 {
+                    LlmEngineChange::waiting(Some(WaitingOn::new(0, subagents)))
+                } else {
+                    LlmEngineChange::idle()
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..base_change
+                }
+            }
+            "Interrupt" => LlmEngineChange {
+                engine_data: clear_tracking(current, false),
+                ..LlmEngineChange::idle()
+            },
             _ => LlmEngineChange::NONE,
-        };
-        let engine_data = match hook.name.as_str() {
-            "SessionStart" => conversation_started(engine_data(self, session), &hook.payload),
-            _ => None,
-        };
-        LlmEngineChange {
-            engine_data,
-            ..change
         }
     }
 
@@ -656,13 +798,94 @@ pub fn conversation_started(current: &Value, payload: &Value) -> Option<Value> {
     Some(Value::Object(data))
 }
 
-/// `data` without `conversation_id` and `transcript_path`: a fork keeps its launch options and
-/// waits for its own conversation on `SessionStart`.
-pub fn without_conversation(data: &Value) -> Value {
-    let mut data = data.as_object().cloned().unwrap_or_default();
-    data.remove(CONVERSATION_ID_KEY);
-    data.remove(TRANSCRIPT_PATH_KEY);
-    Value::Object(data)
+/// `data` with the fork's own conversation replacing the source's: keeps launch options,
+/// drops the source's `conversation_id`, `transcript_path`, and live shell/subagent tracking, and
+/// records the new ones.
+fn with_forked_conversation(data: &Value, forked: &app_server::ForkedThread) -> Value {
+    let mut map = data.as_object().cloned().unwrap_or_default();
+    map.insert(CONVERSATION_ID_KEY.into(), forked.id.clone().into());
+    map.remove(ACTIVE_SHELLS_KEY);
+    map.remove(ACTIVE_SUBAGENTS_KEY);
+    match &forked.transcript_path {
+        Some(path) => {
+            map.insert(TRANSCRIPT_PATH_KEY.into(), path.clone().into());
+        }
+        None => {
+            map.remove(TRANSCRIPT_PATH_KEY);
+        }
+    }
+    Value::Object(map)
+}
+
+fn string_list(current: &Value, key: &str) -> Vec<String> {
+    current
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn update_list(
+    current: &Value,
+    key: &str,
+    mutate: impl FnOnce(&mut Vec<String>),
+) -> Option<Value> {
+    let previous = string_list(current, key);
+    let mut updated = previous.clone();
+    mutate(&mut updated);
+    if updated == previous && (current.get(key).is_some() == !updated.is_empty()) {
+        return None;
+    }
+    let mut data = current.as_object().cloned().unwrap_or_default();
+    if updated.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(key.into(), updated.into());
+    }
+    Some(Value::Object(data))
+}
+
+fn clear_tracking(current: &Value, include_subagents: bool) -> Option<Value> {
+    let has_shells = current.get(ACTIVE_SHELLS_KEY).is_some();
+    let has_subagents = include_subagents && current.get(ACTIVE_SUBAGENTS_KEY).is_some();
+    if !has_shells && !has_subagents {
+        return None;
+    }
+    let mut data = current.as_object().cloned().unwrap_or_default();
+    data.remove(ACTIVE_SHELLS_KEY);
+    if include_subagents {
+        data.remove(ACTIVE_SUBAGENTS_KEY);
+    }
+    Some(Value::Object(data))
+}
+
+fn update_subagents(
+    session: &Agent,
+    current: &Value,
+    mutate: impl FnOnce(&mut Vec<String>),
+) -> LlmEngineChange {
+    let Some(updated_data) = update_list(current, ACTIVE_SUBAGENTS_KEY, mutate) else {
+        return LlmEngineChange::NONE;
+    };
+    if session.state == LlmEngineState::Waiting {
+        let subagents = string_list(&updated_data, ACTIVE_SUBAGENTS_KEY).len() as u32;
+        let waiting_on = WaitingOn {
+            operator: session.needs_operator(),
+            shells: 0,
+            subagents,
+        };
+        if waiting_on.is_empty() {
+            LlmEngineChange::idle().engine_data(updated_data)
+        } else {
+            LlmEngineChange::waiting(Some(waiting_on)).engine_data(updated_data)
+        }
+    } else {
+        LlmEngineChange::NONE.engine_data(updated_data)
+    }
 }
 
 /// `hooks.<event>=[{matcher="",hooks=[{type="command",command="…"}]}]`, TOML inline. The
@@ -864,7 +1087,18 @@ impl tx_core::Plugin for CodexPlugin {
     }
 
     fn register(&self, r: &mut tx_core::Registry) -> Result<(), tx_core::PluginError> {
-        r.engine(Box::new(CodexAdapter::new(codex_home_from_env())));
+        let settings: Settings = match r.settings() {
+            Value::Null => Settings::default(),
+            value => serde_json::from_value(value.clone()).map_err(|error| {
+                tx_core::PluginError::Register {
+                    plugin: "engine-codex".to_owned(),
+                    reason: format!("settings: {error}"),
+                }
+            })?,
+        };
+        r.engine(Box::new(
+            CodexAdapter::new(codex_home_from_env()).inline(settings.inline),
+        ));
         Ok(())
     }
 }
@@ -925,7 +1159,7 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state,
-            idle_reason: None,
+            waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,
@@ -964,11 +1198,11 @@ mod tests {
     }
 
     fn finished() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Finished)
+        LlmEngineChange::idle()
     }
 
     fn waiting() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Waiting)
+        LlmEngineChange::needs_operator()
     }
 
     #[test]
@@ -1032,6 +1266,84 @@ mod tests {
                 LlmEngineChange::NONE,
             ),
         ]);
+    }
+
+    #[test]
+    fn subagents_and_foreground_shells_track_waiting_state() {
+        use LlmEngineState::*;
+        use serde_json::json;
+
+        // Foreground Bash adds and removes active_shells.
+        let started_bash = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "exec-1", "tool_input": {"command": "sleep 3"}}),
+            ),
+        );
+        assert_eq!(started_bash.state, Some(Working));
+        let data = started_bash.engine_data.unwrap();
+        assert_eq!(data[ACTIVE_SHELLS_KEY], json!(["exec-1"]));
+
+        let finished_bash = adapter().on_hook(
+            &session(Working, data),
+            &hook(
+                "PostToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "exec-1"}),
+            ),
+        );
+        assert_eq!(finished_bash.state, Some(Working));
+        assert!(
+            finished_bash
+                .engine_data
+                .unwrap()
+                .get(ACTIVE_SHELLS_KEY)
+                .is_none()
+        );
+
+        // SubagentStart records the subagent; parent Stop enters Waiting { subagents: 1 }.
+        let sub_start = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "SubagentStart",
+                json!({"agent_id": "sub-1", "agent_type": "default"}),
+            ),
+        );
+        assert_eq!(sub_start.state, None);
+        let data = sub_start.engine_data.unwrap();
+        assert_eq!(data[ACTIVE_SUBAGENTS_KEY], json!(["sub-1"]));
+
+        let parent_stop = adapter().on_hook(&session(Working, data.clone()), &hook("Stop", json!({})));
+        assert_eq!(parent_stop.state, Some(Waiting));
+        assert_eq!(parent_stop.waiting_on, Some(WaitingOn::new(0, 1)));
+
+        // Subagent's own PreToolUse/PostToolUse carries `agent_id` and is ignored.
+        let sub_tool = adapter().on_hook(
+            &session(Waiting, data.clone()),
+            &hook(
+                "PreToolUse",
+                json!({"agent_id": "sub-1", "tool_name": "Bash", "tool_use_id": "exec-sub"}),
+            ),
+        );
+        assert_eq!(sub_tool, LlmEngineChange::NONE);
+
+        // SubagentStop while parent is Waiting empties active_subagents and settles to Idle.
+        let sub_stop = adapter().on_hook(
+            &session(Waiting, data),
+            &hook(
+                "SubagentStop",
+                json!({"agent_id": "sub-1", "agent_type": "default"}),
+            ),
+        );
+        assert_eq!(sub_stop.state, Some(Idle));
+        assert_eq!(sub_stop.waiting_on, None);
+        assert!(
+            sub_stop
+                .engine_data
+                .unwrap()
+                .get(ACTIVE_SUBAGENTS_KEY)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1358,23 +1670,87 @@ mod tests {
         assert_eq!(plan.engine_data, None);
     }
 
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
     #[test]
-    fn fork_is_the_subcommand_on_the_source_conversation_in_the_current_directory() {
-        let (_dir, profile) = profile("", &[]);
-        let source = record(serde_json::json!({"conversation_id": "sess-7"}));
-        let session = record(serde_json::Value::Null);
-        let plan = adapter()
+    fn fork_calls_app_server_thread_fork_and_launches_resume() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join(CONFIG_FILE),
+            "[mcp_servers.slow]\ncommand = \"sleep\"\n",
+        )
+        .unwrap();
+        let worktree = dir.path().join("fork-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let args_log = dir.path().join("app-server-args.txt");
+        let env_log = dir.path().join("app-server-home.txt");
+        let requests_log = dir.path().join("app-server-requests.jsonl");
+        let mock_codex = dir.path().join("mock-codex");
+        let forked_transcript = codex_home.join("sessions/2026/12/21/rollout-forked-9.jsonl");
+        write_executable(
+            &mock_codex,
+            &format!(
+                r#"printf '%s\n' "$@" > '{args}'
+printf '%s' "$CODEX_HOME" > '{home}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{reqs}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{}}}}' ;;
+    *'"method":"thread/fork"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"thread":{{"id":"forked-9","path":"{transcript}"}}}}}}' ;;
+  esac
+done"#,
+                args = args_log.display(),
+                home = env_log.display(),
+                reqs = requests_log.display(),
+                transcript = forked_transcript.display(),
+            ),
+        );
+
+        let (_profile_dir, profile) = profile("", &[]);
+        let source = record(json!({
+            "conversation_id": "sess-7",
+            "transcript_path": "/h/sessions/rollout-sess-7.jsonl",
+            "model": "gpt-6.1-sol",
+            "effort": "low",
+        }));
+        let mut session = record(json!({
+            "conversation_id": "sess-7",
+            "transcript_path": "/h/sessions/rollout-sess-7.jsonl",
+            "model": "gpt-6.1-sol",
+            "effort": "medium",
+            "command": mock_codex.to_str().unwrap(),
+        }));
+        session.working_directory = worktree.clone();
+
+        let plan = CodexAdapter::new(&codex_home)
             .fork(&LaunchRequest::new(&session, &profile), &source, "go")
             .unwrap();
+
+        assert_eq!(plan.program, mock_codex.to_str().unwrap());
         assert_eq!(
             plan.args,
             argv(&[
-                "fork",
-                "sess-7",
+                "resume",
+                "forked-9",
+                "-m",
+                "gpt-6.1-sol",
                 "-c",
-                "tui.resume_cwd=current",
+                "model_reasoning_effort=medium",
                 "--disable",
                 "apps",
+                "-c",
+                "mcp_servers.slow.enabled=false",
                 "-c",
                 "mcp_servers.codex_worktrees.url=\"http://127.0.0.1:9/none\"",
                 "-c",
@@ -1384,35 +1760,163 @@ mod tests {
                 "go",
             ])
         );
-        assert_eq!(plan.engine_data, Some(serde_json::json!({})));
+        assert_eq!(
+            plan.engine_data,
+            Some(json!({
+                "conversation_id": "forked-9",
+                "transcript_path": forked_transcript.to_str().unwrap(),
+                "model": "gpt-6.1-sol",
+                "effort": "medium",
+                "command": mock_codex.to_str().unwrap(),
+            }))
+        );
+
+        let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded_args,
+            argv(&[
+                "app-server",
+                "--stdio",
+                "--disable",
+                "apps",
+                "-c",
+                "mcp_servers.slow.enabled=false",
+            ])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&env_log).unwrap(),
+            codex_home.to_str().unwrap()
+        );
+        let requests: Vec<Value> = std::fs::read_to_string(&requests_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["method"], "initialize");
+        assert_eq!(requests[1]["method"], "initialized");
+        assert_eq!(requests[2]["method"], "thread/fork");
+        assert_eq!(
+            requests[2]["params"],
+            json!({
+                "threadId": "sess-7",
+                "cwd": worktree.to_str().unwrap(),
+                "sandbox": "danger-full-access",
+                "approvalPolicy": "never",
+                "excludeTurns": true,
+                "model": "gpt-6.1-sol",
+            })
+        );
     }
 
     #[test]
-    fn a_fork_drops_the_source_conversation_and_keeps_its_options() {
+    fn fork_without_transcript_path_drops_the_source_transcript_and_keeps_options() {
         use serde_json::json;
-        let (_dir, profile) = profile("", &[]);
-        let source_data = json!({
+        let dir = tempfile::tempdir().unwrap();
+        let mock_codex = dir.path().join("mock-codex");
+        write_executable(
+            &mock_codex,
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}' ;;
+    *'"method":"thread/fork"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"thread":{"id":"forked-9","path":null}}}' ;;
+  esac
+done"#,
+        );
+        let (_profile_dir, profile) = profile("", &[]);
+        let source = record(json!({
             "conversation_id": "sess-7",
             "transcript_path": "/h/sessions/rollout-sess-7.jsonl",
-            "model": "gpt-6.1-sol",
-            "effort": "low",
-        });
-        let source = record(source_data.clone());
-        // Core starts the fork's record as a copy of the source's data; `configure` merged the
-        // fork's own options into it.
-        let mut fork_data = source_data;
-        fork_data["effort"] = json!("medium");
-        let session = record(fork_data);
-        let plan = adapter()
+        }));
+        let mut session = record(json!({
+            "conversation_id": "sess-7",
+            "transcript_path": "/h/sessions/rollout-sess-7.jsonl",
+            "effort": "medium",
+            "command": mock_codex.to_str().unwrap(),
+        }));
+        session.working_directory = dir.path().to_path_buf();
+
+        let plan = CodexAdapter::new(dir.path())
             .fork(&LaunchRequest::new(&session, &profile), &source, "go")
             .unwrap();
-        assert_eq!(
-            plan.args[..4],
-            argv(&["fork", "sess-7", "-c", "tui.resume_cwd=current"])
-        );
+        assert_eq!(plan.args[..2], argv(&["resume", "forked-9"]));
         assert_eq!(
             plan.engine_data,
-            Some(json!({"model": "gpt-6.1-sol", "effort": "medium"}))
+            Some(json!({
+                "conversation_id": "forked-9",
+                "effort": "medium",
+                "command": mock_codex.to_str().unwrap(),
+            }))
+        );
+    }
+
+    #[test]
+    fn fork_fails_loudly_on_app_server_errors_and_missing_program() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (_profile_dir, profile) = profile("", &[]);
+        let source = record(json!({"conversation_id": "sess-7"}));
+
+        let cases = [
+            (
+                "rpc-error",
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}' ;;
+    *'"method":"thread/fork"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no rollout found for thread id sess-7"}}' ;;
+  esac
+done"#,
+                "no rollout found for thread id sess-7",
+            ),
+            (
+                "crash-with-stderr",
+                r#"echo "fatal codex startup failure" >&2; exit 1"#,
+                "fatal codex startup failure",
+            ),
+            (
+                "missing-thread-id",
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}' ;;
+    *'"method":"thread/fork"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"thread":{}}}' ;;
+  esac
+done"#,
+                "no thread id",
+            ),
+        ];
+
+        for (name, script, needle) in cases {
+            let mock_codex = dir.path().join(name);
+            write_executable(&mock_codex, script);
+            let mut session = record(json!({"command": mock_codex.to_str().unwrap()}));
+            session.working_directory = dir.path().to_path_buf();
+            let error = CodexAdapter::new(dir.path())
+                .fork(&LaunchRequest::new(&session, &profile), &source, "go")
+                .unwrap_err();
+            assert!(
+                matches!(&error, EngineError::Refused(text) if text.contains(needle)),
+                "{name}: {error:?}"
+            );
+        }
+
+        let mut missing = record(json!({"command": "/no/such/codex"}));
+        missing.working_directory = dir.path().to_path_buf();
+        let error = CodexAdapter::new(dir.path())
+            .fork(&LaunchRequest::new(&missing, &profile), &source, "go")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "engine codex: program \"/no/such/codex\" not found on PATH"
         );
     }
 
@@ -1427,19 +1931,6 @@ mod tests {
             adapter().receive_message(&tx_core::EnvelopeSender::User { via: Some("notes") }, "hi"),
             Input::line("<from-user session=\"notes\">hi</from-user>")
         );
-    }
-
-    #[test]
-    fn only_a_fork_overrides_the_working_directory_prompt() {
-        let (_dir, profile) = profile("", &[]);
-        let session = record(serde_json::json!({"conversation_id": "sess-7"}));
-        let request = LaunchRequest::new(&session, &profile);
-        for (name, plan) in [
-            ("start", adapter().start(&request, "go").unwrap()),
-            ("resume", adapter().resume(&request).unwrap()),
-        ] {
-            assert!(!plan.args.contains(&FORK_CWD_OVERRIDE.to_owned()), "{name}");
-        }
     }
 
     #[test]

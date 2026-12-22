@@ -140,9 +140,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
 /// Resolves the agent in `pane` (nested session first) and opens `tx tune ui <id>` in a popup.
 fn open_popup(core: &TxCore, pane: &str, client: &str) -> Result<i32, VerbError> {
     let ui = Ui::from_core(core);
-    let session = ui
-        .inner_for_pane(pane)
-        .or_else(|| ui.display_message("#{session_name}", Some(pane)));
+    let session = ui.session_in_pane(pane);
     let agent_id = session
         .as_deref()
         .and_then(|name| ui.session_option(name, AGENT_ID_OPTION))
@@ -164,25 +162,8 @@ fn open_popup(core: &TxCore, pane: &str, client: &str) -> Result<i32, VerbError>
     parts.push("ui".to_owned());
     parts.push(shell_quote(agent_id.as_str()));
     let command = parts.join(" ");
-    let title = tx_client::theme::popup_title("tune");
-    ui.run(&[
-        "display-popup",
-        "-c",
-        client,
-        "-E",
-        "-w",
-        POPUP_COLUMNS,
-        "-h",
-        POPUP_ROWS,
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-T",
-        &title,
-        &command,
-    ])
-    .map_err(|error| VerbError::Failed(error.to_string()))?;
+    ui.display_popup(client, POPUP_COLUMNS, POPUP_ROWS, "tune", &command)
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
     Ok(0)
 }
 
@@ -806,7 +787,7 @@ mod tests {
             definition: None,
             env: Vec::new(),
             state: LlmEngineState::Idle,
-            idle_reason: None,
+            waiting_on: None,
             created_at: 0.0,
             last_modified_at: 0.0,
             last_activity_at: None,

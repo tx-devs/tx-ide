@@ -5,6 +5,7 @@ pub mod config_edit;
 pub mod control;
 pub mod proxy;
 pub mod ssh;
+pub mod sync;
 pub mod verbs;
 
 use std::sync::Arc;
@@ -26,6 +27,8 @@ impl Plugin for RemotePlugin {
         registry.verb(Arc::new(verbs::RemoteVerb));
         registry.verb(Arc::new(verbs::RemoteProxyVerb));
         registry.verb(Arc::new(verbs::RemoteSyncVerb));
+        registry.verb(Arc::new(verbs::RemoteArtifactFetchVerb));
+        registry.verb(Arc::new(verbs::RemoteArtifactWatchVerb));
         Ok(())
     }
 }
@@ -49,7 +52,7 @@ mod tests {
     #[test]
     fn proxy_session_name_is_tmux_safe() {
         let name = proxy_session_name("studio", "tx-assistant");
-        assert_eq!(name, "remote--studio--tx-assistant");
+        assert_eq!(name, "tx-assistant@studio");
         assert!(!name.contains(':'));
         assert!(!name.contains('.'));
     }

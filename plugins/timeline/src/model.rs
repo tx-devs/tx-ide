@@ -24,13 +24,16 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tx_core::{Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{
+    Agent, AgentId, CoreError, ListFilter, LlmEngineState, TxCore, WaitingOn,
+    state_display,
+};
 
 use super::cache::TranscriptCache;
 use super::clock;
 use super::metadata::Metadata;
 use super::rows::{BLURB_CAP, EV_TEXT, Kind, Row, cap, milestone_label};
-use super::turns::Turns;
+use super::turns::{Activities, ActivityKind, ActivitySpan, Turns};
 
 pub const ASSISTANT_NAME: &str = "tx-assistant";
 pub const SEG_GAP_MIN: f64 = 180.0;
@@ -99,15 +102,24 @@ pub struct Edge {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lane {
     pub sid: String,
+    /// Bare display name (`model-backtest-scout`, `tx-assistant`).
     pub name: String,
+    /// Remote host short name (`Some("vps-wiktor")`), or `None` for local lanes.
+    pub host: Option<String>,
     pub group: String,
+    /// Real tags on the agent record (never includes synthetic `remote:<host>` tags).
+    pub tags: Vec<String>,
+    /// Parent lane's `sid` (or raw parent agent id when the parent is outside the window).
+    pub parent_sid: Option<String>,
     pub meta: String,
     pub metadata: Metadata,
     pub blurb: String,
     pub state: String,
     pub waiting: bool,
+    pub waiting_on: Option<WaitingOn>,
     pub sys: bool,
     pub live: bool,
+    pub attached: bool,
     pub kill: Option<f64>,
     pub a: f64,
     pub b: f64,
@@ -116,6 +128,8 @@ pub struct Lane {
     /// Exact turn spans (the agent held the floor), minutes, merged across the lane's
     /// transcripts; a live turn runs to `now`. Not in the reference payload.
     pub work: Vec<(f64, f64)>,
+    /// Background shell, subagent, and operator-wait spans, window minutes, sorted by start.
+    pub activities: Vec<ActivitySpan>,
     pub events: Vec<Event>,
     /// Every parsed row, time-sorted; epoch seconds.
     pub rows: Vec<Row>,
@@ -127,6 +141,19 @@ impl Lane {
         let base_name = tx_client::remote::split_target(&self.name)
             .map_or(self.name.as_str(), |(_, agent)| agent);
         SUFFIX_RX.replace(base_name, "") == ASSISTANT_NAME
+    }
+
+    /// Routing target for tmux / remote commands: `<host>:<name>` when remote, else `<name>`.
+    pub fn target(&self) -> String {
+        match &self.host {
+            Some(host) => format!("{host}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Plain host label for display and filtering (`"local"` or the remote host name).
+    pub fn host_label(&self) -> &str {
+        self.host.as_deref().unwrap_or("local")
     }
 }
 
@@ -228,15 +255,77 @@ impl Payload {
         })
     }
 
-    /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under a
-    /// distinct `⇄ <remote_tag>` group with `<host>:<name>` lane labels. Timestamps are shifted
-    /// from the remote payload's `epoch_ms` into `self.epoch`.
+    /// Extended JSON shape for cross-host sync (`tx _timeline-json --extended`), adding exact
+    /// turn spans (`work`), `waiting` (needs-you), `waiting_on`, and `metadata` on top of
+    /// [`Self::to_json`] so local and remote lanes render with identical fidelity.
+    pub fn to_remote_json(&self) -> Value {
+        let mut value = self.to_json();
+        if let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+            for (session, lane) in sessions.iter_mut().zip(&self.lanes) {
+                let Some(object) = session.as_object_mut() else {
+                    continue;
+                };
+                object.insert(
+                    "work".into(),
+                    Value::Array(
+                        lane.work
+                            .iter()
+                            .map(|(start, end)| json!([start, end]))
+                            .collect(),
+                    ),
+                );
+                if !lane.activities.is_empty() {
+                    object.insert(
+                        "activities".into(),
+                        Value::Array(
+                            lane.activities
+                                .iter()
+                                .map(|span| json!([span.kind.as_str(), span.start, span.end]))
+                                .collect(),
+                        ),
+                    );
+                }
+                object.insert("waiting".into(), Value::Bool(lane.waiting));
+                if let Some(waiting_on) = lane.waiting_on {
+                    object.insert("waiting_on".into(), json!(waiting_on));
+                }
+                let mut metadata = serde_json::Map::new();
+                if let Some(model) = &lane.metadata.model {
+                    metadata.insert("model".into(), json!(model));
+                }
+                if let Some(effort) = &lane.metadata.effort {
+                    metadata.insert("effort".into(), json!(effort));
+                }
+                if let Some(context_tokens) = lane.metadata.context_tokens {
+                    metadata.insert("context_tokens".into(), json!(context_tokens));
+                }
+                if let Some(context_window) = lane.metadata.context_window {
+                    metadata.insert("context_window".into(), json!(context_window));
+                }
+                if !metadata.is_empty() {
+                    object.insert("metadata".into(), Value::Object(metadata));
+                }
+                if !lane.tags.is_empty() {
+                    object.insert("tags".into(), json!(lane.tags));
+                }
+                if let Some(parent_sid) = &lane.parent_sid {
+                    object.insert("parent_sid".into(), json!(parent_sid));
+                }
+            }
+        }
+        value
+    }
+
+    /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under each
+    /// lane's own remote group (`g`), storing `host = Some(host_name)` separately from `name` and
+    /// `tags`. Timestamps are shifted from the remote payload's `epoch_ms` into `self.epoch`.
     pub fn merge_remote_json(
         &mut self,
         host_name: &str,
-        remote_tag: &str,
         raw: &Value,
         waiting_targets: &HashSet<String>,
+        remote_waiting_on: &HashMap<String, WaitingOn>,
+        remote_tags: &HashMap<String, Vec<String>>,
     ) {
         let Some(remote_epoch_ms) = raw.get("epoch_ms").and_then(Value::as_f64) else {
             return;
@@ -249,13 +338,6 @@ impl Payload {
         }
         let remote_epoch = remote_epoch_ms / 1000.0;
         let shift = (remote_epoch - self.epoch) / 60.0;
-        let group_key = format!("⇄ {remote_tag}");
-        if !self.groups.iter().any(|group| group.key == group_key) {
-            self.groups.push(Group {
-                key: group_key.clone(),
-                cube: 45,
-            });
-        }
 
         let base_index = self.lanes.len();
         let parse_spans = |value: Option<&Value>| -> Vec<(f64, f64)> {
@@ -282,12 +364,78 @@ impl Payload {
                 .and_then(Value::as_str)
                 .unwrap_or(remote_name);
             let qualified_name = format!("{host_name}:{remote_name}");
+            let remote_group = session
+                .get("g")
+                .and_then(Value::as_str)
+                .filter(|group| !group.is_empty())
+                .unwrap_or(remote_name)
+                .to_owned();
+            if !self.groups.iter().any(|group| group.key == remote_group) {
+                self.groups.push(Group {
+                    cube: tag_cube(&remote_group),
+                    key: remote_group.clone(),
+                });
+            }
+            let tags: Vec<String> = session
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|tag| !tag.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|items| !items.is_empty())
+                .or_else(|| remote_tags.get(&qualified_name).cloned())
+                .unwrap_or_else(|| vec![remote_group.clone()]);
             let a = session.get("a").and_then(Value::as_f64).unwrap_or(0.0) + shift;
-            let b = session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift;
+            let b = (session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift).max(a);
             let kill = session.get("kill").and_then(Value::as_f64).map(|value| value + shift);
             let segs = parse_spans(session.get("segs"));
             let fsegs = parse_spans(session.get("fsegs"));
-            let work = fsegs.clone();
+            let work = match session.get("work") {
+                Some(work_value) => parse_spans(Some(work_value)),
+                None => fsegs.clone(),
+            };
+            let activities = session
+                .get("activities")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|entry| {
+                            let fields = entry.as_array()?;
+                            let kind = ActivityKind::parse(fields.first()?.as_str()?)?;
+                            let start = fields.get(1)?.as_f64()? + shift;
+                            let end = fields.get(2)?.as_f64()? + shift;
+                            Some(ActivitySpan { kind, start, end })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let metadata = session
+                .get("metadata")
+                .and_then(Value::as_object)
+                .map(|object| Metadata {
+                    model: object.get("model").and_then(Value::as_str).map(str::to_owned),
+                    effort: object.get("effort").and_then(Value::as_str).map(str::to_owned),
+                    context_tokens: object.get("context_tokens").and_then(Value::as_u64),
+                    context_window: object.get("context_window").and_then(Value::as_u64),
+                })
+                .unwrap_or_default();
+            let waiting_on = session
+                .get("waiting_on")
+                .and_then(|value| serde_json::from_value::<WaitingOn>(value.clone()).ok())
+                .or_else(|| remote_waiting_on.get(&qualified_name).copied());
+            let waiting = session
+                .get("waiting")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    waiting_on.is_some_and(WaitingOn::needs_operator)
+                        || waiting_targets.contains(&qualified_name)
+                });
             let events = session
                 .get("ev")
                 .and_then(Value::as_array)
@@ -317,16 +465,25 @@ impl Payload {
                 })
                 .unwrap_or_default();
 
+            let parent_sid = session
+                .get("parent_sid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{host_name}__{value}"));
+
             self.lanes.push(Lane {
                 sid: format!("{host_name}__{remote_sid}"),
-                name: qualified_name.clone(),
-                group: group_key.clone(),
+                name: remote_name.to_owned(),
+                host: Some(host_name.to_owned()),
+                group: remote_group,
+                tags,
+                parent_sid,
                 meta: session
                     .get("meta")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                metadata: Metadata::default(),
+                metadata,
                 blurb: session
                     .get("blurb")
                     .and_then(Value::as_str)
@@ -337,15 +494,18 @@ impl Payload {
                     .and_then(Value::as_str)
                     .unwrap_or("idle")
                     .to_owned(),
-                waiting: waiting_targets.contains(&qualified_name),
+                waiting,
+                waiting_on,
                 sys: session.get("sys").and_then(Value::as_u64) == Some(1),
                 live: session.get("live").and_then(Value::as_u64) == Some(1),
+                attached: false,
                 kill,
                 a,
                 b,
                 segs,
                 fsegs,
                 work,
+                activities,
                 events,
                 rows: Vec::new(),
             });
@@ -391,8 +551,109 @@ impl Payload {
                 });
             }
         }
+        self.resolve_cross_host_edges();
         if let Some(remote_t1) = raw.get("t1").and_then(Value::as_f64) {
             self.t1 = self.t1.max(remote_t1 + shift);
+        }
+    }
+
+    /// Overlays live agent state from `<host>.json` onto matching remote lanes so pushed
+    /// transitions appear immediately without waiting for the next remote timeline snapshot.
+    pub fn apply_live_remote_states(
+        &mut self,
+        cached: &[tx_client::remote::CachedRemoteAgent],
+        now: f64,
+    ) {
+        let by_sid: HashMap<String, &Agent> = cached
+            .iter()
+            .map(|entry| (format!("{}__{}", entry.host, entry.agent.id), &entry.agent))
+            .collect();
+        let by_target: HashMap<&str, &Agent> = cached
+            .iter()
+            .map(|entry| (entry.target.as_str(), &entry.agent))
+            .collect();
+        let epoch = self.epoch;
+        let now_minutes = round2((now - epoch) / 60.0);
+        for lane in &mut self.lanes {
+            let target = lane.target();
+            let Some(agent) = by_sid
+                .get(&lane.sid)
+                .or_else(|| lane.live.then(|| by_target.get(target.as_str())).flatten())
+                .copied()
+            else {
+                continue;
+            };
+            if lane.parent_sid.is_none()
+                && let (Some(host), Some(parent_id)) = (&lane.host, &agent.parent_id)
+            {
+                let scoped = format!("{host}__{parent_id}");
+                if scoped != lane.sid {
+                    lane.parent_sid = Some(scoped);
+                }
+            }
+            lane.live = agent.state != LlmEngineState::Ended;
+            lane.state = agent.state.as_str().to_owned();
+            lane.waiting = lane.live && agent.needs_operator();
+            lane.waiting_on = (agent.state == LlmEngineState::Waiting)
+                .then_some(agent.waiting_on)
+                .flatten();
+            if agent.state == LlmEngineState::Working {
+                let activity = agent.last_activity_at.unwrap_or(agent.last_modified_at);
+                let start = round2(((activity - epoch) / 60.0).max(0.0));
+                if now_minutes > start {
+                    match lane.work.last_mut() {
+                        Some(last) if start <= last.1 + 0.05 => last.1 = last.1.max(now_minutes),
+                        _ => lane.work.push((start, now_minutes)),
+                    }
+                    lane.b = lane.b.max(now_minutes);
+                    self.t1 = self.t1.max(now_minutes);
+                }
+            }
+        }
+    }
+
+    /// Resolves unresolved peer-message sender tokens (`from == None`) across all local and
+    /// merged remote lanes so cross-host peer messages draw lane-to-lane arrows.
+    fn resolve_cross_host_edges(&mut self) {
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, lane) in self.lanes.iter().enumerate() {
+            let target = lane.target();
+            let target_base = SUFFIX_RX.replace(&target, "").into_owned();
+            if target_base != target {
+                by_name.entry(target).or_default().push(index);
+            }
+            by_name.entry(target_base).or_default().push(index);
+            if lane.host.is_some() {
+                let bare_base = SUFFIX_RX.replace(&lane.name, "").into_owned();
+                if bare_base != lane.name {
+                    by_name.entry(lane.name.clone()).or_default().push(index);
+                }
+                by_name.entry(bare_base).or_default().push(index);
+            }
+        }
+        for edge in &mut self.edges {
+            if edge.from.is_some() || edge.kind != EdgeKind::Message {
+                continue;
+            }
+            let Some(candidates) = by_name.get(&edge.token) else {
+                continue;
+            };
+            let at = edge.at;
+            let started = |index: &&usize| self.lanes[**index].a <= at;
+            let alive = |index: &&usize| self.lanes[**index].kill.is_none_or(|kill| at <= kill);
+            edge.from = candidates
+                .iter()
+                .filter(started)
+                .filter(alive)
+                .max_by(|left, right| self.lanes[**left].a.total_cmp(&self.lanes[**right].a))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .filter(started)
+                        .max_by(|left, right| self.lanes[**left].a.total_cmp(&self.lanes[**right].a))
+                })
+                .or_else(|| candidates.first())
+                .copied();
         }
     }
 }
@@ -429,6 +690,127 @@ fn work_spans(
         .filter(|(_, close)| minutes(*close) >= 0.0)
         .map(|(start, close)| (round2(minutes(start).max(0.0)), round2(minutes(close))))
         .collect()
+}
+
+/// Live counts of active background tasks reported on the agent record (`waiting_on` plus
+/// engine `active_shells` / `active_subagents`).
+fn live_activity_counts(primary: &Agent, live: bool) -> (bool, u32, u32) {
+    if !live {
+        return (false, 0, 0);
+    }
+    let waiting_on = (primary.state == LlmEngineState::Waiting)
+        .then_some(primary.waiting_on)
+        .flatten();
+    let operator = primary.needs_operator();
+    let engine_list_len = |key: &str| -> u32 {
+        primary
+            .ext
+            .get(primary.engine.as_str())
+            .and_then(|block| block.get(key))
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len() as u32)
+    };
+    let shells = waiting_on
+        .map_or(0, |value| value.shells)
+        .max(engine_list_len(tx_core::engine::ACTIVE_SHELLS_KEY));
+    let subagents = waiting_on
+        .map_or(0, |value| value.subagents)
+        .max(engine_list_len("active_subagents"));
+    (operator, shells, subagents)
+}
+
+/// The lane's background shell, subagent, and operator-wait spans in window minutes.
+fn activity_spans(
+    activity_logs: &[Activities],
+    primary: &Agent,
+    live: bool,
+    end: f64,
+    now: f64,
+    minutes: &impl Fn(f64) -> f64,
+) -> Vec<ActivitySpan> {
+    let (live_operator, live_shells, live_subagents) = live_activity_counts(primary, live);
+    let mut spans: Vec<ActivitySpan> = Vec::new();
+    let mut open_operator = 0u32;
+    let mut open_shells = 0u32;
+    let mut open_subagents = 0u32;
+
+    for log in activity_logs {
+        spans.extend(log.spans.iter().cloned());
+        for open in log.open.values() {
+            let live_confirmed = match open.kind {
+                ActivityKind::Operator => {
+                    open_operator += 1;
+                    live_operator
+                }
+                ActivityKind::Shell => {
+                    open_shells += 1;
+                    live_shells > 0
+                }
+                ActivityKind::Subagent => {
+                    open_subagents += 1;
+                    live_subagents > 0
+                }
+            };
+            let close = if live_confirmed {
+                end.min(now)
+            } else {
+                end.min(log.last_at + HOLD_CAP_S).min(now)
+            };
+            if close > open.start {
+                spans.push(ActivitySpan {
+                    kind: open.kind,
+                    start: open.start,
+                    end: close,
+                });
+            }
+        }
+    }
+
+    // If live hooks report waiting_on before the transcript flushes a matching open entry,
+    // synthesize the missing active span(s) from the record's latest activity timestamp to now.
+    let synthetic_start = primary
+        .last_activity_at
+        .unwrap_or(primary.last_modified_at)
+        .min(now);
+    if now > synthetic_start {
+        if live_operator && open_operator == 0 {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Operator,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+        for _ in open_shells..live_shells {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Shell,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+        for _ in open_subagents..live_subagents {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Subagent,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+    }
+
+    let mut converted: Vec<ActivitySpan> = spans
+        .into_iter()
+        .filter(|span| minutes(span.end) >= 0.0 && span.end > span.start)
+        .map(|span| ActivitySpan {
+            kind: span.kind,
+            start: round2(minutes(span.start).max(0.0)),
+            end: round2(minutes(span.end)),
+        })
+        .collect();
+    converted.sort_by(|left, right| {
+        left.start
+            .total_cmp(&right.start)
+            .then_with(|| left.end.total_cmp(&right.end))
+    });
+    converted
 }
 
 /// xterm-256 index → `#rrggbb` (the reference's `_cube_to_hex`).
@@ -593,6 +975,7 @@ struct LaneSeed {
 struct LaneData {
     rows: Vec<Row>,
     turns: Vec<Turns>,
+    activities: Vec<Activities>,
     peers: Vec<super::cache::Peer>,
 }
 
@@ -625,7 +1008,9 @@ impl Builder {
         let mut records: Vec<&Agent> = everyone
             .iter()
             .filter(|session| !session.tags.iter().any(|tag| tag == "temporary"))
-            .filter(|session| activity_at(session) >= cut || session.created_at >= cut)
+            .filter(|session| {
+                is_alive(session) || activity_at(session) >= cut || session.created_at >= cut
+            })
             .collect();
         records.sort_by(|left, right| left.created_at.total_cmp(&right.created_at));
         let mut seeds: Vec<LaneSeed> = Vec::new();
@@ -671,6 +1056,7 @@ impl Builder {
         let mut data = LaneData {
             rows: Vec::new(),
             turns: Vec::new(),
+            activities: Vec::new(),
             peers: Vec::new(),
         };
         let mut seen = HashSet::new();
@@ -680,6 +1066,7 @@ impl Builder {
             {
                 data.rows.extend_from_slice(self.cache.rows(path));
                 data.turns.extend(self.cache.turns(path).cloned());
+                data.activities.extend(self.cache.activities(path).cloned());
                 data.peers.extend_from_slice(self.cache.peers(path));
             }
         }
@@ -717,7 +1104,16 @@ impl Builder {
         for seed in &seeds {
             seed_data.push(self.lane_data(seed, transcripts));
         }
-        for (seed, LaneData { rows, turns, peers }) in seeds.iter().zip(seed_data) {
+        for (
+            seed,
+            LaneData {
+                rows,
+                turns,
+                activities: activity_logs,
+                peers,
+            },
+        ) in seeds.iter().zip(seed_data)
+        {
             let records = &seed.records;
             let tags: HashSet<&str> = records
                 .iter()
@@ -780,6 +1176,14 @@ impl Builder {
                 fsegs.push((0.0, 1.0));
             }
             let work = work_spans(&turns, kill.unwrap_or(now), now, &minutes);
+            let activities = activity_spans(
+                &activity_logs,
+                primary,
+                live,
+                kill.unwrap_or(now),
+                now,
+                &minutes,
+            );
 
             let mut events = Vec::new();
             let mut per_minute: HashMap<i64, usize> = HashMap::new();
@@ -878,6 +1282,14 @@ impl Builder {
             } else {
                 "killed".to_owned()
             };
+            let waiting_on = (live && primary.state == LlmEngineState::Waiting)
+                .then_some(primary.waiting_on)
+                .flatten();
+            let meta_state = if live {
+                state_display(primary.state, primary.waiting_on)
+            } else {
+                "killed".to_owned()
+            };
             let blurb = cap(first_user, BLURB_CAP);
             let (model, effort) = launch_options(primary);
             let metadata = transcript_on_disk(transcripts, primary)
@@ -885,14 +1297,45 @@ impl Builder {
                 .cloned()
                 .unwrap_or_default()
                 .with_launch_fallback(model.as_deref(), effort.as_deref());
-            let waiting = live
-                && primary.state == LlmEngineState::Idle
-                && primary.idle_reason == Some(IdleReason::Waiting);
+            let latest_activity = records
+                .iter()
+                .flat_map(|record| {
+                    record
+                        .last_activity_at
+                        .into_iter()
+                        .chain(std::iter::once(record.created_at))
+                })
+                .fold(times[times.len() - 1], f64::max);
+            let lane_start = round2(minutes(times[0]).max(0.0));
+            let lane_end = round2(minutes(latest_activity)).max(lane_start);
+            let waiting = live && primary.needs_operator();
+            let mut lane_tags: Vec<String> = primary.tags.clone();
+            for record in records {
+                for tag in &record.tags {
+                    if !lane_tags.contains(tag) {
+                        lane_tags.push(tag.clone());
+                    }
+                }
+            }
+            let own_ids: HashSet<&str> = records
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect();
+            let raw_parent_id = records.iter().find_map(|record| {
+                record
+                    .parent_id
+                    .as_ref()
+                    .map(|parent| parent.as_str())
+                    .filter(|parent| !own_ids.contains(parent))
+            });
             lanes.push(Lane {
                 sid: primary.id.to_string(),
                 name: seed.name.clone(),
+                host: None,
                 group: session_group(primary, &by_id),
-                meta: format!("{} · {state} · {message_count} msgs", engines.join("/")),
+                tags: lane_tags,
+                parent_sid: raw_parent_id.map(str::to_owned),
+                meta: format!("{} · {meta_state} · {message_count} msgs", engines.join("/")),
                 metadata,
                 blurb: if blurb.is_empty() {
                     "(no user messages recorded)".to_owned()
@@ -901,14 +1344,17 @@ impl Builder {
                 },
                 state,
                 waiting,
+                waiting_on,
                 sys: tags.contains("tx-system"),
                 live,
+                attached: false,
                 kill: kill.map(|at| round2(minutes(at))),
-                a: round2(minutes(times[0]).max(0.0)),
-                b: round2(minutes(times[times.len() - 1])),
+                a: lane_start,
+                b: lane_end,
                 segs,
                 fsegs,
                 work,
+                activities,
                 events,
                 rows,
             });
@@ -927,6 +1373,16 @@ impl Builder {
                 by_name.entry(seed.name.clone()).or_default().push(index);
             }
             by_name.entry(base).or_default().push(index);
+        }
+        // Normalize `parent_sid` to the resolved parent lane's primary `sid` when the parent
+        // belongs to a merged resume chain in this payload.
+        let lane_sids: Vec<String> = lanes.iter().map(|lane| lane.sid.clone()).collect();
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            if let Some(parent_id) = lane.parent_sid.as_deref()
+                && let Some(&parent_index) = by_id.get(parent_id)
+            {
+                lane.parent_sid = (parent_index != index).then(|| lane_sids[parent_index].clone());
+            }
         }
         let lanes_ref = &lanes;
         let sender = |token: &str, at: f64| -> Option<usize> {
@@ -1119,5 +1575,330 @@ mod tests {
         assert_eq!(tag_cube(""), 210);
         assert_eq!(tag_cube("llm"), 167);
         assert_eq!(tag_cube("nvim"), 80);
+    }
+
+    #[test]
+    fn remote_extended_json_preserves_work_waiting_metadata_and_cross_host_arrows() {
+        let mut local = Payload {
+            epoch: 1_000.0,
+            t1: 20.0,
+            days: Vec::new(),
+            groups: vec![Group {
+                key: "local".into(),
+                cube: 210,
+            }],
+            lanes: vec![Lane {
+                sid: "loc-1".into(),
+                name: "local-dev".into(),
+                host: None,
+                group: "local".into(),
+                tags: vec!["local".into()],
+                parent_sid: None,
+                meta: "antigravity · working · 2 msgs".into(),
+                metadata: Metadata::default(),
+                blurb: "hi".into(),
+                state: "working".into(),
+                waiting: false,
+                waiting_on: None,
+                sys: false,
+                live: true,
+                attached: false,
+                kill: None,
+                a: 1.0,
+                b: 20.0,
+                segs: vec![(1.0, 20.0)],
+                fsegs: vec![(1.0, 20.0)],
+                work: vec![(1.0, 5.0)],
+                activities: Vec::new(),
+                events: Vec::new(),
+                rows: Vec::new(),
+            }],
+            edges: Vec::new(),
+        };
+
+        let remote = Payload {
+            epoch: 1_000.0,
+            t1: 25.0,
+            days: Vec::new(),
+            groups: vec![Group {
+                key: "work".into(),
+                cube: 100,
+            }],
+            lanes: vec![Lane {
+                sid: "rem-1".into(),
+                name: "remote-agy".into(),
+                host: None,
+                group: "work".into(),
+                tags: vec!["work".into(), "extra".into()],
+                parent_sid: Some("rem-parent".into()),
+                meta: "antigravity · waiting · 1 shell · 4 msgs".into(),
+                metadata: Metadata {
+                    model: Some("gemini-4-neon".into()),
+                    effort: Some("high".into()),
+                    context_tokens: Some(12_000),
+                    context_window: Some(1_000_000),
+                },
+                blurb: "run tests".into(),
+                state: "waiting".into(),
+                waiting: false,
+                waiting_on: Some(WaitingOn::new(1, 0)),
+                sys: false,
+                live: true,
+                attached: false,
+                kill: None,
+                a: 2.0,
+                b: 25.0,
+                segs: vec![(2.0, 25.0)],
+                fsegs: vec![(2.0, 25.0)],
+                work: vec![(2.0, 4.0), (10.0, 12.0)],
+                activities: vec![ActivitySpan {
+                    kind: ActivityKind::Shell,
+                    start: 3.95,
+                    end: 10.0,
+                }],
+                events: Vec::new(),
+                rows: Vec::new(),
+            }],
+            edges: vec![Edge {
+                at: 10.0,
+                from: None,
+                to: 0,
+                token: "local-dev".into(),
+                snippet: "check this".into(),
+                kind: EdgeKind::Message,
+            }],
+        };
+
+        let extended = remote.to_remote_json();
+        local.merge_remote_json(
+            "studio",
+            &extended,
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+
+        assert_eq!(local.lanes.len(), 2);
+        let merged = &local.lanes[1];
+        assert_eq!(merged.name, "remote-agy");
+        assert_eq!(merged.host.as_deref(), Some("studio"));
+        assert_eq!(merged.target(), "studio:remote-agy");
+        assert_eq!(merged.group, "work");
+        assert_eq!(merged.tags, vec!["work", "extra"]);
+        assert_eq!(merged.parent_sid.as_deref(), Some("studio__rem-parent"));
+        assert!(local.groups.iter().any(|group| group.key == "work"));
+        assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
+        assert_eq!(
+            merged.activities,
+            vec![ActivitySpan {
+                kind: ActivityKind::Shell,
+                start: 3.95,
+                end: 10.0,
+            }]
+        );
+        assert_eq!(merged.metadata.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(merged.metadata.effort.as_deref(), Some("high"));
+        assert_eq!(merged.metadata.context_tokens, Some(12_000));
+        assert_eq!(merged.waiting_on, Some(WaitingOn::new(1, 0)));
+        // Cross-host edge from local-dev (lane 0) to studio:remote-agy (lane 1) is resolved!
+        assert_eq!(local.edges.len(), 1);
+        assert_eq!(local.edges[0].from, Some(0));
+        assert_eq!(local.edges[0].to, 1);
+    }
+
+    #[test]
+    fn old_transcript_and_respawn_activity_keep_non_negative_span_and_live_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_transcript = dir.path().join("old.jsonl");
+        // Transcript row from 2026-10-01T10:00:00Z (20 days before `now`).
+        std::fs::write(
+            &old_transcript,
+            "{\"type\":\"user\",\"timestamp\":\"2026-10-01T10:00:00Z\",\"message\":{\"content\":\"old msg\"}}\n",
+        )
+        .unwrap();
+
+        let now = clock::parse_iso("2026-10-21T12:00:00Z").unwrap();
+        let old_created = clock::parse_iso("2026-10-01T09:00:00Z").unwrap();
+        let recent_respawn = now - 60.0;
+
+        let make_agent = |id: &str,
+                          name: &str,
+                          last_modified_at: f64,
+                          last_activity_at: Option<f64>| {
+            Agent::from_json(
+                &json!({
+                    "version": 2,
+                    "id": id,
+                    "name": name,
+                    "engine": "claude",
+                    "working_directory": "/tmp",
+                    "roles": [],
+                    "state": "idle",
+                    "created_at": old_created,
+                    "last_modified_at": last_modified_at,
+                    "last_activity_at": last_activity_at,
+                    "tags": ["sen"],
+                    "parent_id": null,
+                    "ext": {}
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        // 1. Live agent idle > 14 days with transcript rows older than epoch (like senscience-service-manager).
+        let ancient_live = make_agent("a1", "senscience-service-manager", old_created, None);
+        // 2. Live agent with old transcript that was just respawned (`last_activity_at = now - 60s`).
+        let respawned = make_agent("a2", "respawned-agent", recent_respawn, Some(recent_respawn));
+
+        let mut transcript_map = Transcripts::new();
+        transcript_map.insert(ancient_live.id.clone(), old_transcript.clone());
+        transcript_map.insert(respawned.id.clone(), old_transcript);
+
+        let mut builder = Builder::new(dir.path().join("timeline"));
+        let mut built = builder.build(&[ancient_live, respawned], &transcript_map, 14.0, now);
+
+        let ancient_lane = built
+            .lanes
+            .iter()
+            .find(|lane| lane.name == "senscience-service-manager")
+            .expect("live agent older than days cutoff stays in payload");
+        assert_eq!(ancient_lane.a, 0.0);
+        assert!(
+            ancient_lane.b >= ancient_lane.a,
+            "lane.b must never be negative or below lane.a: a={}, b={}",
+            ancient_lane.a,
+            ancient_lane.b
+        );
+
+        let respawned_lane = built
+            .lanes
+            .iter()
+            .find(|lane| lane.name == "respawned-agent")
+            .expect("respawned agent stays in payload");
+        assert_eq!(respawned_lane.a, 0.0);
+        let expected_b = round2(built.minutes(recent_respawn));
+        assert_eq!(respawned_lane.b, expected_b);
+        assert!(respawned_lane.b >= built.minutes(now) - 30.0);
+
+        // Merging a remote payload with a stale negative `b` clamps `b >= a`.
+        let corrupt_remote = json!({
+            "epoch_ms": (built.epoch * 1000.0) as i64,
+            "t1": 100.0,
+            "days": [],
+            "groups": [],
+            "sessions": [{
+                "sid": "rem-old",
+                "id": "senscience-service-manager",
+                "g": "sen",
+                "meta": "claude · idle · 1 msgs",
+                "blurb": "old",
+                "state": "idle",
+                "sys": 0,
+                "live": 1,
+                "kill": null,
+                "a": 0.0,
+                "b": -500.0,
+                "segs": [[0.0, 1.0]],
+                "fsegs": [[0.0, 1.0]],
+                "ev": []
+            }],
+            "edges": []
+        });
+        let mut cached_tags = HashMap::new();
+        cached_tags.insert(
+            "vps-test:senscience-service-manager".to_owned(),
+            vec!["sen".to_owned(), "service".to_owned()],
+        );
+        built.merge_remote_json(
+            "vps-test",
+            &corrupt_remote,
+            &HashSet::new(),
+            &HashMap::new(),
+            &cached_tags,
+        );
+        let merged = built
+            .lanes
+            .iter()
+            .find(|lane| lane.target() == "vps-test:senscience-service-manager")
+            .expect("remote lane merged");
+        assert_eq!(merged.name, "senscience-service-manager");
+        assert_eq!(merged.host.as_deref(), Some("vps-test"));
+        assert_eq!(merged.group, "sen");
+        assert_eq!(merged.tags, vec!["sen", "service"]);
+        assert!(merged.b >= merged.a, "merged remote b >= a: {:?}", (merged.a, merged.b));
+    }
+
+    #[test]
+    fn apply_live_remote_states_overrides_stale_timeline_state_and_extends_work() {
+        let epoch = 1_700_000_000.0;
+        let now = epoch + 600.0;
+        let mut payload = Payload {
+            epoch,
+            t1: 8.0,
+            days: Vec::new(),
+            groups: Vec::new(),
+            lanes: Vec::new(),
+            edges: Vec::new(),
+        };
+        let stale = json!({
+            "epoch_ms": (epoch * 1000.0) as i64,
+            "t1": 8.0,
+            "days": [],
+            "groups": [],
+            "sessions": [{
+                "sid": "a1",
+                "id": "worker",
+                "g": "dev",
+                "meta": "claude · idle · 4 msgs",
+                "blurb": "hi",
+                "state": "idle",
+                "sys": 0,
+                "live": 1,
+                "kill": null,
+                "a": 1.0,
+                "b": 5.0,
+                "segs": [[1.0, 5.0]],
+                "fsegs": [[1.0, 5.0]],
+                "work": [[1.0, 4.0]],
+                "ev": []
+            }],
+            "edges": []
+        });
+        payload.merge_remote_json(
+            "vps",
+            &stale,
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let agent = Agent::from_json(
+            &json!({
+                "version": 2,
+                "id": "a1",
+                "name": "worker",
+                "engine": "claude",
+                "working_directory": "/srv/repo",
+                "roles": [],
+                "state": "working",
+                "created_at": epoch + 60.0,
+                "last_modified_at": epoch + 540.0,
+                "last_activity_at": epoch + 540.0,
+                "tags": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cached = vec![tx_client::remote::CachedRemoteAgent {
+            host: "vps".to_owned(),
+            target: "vps:worker".to_owned(),
+            remote_tag: "remote:vps".to_owned(),
+            agent,
+        }];
+        payload.apply_live_remote_states(&cached, now);
+
+        let worker = &payload.lanes[0];
+        assert_eq!(worker.state, "working");
+        assert_eq!(worker.work, vec![(1.0, 4.0), (9.0, 10.0)]);
     }
 }

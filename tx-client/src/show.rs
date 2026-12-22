@@ -1,16 +1,18 @@
 //! Showing a session on the operator's terminal, for any plugin and the same in every list of
-//! agents (Enter, a, p): focus it — the pane already showing it, else a nested attach in the
-//! caller's pane when that is a host view's shell, else the terminal switched to it —, let the
-//! operator pick a pane to attach it into (attach-to), or nest-attach it in a full-screen popup.
-//! [`Ui::show_session`] is safe to call from inside the caller's own popup: focus and attach-to
-//! act at once (attach-to's key table outlives the popup), and the popup is opened from a
+//! agents (f, a, p): focus the pane already showing it, let the operator pick a pane to attach it
+//! into (attach-to), or nest-attach it in a full-screen popup. Open, a list's Enter, focuses it
+//! too, but a session no pane shows is nested in the caller's pane when that is a host view's
+//! shell, else the terminal is switched to it.
+//! [`Ui::show_session`] is safe to call from inside the caller's own popup: focus, open and
+//! attach-to act at once (attach-to's key table outlives the popup), and the popup is opened from a
 //! background `run-shell` that first closes the caller's popup: a client shows one popup at a
 //! time, and tmux silently drops a popup asked for while another is up.
 //!
-//! Attach-to is the key table [`TABLE`] (`plugins/ide/keys/ide.tmux`): h/j/k/l, the arrows, and a click
+//! Attach-to is the key table [`TABLE`] (`plugins/ui/keys/ui.tmux`): h/j/k/l, the arrows, and a click
 //! pick a pane, Enter or a pane number attaches there; Esc / q leave.
 
-use crate::tmux::{Ui, popup_args, shell_quote};
+use crate::tmux::{OuterClient, Ui, popup_args, shell_quote};
+use crate::views::HOME_FLOOR_OPTION;
 
 /// Foreground commands of a pane that may be replaced by a nested attach.
 pub const HOSTING_COMMANDS: [&str; 6] = ["zsh", "bash", "sh", "fish", "dash", "tmux"];
@@ -18,19 +20,21 @@ pub const HOSTING_COMMANDS: [&str; 6] = ["zsh", "bash", "sh", "fish", "dash", "t
 pub const TABLE: &str = "tx-attach-to";
 /// Global option: the session attach-to attaches; the table's Enter reads it.
 pub const SESSION_OPTION: &str = "@tx-attach-to-session";
-/// Attach-to's message, a format; `plugins/ide/keys/ide.tmux` shows the same text after every key.
+/// Attach-to's message, a format; `plugins/ui/keys/ui.tmux` shows the same text after every key.
 pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels";
 /// Seconds [`Ui::show_popup`] gives a caller running in a popup to exit before closing it.
 const CALLER_EXIT: &str = "0.05";
-/// A session popup covers the whole terminal.
+/// A session popup fills the usable window.
 const POPUP_SIZE: &str = "100%";
 
 /// How a session is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
-    /// Move the terminal to the pane already showing it, else open it from the caller's pane
-    /// ([`Ui::open_session`]).
+    /// Move the terminal to the pane already showing it ([`Ui::focus_session`]). With no such
+    /// pane nothing moves, and the reason is the error.
     Focus,
+    /// Focus it, else open it from the caller's pane ([`Ui::open_session`]).
+    Open,
     /// The operator picks a pane, the session is attached there.
     AttachTo,
     /// Nest-attach it in a popup over the terminal.
@@ -41,6 +45,7 @@ impl Show {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "focus" => Some(Self::Focus),
+            "open" => Some(Self::Open),
             "attach-to" => Some(Self::AttachTo),
             "popup" => Some(Self::Popup),
             _ => None,
@@ -50,15 +55,23 @@ impl Show {
     pub fn name(self) -> &'static str {
         match self {
             Self::Focus => "focus",
+            Self::Open => "open",
             Self::AttachTo => "attach-to",
             Self::Popup => "popup",
         }
     }
 }
 
+/// Resolved outer terminal client/view and the pane in that view that [`Ui::open_session`] and
+/// [`Ui::start_attach_to`] act on.
+struct ViewTarget {
+    outer: Option<OuterClient>,
+    pane: Option<String>,
+}
+
 impl Ui {
     /// Show `session` on the terminal `client` (possibly a nested client) is shown on. `pane` is
-    /// where the caller was opened: the pane focus may nest into, and attach-to starts on (else
+    /// where the caller was opened: the pane open may nest into, and attach-to starts on (else
     /// the terminal's current one). `Err` is the reason, for the user.
     pub fn show_session(
         &self,
@@ -68,7 +81,8 @@ impl Ui {
         pane: Option<&str>,
     ) -> Result<(), String> {
         match show {
-            Show::Focus => self
+            Show::Focus => self.focus_session(client, session),
+            Show::Open => self
                 .focus_session(client, session)
                 .or_else(|_| self.open_session(client, session, pane)),
             Show::AttachTo => self.start_attach_to(client, session, pane),
@@ -76,38 +90,101 @@ impl Ui {
         }
     }
 
-    /// `session`, which no pane of this terminal's reach shows: a nested attach in `pane` when
-    /// that is a shell of a view built to host nested attaches (the home base, the tutor) and
-    /// `session` is not such a view itself, else the terminal switched to `session`.
+    /// `session`, which no pane of this terminal's reach shows: a nested attach in `pane` (walked
+    /// up to its hosting pane in the outer view when `client` or `pane` came from inside a nested
+    /// session) when that is a host view's shell, nested client, or home floor pane and `session`
+    /// is not such a view itself; else the terminal switched to `session`.
     pub fn open_session(
         &self,
         client: &str,
         session: &str,
         pane: Option<&str>,
     ) -> Result<(), String> {
-        let target = format!("={session}");
-        if let Some(pane) = pane.filter(|pane| self.takes_nested_attach(pane, session)) {
-            return self
-                .respawn_pane(pane, &self.nest_attach_command(&target))
-                .map_err(|error| error.to_string());
+        let view = self.resolve_view_target(client, pane);
+        if let Some(pane) = view
+            .pane
+            .as_deref()
+            .filter(|pane| self.takes_nested_attach(pane, session))
+        {
+            return self.attach_into(pane, session);
         }
-        let (outer, _) = self.outer_or_err(client)?;
-        self.run(&["switch-client", "-c", &outer, "-t", &target])
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let outer = view
+            .outer
+            .ok_or_else(|| "no terminal client".to_owned())?;
+        self.run(&[
+            "switch-client",
+            "-c",
+            &outer.client,
+            "-t",
+            &format!("={session}"),
+        ])
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+
+    /// Resolves `(client, pane)` to the outer terminal client/view and the pane inside that view.
+    /// When the caller ran inside a nested session (so `client` is nested or `pane` belongs to an
+    /// inner session), walks up to the hosting pane in the outer view rather than inspecting the
+    /// inner session's own pane.
+    fn resolve_view_target(&self, client: &str, pane: Option<&str>) -> ViewTarget {
+        let Some(outer) = self.resolve_outer_client(client) else {
+            return ViewTarget {
+                outer: None,
+                pane: pane.map(str::to_owned),
+            };
+        };
+        let resolved_pane = match pane {
+            Some(given) => match self.display_message("#S", Some(given)) {
+                Some(session) if session == outer.session => Some(given.to_owned()),
+                Some(session) => outer
+                    .hosting_pane
+                    .clone()
+                    .or_else(|| self.hosting_pane_in(&outer.session, &session)),
+                None => outer.hosting_pane.clone(),
+            },
+            None => outer.hosting_pane.clone(),
+        };
+        ViewTarget {
+            outer: Some(outer),
+            pane: resolved_pane,
+        }
+    }
+
+    /// The pane of `outer_session` that shows `inner_session`, directly or through sessions nested
+    /// in each other.
+    pub(crate) fn hosting_pane_in(&self, outer_session: &str, inner_session: &str) -> Option<String> {
+        let attachments = self.attachment_join();
+        let mut sessions = vec![inner_session];
+        let mut index = 0;
+        while let Some(&current) = sessions.get(index) {
+            for (_, location) in attachments.iter().filter(|(inner, _)| inner == current) {
+                if location.host == outer_session {
+                    return Some(location.pane_id.clone());
+                }
+                if !sessions.contains(&location.host.as_str()) {
+                    sessions.push(&location.host);
+                }
+            }
+            index += 1;
+        }
+        None
     }
 
     /// `pane` may be replaced by a nested attach of `session`: its session is a view that hosts
-    /// nested attaches, `session` is not such a view, and the pane runs a shell (or a nested
-    /// client). Never an agent's own pane, never an editor.
+    /// nested attaches, `session` is not such a view, and the pane is the home floor or runs a
+    /// shell / nested client. Never an agent's own pane, never an editor.
     fn takes_nested_attach(&self, pane: &str, session: &str) -> bool {
         let hosting_view = self
             .display_message("#S", Some(pane))
             .is_some_and(|host| self.hosts_nested_attaches(&host));
+        if !hosting_view || self.hosts_nested_attaches(session) {
+            return false;
+        }
+        if self.pane_option(pane, HOME_FLOOR_OPTION).is_some() {
+            return true;
+        }
         let command = self.display_message("#{pane_current_command}", Some(pane));
-        hosting_view
-            && !self.hosts_nested_attaches(session)
-            && command.is_some_and(|command| HOSTING_COMMANDS.contains(&command.as_str()))
+        command.is_some_and(|command| HOSTING_COMMANDS.contains(&command.as_str()))
     }
 
     fn outer_or_err(&self, client: &str) -> Result<(String, String), String> {
@@ -122,14 +199,17 @@ impl Ui {
         session: &str,
         pane: Option<&str>,
     ) -> Result<(), String> {
-        let (outer, outer_session) = self.outer_or_err(client)?;
-        let window = match pane {
+        let view = self.resolve_view_target(client, pane);
+        let outer = view
+            .outer
+            .ok_or_else(|| "no terminal client".to_owned())?;
+        let window = match view.pane {
             Some(pane) => {
-                self.select_window(pane);
-                self.select_pane(pane);
-                pane.to_owned()
+                self.select_window(&pane);
+                self.select_pane(&pane);
+                pane
             }
-            None => format!("={outer_session}:"),
+            None => format!("={}:", outer.session),
         };
         let border = self
             .quiet(&["show-option", "-gv", "@tx-picking-style"])
@@ -149,13 +229,27 @@ impl Ui {
             self.run(&[
                 "set-option",
                 "-t",
-                &format!("={outer_session}:"),
+                &format!("={}:", outer.session),
                 SESSION_OPTION,
                 session,
             ])
         })
-        .and_then(|_| self.run(&["switch-client", "-c", &outer, "-T", TABLE]))
-        .and_then(|_| self.run(&["display-message", "-c", &outer, "-d", "0", MESSAGE]))
+        .and_then(|_| {
+            self.run(&["switch-client", "-c", &outer.client, "-T", TABLE])
+        })
+        .and_then(|_| {
+            // Without a target the format reads the caller's session, not the terminal's.
+            self.run(&[
+                "display-message",
+                "-c",
+                &outer.client,
+                "-t",
+                &format!("={}:", outer.session),
+                "-d",
+                "0",
+                MESSAGE,
+            ])
+        })
         .map(drop)
         .map_err(|error| error.to_string())
     }
@@ -176,6 +270,18 @@ impl Ui {
         let footer = format!(" #[bold]{prefix} d#[nobold,dim] close, the session keeps running");
         let target = format!("={session}:");
         let shown = format!("={session}");
+        let area = self.popup_area(&outer).ok_or("no terminal client")?;
+        let attach = crate::tmux::popup_attach_command(&self.socket_text(), &shown);
+        let title = crate::theme::popup_title(title);
+        let popup = popup_args(
+            area,
+            &outer,
+            POPUP_SIZE,
+            POPUP_SIZE,
+            "C",
+            &["-E", "-T", &title, &attach],
+        )
+        .map_err(|error| error.to_string())?;
         let options = [
             ("status", "on".to_owned()),
             ("status-style", "bg=default,fg=default".to_owned()),
@@ -185,14 +291,14 @@ impl Ui {
             self.run(&["set-option", "-t", &target, option, value])
                 .map_err(|error| error.to_string())?;
         }
-        let attach = crate::tmux::popup_attach_command(&self.socket_text(), &shown);
-        let popup = popup_args(&outer, POPUP_SIZE, POPUP_SIZE, title, &attach);
-        let popup: Vec<&str> = popup.iter().map(String::as_str).collect();
         let mut script = vec![
             format!("sleep {CALLER_EXIT}"),
             self.shell_command(&["display-popup", "-C", "-c", &outer]),
-            self.shell_command(&popup),
+            self.shell_command(&popup.args()),
         ];
+        if let Some(cleanup) = popup.cleanup() {
+            script.push(self.shell_command(&cleanup));
+        }
         // The whole `status-format` array: unsetting only `[0]` blanks the global status line.
         for option in ["status", "status-style", "status-format"] {
             script.push(self.shell_command(&["set-option", "-u", "-t", &target, option]));
@@ -235,11 +341,11 @@ impl Ui {
 mod tests {
     use super::*;
 
-    const FRAGMENT: &str = include_str!("../../plugins/ide/keys/ide.tmux");
+    const FRAGMENT: &str = include_str!("../../plugins/ui/keys/ui.tmux");
 
     #[test]
     fn modes_round_trip() {
-        for show in [Show::Focus, Show::AttachTo, Show::Popup] {
+        for show in [Show::Focus, Show::Open, Show::AttachTo, Show::Popup] {
             assert_eq!(Show::parse(show.name()), Some(show));
         }
         assert_eq!(Show::parse("attach"), None);
@@ -251,5 +357,49 @@ mod tests {
         assert!(FRAGMENT.contains(&format!("bind -T {TABLE} Enter")));
         assert!(FRAGMENT.contains(&format!("bind -T {TABLE} Any")));
         assert!(FRAGMENT.contains(&format!("# unset: {SESSION_OPTION}")));
+    }
+
+    #[test]
+    fn open_session_nests_into_home_floor_pane_without_trailing_shell() {
+        let directory = tempfile::Builder::new()
+            .prefix("txfl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        if ui
+            .run(&["new-session", "-d", "-s", "home", "sleep", "60"])
+            .is_err()
+        {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        ui.set_session_option("home", crate::views::VIEW_OPTION, "1")
+            .unwrap();
+        ui.set_session_option("home", crate::views::KIND_OPTION, "home")
+            .unwrap();
+        ui.run(&["new-session", "-d", "-s", "target@vps", "sleep", "60"])
+            .unwrap();
+        let floor_pane = ui.display_message("#{pane_id}", Some("=home:")).unwrap();
+        ui.run(&["set-option", "-p", "-t", &floor_pane, HOME_FLOOR_OPTION, "1"])
+            .unwrap();
+
+        let result = ui.open_session("no-client", "target@vps", Some(&floor_pane));
+        let start_command = ui
+            .display_message("#{pane_start_command}", Some(&floor_pane))
+            .unwrap_or_default();
+        ui.quiet(&["kill-server"]);
+
+        result.unwrap();
+        assert!(
+            start_command.contains("exec tmux") && start_command.contains("=target@vps"),
+            "{start_command}"
+        );
     }
 }

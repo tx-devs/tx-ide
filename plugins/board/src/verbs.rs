@@ -28,11 +28,8 @@ const POPUP_LOCK: &str = "popup.lock";
 const BUILD_OPTION: &str = "@tx-board-build";
 const DEFAULT_SNAPSHOT_COLUMNS: u16 = 120;
 const DEFAULT_SNAPSHOT_ROWS: u16 = 40;
-/// prefix+b's popup, and its inside (less the border) that the resident's window is sized to.
 const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "34";
-const POPUP_INSIDE_COLUMNS: &str = "116";
-const POPUP_INSIDE_ROWS: &str = "32";
 
 const USAGE: &str = "\
 usage: tx board [--repo OWNER/NAME] [--cwd DIR] [--snapshot [--cols N] [--rows N] [--issues FILE] [--query Q] [--now EPOCH]]
@@ -386,14 +383,14 @@ fn ensure_resident(core: &TxCore, ui: &Ui, place: &Place) -> Result<String, Verb
                 .map_err(failed)?;
         }
     }
+    // The attaching terminal is the popup interior, already minus its border.
     ui.run(&[
-        "resize-window",
+        "set-option",
+        "-w",
         "-t",
         &format!("={session}:"),
-        "-x",
-        POPUP_INSIDE_COLUMNS,
-        "-y",
-        POPUP_INSIDE_ROWS,
+        "window-size",
+        "latest",
     ])
     .map_err(failed)?;
     Ok(session)
@@ -430,30 +427,20 @@ impl Verb for BoardOpen {
         };
         let command = tx_command(core, &[ATTACH_VERB, pane, client, path]);
         let title = tx_client::theme::popup_title(&format!("board {}", place.repository.slug()));
-        ui.run(&[
-            "display-popup",
-            "-c",
+        ui.popup(
             client,
-            "-E",
-            "-w",
             POPUP_COLUMNS,
-            "-h",
             POPUP_ROWS,
-            "-x",
-            "C",
-            "-y",
             "1",
-            "-T",
-            &title,
-            &command,
-        ])
+            &["-E", "-T", &title, &command],
+        )
         .map_err(failed)?;
         Ok(0)
     }
 }
 
 /// The popup is a client of a persistent resident board, so closing it keeps it warm. A show
-/// in the resident (Enter / a / p) is done once the attach returns, through tx-client
+/// in the resident (Enter / f / a / p) is done once the attach returns, through tx-client
 /// ([`Ui::show_session`], safe from inside this popup). `<pane> <client>` are where prefix+b
 /// was pressed; `<path>` the pane's directory, which names the repository.
 struct BoardAttach {
@@ -493,6 +480,8 @@ impl Verb for BoardAttach {
         lock.lock().map_err(failed)?;
         let session = ensure_resident(core, &ui, &place)?;
         drop(lock);
+        let _ = ui.set_session_option(&session, run::CLIENT_OPTION, client);
+        let _ = ui.set_session_option(&session, run::PANE_OPTION, pane);
         let status = ui
             .command(&["attach-session", "-t", &format!("={session}")])
             .stdin(Stdio::inherit())

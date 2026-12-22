@@ -11,8 +11,8 @@ floor's hook, its popups, the pane's next program, the other plugins' verbs it r
 
 ## The attach path
 
-`tx ui attach [VIEW]` belongs to the `ide` plugin, `plugins/ide`. VIEW is a home view's name,
-by default `plugins.ide.settings.default_view` (`home`); the steps below use `home`. It does
+`tx ui attach [VIEW]` belongs to the `ui` plugin, `plugins/ui`. VIEW is a home view's name,
+by default `plugins.ui.settings.default_view` (`home`); the steps below use `home`. It does
 three things:
 
 1. **Ensure the `home` view.** If there is no session named `home`, it creates one: a view of
@@ -163,7 +163,7 @@ keypress triggers nothing. Ctrl and Alt chords belong to tmux and never reach th
 | `n` | new agent, its directory preset to the selected project |
 | `x` | stop the selected agent (then `y`) |
 | `r` | resume an ended agent; restart a stopped assistant; retry a failed one |
-| `a` | the selected agent's artifacts |
+| `A` | the selected agent's artifacts |
 | `t`/`T` | the timeline |
 | `/` | ask the assistant one line |
 | `f` | find: filter by name, tag, project, branch or view |

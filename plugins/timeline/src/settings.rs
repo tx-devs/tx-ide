@@ -18,7 +18,12 @@ pub const DEFAULT_WINDOW: &str = "30m";
 pub struct Settings {
     /// Minutes.
     pub window: f64,
+    pub hide_inactive: bool,
     pub hide_ended: bool,
+    pub state_marker: bool,
+    pub engine_icons: bool,
+    pub attached_marker: bool,
+    pub host_column: bool,
     pub arrows: bool,
 }
 
@@ -38,17 +43,57 @@ pub fn declarations() -> Vec<Setting> {
             default: json!(DEFAULT_WINDOW),
         },
         Setting {
+            key: "hide_inactive",
+            section: "lanes",
+            label: "Hide inactive",
+            description: "Hide live agents whose last activity is outside the time window.",
+            kind: Kind::Toggle,
+            default: json!(false),
+        },
+        Setting {
             key: "hide_ended",
             section: "lanes",
-            label: "Hide ended lanes",
+            label: "Hide ended",
             description: "Hide lanes whose agents have all ended (the × lanes).",
+            kind: Kind::Toggle,
+            default: json!(false),
+        },
+        Setting {
+            key: "state_marker",
+            section: "lanes",
+            label: "State icons",
+            description: "Show the state icon (● working, ▲ needs you, ◷ waiting, ○ idle) on the left of each lane; the right-side gutter stays on.",
+            kind: Kind::Toggle,
+            default: json!(true),
+        },
+        Setting {
+            key: "engine_icons",
+            section: "lanes",
+            label: "Engine icons",
+            description: "Show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name.",
+            kind: Kind::Toggle,
+            default: json!(true),
+        },
+        Setting {
+            key: "attached_marker",
+            section: "lanes",
+            label: "Attached icons",
+            description: "Show the attached icon (◫) beside lanes that have an attached tmux client.",
+            kind: Kind::Toggle,
+            default: json!(true),
+        },
+        Setting {
+            key: "host_column",
+            section: "lanes",
+            label: "Host column",
+            description: "Show a plain host column beside each lane name when remote hosts are active.",
             kind: Kind::Toggle,
             default: json!(false),
         },
         Setting {
             key: "arrows",
             section: "details",
-            label: "Message arrows",
+            label: "Arrows",
             description: "Draw message and spawn arrows between lanes (a selected one always shows).",
             kind: Kind::Toggle,
             default: json!(true),
@@ -87,7 +132,12 @@ impl Settings {
             .ok_or_else(|| bad("window", "a duration like 30m, 2h or 1d", get("window")))?;
         Ok(Self {
             window,
+            hide_inactive: toggle("hide_inactive")?,
             hide_ended: toggle("hide_ended")?,
+            state_marker: toggle("state_marker")?,
+            engine_icons: toggle("engine_icons")?,
+            attached_marker: toggle("attached_marker")?,
+            host_column: toggle("host_column")?,
             arrows: toggle("arrows")?,
         })
     }
@@ -115,7 +165,12 @@ mod tests {
             settings,
             Ok(Settings {
                 window: 120.0,
+                hide_inactive: false,
                 hide_ended: false,
+                state_marker: true,
+                engine_icons: true,
+                attached_marker: true,
+                host_column: false,
                 arrows: false,
             })
         );

@@ -198,7 +198,7 @@ fn header_line(home: &Home, width: usize, logo_above: bool) -> Line<'static> {
         .filter(|agent| agent.state != LlmEngineState::Ended)
         .count();
     let waiting = agents()
-        .filter(|agent| agent.state == LlmEngineState::Idle && agent.waiting)
+        .filter(|agent| agent.state == LlmEngineState::Waiting && agent.waiting)
         .count();
     let ended_today = agents()
         .filter(|agent| agent.state == LlmEngineState::Ended && context.now - agent.age_at <= DAY)
@@ -248,10 +248,11 @@ fn row_lines(row: &Row<'_>, context: &Context) -> Vec<Line<'static>> {
             let path_text = project.path.display().to_string();
             if let Some(host_display) = path_text.strip_prefix("remote://") {
                 let host_display = host_display.trim_end_matches('/');
-                vec![Line::from(vec![
-                    Span::styled(format!("⇄ {}", project.name), active().bold(Role::Info)),
-                    Span::styled(format!("  {host_display}"), dim()),
-                ])]
+                let mut spans = vec![Span::styled(project.name.clone(), active().bold(Role::Text))];
+                if host_display != project.name {
+                    spans.push(Span::styled(format!("  {host_display}"), dim()));
+                }
+                vec![Line::from(spans)]
             } else {
                 vec![Line::from(vec![
                     Span::styled(project.name.clone(), active().bold(Role::Text)),
@@ -278,10 +279,11 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
     let glyphs = active().glyphs;
     let (glyph, word, glyph_style) = match agent.state {
         LlmEngineState::Working => (glyphs.working, "working", role(Role::Working)),
-        LlmEngineState::Starting => (glyphs.starting, "starting", role(Role::Muted)),
-        LlmEngineState::Idle if agent.waiting => {
+        LlmEngineState::Waiting if agent.waiting => {
             (glyphs.needs_you, "needs you", role(Role::Signal))
         }
+        LlmEngineState::Waiting => (glyphs.waiting, "waiting", role(Role::Info)),
+        LlmEngineState::Starting => (glyphs.starting, "starting", role(Role::Muted)),
         LlmEngineState::Idle => (glyphs.idle, "idle", dim()),
         LlmEngineState::Ended => (glyphs.ended, "ended", dim()),
     };
@@ -291,35 +293,19 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
         role(Role::Text)
     };
     let age = reltime(Some(agent.age_at), now);
-    let remote = tx_client::remote::split_target(&agent.name);
+    let bare_name = tx_client::remote::split_target(&agent.name)
+        .map_or(agent.name.as_str(), |(_, bare)| bare);
+    let name = truncate(bare_name, NAME_W);
     let mut spans = vec![
         Span::styled("  ", body),
         Span::styled(glyph, glyph_style),
         Span::styled(" ", body),
+        Span::styled(format!("{name:<NAME_W$} {word:<9}{age:>5}"), body),
     ];
-    match remote {
-        Some((host, _)) => {
-            let display = truncate(&agent.name, NAME_W);
-            let pad = " ".repeat(NAME_W.saturating_sub(display.chars().count()));
-            let prefix = format!("{host}:");
-            if let Some(rest) = display.strip_prefix(&prefix) {
-                spans.push(Span::styled(prefix, active().bold(Role::Info)));
-                spans.push(Span::styled(format!("{rest}{pad}"), body));
-            } else {
-                spans.push(Span::styled(format!("{display}{pad}"), active().bold(Role::Info)));
-            }
-            spans.push(Span::styled(format!(" {word:<9}{age:>5}"), body));
-            if !agent.tag.is_empty() {
-                spans.push(Span::styled(format!("  [{}]", agent.tag), role(Role::Info)));
-            }
-        }
-        None => {
-            let name = truncate(&agent.name, NAME_W);
-            spans.push(Span::styled(
-                format!("{name:<NAME_W$} {word:<9}{age:>5}"),
-                body,
-            ));
-        }
+    if agent.state == LlmEngineState::Waiting
+        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::task_summary)
+    {
+        spans.push(Span::styled(format!("  · {summary}"), role(Role::Info)));
     }
     if let Some(branch) = &agent.branch {
         spans.push(Span::styled(format!("  {branch}"), dim()));
@@ -354,6 +340,11 @@ fn detail_lines(agent: &AgentRow, detail: Option<&Detail>, now: f64) -> Vec<Line
     let mut lines = Vec::new();
 
     let mut facts = Vec::new();
+    if agent.state == LlmEngineState::Waiting
+        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::summary)
+    {
+        facts.push(labelled("waiting", summary));
+    }
     if let Some(branch) = &agent.branch {
         facts.push(labelled("branch", branch.clone()));
     }
@@ -408,7 +399,7 @@ fn detail_lines(agent: &AgentRow, detail: Option<&Detail>, now: f64) -> Vec<Line
         "x stop"
     };
     spans.push(Span::styled(
-        format!("{first_verb}  a artifacts  t timeline"),
+        format!("{first_verb}  A artifacts  t timeline"),
         dim(),
     ));
     lines.push(Line::from(spans));
@@ -741,11 +732,12 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_idle_on_the_operator_reads_needs_you() {
+    fn an_agent_waiting_on_the_operator_reads_needs_you() {
         let mut home = Home::new(context());
         home.context.agents.push(AgentRow {
             waiting: true,
-            ..agent("a3", "asks", LlmEngineState::Idle, 940.0, 0)
+            waiting_on: Some(tx_core::WaitingOn::operator()),
+            ..agent("a3", "asks", LlmEngineState::Waiting, 940.0, 0)
         });
         let buf = render(&home);
         let lines = text(&buf);
@@ -826,7 +818,7 @@ mod tests {
         );
         assert_eq!(
             lines[fixer + 4],
-            "      artifacts 1 doc · 2 diff        x stop  a artifacts  t timeline"
+            "      artifacts 1 doc · 2 diff        x stop  A artifacts  t timeline"
         );
     }
 
@@ -842,7 +834,7 @@ mod tests {
         home.key(KeyCode::Right);
         let lines = text(&render(&home));
         assert!(
-            lines[row_of(&lines, "artifacts 1 doc")].contains("r resume  a artifacts"),
+            lines[row_of(&lines, "artifacts 1 doc")].contains("r resume  A artifacts"),
             "{lines:?}"
         );
     }

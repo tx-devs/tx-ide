@@ -16,7 +16,10 @@ use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
+use crate::focus;
+use crate::identity::IdentityStore;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
+use crate::peek;
 use crate::{PLUGIN_ID, run};
 
 pub const RESIDENT_VERB: &str = "_timeline-resident";
@@ -26,19 +29,17 @@ pub const POPUP_SESSION: &str = "tx-timeline";
 const POPUP_LOCK: &str = "popup.lock";
 const DEFAULT_SNAPSHOT_COLUMNS: u16 = 120;
 const DEFAULT_SNAPSHOT_ROWS: u16 = 40;
-/// prefix+T's popup.
 const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
-/// The inside of prefix+T's popup (118×30 less its border): the resident's
-/// window is exactly this, or the popup clips its right columns (now, `▸`) and its footer.
-const POPUP_INSIDE_COLUMNS: &str = "116";
-const POPUP_INSIDE_ROWS: &str = "28";
 
 const USAGE: &str = "\
-usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+       tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]
        tx timeline health
 ";
-const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH]\n";
+const PEEK_USAGE: &str =
+    "usage: tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
+const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
     vec![
@@ -88,6 +89,10 @@ pub struct Options {
     pub rows: u16,
     /// Epoch seconds the view takes as now; the clock unless given (reproducible output).
     pub now: Option<f64>,
+    /// Shared focus channel key (`--key NAME`); `None` uses the default channel.
+    pub key: Option<String>,
+    /// Emit extended remote-sync fields (`work`, `waiting`, `waiting_on`, `metadata`).
+    pub extended: bool,
 }
 
 /// The flags of `timeline` / `_timeline-resident` / `_timeline-json`; `Err` is the message.
@@ -99,6 +104,8 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         columns: DEFAULT_SNAPSHOT_COLUMNS,
         rows: DEFAULT_SNAPSHOT_ROWS,
         now: None,
+        key: None,
+        extended: false,
     };
     let mut argv = argv.iter();
     while let Some(flag) = argv.next() {
@@ -107,6 +114,10 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         }
         if flag == "--snapshot" {
             options.snapshot = true;
+            continue;
+        }
+        if flag == "--extended" {
+            options.extended = true;
             continue;
         }
         let value = argv
@@ -133,8 +144,58 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
             "--now" => {
                 options.now = Some(positive(value).ok_or_else(|| bad("expected epoch seconds"))?)
             }
+            "--key" => {
+                focus::validate_key(value)?;
+                options.key = Some(value.clone());
+            }
             _ => unreachable!("allowed flags are matched above"),
         }
+    }
+    Ok(options)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeekOptions {
+    pub key: Option<String>,
+    pub open: bool,
+    pub detach: bool,
+    pub show: Show,
+}
+
+pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
+    let mut options = PeekOptions {
+        key: None,
+        open: false,
+        detach: false,
+        show: Show::Open,
+    };
+    let mut show_given = false;
+    let mut iter = argv.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--open" => options.open = true,
+            "--detach" => options.detach = true,
+            "--key" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "argument --key: expected a value".to_owned())?;
+                focus::validate_key(value)?;
+                options.key = Some(value.clone());
+            }
+            "--show" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "argument --show: expected a value".to_owned())?;
+                options.show = Show::parse(value).ok_or_else(|| {
+                    format!("argument --show: expected focus, open, attach-to or popup, got '{value}'")
+                })?;
+                show_given = true;
+            }
+            _ => return Err(format!("unknown argument '{flag}'")),
+        }
+    }
+    if (options.detach || show_given) && !options.open {
+        return Err("--detach and --show require --open".to_owned());
     }
     Ok(options)
 }
@@ -158,9 +219,9 @@ impl Verb for Timeline {
 
     fn usage(&self) -> &'static str {
         if self.resident {
-            "_timeline-resident [--last DURATION]   the popup's resident timeline; q detaches (internal)"
+            "_timeline-resident [--last DURATION] [--key NAME]   the popup's resident timeline; q detaches (internal)"
         } else {
-            "timeline [--last DURATION] [--snapshot] | health   swimlanes of session activity (q quits)"
+            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
         }
     }
 
@@ -172,9 +233,34 @@ impl Verb for Timeline {
             }
             return health(core, io);
         }
+        if !self.resident && argv.first().map(String::as_str) == Some("peek") {
+            let options = match parse_peek_options(&argv[1..]) {
+                Ok(options) => options,
+                Err(message) => {
+                    say(io.stderr, &format!("tx timeline peek: {message}\n{PEEK_USAGE}"))?;
+                    return Ok(2);
+                }
+            };
+            if options.open {
+                let printed = peek::open_session(
+                    core,
+                    options.key.as_deref(),
+                    options.detach,
+                    options.show,
+                )
+                .map_err(VerbError::Failed)?;
+                if let Some(session_name) = printed {
+                    writeln!(io.stdout, "{session_name}").map_err(failed)?;
+                }
+                return Ok(0);
+            }
+            peek::run(core, options.key.as_deref()).map_err(failed)?;
+            return Ok(0);
+        }
         let allowed = [
             "--days",
             "--last",
+            "--key",
             "--snapshot",
             "--cols",
             "--rows",
@@ -201,12 +287,25 @@ impl Verb for Timeline {
             let window = run::initial_window(&saved, &flags);
             let days = options.days.max(window / 1440.0);
             let payload = run::payload(core, &mut builder, days, now).map_err(failed)?;
-            let text = run::snapshot(payload, now, saved, flags, options.columns, options.rows);
+            let identity = IdentityStore::load(
+                &core.config().plugin_data_dir(PLUGIN_ID),
+                options.key.as_deref(),
+            );
+            let text = run::snapshot_with_identity(
+                payload,
+                now,
+                saved,
+                flags,
+                identity,
+                options.columns,
+                options.rows,
+            );
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
         }
         let resident = self.resident.then_some(POPUP_SESSION);
-        run::run(core, builder, options.days, flags, resident).map_err(failed)?;
+        run::run(core, builder, options.days, flags, resident, options.key.as_deref())
+            .map_err(failed)?;
         Ok(0)
     }
 }
@@ -276,15 +375,14 @@ fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
                 .map_err(failed)?;
         }
     }
-    let window = format!("={POPUP_SESSION}:");
+    // The attaching terminal is the popup interior, already minus its border.
     ui.run(&[
-        "resize-window",
+        "set-option",
+        "-w",
         "-t",
-        &window,
-        "-x",
-        POPUP_INSIDE_COLUMNS,
-        "-y",
-        POPUP_INSIDE_ROWS,
+        &format!("={POPUP_SESSION}:"),
+        "window-size",
+        "latest",
     ])
     .map_err(failed)?;
     Ok(())
@@ -313,30 +411,20 @@ impl Verb for TimelineOpen {
         // the mark, then the name without the `·` the shared popup title puts between them
         let title = "#[#{@tx-accent-style}] #{@tx-mark}#[default] Timeline ";
         Ui::from_core(core)
-            .run(&[
-                "display-popup",
-                "-c",
+            .popup(
                 client,
-                "-E",
-                "-w",
                 POPUP_COLUMNS,
-                "-h",
                 POPUP_ROWS,
-                "-x",
-                "C",
-                "-y",
                 "1",
-                "-T",
-                title,
-                &command,
-            ])
+                &["-E", "-T", title, &command],
+            )
             .map_err(failed)?;
         Ok(0)
     }
 }
 
 /// The popup is a client of a persistent resident timeline, so closing it keeps the cache warm.
-/// A pick in the resident (Enter / a / p) is shown once the attach returns, through tx-client
+/// A pick in the resident (f / a / p) is shown once the attach returns, through tx-client
 /// ([`Ui::show_session`], safe from inside this popup). `<pane> <client>` are where prefix+T
 /// was pressed. Without them (the home TUI's popup) the client is the caller's and attach-to
 /// starts on whatever pane is active: from inside a popup tmux cannot tell which pane it covers.
@@ -406,6 +494,10 @@ impl Verb for TimelineAttach {
             .env_remove("TMUX")
             .status()
             .map_err(failed)?;
+        // The popup is gone: a resident viewed elsewhere shows its picks itself.
+        for option in [run::CLIENT_OPTION, run::PANE_OPTION] {
+            ui.quiet(&["set-option", "-u", "-t", &target_session, option]);
+        }
         // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
             ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);
@@ -446,7 +538,7 @@ impl Verb for TimelineJson {
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let options = match parse_options(argv, &["--days", "--now"]) {
+        let options = match parse_options(argv, &["--days", "--now", "--extended"]) {
             Ok(options) => options,
             Err(message) => {
                 say(
@@ -458,7 +550,16 @@ impl Verb for TimelineJson {
         };
         let now = options.now.unwrap_or_else(tx_core::events::now);
         let payload = run::local_payload(core, &mut builder(core), options.days, now).map_err(failed)?;
-        let text = serde_json::to_string_pretty(&payload.to_json()).map_err(failed)?;
+        let json_payload = if options.extended {
+            payload.to_remote_json()
+        } else {
+            payload.to_json()
+        };
+        let text = if options.extended {
+            serde_json::to_string(&json_payload).map_err(failed)?
+        } else {
+            serde_json::to_string_pretty(&json_payload).map_err(failed)?
+        };
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
     }

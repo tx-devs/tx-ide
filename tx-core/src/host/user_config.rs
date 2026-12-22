@@ -61,6 +61,8 @@ pub struct Config {
     #[serde(default)]
     pub remotes: BTreeMap<String, RemoteHost>,
     #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub plugins: BTreeMap<String, Entry>,
 }
 
@@ -231,7 +233,8 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
 /// `hooks`: agent state moved into core and the engine adapters (`txi hook`).
 /// `history`: the transcript mirror; core archives conversations through the engines.
 /// `menu`: renamed `home`; an old `menu` entry no longer configures anything.
-pub const RETIRED: &[&str] = &["hooks", "history", "menu"];
+/// `ide`: renamed `ui`; an old `ide` entry no longer configures anything.
+pub const RETIRED: &[&str] = &["hooks", "history", "menu", "ide"];
 
 /// One `plugins.<id>` entry of `config.yaml`.
 #[derive(Debug, Deserialize)]

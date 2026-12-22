@@ -9,9 +9,8 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config::{CONF_FILE, Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
-use crate::core::DEFAULT_TMUX_CONF;
-use crate::host::bundle::KEYS_INSTALLED;
+use crate::config::{Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
+use crate::host::user_config;
 
 /// Under the data directory: the last update step applied, one integer and a newline.
 pub const STAMP_FILE: &str = "update-version";
@@ -53,13 +52,25 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
     },
     UpdateStep {
         version: 3,
-        description: "tx ships tmux's own keys and prefix, C-b",
-        run: keep_the_old_prefix,
+        // This step used to copy C-a into the user's tmux.conf. Keep its number for
+        // existing stamps. The IDE now supplies that default without a personal override.
+        description: "the IDE defaults to C-a without writing a personal tmux.conf",
+        run: |_| Ok(Done::default()),
     },
     UpdateStep {
         version: 4,
         description: "roles move into the harness: move <config>/roles to <config>/harness/roles, remove <data>/roles",
         run: roles_to_harness,
+    },
+    UpdateStep {
+        version: 5,
+        description: "the ide plugin was renamed to ui: rename plugins.ide to plugins.ui in config.yaml",
+        run: ide_to_ui,
+    },
+    UpdateStep {
+        version: 6,
+        description: "tx-assistant is an agent definition: move TX-ASSISTANT extensions and migrate assistant records",
+        run: assistant_role_to_agent,
     },
 ];
 
@@ -75,6 +86,368 @@ const RESPAWN: Done = Done {
 const DEFINITIONS_DIR: &str = "definitions";
 /// The roles directory name before step 4.
 const ROLES_DIR: &str = "roles";
+/// The terminal background polarity file before and after step 5.
+const OLD_POLARITY_FILE: &str = "plugins/ide/terminal-background";
+const NEW_POLARITY_FILE: &str = "plugins/ui/terminal-background";
+
+/// Step 6: `tx-assistant` became a standalone agent definition (`agents/tx-assistant.md`) and
+/// the `TX-ASSISTANT` role was retired. Moves `<config>/harness/roles/TX-ASSISTANT.d/*` and
+/// `TX-ASSISTANT.local.md` under `<config>/harness/agents/tx-assistant.d/` and
+/// `tx-assistant.local.md`, and migrates stored assistant records (`roles` holding
+/// `TX-ASSISTANT`) to `definition: { "agent": "tx-assistant" }`.
+fn assistant_role_to_agent(directories: &Directories) -> io::Result<Done> {
+    let harness = directories.config.join(USER_HARNESS_DIR);
+    let old_dropins = harness.join("roles/TX-ASSISTANT.d");
+    let new_dropins = harness.join("agents/tx-assistant.d");
+    let mut moved_files = 0usize;
+
+    if old_dropins.is_dir() {
+        std::fs::create_dir_all(&new_dropins)?;
+        for entry in std::fs::read_dir(&old_dropins)? {
+            let entry = entry?;
+            let destination = new_dropins.join(entry.file_name());
+            if destination.symlink_metadata().is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "both {} and {} exist: merge them by hand, then remove the old file",
+                        entry.path().display(),
+                        destination.display()
+                    ),
+                ));
+            }
+            std::fs::rename(entry.path(), &destination)?;
+            moved_files += 1;
+        }
+        let _ = std::fs::remove_dir(&old_dropins);
+    }
+
+    let old_local = harness.join("roles/TX-ASSISTANT.local.md");
+    let new_local = harness.join("agents/tx-assistant.local.md");
+    if old_local.symlink_metadata().is_ok() {
+        if new_local.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "both {} and {} exist: merge them by hand, then remove the old file",
+                    old_local.display(),
+                    new_local.display()
+                ),
+            ));
+        }
+        if let Some(parent) = new_local.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&old_local, &new_local)?;
+        moved_files += 1;
+    }
+
+    let migrated_records = migrate_assistant_records(directories)?;
+    let mut parts = Vec::new();
+    if moved_files > 0 {
+        parts.push(format!("moved {moved_files} extension file(s)"));
+    }
+    if migrated_records > 0 {
+        parts.push(format!("migrated {migrated_records} assistant record(s)"));
+    }
+    let did = if parts.is_empty() {
+        Some("nothing to migrate".to_owned())
+    } else {
+        Some(parts.join(", "))
+    };
+    Ok(Done {
+        outcome: Outcome {
+            respawn_agents: moved_files > 0 || migrated_records > 0,
+        },
+        did,
+    })
+}
+
+fn migrate_assistant_records(directories: &Directories) -> io::Result<usize> {
+    let agents_dir = directories.data.join("agents");
+    let entries = match std::fs::read_dir(&agents_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut migrated = 0usize;
+    for entry in entries {
+        let record_path = entry?.path().join("agent.json");
+        let text = match std::fs::read_to_string(&record_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let has_assistant_role = record
+            .get("roles")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|roles| {
+                roles
+                    .iter()
+                    .any(|role| role.as_str() == Some("TX-ASSISTANT"))
+            });
+        if !has_assistant_role {
+            continue;
+        }
+        if let Some(object) = record.as_object_mut() {
+            let remaining: Vec<serde_json::Value> = object
+                .get("roles")
+                .and_then(serde_json::Value::as_array)
+                .map(|roles| {
+                    roles
+                        .iter()
+                        .filter(|role| {
+                            !matches!(role.as_str(), Some("TX-ASSISTANT") | Some("COMMON"))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            object.insert("roles".to_owned(), serde_json::Value::Array(remaining));
+            object.insert(
+                "definition".to_owned(),
+                serde_json::json!({ "agent": "tx-assistant" }),
+            );
+        }
+        let mut serialized = serde_json::to_string_pretty(&record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        serialized.push('\n');
+        std::fs::write(&record_path, serialized)?;
+        migrated += 1;
+    }
+    Ok(migrated)
+}
+
+/// Step 5: the `ide` plugin was renamed to `ui`. Moves `<data>/plugins/ide/terminal-background`
+/// to `<data>/plugins/ui/terminal-background` when present, and renames `plugins.ide` to
+/// `plugins.ui` in `<config>/config.yaml` while preserving comments and layout.
+///
+/// - When both `plugins.ide` and `plugins.ui` exist, refuses so the user merges them by hand.
+/// - When `<config>/config.yaml` cannot be written (read-only file or store), warns on stderr
+///   and counts as applied so future updates are not blocked.
+fn ide_to_ui(directories: &Directories) -> io::Result<Done> {
+    move_polarity_file(directories)?;
+
+    let file = directories.config.join(user_config::FILE_NAME);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Done {
+                outcome: Outcome::default(),
+                did: Some("no config.yaml, nothing to change".to_owned()),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let parsed = user_config::parse(&text, &file)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if !parsed.plugins.contains_key("ide") {
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some("no plugins.ide entry in config.yaml".to_owned()),
+        });
+    }
+    if parsed.plugins.contains_key("ui") {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{}: both plugins.ide and plugins.ui exist: merge plugins.ide into plugins.ui by hand, then remove plugins.ide",
+                file.display()
+            ),
+        ));
+    }
+
+    let path = file.display();
+    let Some(rewritten) = rename_plugin_key(&text, "ide", "ui").filter(|candidate| {
+        user_config::parse(candidate, &file)
+            .is_ok_and(|config| config.plugins.contains_key("ui") && !config.plugins.contains_key("ide"))
+    }) else {
+        eprintln!(
+            "tx: update: step 5 could not rewrite {path} automatically\n\
+             tx: update: the ide plugin was renamed to ui; rename plugins.ide to plugins.ui in that file yourself"
+        );
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some(format!(
+                "could not rewrite {path}: rename plugins.ide to plugins.ui by hand"
+            )),
+        });
+    };
+
+    if let Err(error) = write_config_preserving_link(&file, &rewritten) {
+        eprintln!(
+            "tx: update: step 5 could not write {path}: {error}\n\
+             tx: update: the ide plugin was renamed to ui; rename plugins.ide to plugins.ui in that file yourself"
+        );
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some(format!(
+                "could not write {path}: rename plugins.ide to plugins.ui by hand"
+            )),
+        });
+    }
+
+    Ok(Done {
+        outcome: Outcome::default(),
+        did: Some(format!("renamed plugins.ide to plugins.ui in {path}")),
+    })
+}
+
+fn move_polarity_file(directories: &Directories) -> io::Result<()> {
+    let old = directories.data.join(OLD_POLARITY_FILE);
+    let new = directories.data.join(NEW_POLARITY_FILE);
+    if old.symlink_metadata().is_ok() && new.symlink_metadata().is_err() {
+        if let Some(parent) = new.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&old, &new)?;
+        if let Some(old_directory) = old.parent() {
+            let _ = std::fs::remove_dir(old_directory);
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `file` (or the target behind a symlink) atomically with `content`, preserving file
+/// permissions and refusing to overwrite a read-only file.
+fn write_config_preserving_link(file: &Path, content: &str) -> io::Result<()> {
+    let target = if file.symlink_metadata()?.file_type().is_symlink() {
+        std::fs::canonicalize(file)?
+    } else {
+        file.to_path_buf()
+    };
+    let metadata = std::fs::metadata(&target)?;
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent")
+    })?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".config.yaml.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    temporary.write_all(content.as_bytes())?;
+    temporary
+        .as_file()
+        .set_permissions(metadata.permissions())?;
+    temporary
+        .persist(&target)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn without_yaml_comment(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    trimmed
+        .find(" #")
+        .map_or(trimmed, |index| trimmed[..index].trim_end())
+}
+
+/// Renames `plugins.<old>` to `plugins.<new>` in YAML text while keeping comments and layout.
+fn rename_plugin_key(text: &str, old: &str, new: &str) -> Option<String> {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+
+    if let Some(block) = lines
+        .iter()
+        .position(|line| !line.starts_with([' ', '\t']) && without_yaml_comment(line) == "plugins:")
+    {
+        let end = (block + 1..lines.len())
+            .find(|&index| {
+                let line = &lines[index];
+                !line.starts_with([' ', '\t']) && !without_yaml_comment(line).is_empty()
+            })
+            .unwrap_or(lines.len());
+        let indent = (block + 1..end)
+            .map(|index| &lines[index])
+            .find(|line| !without_yaml_comment(line).is_empty())
+            .map(|line| line.len() - line.trim_start().len())?;
+        for line in &mut lines[block + 1..end] {
+            if without_yaml_comment(line).is_empty() {
+                continue;
+            }
+            let leading = line.len() - line.trim_start().len();
+            if leading != indent {
+                continue;
+            }
+            let rest = &line[leading..];
+            for pattern in [format!("{old}:"), format!("\"{old}\":"), format!("'{old}':")] {
+                if let Some(after) = rest.strip_prefix(&pattern)
+                    && (after.is_empty() || after.starts_with([' ', '\t', '#']))
+                {
+                    *line = format!("{}{new}:{after}", &line[..leading]);
+                    return Some(rejoin_lines(lines, trailing_newline));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Inline flow mapping: `plugins: { ide: ... }`.
+    let flow_index = lines.iter().position(|line| {
+        !line.starts_with([' ', '\t']) && without_yaml_comment(line).starts_with("plugins:")
+    })?;
+    let replaced = rename_flow_plugin_key(&lines[flow_index], old, new)?;
+    lines[flow_index] = replaced;
+    Some(rejoin_lines(lines, trailing_newline))
+}
+
+fn rename_flow_plugin_key(line: &str, old: &str, new: &str) -> Option<String> {
+    let code_end = line.find(" #").unwrap_or(line.len());
+    let code = &line[..code_end];
+    let open = code.find('{')?;
+    let close = code.rfind('}')?;
+    let inner = &line[open + 1..close];
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let at_boundary = index == 0 || matches!(bytes[index - 1], b' ' | b'\t' | b',');
+                if at_boundary {
+                    for pattern in [format!("{old}:"), format!("\"{old}\":"), format!("'{old}':")] {
+                        if let Some(after) = inner[index..].strip_prefix(&pattern)
+                            && (after.is_empty() || after.starts_with([' ', '\t', '{', '}']))
+                        {
+                            let end = index + pattern.len();
+                            return Some(format!(
+                                "{}{{{}{new}:{}}}{}",
+                                &line[..open],
+                                &inner[..index],
+                                &inner[end..],
+                                &line[close + 1..]
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn rejoin_lines(lines: Vec<String>, trailing_newline: bool) -> String {
+    let mut joined = lines.join("\n");
+    if trailing_newline {
+        joined.push('\n');
+    }
+    joined
+}
 
 /// Step 4: roles moved into the unified harness tree (`harness/roles/`). The user's
 /// `<config>/roles/` moves into `<config>/harness/roles/`; the old shipped `<data>/roles/` is
@@ -141,119 +514,6 @@ fn definitions_to_harness(directories: &Directories) -> io::Result<Done> {
 /// one respawned wires its engine's own program as its hook command.
 fn plugins_run_as_their_own_programs(_: &Directories) -> io::Result<Done> {
     Ok(RESPAWN)
-}
-
-/// The prefix tx set before it shipped tmux's own (`C-b`).
-const OLD_PREFIX: &str = "unbind C-b\nset -g prefix C-a\nbind C-a send-prefix\n";
-
-/// Step 3: tx stopped setting its own prefix, C-a. An install that had it keeps it, in the user's
-/// own `<config>/tmux.conf`, which the IDE sources last; only the prefix, since a key written
-/// there would beat a plugin's binding of the same key. The step's line names that file and says
-/// which of these happened:
-///
-/// - With one directory as config and data, that path is tx's own server config, so nothing is
-///   written.
-/// - Nor is anything written on a machine where no older IDE ran ([`an_older_ide_ran`]): its
-///   user never had C-a.
-/// - A file that is there is the user's and stays as it is. When it sets no prefix
-///   ([`sets_a_prefix`]) the prefix is C-b from now on, so the step warns with the lines to add.
-/// - A `<config>` that cannot be written (read-only, or a link into a store that is) gets the
-///   same warning.
-/// - Otherwise the file is written.
-///
-/// The step counts as applied in every case: failing would stop this `tx update` and every later
-/// one at the same place.
-fn keep_the_old_prefix(directories: &Directories) -> io::Result<Done> {
-    let file = directories.config.join(CONF_FILE);
-    let path = file.display();
-    let did = if directories.config == directories.data {
-        "the config and data directories are one, so nothing was written".to_owned()
-    } else if !an_older_ide_ran(directories)? {
-        "no older IDE ran on this machine, so nothing was written".to_owned()
-    } else if file.symlink_metadata().is_ok() {
-        let left = format!("{path} is your own file and was left as it is");
-        if std::fs::read_to_string(&file).is_ok_and(|text| sets_a_prefix(&text)) {
-            left
-        } else {
-            eprint!(
-                "{}",
-                prefix_not_kept(&format!("left {path} as it is, and it sets no prefix"))
-            );
-            format!("{left}; it sets no prefix, so the prefix is now C-b")
-        }
-    } else if let Err(error) = write_the_old_prefix(&file) {
-        eprint!(
-            "{}",
-            prefix_not_kept(&format!("could not write {path}: {error}"))
-        );
-        format!("could not write {path}, so the prefix is now C-b")
-    } else {
-        format!("wrote {path}, which keeps your C-a prefix")
-    };
-    Ok(Done {
-        outcome: Outcome::default(),
-        did: Some(did),
-    })
-}
-
-/// Whether a tmux config sets the prefix itself: a `set` or `set-option` line that names the
-/// `prefix` option. A file it sources is not followed: a prefix set there reads as none, and the
-/// lines the step then prints do no harm.
-fn sets_a_prefix(text: &str) -> bool {
-    text.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        matches!(words.next(), Some("set" | "set-option")) && words.any(|word| word == "prefix")
-    })
-}
-
-/// Whether the IDE of an older tx ran on this machine, and so set C-a here: it left the record of
-/// its key fragments, `<data>/keys/.installed`, or the server config it composed,
-/// `<data>/tmux.conf`. Core's own default in that place is no sign, since any verb writes it.
-/// `<config>` is no sign either: it may be synced from another machine, or hold files the user
-/// made before installing.
-fn an_older_ide_ran(directories: &Directories) -> io::Result<bool> {
-    if directories
-        .data
-        .join(KEYS_INSTALLED)
-        .symlink_metadata()
-        .is_ok()
-    {
-        return Ok(true);
-    }
-    match std::fs::read(directories.data.join(CONF_FILE)) {
-        Ok(text) => Ok(text != DEFAULT_TMUX_CONF.as_bytes()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// The file step 3 writes: [`OLD_PREFIX`] under a comment that says where it came from.
-fn write_the_old_prefix(file: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(file.parent().unwrap())?;
-    std::fs::write(
-        file,
-        format!(
-            "# Your own settings for tx's tmux server, sourced after everything tx ships, so they\n\
-             # win. Written once by `tx update` (step 3) when tx began shipping tmux's own keys:\n\
-             # this keeps the prefix tx set until then. Delete it for tmux's own, C-b.\n\
-             {OLD_PREFIX}"
-        ),
-    )
-}
-
-/// What step 3 says when the prefix was not kept: `why` (the file could not be written, or it is
-/// the user's and sets none), and the lines of [`OLD_PREFIX`] for the user to add themselves. It
-/// is said once, since the step counts as applied.
-fn prefix_not_kept(why: &str) -> String {
-    let mut warning = format!(
-        "tx: update: step 3 {why}\n\
-         tx: update: tx now ships tmux's own prefix, C-b. To keep C-a, add these lines to that \
-         file yourself:\n"
-    );
-    for line in OLD_PREFIX.lines() {
-        warning.push_str(&format!("    {line}\n"));
-    }
-    warning
 }
 
 /// A step that ran, as `apply_pending` reports it.
@@ -522,14 +782,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), UPDATE_STEPS.len());
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
     }
 
     #[test]
@@ -681,7 +941,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), UPDATE_STEPS.len());
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -690,7 +950,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -703,7 +963,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 4);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), UPDATE_STEPS.len());
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -763,195 +1023,6 @@ mod tests {
         assert_eq!(behind_of(&directories, TWO).unwrap(), Some((0, 2)));
     }
 
-    /// Used by an older tx with its IDE: the record of the IDE's key fragments exists.
-    fn older_ide_layout() -> (tempfile::TempDir, Directories) {
-        let (root, directories) = used_layout();
-        let installed = directories.data.join(KEYS_INSTALLED);
-        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-        std::fs::write(installed, "ide\tkeys=\tunset=\tunhook=\n").unwrap();
-        (root, directories)
-    }
-
-    /// What step 3 says it did.
-    fn step_three(directories: &Directories) -> String {
-        let done = keep_the_old_prefix(directories).unwrap();
-        assert_eq!(done.outcome, Outcome::default());
-        done.did.unwrap()
-    }
-
-    #[test]
-    fn step_three_keeps_the_old_prefix_in_a_tmux_conf_of_the_users_and_never_replaces_one() {
-        let (_root, directories) = older_ide_layout();
-        let file = directories.config.join(CONF_FILE);
-        let path = file.display();
-        assert_eq!(
-            step_three(&directories),
-            format!("wrote {path}, which keeps your C-a prefix")
-        );
-        let written = std::fs::read_to_string(&file).unwrap();
-        assert!(written.ends_with(OLD_PREFIX), "{written}");
-        assert!(sets_a_prefix(&written));
-        assert_eq!(
-            step_three(&directories),
-            format!("{path} is your own file and was left as it is"),
-            "it sets a prefix: nothing to add"
-        );
-
-        std::fs::write(&file, "mine").unwrap();
-        assert_eq!(
-            step_three(&directories),
-            format!(
-                "{path} is your own file and was left as it is; it sets no prefix, so the \
-                 prefix is now C-b"
-            )
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
-    }
-
-    #[test]
-    fn a_prefix_is_set_by_a_set_line_that_names_the_option() {
-        for sets in [
-            "set -g prefix C-a\n",
-            "set-option -g prefix C-s\n",
-            "set -g mouse on\n  set -gq prefix `\n",
-        ] {
-            assert!(sets_a_prefix(sets), "{sets:?}");
-        }
-        for sets_none in [
-            "",
-            "set -g mouse on\n",
-            "# set -g prefix C-a\n",
-            "set -g prefix2 C-s\n",
-            "bind C-a send-prefix\n",
-            "bind -T prefix x kill-pane\n",
-        ] {
-            assert!(!sets_a_prefix(sets_none), "{sets_none:?}");
-        }
-    }
-
-    #[test]
-    fn the_step_three_line_names_the_file_and_what_happened() {
-        let (_root, directories) = older_ide_layout();
-        let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(
-            applied[2].line(),
-            format!(
-                "update 3: tx ships tmux's own keys and prefix, C-b: wrote {}, which keeps your \
-                 C-a prefix",
-                directories.config.join(CONF_FILE).display()
-            )
-        );
-    }
-
-    #[test]
-    fn step_three_with_one_directory_as_config_and_data_writes_nothing() {
-        let (_root, directories) = older_ide_layout();
-        let directories = Directories {
-            config: directories.data.clone(),
-            ..directories
-        };
-        assert_eq!(
-            step_three(&directories),
-            "the config and data directories are one, so nothing was written"
-        );
-        assert!(directories.data.join(CONF_FILE).symlink_metadata().is_err());
-    }
-
-    #[test]
-    fn step_three_with_a_read_only_config_warns_with_the_prefix_lines_and_counts_as_applied() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (_root, directories) = older_ide_layout();
-        std::fs::create_dir_all(&directories.config).unwrap();
-        std::fs::set_permissions(&directories.config, std::fs::Permissions::from_mode(0o555))
-            .unwrap();
-        std::fs::write(stamp_path(&directories), "2\n").unwrap();
-        let file = directories.config.join(CONF_FILE);
-
-        let error = write_the_old_prefix(&file).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        let warning = prefix_not_kept("could not write the file");
-        assert!(
-            warning.starts_with("tx: update: step 3 could not write the file\n"),
-            "{warning}"
-        );
-        for line in OLD_PREFIX.lines() {
-            assert!(warning.contains(&format!("    {line}\n")), "{warning}");
-        }
-
-        let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(
-            applied.iter().map(|one| one.version).collect::<Vec<_>>(),
-            [3, 4]
-        );
-        assert_eq!(
-            applied[0].did,
-            Some(format!(
-                "could not write {}, so the prefix is now C-b",
-                file.display()
-            ))
-        );
-        assert_eq!(stamp(&directories), "4\n");
-        assert!(file.symlink_metadata().is_err(), "nothing was written");
-        assert!(collect(&directories, UPDATE_STEPS).is_empty());
-    }
-
-    /// A `<config>` whose path runs through a file: the directory cannot be made, and the step
-    /// goes on all the same.
-    #[test]
-    fn step_three_with_a_config_that_cannot_be_made_counts_as_applied() {
-        let (root, directories) = older_ide_layout();
-        let blocker = root.path().join("file");
-        std::fs::write(&blocker, "").unwrap();
-        let directories = Directories {
-            config: blocker.join("config"),
-            ..directories
-        };
-        assert!(step_three(&directories).starts_with("could not write "));
-        assert!(!directories.config.exists());
-    }
-
-    /// A `<config>` synced to a new machine, or one the user filled before installing: its
-    /// subdirectories make the install not fresh, so the steps run, and step 3 writes nothing.
-    #[test]
-    fn step_three_writes_nothing_for_a_synced_config_with_an_empty_data() {
-        let (_root, directories) = layout();
-        for name in ["harness", "nvim", "roles"] {
-            std::fs::create_dir_all(directories.config.join(name)).unwrap();
-        }
-        let file = directories.config.join(CONF_FILE);
-
-        assert!(!is_fresh(&directories).unwrap());
-        let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 4);
-        assert_eq!(
-            applied[2].did.as_deref(),
-            Some("no older IDE ran on this machine, so nothing was written")
-        );
-        assert!(file.symlink_metadata().is_err());
-        assert_eq!(stamp(&directories), "4\n");
-
-        // What any verb leaves under `<data>` before the first `tx update`: no sign either.
-        std::fs::create_dir_all(directories.data.join("agents")).unwrap();
-        std::fs::write(directories.data.join(CONF_FILE), DEFAULT_TMUX_CONF).unwrap();
-        keep_the_old_prefix(&directories).unwrap();
-        assert!(file.symlink_metadata().is_err());
-    }
-
-    /// An install from before the record of key fragments: the composed config alone is the sign.
-    #[test]
-    fn step_three_takes_a_composed_server_config_as_the_sign_of_an_older_ide() {
-        let (_root, directories) = used_layout();
-        std::fs::write(
-            directories.data.join(CONF_FILE),
-            "# tx-core server config, written by `tx update`. Re-run to update.\n",
-        )
-        .unwrap();
-        keep_the_old_prefix(&directories).unwrap();
-        let written = std::fs::read_to_string(directories.config.join(CONF_FILE)).unwrap();
-        assert!(written.ends_with(OLD_PREFIX), "{written}");
-    }
-
     #[test]
     fn step_four_moves_roles_into_harness_and_removes_shipped_roles() {
         let (_root, directories) = used_layout();
@@ -964,8 +1035,9 @@ mod tests {
         std::fs::write(stamp_path(&directories), "3\n").unwrap();
 
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 1);
+        assert_eq!(applied.len(), UPDATE_STEPS.len() - 3);
         assert_eq!(applied[0].version, 4);
+        assert_eq!(applied[1].version, 5);
         assert_eq!(
             std::fs::read_to_string(directories.config.join("harness/roles/COMMON.local.md"))
                 .unwrap(),
@@ -973,7 +1045,7 @@ mod tests {
         );
         assert!(!directories.config.join("roles").exists());
         assert!(!directories.data.join("roles").exists());
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
         assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
 
@@ -1017,5 +1089,197 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         assert!(directories.data.join("roles").symlink_metadata().is_err());
         assert!(target.join("kept").exists());
+    }
+
+    #[test]
+    fn step_five_renames_plugins_ide_to_ui_preserving_comments_and_moves_polarity() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        std::fs::write(
+            &config_path,
+            "# my config\nagent:\n  engine: claude\nplugins:\n  # ui layer\n  ide: # custom\n    settings:\n      default_view: work\n      keys:\n        pane_left: M-h\n  picker: { enabled: false }\n",
+        )
+        .unwrap();
+        let old_polarity = directories.data.join(OLD_POLARITY_FILE);
+        std::fs::create_dir_all(old_polarity.parent().unwrap()).unwrap();
+        std::fs::write(&old_polarity, "dark").unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 5);
+        assert_eq!(
+            applied[0].did.as_deref(),
+            Some(format!("renamed plugins.ide to plugins.ui in {}", config_path.display()).as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "# my config\nagent:\n  engine: claude\nplugins:\n  # ui layer\n  ui: # custom\n    settings:\n      default_view: work\n      keys:\n        pane_left: M-h\n  picker: { enabled: false }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directories.data.join(NEW_POLARITY_FILE)).unwrap(),
+            "dark"
+        );
+        assert!(!old_polarity.exists());
+        assert!(!old_polarity.parent().unwrap().exists());
+        assert_eq!(stamp(&directories), "5\n");
+        assert!(collect(&directories, &UPDATE_STEPS[..5]).is_empty());
+    }
+
+    #[test]
+    fn step_five_handles_flow_entries_and_inline_plugins_mapping() {
+        for (before, after) in [
+            (
+                "plugins:\n  ide: { enabled: false } # off\n",
+                "plugins:\n  ui: { enabled: false } # off\n",
+            ),
+            (
+                "plugins:\n  \"ide\": { settings: { default_view: work } }\n",
+                "plugins:\n  ui: { settings: { default_view: work } }\n",
+            ),
+            (
+                "plugins: { ide: { enabled: false }, picker: { enabled: true } }\n",
+                "plugins: { ui: { enabled: false }, picker: { enabled: true } }\n",
+            ),
+        ] {
+            let (_root, directories) = used_layout();
+            std::fs::create_dir_all(&directories.config).unwrap();
+            let config_path = directories.config.join(user_config::FILE_NAME);
+            std::fs::write(&config_path, before).unwrap();
+            std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+            collect(&directories, UPDATE_STEPS);
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), after, "{before}");
+        }
+    }
+
+    #[test]
+    fn step_five_refuses_when_both_ide_and_ui_entries_exist() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        std::fs::write(
+            &config_path,
+            "plugins:\n  ide: { enabled: false }\n  ui: { settings: { default_view: work } }\n",
+        )
+        .unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let error = apply_pending(&directories, |_| {}).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("both plugins.ide and plugins.ui exist"), "{message}");
+        assert_eq!(current(&directories).unwrap(), 4);
+    }
+
+    #[test]
+    fn step_five_with_read_only_config_warns_and_counts_as_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        let original = "plugins:\n  ide: { enabled: false }\n";
+        std::fs::write(&config_path, original).unwrap();
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 5);
+        assert!(
+            applied[0]
+                .did
+                .as_deref()
+                .is_some_and(|did| did.starts_with("could not write ")),
+            "{:?}",
+            applied[0].did
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(stamp(&directories), "5\n");
+    }
+
+    #[test]
+    fn step_five_is_a_no_op_without_plugins_ide() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        let original = "plugins:\n  picker: { enabled: false }\n";
+        std::fs::write(&config_path, original).unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0].did.as_deref(),
+            Some("no plugins.ide entry in config.yaml")
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    }
+
+    #[test]
+    fn step_six_migrates_tx_assistant_extensions_and_records() {
+        let (_root, directories) = used_layout();
+        let old_fragment = directories
+            .config
+            .join("harness/roles/TX-ASSISTANT.d/worker-engines.md");
+        std::fs::create_dir_all(old_fragment.parent().unwrap()).unwrap();
+        std::fs::write(&old_fragment, "Use neon.\n").unwrap();
+        let old_local = directories
+            .config
+            .join("harness/roles/TX-ASSISTANT.local.md");
+        std::fs::write(&old_local, "Local note.\n").unwrap();
+
+        let assistant_record = directories
+            .data
+            .join("agents/00000000-0000-4000-8000-000000000001/agent.json");
+        std::fs::create_dir_all(assistant_record.parent().unwrap()).unwrap();
+        std::fs::write(
+            &assistant_record,
+            r#"{"version":2,"id":"00000000-0000-4000-8000-000000000001","name":"tx-assistant","roles":["COMMON","TX-ASSISTANT"],"definition":{"agent":"developer"}}"#,
+        )
+        .unwrap();
+        let worker_record = directories
+            .data
+            .join("agents/00000000-0000-4000-8000-000000000002/agent.json");
+        std::fs::create_dir_all(worker_record.parent().unwrap()).unwrap();
+        let original_worker = r#"{"version":2,"id":"00000000-0000-4000-8000-000000000002","name":"dev","roles":[],"definition":{"agent":"developer"}}"#;
+        std::fs::write(&worker_record, original_worker).unwrap();
+        std::fs::write(stamp_path(&directories), "5\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 6);
+        assert!(applied[0].outcome.respawn_agents);
+        assert!(!old_fragment.exists());
+        assert!(!old_local.exists());
+        assert_eq!(
+            std::fs::read_to_string(
+                directories
+                    .config
+                    .join("harness/agents/tx-assistant.d/worker-engines.md")
+            )
+            .unwrap(),
+            "Use neon.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                directories
+                    .config
+                    .join("harness/agents/tx-assistant.local.md")
+            )
+            .unwrap(),
+            "Local note.\n"
+        );
+
+        let migrated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&assistant_record).unwrap()).unwrap();
+        assert_eq!(migrated["roles"], serde_json::json!([]));
+        assert_eq!(migrated["definition"]["agent"], "tx-assistant");
+        assert_eq!(
+            std::fs::read_to_string(&worker_record).unwrap(),
+            original_worker
+        );
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
 }

@@ -4,7 +4,7 @@
 //! and a mark goes with its session. The record stays the truth: [`need_of`] reads it.
 
 use tx_client::tmux::Ui;
-use tx_core::{Agent, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, TxCore};
 
 /// Kept in LOCKSTEP with `keys/attention.tmux`, which reads it in the status line and the hooks.
 pub const MARK_OPTION: &str = "@tx-attention";
@@ -19,7 +19,7 @@ pub const SWARM_OPTION: &str = "@tx-swarm";
 pub const MAX_NAMED: usize = 2;
 
 const LIST_FORMAT: &str = "#{@tx-id}\t#{session_id}\t#{session_name}\t#{@tx-attention}";
-const CLIENTS_FORMAT: &str = "#{client_tty}\t#{session_id}\t#{client_flags}";
+const CLIENTS_FORMAT: &str = "#{?client_tty,#{client_tty}\t#{session_id}\t#{client_flags},}";
 const PANES_FORMAT: &str = "#{pane_tty}\t#{session_id}\t#{window_active}#{pane_active}";
 
 /// Why an agent needs the operator; waiting sorts first.
@@ -48,12 +48,15 @@ impl Need {
     }
 }
 
-/// What an idle agent's record asks of the operator; `None` while it starts, works or has ended.
+/// What an agent's record asks of the operator: `Waiting` when it needs the operator, `Finished`
+/// when idle at its prompt, `None` while it starts, works, waits only on background tasks, or has
+/// ended.
 pub fn need_of(agent: &Agent) -> Option<Need> {
-    (agent.state == LlmEngineState::Idle).then_some(match agent.idle_reason {
-        Some(IdleReason::Waiting) => Need::Waiting,
-        Some(IdleReason::Finished) | None => Need::Finished,
-    })
+    match agent.state {
+        LlmEngineState::Waiting if agent.needs_operator() => Some(Need::Waiting),
+        LlmEngineState::Idle => Some(Need::Finished),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,22 +174,23 @@ pub struct EventSnapshot {
 }
 
 pub fn swarm_rendered(agents: &[Agent]) -> String {
-    let (mut working, mut waiting, mut resting) = (0, 0, 0);
+    let (mut working, mut waiting_tasks, mut needs_you, mut resting) = (0, 0, 0, 0);
     for agent in agents {
-        match (agent.state, agent.idle_reason) {
-            (LlmEngineState::Working, _) => working += 1,
-            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => waiting += 1,
+        match agent.state {
+            LlmEngineState::Working => working += 1,
+            LlmEngineState::Waiting if agent.needs_operator() => needs_you += 1,
+            LlmEngineState::Waiting => waiting_tasks += 1,
             _ => resting += 1,
         }
     }
-    format_swarm(working, waiting, resting)
+    format_swarm(working, waiting_tasks, needs_you, resting)
 }
 
 /// Updates [`SWARM_OPTION`] and reads sessions, marks, focused sessions, and terminal clients in
 /// one batched tmux invocation (replacing 6–8 separate tmux forks on every state change).
 pub fn snapshot_and_update_swarm(ui: &Ui, agent_id: &str, swarm: &str) -> EventSnapshot {
     const FULL_CLIENTS_FORMAT: &str =
-        "#{client_name}\t#{client_tty}\t#{session_id}\t#{client_flags}\t#{client_termtype}";
+        "#{?client_tty,#{client_name}\t#{client_tty}\t#{session_id}\t#{client_flags}\t#{client_termtype},}";
     let swarm_unset = ["set-option", "-gu", SWARM_OPTION];
     let swarm_set = ["set-option", "-g", SWARM_OPTION, swarm];
     let swarm_cmd: &[&str] = if swarm.is_empty() {
@@ -317,12 +321,18 @@ pub fn format_bar(marks: &[Mark]) -> String {
     parts.concat()
 }
 
-/// The running agents counted by state: working, waiting on the operator, resting. A count of
-/// zero is left out; empty with no running agent.
-pub fn format_swarm(working: usize, waiting: usize, resting: usize) -> String {
+/// The running agents counted by state: working, waiting on background tasks, waiting on the
+/// operator, resting. A count of zero is left out; empty with no running agent.
+pub fn format_swarm(
+    working: usize,
+    waiting_tasks: usize,
+    needs_you: usize,
+    resting: usize,
+) -> String {
     [
         (working, "#{@tx-working-style}", "●"),
-        (waiting, "#{@tx-signal-style}", "▲"),
+        (waiting_tasks, "#{@tx-info-style}", "◷"),
+        (needs_you, "#{@tx-signal-style}", "▲"),
         (resting, "#{@tx-muted-style}", "○"),
     ]
     .iter()
@@ -471,9 +481,10 @@ mod tests {
 
     #[test]
     fn the_swarm_counts_by_state_and_leaves_out_zeroes() {
-        assert_eq!(format_swarm(0, 0, 0), "");
-        let swarm = format_swarm(2, 0, 3);
+        assert_eq!(format_swarm(0, 0, 0, 0), "");
+        let swarm = format_swarm(2, 1, 0, 3);
         assert!(swarm.contains("2#[#{@tx-working-style}]●"), "{swarm}");
+        assert!(swarm.contains("1#[#{@tx-info-style}]◷"), "{swarm}");
         assert!(swarm.contains("3#[#{@tx-muted-style}]○"), "{swarm}");
         assert!(!swarm.contains('▲'), "{swarm}");
     }

@@ -8,7 +8,7 @@ description: Use when asked to list, spawn, open, message, stop, or toggle remot
 Remote agents live on the host where they were created — that machine is the single source of truth
 for their `tx` record, tmux session, harness, repos, worktrees, and archive. Locally, `tx remote`
 connects over a shared compressed SSH ControlMaster and renders each opened remote agent inside a
-normal local `tx` tmux session (`remote--<host>--<agent>`, labeled `<host>:<agent>` with its
+normal local `tx` tmux session (`<agent>@<host>`, labeled `<host>:<agent>` with its
 separate `remote:<host>` tag).
 
 ## Host requirements: raise sshd `MaxSessions`
@@ -30,6 +30,7 @@ MaxSessions 64
 tx remote ls                        # configured hosts, SSH targets, enabled/disabled, tag
 tx remote agents                    # running agents on all enabled hosts (`<host>:<agent>`)
 tx remote agents <host> [--ended]   # running or ended agents on one host
+tx remote artifacts <host>:<agent>  # artifacts touched by a remote agent
 tx remote enable|disable|toggle <host>
 ```
 
@@ -46,7 +47,7 @@ tx remote open <host>:<name> --detach
 ```
 
 - Always pass `--detach` when running from `tx-assistant` or another background agent so the local
-  proxy session (`remote--<host>--<name>`) starts and connects cleanly without yanking the
+  proxy session (`<name>@<host>`) starts and connects cleanly without yanking the
   operator's current pane.
 - Tell the operator the `<host>:<name>` target and that they can jump straight into it via
   `prefix+s` (or `tx remote open <host>:<name>`).
@@ -56,13 +57,13 @@ tx remote open <host>:<name> --detach
 ## Open, message, stop, and disconnect
 
 ```bash
-tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]
+tx remote open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]
 tx remote attach <host>:<agent>                   # open and attach directly outside tmux
-tx remote send <host>:<agent> -- "<message>"
+tx remote send [--via <label>] <host>:<agent> -- "<message>"
 tx remote interrupt <host>:<agent>
 tx remote stop <host>:<agent>                     # stops the agent on the remote host
 tx remote disconnect <host>                       # drops SSH; open local proxies keep scrollback
 ```
 
-Closing a local proxy session (`q` while disconnected or `tx ui view close remote--<host>--<agent>`)
+Closing a local proxy session (`q` while disconnected or `tx process close <agent>@<host>`)
 only closes the local proxy — it never stops the remote agent.

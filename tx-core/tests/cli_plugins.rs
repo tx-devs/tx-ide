@@ -7,7 +7,7 @@ mod common_cli;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common_cli::{engine_clis_path, lists_verb, write_plugin};
+use common_cli::{lists_verb, write_plugin};
 
 struct Cli {
     dir: tempfile::TempDir,
@@ -16,7 +16,7 @@ struct Cli {
 }
 
 impl Cli {
-    /// The shared root of the shipped bundles, then the sandbox's own `<config>/plugins`.
+    /// An empty synthetic shipped root, then the sandbox's own `<config>/plugins`.
     fn new() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("tx")
@@ -24,7 +24,7 @@ impl Cli {
             .unwrap();
         common_cli::stamp_update_steps(&dir.path().join("state"));
         let plugin_dirs = vec![
-            common_cli::shipped().to_path_buf(),
+            dir.path().join("shipped"),
             dir.path().join("state").join("plugins"),
         ];
         Self { dir, plugin_dirs }
@@ -68,6 +68,10 @@ impl Cli {
     fn state(&self) -> PathBuf {
         self.dir.path().join("state")
     }
+    /// The sandbox's synthetic shipped plugin root: the first one.
+    fn shipped_dir(&self) -> &Path {
+        &self.plugin_dirs[0]
+    }
     /// The sandbox's own plugin root: the last one.
     fn plugins_dir(&self) -> &Path {
         self.plugin_dirs.last().unwrap()
@@ -93,20 +97,6 @@ impl Cli {
     }
     fn ok(&self, args: &[&str]) -> String {
         let output = self.run(args);
-        assert!(
-            output.status.success(),
-            "tx {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-    /// [`Self::ok`] with every shipped engine's CLI on `PATH`.
-    fn ok_with_engine_clis(&self, args: &[&str]) -> String {
-        let output = self
-            .command(args)
-            .env("PATH", engine_clis_path(self.dir.path()))
-            .output()
-            .unwrap();
         assert!(
             output.status.success(),
             "tx {args:?}: {}",
@@ -175,80 +165,55 @@ fn hello(cli: &Cli) -> PathBuf {
     )
 }
 
-#[test]
-fn without_a_yaml_every_plugin_is_active() {
-    let cli = Cli::new();
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    for row in [
-        "engine-claude\tactive",
-        "engine-codex\tactive",
-        "ide\tactive",
-        "labels\tactive",
-        "kill\tactive",
-        "picker\tactive",
-        "edit\tactive",
-    ] {
-        position(&rows, row);
-    }
-    assert!(
-        !rows.iter().any(|row| row.starts_with("views\t")),
-        "{rows:?}"
-    );
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
-    );
-}
-
-#[test]
-fn a_disabled_engine_disappears() {
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    position(&rows, "engine-codex\tdisabled");
-    position(&rows, "engine-claude\tactive");
-    position(&rows, "kill\tactive");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\nneywa\n"
-    );
-}
-
 /// An entry for a plugin that is not there (a typo, a plugin of another install, a retired one)
 /// stops nothing: it is listed last, as `missing`.
 #[test]
 fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() {
     let cli = Cli::new();
+    for id in ["alpha", "beta"] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &manifest(id),
+            &[(id, &format!("echo {id}"))],
+        );
+    }
+    for (id, kind) in [("engine-one", "one"), ("engine-two", "two")] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &format!(
+                "api: 1\nid: {id}\ndescription: Engine {kind}.\n\
+                 engine:\n  kind: {kind}\n  bin: {id}\n"
+            ),
+            &[(id, "exit 0")],
+        );
+    }
     cli.write_yaml(
-        "plugins:\n  pikcer: { enabled: false }\n  engine-cloud: {}\n  \
-         hooks:\n    settings: { stuck_after_seconds: 600 }\n  kill: { enabled: false }\n",
+        "plugins:\n  btea: { enabled: false }\n  engine-cloud: {}\n  \
+         hooks:\n    settings: { stuck_after_seconds: 600 }\n  alpha: { enabled: false }\n",
     );
     let listing = cli.ok(&["plugins"]);
     let rows = rows(&listing);
     assert_eq!(
         rows[rows.len() - 3..],
-        ["engine-cloud\tmissing", "hooks\tmissing", "pikcer\tmissing"],
+        ["btea\tmissing", "engine-cloud\tmissing", "hooks\tmissing"],
         "{rows:?}"
     );
-    position(&rows, "kill\tdisabled");
-    position(&rows, "picker\tactive");
+    position(&rows, "alpha\tdisabled");
+    position(&rows, "beta\tactive");
     assert_eq!(
-        cli.json_row("pikcer"),
+        cli.json_row("btea"),
         serde_json::json!({
-            "id": "pikcer", "status": "missing", "detail": null, "origin": null,
+            "id": "btea", "status": "missing", "detail": null, "origin": null,
             "directory": null, "description": null, "tier": null, "requires": [], "needs": [],
             "verbs": [], "engine": null,
         })
     );
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
-    );
+    assert_eq!(cli.ok(&["engines"]), "one\ntwo\n");
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);
-    cli.ok(&["layout", "ls"]);
+    assert_eq!(cli.ok(&["beta"]), "beta\n");
 }
 
 #[test]
@@ -315,28 +280,38 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
 #[test]
 fn config_flag_overrides_the_default_file() {
     let cli = Cli::new();
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
+    for (id, kind) in [("engine-one", "one"), ("engine-two", "two")] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &format!(
+                "api: 1\nid: {id}\ndescription: Engine {kind}.\n\
+                 engine:\n  kind: {kind}\n  bin: {id}\n"
+            ),
+            &[(id, "exit 0")],
+        );
+    }
+    cli.write_yaml("plugins:\n  engine-two: { enabled: false }\n");
     let other = cli.dir.path().join("other.yaml");
-    std::fs::write(&other, "plugins:\n  engine-claude: { enabled: false }\n").unwrap();
+    std::fs::write(&other, "plugins:\n  engine-one: { enabled: false }\n").unwrap();
     assert_eq!(
-        cli.ok_with_engine_clis(&["--config", other.to_str().unwrap(), "engines"]),
-        "antigravity\ncodex\ncursor\nneywa\n"
+        cli.ok(&["--config", other.to_str().unwrap(), "engines"]),
+        "two\n"
     );
     // The variable stands for the flag, and the flag beats it.
     let run = |args: &[&str]| {
         let output = cli
             .command(args)
             .env("TX_CONFIG_FILE", &other)
-            .env("PATH", engine_clis_path(cli.dir.path()))
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    assert_eq!(run(&["engines"]), "antigravity\ncodex\ncursor\nneywa\n");
+    assert_eq!(run(&["engines"]), "two\n");
     let default = cli.state().join("config.yaml");
     assert_eq!(
         run(&["--config", default.to_str().unwrap(), "engines"]),
-        "antigravity\nclaude\ncursor\nneywa\n"
+        "one\n"
     );
 }
 
@@ -345,26 +320,6 @@ fn unknown_verb_still_exits_2() {
     let cli = Cli::new();
     let stderr = cli.fails(&["frobnicate"], 2);
     assert!(stderr.contains("unknown verb \"frobnicate\""), "{stderr}");
-}
-
-#[test]
-fn help_lists_plugin_verbs() {
-    let cli = Cli::new();
-    let help = cli.ok(&["help"]);
-    for verb in ["pick", "_edit-tag", "kill", "whoami", "ui"] {
-        assert!(lists_verb(&help, verb), "{verb} missing from help:\n{help}");
-    }
-}
-
-#[test]
-fn disabled_ide_hides_verbs() {
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  ide: { enabled: false }\n");
-    cli.fails(&["ui", "attach"], 2);
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    position(&rows, "ide\tdisabled");
-    position(&rows, "kill\tactive");
 }
 
 #[test]
@@ -439,6 +394,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
     let given: Vec<&str> = [
         "TX_BIN",
         "TX_APPNAME",
+        "TX_ORIGIN_APPNAME",
         "TX_CONFIG_DIR",
         "TX_DATA_DIR",
         "TX_STATE_DIR",
@@ -485,6 +441,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
         format!("TX_CONFIG_DIR={}", state.display()),
         format!("TX_CONFIG_FILE={}", other.display()),
         format!("TX_DATA_DIR={}", state.display()),
+        "TX_ORIGIN_APPNAME=tx-ide".to_owned(),
         "TX_PLUGIN_API=1".to_owned(),
         format!(
             "TX_PLUGIN_DATA_DIR={}",
@@ -495,7 +452,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
         "TX_PLUGIN_ID=probe".to_owned(),
         format!(
             "TX_PLUGIN_PATH={}:{}",
-            common_cli::shipped().display(),
+            cli.shipped_dir().display(),
             cli.plugins_dir().display()
         ),
         "TX_PLUGIN_SETTINGS=[1,2]".to_owned(),
@@ -521,6 +478,12 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
 fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     let cli = Cli::new();
     write_plugin(
+        cli.shipped_dir(),
+        "shipped-one",
+        &manifest("shipped-one"),
+        &[("shipped-one", "echo shipped")],
+    );
+    write_plugin(
         cli.plugins_dir(),
         "again",
         &manifest("again"),
@@ -532,7 +495,7 @@ fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     let rows = rows(&listing);
     position(&rows, "again\tactive\t(user)");
     position(&rows, "hello\tdisabled\t(user)");
-    position(&rows, "kill\tactive");
+    position(&rows, "shipped-one\tactive");
     // The variable alone names the roots as the flags do.
     let output = Command::new(env!("CARGO_BIN_EXE_tx"))
         .args(common_cli::directory_flags(&cli.state()))
@@ -913,7 +876,7 @@ fn a_command_the_core_refuses_keeps_no_index() {
     let stderr = cli.fails(&["--run-dir", run.to_str().unwrap(), "engines"], 1);
     assert!(stderr.contains("tmux socket path is"), "{stderr}");
     assert!(!cli.state().exists(), "the refused command left files");
-    cli.ok_with_engine_clis(&["engines"]);
+    cli.ok(&["engines"]);
     assert!(cli.state().join("plugins-index.json").is_file());
 }
 
@@ -1004,5 +967,141 @@ fn an_install_with_data_and_no_shipped_plugins_is_told_to_install() {
     assert!(
         stderr.starts_with(&format!("tx: {}: ", stamp.display())) && stderr.lines().count() == 1,
         "{stderr}"
+    );
+}
+
+/// `tx ls --all --json` merges local agents with cached agents from enabled remote hosts, and
+/// `tx send [--via NAME] <host>:<agent> -- TEXT` delegates through the active `remote` verb.
+#[test]
+fn ls_all_includes_cached_remotes_and_send_routes_qualified_targets_through_remote_verb() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.shipped_dir(),
+        "remote",
+        "api: 1\nid: remote\ndescription: Stub remote.\nverbs:\n  - name: remote\n    usage: \"remote\"\n    bin: remote-stub\n",
+        &[(
+            "remote-stub",
+            "for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done",
+        )],
+    );
+    std::fs::write(
+        cli.state().join("config.yaml"),
+        "remotes:\n  vps:\n    ssh: vps.example\n    enabled: true\n  off:\n    ssh: off.example\n    enabled: false\n",
+    )
+    .unwrap();
+    let remotes_cache = cli.state().join("remotes");
+    std::fs::create_dir_all(&remotes_cache).unwrap();
+    let host_cache = |host: &str, name: &str, state: &str| {
+        serde_json::json!({
+            "host": host,
+            "ssh": format!("{host}.example"),
+            "fetched_at": 1000.0,
+            "agents": [
+                {
+                    "host": host,
+                    "target": format!("{host}:{name}"),
+                    "remote_tag": format!("remote:{host}"),
+                    "agent": {
+                        "version": 2,
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": name,
+                        "engine": "claude",
+                        "working_directory": "/srv/repo",
+                        "roles": [],
+                        "state": state,
+                        "created_at": 100.0,
+                        "last_modified_at": 100.0,
+                        "tags": ["backend"],
+                    }
+                },
+                {
+                    "host": host,
+                    "target": format!("{host}:ended-one"),
+                    "remote_tag": format!("remote:{host}"),
+                    "agent": {
+                        "version": 2,
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "name": "ended-one",
+                        "engine": "claude",
+                        "working_directory": "/srv/repo",
+                        "roles": [],
+                        "state": "ended",
+                        "created_at": 100.0,
+                        "last_modified_at": 100.0,
+                        "tags": [],
+                    }
+                }
+            ]
+        })
+    };
+    std::fs::write(
+        remotes_cache.join("vps.json"),
+        serde_json::to_vec(&host_cache("vps", "worker", "idle")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        remotes_cache.join("off.json"),
+        serde_json::to_vec(&host_cache("off", "ignored", "idle")).unwrap(),
+    )
+    .unwrap();
+
+    // Plain `tx ls --json` remains local-only.
+    let local_only: serde_json::Value = serde_json::from_str(&cli.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(local_only, serde_json::json!([]));
+
+    // `tx ls --all --json` includes enabled remote host's live agents (not ended, not disabled host).
+    let all: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--json"])).unwrap();
+    assert_eq!(
+        all,
+        serde_json::json!([{
+            "id": "remote:vps:worker",
+            "name": "vps:worker",
+            "target": "vps:worker",
+            "host": "vps",
+            "remote": true,
+            "state": "idle",
+            "waiting_on": null,
+            "working_directory": "/srv/repo",
+            "tags": ["backend"],
+        }])
+    );
+
+    // `--tag` filters remote entries uniformly.
+    let by_tag: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--tag", "remote:vps", "--json"])).unwrap();
+    assert_eq!(by_tag.as_array().unwrap().len(), 1);
+    let wrong_tag: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--tag", "nope", "--json"])).unwrap();
+    assert_eq!(wrong_tag, serde_json::json!([]));
+
+    // `tx send [--via NAME] <host>:<agent> -- TEXT` routes directly to the `remote` plugin verb.
+    let routed = cli.ok(&["send", "--via", "vps--plan", "vps:worker", "--", "hello world"]);
+    let args: Vec<&str> = routed.lines().collect();
+    assert_eq!(
+        args,
+        vec!["send", "--via", "vps--plan", "vps:worker", "--", "hello world"]
+    );
+
+    // `tx send --from-agent NAME <host>:<agent> -- TEXT` preserves peer agent identity.
+    let routed_peer = cli.ok(&[
+        "send",
+        "--from-agent",
+        "local-a",
+        "vps:worker",
+        "--",
+        "peer hello",
+    ]);
+    let peer_args: Vec<&str> = routed_peer.lines().collect();
+    assert_eq!(
+        peer_args,
+        vec![
+            "send",
+            "--from-agent",
+            "local-a",
+            "vps:worker",
+            "--",
+            "peer hello"
+        ]
     );
 }

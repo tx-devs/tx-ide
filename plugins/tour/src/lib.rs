@@ -1,9 +1,9 @@
 //! tx-core plugin `tour`: a code tour is an artifact of kind `tour` whose working copy
 //! `current.lua` is a Lua file returning the ordered stops (`{file, line, label, message,
 //! severity}`, `file` relative to the tour's worktree). `tx tour create` registers one through
-//! the artifacts service; `tx tour open` (also what `tx artifact open` and prefix+a run for a
+//! the artifacts service; `tx tour open` (also what `tx artifact open` and prefix+A run for a
 //! tour, by the open-by-kind convention) starts a tx-client view of kind `tour`: nvim in the
-//! worktree running tx-client's `require("tx-tour")(<current.lua>)`, bound to the artifact.
+//! worktree running the tour plugin's `require("tx-tour")(<current.lua>)`, bound to the artifact.
 //!
 //! A tour is revised like a document: edit `$(tx artifact path <id>)/current.lua` in place and
 //! snapshot it with `tx artifact modify <id>`. There is no `tour modify`.
@@ -339,7 +339,7 @@ fn open(
         let switched = ui.inside() && ui.switch_client(&shown.name).is_ok();
         let note = if switched { "; switched to it" } else { "" };
         return Ok(format!(
-            "Tour {artifact_id} is already open in view '{}'{note}",
+            "Tour {artifact_id} is already open in process '{}'{note}",
             shown.name
         ));
     }
@@ -375,7 +375,7 @@ fn open(
         .opened(&artifact_id, artifacts.actor())
         .map_err(failed)?;
     Ok(format!(
-        "Opened tour {artifact_id} in view '{}' ({} in {})",
+        "Opened tour {artifact_id} in process '{}' ({} in {})",
         view.name,
         tour.stops.display(),
         tour.worktree.display()
@@ -494,7 +494,7 @@ mod tests {
             format!("return {{ {}, {} }}\n", stop(&shown), stop(&loaded)),
         )
         .unwrap();
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide/nvim");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("nvim");
         // Reads the files from the stops, not nvim's arguments: a file nvim opens at startup is
         // detected outside any autocommand and would pass without `++nested`.
         let report = format!(

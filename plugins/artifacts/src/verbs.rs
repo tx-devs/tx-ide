@@ -1,4 +1,4 @@
-//! The verbs: `artifact <sub>`, `group`, and the hidden prefix+a trio. Ported from main's
+//! The verbs: `artifact <sub>`, `group`, and the hidden prefix+A trio. Ported from main's
 //! `verbs/artifacts.rs` and the `group` verb of `verbs/sessions.rs`; arguments are parsed by
 //! hand (main's argparse shim is not ported).
 
@@ -50,12 +50,12 @@ const HELP_ROWS: [(&str, &str); 15] = [
     ),
     (
         "open <id> [--tag T] [--cwd D]",
-        "document/diff: an nvim view bound to the artifact (reuses an open one); else `tx <kind> open`",
+        "document/diff: an nvim process bound to the artifact (reuses an open one); else `tx <kind> open`",
     ),
-    ("path <id>", "print the artifact directory"),
+    ("path [<id>]", "print the artifact directory (or the store root when omitted)"),
     (
         "archive <id>",
-        "hide a finished artifact from prefix+a and ls (content kept)",
+        "hide a finished artifact from prefix+A and ls (content kept)",
     ),
     ("unarchive <id>", "bring an archived artifact back"),
     (
@@ -345,9 +345,14 @@ impl Ctx<'_, '_> {
 
     fn path(&mut self, argv: &[String]) -> Step {
         let args = try_outcome!(parse(argv, &[], &[]));
-        let given = try_outcome!(positionals(&args, 1, 0));
-        let artifact_id = try_outcome!(self.artifacts.resolve_id(&given[0]));
-        let dir = try_outcome!(self.artifacts.dir(&artifact_id));
+        let given = try_outcome!(positionals(&args, 0, 1));
+        let dir = match given.first() {
+            Some(target) => {
+                let artifact_id = try_outcome!(self.artifacts.resolve_id(target));
+                try_outcome!(self.artifacts.dir(&artifact_id))
+            }
+            None => self.artifacts.store().directory().to_path_buf(),
+        };
         self.print(&dir.display().to_string())?;
         Ok(Outcome::Code(0))
     }
@@ -359,8 +364,9 @@ impl Ctx<'_, '_> {
         let actor = self.artifacts.actor().to_owned();
         let artifact = try_outcome!(self.artifacts.set_archived(&artifact_id, &actor, archived));
         let line = if archived {
+            let menu = tx_core::keys::label(self.core, PLUGIN_ID, "menu");
             format!(
-                "Archived artifact {artifact_id} ({}); hidden from prefix+a and ls",
+                "Archived artifact {artifact_id} ({}); hidden from {menu} and ls",
                 artifact.display_name()
             )
         } else {
@@ -683,7 +689,7 @@ impl Ctx<'_, '_> {
             let switched = ui.inside() && ui.switch_client(&shown.name).is_ok();
             let note = if switched { "; switched to it" } else { "" };
             self.print(&format!(
-                "Artifact {artifact_id} is already open in nvim view '{}'{note}",
+                "Artifact {artifact_id} is already open in nvim process '{}'{note}",
                 shown.name
             ))?;
             return Ok(Outcome::Code(0));
@@ -703,14 +709,18 @@ impl Ctx<'_, '_> {
             self.editor,
         )?;
         let line = match &artifact.kind {
-            Kind::Diff { base, .. } => format!(
-                "Opened diff artifact {artifact_id} in nvim view '{}' (diffview vs {} in {})",
+            Kind::Diff { base, .. } if view.kind == tx_client::views::ViewKind::Diff => format!(
+                "Opened diff artifact {artifact_id} in nvim process '{}' (base {} in {})",
                 view.name,
                 &base[..base.len().min(7)],
                 view.working_directory.display()
             ),
+            Kind::Diff { .. } => format!(
+                "Opened diff artifact {artifact_id} as a patch in process '{}'",
+                view.name
+            ),
             _ => format!(
-                "Opened artifact {artifact_id} in nvim view '{}' ({})",
+                "Opened artifact {artifact_id} in nvim process '{}' ({})",
                 view.name,
                 self.artifacts.files().current_path(&artifact).display()
             ),
@@ -861,7 +871,12 @@ fn view_group(
     if setting {
         let _ = writeln!(
             io.stderr,
-            "tx group: '{name}' is a view; its group follows its parent and its artifact"
+            "tx group: '{name}' is a {}. Its group follows its parent and its artifact.",
+            if view.kind.is_attachable() {
+                "view"
+            } else {
+                "process"
+            }
         );
         return Ok(1);
     }
@@ -892,7 +907,7 @@ fn set_group(value: &mut Value, group: Option<String>) {
     }
 }
 
-/// `_artifact-menu <session> <client>`: prefix+a.
+/// `_artifact-menu <session> <client>`: prefix+A.
 pub struct MenuVerb {
     pub editor: Arc<str>,
 }
@@ -902,7 +917,7 @@ pub struct PickVerb {
     pub editor: Arc<str>,
 }
 
-/// `_artifact-go <session> <client> focus|attach-to|popup artifact|session|view <id>`.
+/// `_artifact-go <session> <client> focus|open|attach-to|popup artifact|session|view <id>`.
 pub struct GoVerb {
     pub editor: Arc<str>,
 }
@@ -922,7 +937,7 @@ impl Verb for MenuVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-menu <session> <client>   prefix+a: the artifacts picker, or back from a view (internal)"
+        "_artifact-menu <session> <client>   prefix+A: the artifacts picker, or back from a view (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -975,7 +990,7 @@ impl Verb for PickVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-pick <session> <client>   the picker inside prefix+a's popup (internal)"
+        "_artifact-pick <session> <client>   the picker inside prefix+A's popup (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -1000,7 +1015,7 @@ impl Verb for GoVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-go <session> <client> focus|attach-to|popup artifact|session|view <id>   show a view (internal)"
+        "_artifact-go <session> <client> focus|open|attach-to|popup artifact|session|view <id>   show a view (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -1008,7 +1023,7 @@ impl Verb for GoVerb {
         let usage = |io: &mut VerbIo<'_>| {
             let _ = writeln!(
                 io.stderr,
-                "usage: tx {GO_VERB} <session> <client> focus|attach-to|popup artifact|session|view <id> [<pane>]"
+                "usage: tx {GO_VERB} <session> <client> focus|open|attach-to|popup artifact|session|view <id> [<pane>]"
             );
             Ok(2)
         };

@@ -1,21 +1,19 @@
 //! tx-core plugin `labels`: what a session is called, seen from tmux. `whoami` and the internal
 //! feeds tmux and fzf call (`_pane-info`, `_tmux-name`, `_relabel`, `_pane-label`,
 //! `_label-program`), plus the
-//! `keys/labels.tmux` fragment: prefix+s session tree, pane-border labels.
+//! `keys/labels.tmux` fragment: prefix+S session tree, pane-border labels.
 
 use std::sync::Arc;
 
 use tx_core::{
-    Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, Plugin, PluginError,
-    Registry, TxCore, Verb, VerbError, VerbIo, events,
+    Agent, AgentId, CoreError, ListFilter, LlmEngineState, Plugin, PluginError, Registry, TxCore,
+    Verb, VerbError, VerbIo, events,
 };
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::Ui;
-use tx_client::views::{
-    REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
-};
+use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
+use tx_client::views::{REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION};
 
 pub const PLUGIN_ID: &str = "labels";
 
@@ -185,10 +183,23 @@ impl Verb for PaneLabel {
         let ui = Ui::from_core(core);
         let theme = active();
         let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
+        let pane_badge = ui.pane_option(pane, BADGE_OPTION);
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            nested_label(core, &ui, theme, &inner_name, tx_id.as_deref())
+            nested_label(
+                core,
+                &ui,
+                theme,
+                &inner_name,
+                tx_id.as_deref(),
+                pane_badge.as_deref(),
+            )
+        } else if let Some(chips) = badge_chips(pane_badge.as_deref(), None) {
+            format!(
+                "#[{}]waiting#[default] #[align=right]{chips}",
+                theme.tmux_fg_style(Role::Muted),
+            )
         } else {
             format!(
                 "#[{}]{}#[default]",
@@ -223,6 +234,29 @@ impl Verb for LabelProgram {
     }
 }
 
+/// Parses comma-separated `@tx-badge` values from pane and/or session options, deduplicates in
+/// order, and renders each as an accented pill chip.
+fn badge_chips(pane_badges: Option<&str>, session_badges: Option<&str>) -> Option<String> {
+    let mut items: Vec<&str> = Vec::new();
+    for raw in [pane_badges, session_badges].into_iter().flatten() {
+        for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            if !items.contains(&part) {
+                items.push(part);
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .into_iter()
+            .map(|text| format!("#[#{{@tx-chip-style}}] {text} #[default]"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
 /// The state leads, so it is found at the left of a header however wide the pane is. The raw
 /// tmux name when the session has no record.
@@ -232,40 +266,88 @@ fn nested_label(
     theme: &tx_client::theme::Theme,
     inner: &str,
     tx_id: Option<&str>,
+    pane_badge: Option<&str>,
 ) -> String {
+    let session_badge = ui.session_option(inner, BADGE_OPTION);
+    let chips = badge_chips(pane_badge, session_badge.as_deref());
+    let shown = ui.session_option(inner, SHOWS_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
-        .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok());
-    let Some(session) = session else {
-        if let Some(remote_label) = remote_proxy_label(ui, theme, inner) {
-            return remote_label;
+        .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok())
+        .or_else(|| {
+            shown
+                .as_deref()
+                .and_then(|target| core.resolve(target).and_then(|id| core.get_agent(&id)).ok())
+        });
+    let body = match session {
+        Some(session) => {
+            let mut label = format!(
+                "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
+                state_mark(&session, theme),
+                session.name,
+                state_age(&session, events::now())
+            );
+            for tag in &session.tags {
+                label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+            }
+            label
         }
-        return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
+        None => {
+            if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
+                shown
+                    .as_deref()
+                    .and_then(|target| remote_proxy_label(core, ui, theme, target))
+            }) {
+                remote_label
+            } else if let Some(shown) = shown.as_deref() {
+                format!("#[#{{?pane_active,bold,nobold}}]{shown}#[default]")
+            } else if chips.is_some() {
+                format!("#[{}]waiting#[default]", theme.tmux_fg_style(Role::Muted))
+            } else {
+                format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
+            }
+        }
     };
-    let mut label = format!(
-        "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
-        state_mark(&session, theme),
-        session.name,
-        state_age(&session, events::now())
-    );
-    for tag in &session.tags {
-        label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+    match chips {
+        Some(chips) => format!("{body} #[align=right]{chips}"),
+        None => body,
     }
-    label
 }
 
-/// Pane header for a local tmux proxy session showing a remote agent: connection mark,
-/// `<host>:<agent>`, status when not connected, and the distinct remote tag.
-fn remote_proxy_label(ui: &Ui, theme: &tx_client::theme::Theme, inner: &str) -> Option<String> {
+/// Pane header for a local tmux proxy session showing a remote agent: live remote agent state,
+/// bare name, real tags, and plain host label when connected and cached.
+fn remote_proxy_label(
+    core: &TxCore,
+    ui: &Ui,
+    theme: &tx_client::theme::Theme,
+    inner: &str,
+) -> Option<String> {
     let host = ui.session_option(inner, REMOTE_HOST_OPTION)?;
     let agent = ui.session_option(inner, REMOTE_AGENT_OPTION)?;
     let state = ui
         .session_option(inner, REMOTE_STATE_OPTION)
         .unwrap_or_else(|| "connecting".to_owned());
-    let tag = ui
-        .session_option(inner, REMOTE_TAG_OPTION)
-        .unwrap_or_else(|| format!("remote:{host}"));
+    let target = format!("{host}:{agent}");
+    if state == "connected"
+        && let Some(cached) = tx_client::remote::cached_agents(core)
+            .into_iter()
+            .find(|entry| entry.target == target)
+    {
+        let mut label = format!(
+            "{}#[#{{?pane_active,bold,nobold}}]{agent}#[default]{}",
+            state_mark(&cached.agent, theme),
+            state_age(&cached.agent, events::now())
+        );
+        for tag in &cached.agent.tags {
+            label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+        }
+        label.push_str(&format!(
+            "  #[{}]{host}#[default]",
+            theme.tmux_fg_style(Role::Muted)
+        ));
+        return Some(label);
+    }
     let glyphs = theme.glyphs;
     let (glyph, role, status_suffix) = match state.as_str() {
         "connected" => (glyphs.working, Role::Working, ""),
@@ -274,7 +356,7 @@ fn remote_proxy_label(ui: &Ui, theme: &tx_client::theme::Theme, inner: &str) -> 
         _ => (glyphs.needs_you, Role::Signal, "  disconnected"),
     };
     let mut label = format!(
-        "#[{}]{glyph}#[default] #[#{{?pane_active,bold,nobold}}]{host}:{agent}#[default]",
+        "#[{}]{glyph}#[default] #[#{{?pane_active,bold,nobold}}]{agent}#[default]",
         theme.tmux_fg_style(role)
     );
     if !status_suffix.is_empty() {
@@ -283,46 +365,59 @@ fn remote_proxy_label(ui: &Ui, theme: &tx_client::theme::Theme, inner: &str) -> 
             theme.tmux_fg_style(role)
         ));
     }
-    label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(&tag)));
+    label.push_str(&format!(
+        "  #[{}]{host}#[default]",
+        theme.tmux_fg_style(Role::Muted)
+    ));
     Some(label)
 }
 
-/// The state's glyph and a space: green while the agent works, the signal when it rests on the
-/// operator (an approval, a question, a plan), muted otherwise; nothing after it ended.
+/// The state's glyph and a space: green while the agent works, signal when waiting on the
+/// operator, info while waiting on background shells or subagents, muted otherwise; nothing when
+/// ended.
 fn state_mark(session: &Agent, theme: &tx_client::theme::Theme) -> String {
     let glyphs = theme.glyphs;
     let (glyph, role) = match session.state {
         LlmEngineState::Working => (glyphs.working, Role::Working),
+        LlmEngineState::Waiting if session.needs_operator() => (glyphs.needs_you, Role::Signal),
+        LlmEngineState::Waiting => (glyphs.waiting, Role::Info),
         LlmEngineState::Starting => (glyphs.starting, Role::Muted),
-        LlmEngineState::Idle if session.idle_reason == Some(IdleReason::Waiting) => {
-            (glyphs.needs_you, Role::Signal)
-        }
         LlmEngineState::Idle => (glyphs.idle, Role::Muted),
         LlmEngineState::Ended => return String::new(),
     };
     format!("#[{}]{glyph}#[default] ", theme.tmux_fg_style(role))
 }
 
-/// The age since a resting agent's last activity (`0m` for the first minute), in the signal
-/// behind `needs you` when it rests on the operator; nothing while it works, starts or after
-/// it ended.
+/// The state detail after the agent name: `needs you <age>` when waiting on the operator,
+/// `waiting` (plus background task breakdown) while waiting on shells/subagents, age since last
+/// activity while idle; nothing while working, starting or ended.
 fn state_age(session: &Agent, now: f64) -> String {
+    let theme = active();
+    if session.needs_operator() {
+        let since = activity_at(PickerEntry::Agent(session));
+        let age = if now - since < 60.0 {
+            "0m".to_owned()
+        } else {
+            reltime(Some(since), now)
+        };
+        let detail = match session.waiting_on.and_then(tx_core::WaitingOn::task_summary) {
+            Some(tasks) => format!("needs you {age}, {tasks}"),
+            None => format!("needs you {age}"),
+        };
+        return format!("  #[{}]{detail}#[default]", theme.tmux_fg_style(Role::Signal));
+    }
+    if session.state == LlmEngineState::Waiting {
+        let label = tx_core::state_display(session.state, session.waiting_on);
+        return format!("  #[{}]{label}#[default]", theme.tmux_fg_style(Role::Info));
+    }
     if session.state != LlmEngineState::Idle {
         return String::new();
     }
-    let theme = active();
     let since = activity_at(PickerEntry::Agent(session));
     let age = if now - since < 60.0 {
         "0m".to_owned()
     } else {
         reltime(Some(since), now)
     };
-    if session.idle_reason == Some(IdleReason::Waiting) {
-        format!(
-            "  #[{}]needs you {age}#[default]",
-            theme.tmux_fg_style(Role::Signal)
-        )
-    } else {
-        format!("  #[{}]{age}#[default]", theme.tmux_fg_style(Role::Muted))
-    }
+    format!("  #[{}]{age}#[default]", theme.tmux_fg_style(Role::Muted))
 }

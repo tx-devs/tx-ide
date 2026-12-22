@@ -1,8 +1,8 @@
 api: 1
 id: picker
-description: Prefix+t, the fzf session picker.
-tier: ide
-requires: [ide]
+description: Prefix+t, the fzf process picker.
+tier: ui
+requires: [ui]
 needs: [fzf]
 settings:
   keys:
@@ -14,7 +14,7 @@ verbs:
     bin: tx-picker
     args: [_list]
   - name: pick
-    usage: "pick [-f QUERY]   fzf session picker (prefix+t)"
+    usage: "pick [-f QUERY]   fzf process picker (prefix+t)"
     bin: tx-picker
     args: [pick]
   - name: _picker-key
@@ -26,7 +26,7 @@ verbs:
     bin: tx-picker
     args: [_roles]
   - name: _toggle-hide
-    usage: "_toggle-hide <role>|--all|--click <column> <line>   flip a role the picker hides; --all: all on, or all off when none is hidden (internal)"
+    usage: "_toggle-hide <role>|--all|--click <column> <line>   flip a role or host the picker hides; --all: all on, or all off when none is hidden (internal)"
     bin: tx-picker
     args: [_toggle-hide]
   - name: _roles-panel

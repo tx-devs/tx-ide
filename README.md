@@ -28,19 +28,21 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 ### Home, views & saved layouts
 
-- **The home** (`tx ui attach`, `prefix+m`): projects, their agents and views, live; one key
+- **The home** (`tx ui attach`, `prefix+m`): projects, their agents and other processes, live; one key
   starts, enters, unfolds, stops or resumes an agent. Animated backdrops (`home-themes`) cycle
   with `b`.
 - **The assistant** (`prefix+/`): a resident agent (`tx-assistant`) that knows tx, asked one line
   from any pane and told which pane you are in — start agents, write layouts, change defaults or
   ask about a key.
-- **Views & layouts** (`tx ui view`, `tx layout`): nvim editors, shells and diffviews beside your
-  agents on tx's server, navigated seamlessly with `C-h`/`C-j`/`C-k`/`C-l`. Save any arrangement as
+- **Processes** run agents, shells, editors and other programs. Core lists them with
+  `tx process ls`. Run `tx process` for options.
+- **Views** own layouts of windows and panes. Run `tx ui view` for the IDE commands or
+  `prefix+s` to switch views. Save any arrangement as
   YAML (`tx layout save`), or press `w` then `n` in the home and let `layout-author` write one from
   a one-line description.
-- **Unified lists**: the session picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
-  and artifacts menu (`prefix+a`) share one set of keys — `Enter` focuses, `a` attaches into a pane
-  you pick, `p` opens in a full-screen popup.
+- **Unified lists**: the process picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
+  and artifacts menu (`prefix+A`) share one set of keys — `f` focuses the pane showing an agent,
+  `a` attaches it into a pane you pick, `p` opens it in a full-screen popup.
 
 <p align="center">
   <img src="docs/media/layout-open.gif" alt="Opening a saved pane layout with tx layout open: a developer agent on the left, nvim on its worktree top-right, and a shell bottom-right" width="880">
@@ -50,24 +52,24 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 ### Artifacts, diff review & code tours
 
-- **Artifacts** (`prefix+a`, `tx artifact`): durable, versioned deliverables — `document`, `diff`
+- **Artifacts** (`prefix+A`, `tx artifact`): durable, versioned deliverables — `document`, `diff`
   and `tour` — that outlive an agent's worktree.
 - **Diff review in nvim**: open an agent's diff artifact in `diffview.nvim`, queue review comments
   on specific lines across files (`Space a Q`), send the batch straight back to the agent
   (`Space a q`) with file and line context, and `:DiffviewRefresh` its revision.
 
 <p align="center">
-  <img src="docs/media/code-review.gif" alt="Opening a diff artifact with prefix+a, queueing inline review comments in nvim diffview, and sending them back to the agent" width="880">
+  <img src="docs/media/code-review.gif" alt="Opening a diff artifact with prefix+A, queueing inline review comments in nvim diffview, and sending them back to the agent" width="880">
   <br>
-  <em>Diff review in nvim: <code>prefix+a</code> opens the diff, <code>Space a Q</code> queues inline comments, and <code>Space a q</code> delivers them to the agent.</em>
+  <em>Diff review in nvim: <code>prefix+A</code> opens the diff, <code>Space a Q</code> queues inline comments, and <code>Space a q</code> delivers them to the agent.</em>
 </p>
 
 - **Code tours** (`tx tour`): ask an agent for a walkthrough of a change or subsystem; open the tour
-  artifact from `prefix+a`, step through stops with `]n` / `[n`, and read each stop's note with
+  artifact from `prefix+A`, step through stops with `]n` / `[n`, and read each stop's note with
   `Space c n`.
 
 <p align="center">
-  <img src="docs/media/code-tour.gif" alt="Opening a code tour artifact from prefix+a, walking stops with ]n and reading full diagnostic notes with Space c n" width="880">
+  <img src="docs/media/code-tour.gif" alt="Opening a code tour artifact from prefix+A, walking stops with ]n and reading full diagnostic notes with Space c n" width="880">
   <br>
   <em>Interactive code tour: an agent pins its reasoning directly onto the code as ordered stops in nvim.</em>
 </p>
@@ -75,8 +77,8 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 ### Watching the swarm
 
 - **The agent graph** (`prefix+g`): agents arranged by lineage depth with live pulsing edges for
-  every message between them and you. Send (`s`), fork (`f`), stop (`x`), respawn (`r`), open
-  artifacts (`a`) or jump (`Enter`) straight from the graph.
+  every message between them and you. Send (`s`), fork (`F`), stop (`x`), respawn (`r`), open
+  artifacts (`A`), focus (`f`) or open (`Enter`) straight from the graph.
 
 <p align="center">
   <img src="docs/media/swarm-graph.gif" alt="The live agent graph (prefix+g) showing messages pulsing between the operator and agents" width="880">
@@ -121,11 +123,10 @@ plugin needs that is missing from `PATH`:
 
 | program | needed by |
 |---|---|
-| `nvim` | `ide`, `spawn` (`prefix+n`), `artifacts`, `tour`, `tutor` |
+| `nvim` | `ui`, `spawn` (`prefix+n`), `artifacts`, `tour`, `tutor` |
 | `fzf` | `picker` (`prefix+t`), `chat` (`prefix+f`), `edit` (`prefix+e`) |
 | `gh` (signed in) | `board` (`prefix+b`) |
 | `python3` | `tutor` |
-| `sqlite3` | `engine-antigravity` (`tx fork`) |
 | `claude` | `engine-claude` (default engine) and `assistant` |
 | `codex`, `cursor-agent`, `agy` | only if you use those engines |
 
@@ -146,13 +147,13 @@ Three presets ship:
 
 - **`headless`** (`core` tier): what an agent needs without the IDE — the four engines,
   `artifacts`, `chat`, `kill`, `labels` and `setup`.
-- **`ide`** (`core` + `ide` tiers): `headless` plus the tmux IDE, home, picker, spawn, edit,
+- **`ui`** (`core` + `ui` tiers): `headless` plus the tmux IDE, home, picker, spawn, edit,
   assistant, attention, graph, timeline, board, layouts, switch, keymap, nuke and home-themes.
-- **`full`** (all three tiers, the default): `ide` plus `mockup`, `tour` and `tutor`.
+- **`full`** (all three tiers, the default): `ui` plus `mockup`, `tour` and `tutor`.
 
 ```sh
 ./install                          # interactive checklist: 1/2/3 pick a preset, space toggles a row
-./install --preset ide             # headless, ide, full, or a custom preset in ~/.config/tx-ide/presets/
+./install --preset ui              # headless, ui, full, or a custom preset in ~/.config/tx-ide/presets/
 ./install --plugins mockup,tour    # exactly these plugins and what they require
 ./install --yes                    # non-interactive: full
 ./install --link-dotfiles          # also link ~/.config/nvim, ~/.tmux.conf and the IDE keys to config/
@@ -187,20 +188,20 @@ backup of the file (`config.yaml.bak.<seconds>`, comments and all). A value the 
 wrote that is no longer the default stays, and `--minimize` lists each with today's default:
 delete the line to follow tx, or keep it if it is your choice. One marked `breaks tx create`, as
 the old `agent.roles: [COMMON, DEVELOPER]` is, names a role that no longer exists: delete that
-line. tx now ships tmux's own keys (prefix
-`C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
-`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there, and
-says which of the two it did (when your own file sets no prefix, or it can't write the file, it
-prints the three lines for you to add). The
-splits (`|`/`-`) and `hjkl` resize keys tx shipped before are in this repository's
-`config/tx-ide/tmux.conf`: copy the ones you want into that file.
+line.
+
+The IDE now defaults to `Ctrl+a`. If an earlier update added a prefix block to
+`~/.config/tx-ide/tmux.conf`, you can remove that block and any matching `|` and `-` splits.
+Keep your other overrides. For the old `Ctrl+b` prefix, see
+[Your own tmux.conf](docs-site/guide/src/tmux-and-views.md#your-own-tmuxconf).
 
 When developing locally, `tx update --bundles plugins --binaries target/debug --link` symlinks
 shipped plugins directly to your checkout and debug build.
 
 ## First steps
 
-The prefix is tmux's own, `C-b`, unless your `~/.config/tx-ide/tmux.conf` sets another.
+Press `Ctrl+a` and release it before the next key. Your `~/.config/tx-ide/tmux.conf` can set
+a different prefix.
 
 ```sh
 tx ui attach
@@ -216,7 +217,7 @@ lands on the home screen and warms `tx-assistant` in the background.
   detaches your terminal; `tx ui attach` restores everything as you left it.
 - **Talk**: type directly into the agent, run `tx send NAME -- TEXT` from anywhere, or press
   `prefix+/` to ask the assistant one line from any pane.
-- **Review & monitor**: `prefix+a` opens an agent's artifacts (diffs, documents, tours); `prefix+g`
+- **Review & monitor**: `prefix+A` opens an agent's artifacts (diffs, documents, tours); `prefix+g`
   opens the live graph, `prefix+T` the timeline, `prefix+b` the issue board, `prefix+t` the session
   picker, `prefix+Space` the next agent needing attention, and `prefix+?` the full prefix keyboard.
 - **Finish & resume**: `x` then `y` in the home (or `tx stop NAME` / `prefix+X`) ends an agent.
@@ -225,16 +226,19 @@ lands on the home screen and warms `tx-assistant` in the background.
 
 ## Keys
 
-The prefix is tmux's own (`C-b` unless your `~/.config/tx-ide/tmux.conf` sets another). Every key
-in this table except the last belongs to a plugin, is a setting of it (`tx config` lists them) and
-disappears if that plugin is disabled. tmux's own keys (splits, layouts, copy mode) are tmux's
-defaults; see [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop a key or
-add your own.
+The default prefix is `Ctrl+a`. Press it twice to send it to the program or nested tmux session.
+Press it once and then `A` for artifacts. The stock `%` and `"` splits remain available;
+`prefix+M-1..M-7` (`select-layout`), `prefix+C-o` (`rotate-window`) and `prefix+$`
+(`rename-session`) are unbound by default so stray prefixes cannot wreck layouts or desync tx
+records. See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move, drop or
+re-bind keys.
 
 | keys | does |
 |---|---|
+| `prefix+\|` | split side by side in the current pane’s directory (`ui`) |
+| `prefix+-` | split top and bottom in the current pane’s directory (`ui`) |
 | `prefix+m` | the home in a popup (`home`) |
-| `prefix+t` | the session picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
+| `prefix+t` | the process picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
 | `prefix+n` | new-agent form (`spawn`) |
 | `prefix+f` | fork the agent in the active pane into a new worktree (`chat`) |
 | `prefix+e` | edit the session's name, tags and group (`edit`) |
@@ -245,18 +249,19 @@ add your own.
 | `prefix+U` | each engine's usage limits (`usage`) |
 | `prefix+T` | the activity timeline (`timeline`) |
 | `prefix+b` | the GitHub issue board of the pane's checkout (`board`) |
-| `prefix+a` | this agent's artifacts, parent and children; in a view, back to its agent (`artifacts`) |
+| `prefix+A` | this agent's artifacts, parent and children; in a view, back to its agent (`artifacts`) |
 | `prefix+Space` | jump to the next agent that needs you (`attention`) |
 | `prefix+P` | switch plugins on and off (`switch`) |
 | `prefix+?` | interactive keyboard of every prefix binding (`keymap`) |
-| `prefix+s` | refresh pane labels, then `choose-tree` (`labels`) |
-| `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ide`) |
-| `C-u` / `C-d` | page an agent's scrollback (`ide`) |
-| `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ide`) |
+| `prefix+s` | switch views or local tx instances in a tree (`ui`) |
+| `prefix+S` | refresh pane labels, then `choose-tree` (`labels`) |
+| `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ui`) |
+| `C-u` / `C-d` | page an agent's scrollback (`ui`) |
+| `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ui`) |
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 
 In the home: `j`/`k` move, `Enter` attaches (or resumes an ended agent), `→`/`←` unfold history,
-`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `a` artifacts, `t`/`T`
+`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `A` artifacts, `t`/`T`
 timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` inside `w` starts
 `layout-author`), `b` next backdrop, `p` plugins, `?` key sheet, `q` closes the popup.
 
@@ -310,11 +315,9 @@ owning plugin's `harness/` subtree, and publish to `<data>/harness/`. Your own o
 tx's defaults come with the binary and the installed plugins; yours live in `~/.config/tx-ide`,
 where tx never writes on its own. What you put there is laid over the defaults, so it survives
 every update, and a default tx changes later still reaches you for every key you left alone. tx
-writes there only when you run one of these: `tx switch` (prefix+P) and a settings panel such as
-the timeline's `C`, which each set one key of `config.yaml`; `tx config --minimize`;
-`tx layout save`; `tx tune apply`; `install --link-dotfiles`; and, once, the `tx update` of an
-install older than the split, which keeps the `C-a` prefix in `tmux.conf`
-([Files and directories](docs-site/guide/src/files.md#what-lives-where) has the whole list).
+writes there when you change settings, save a layout, apply a tune, link dotfiles or run an
+update that moves older definitions or roles into the harness. See
+[Files and directories](docs-site/guide/src/files.md#what-lives-where) for the full list.
 
 | file | what it changes |
 |---|---|
@@ -405,7 +408,7 @@ One Cargo workspace of 30 crates:
 - **`tx-core`**: agent records, lifecycle, messaging, harness, plugin host & SDK, and the `tx` and
   `txi` binaries. Links no plugins; `tx` dispatches plugin verbs by `exec`ing each plugin's binary.
 - **`tx-client`**: the shared tmux, views, theme, fzf and nvim layer used by IDE plugins.
-- **`plugins/*`**: 27 standalone plugin bundles across `core`, `ide` and `extra` tiers (plus
+- **`plugins/*`**: 27 standalone plugin bundles across `core`, `ui` and `extra` tiers (plus
   `plugins/home-backdrop` shared by `home` and `home-themes`), each with a `plugin.yaml` manifest,
   binary and resources.
 

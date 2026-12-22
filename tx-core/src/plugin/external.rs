@@ -63,6 +63,9 @@ pub struct ExecContext {
     /// [`PLUGIN_GIVEN_ENV`], the names of those the caller did not hold, after what was
     /// already added on the way to this process; [`Launcher::command`] adds the plugin's own.
     pub environment: Vec<(String, String)>,
+    /// When true, drop all inherited `TX_*` variables from the child process before applying
+    /// `environment` (used when `TX_APPNAME` switched away from `TX_ORIGIN_APPNAME`).
+    pub clear_tx_env: bool,
     /// The file that gets one line `<role>\t<plugin id>\t<program>` for every plugin program
     /// started; `None`: no trace.
     pub trace: Option<PathBuf>,
@@ -147,6 +150,13 @@ impl Launcher {
             }
         }
         let mut command = Command::new(program);
+        if self.context.clear_tx_env {
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("TX_") {
+                    command.env_remove(&key);
+                }
+            }
+        }
         command
             .args(args)
             .envs(
@@ -729,7 +739,7 @@ mod tests {
     use crate::plugin::PluginStatus;
     use crate::plugin::manifest::ManifestProgram;
     use crate::profile::Profile;
-    use crate::state::IdleReason;
+    use crate::state::LlmEngineState;
     use serde_json::json;
 
     /// An engine that answers every method, notes each start in `starts` (its pid) and each
@@ -740,7 +750,7 @@ while IFS= read -r line; do
   case "$line" in
     '{"method":"configure"'*) echo '{"ok":{"configured":true}}' ;;
     '{"method":"start"'*|'{"method":"resume"'*|'{"method":"fork"'*) echo '{"ok":{"program":"sleep","args":["600"]}}' ;;
-    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle","idle_reason":"finished"}}' ;;
+    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle"}}' ;;
     '{"method":"restore"'*) echo '{"ok":true}' ;;
     '{"method":"receive_message"'*) echo '{"ok":{"text":{"text":"framed","submit":false}}}' ;;
     '{"method":"interrupt"'*) echo '{"ok":{"input":{"key":"C-c"}}}' ;;
@@ -767,6 +777,7 @@ done"#;
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             trace: None,
+            clear_tx_env: false,
         });
         let config = CoreConfig::new(Directories::under("/s"));
         let state = PluginState {
@@ -847,6 +858,7 @@ done"#;
                 notes: Vec::new(),
                 models: Vec::new(),
                 efforts: Vec::new(),
+                config_dir_env: None,
             }
         }
 
@@ -858,6 +870,7 @@ done"#;
                 .insert(0, self.dir.path().join("engine.sh").display().to_string());
             let context = Arc::new(ExecContext {
                 environment: Vec::new(),
+                clear_tx_env: false,
                 trace: Some(self.trace()),
             });
             let config = CoreConfig::new(Directories::under(self.dir.path().join("home")));
@@ -972,7 +985,7 @@ done"#;
         assert_eq!(engine.fork(&request, &session, "branch").unwrap(), plan);
         assert_eq!(
             engine.on_hook(&session, &hook("Stop")),
-            LlmEngineChange::idle(IdleReason::Finished)
+            LlmEngineChange::to(LlmEngineState::Idle)
         );
         engine.archive(&session, Path::new("/archive")).unwrap();
         assert!(engine.restore(&session, Path::new("/archive")).unwrap());
@@ -1089,7 +1102,7 @@ done"#;
         assert!(fixture.calls().is_empty());
         assert_eq!(
             engine.on_hook(&session(), &hook("Stop")),
-            LlmEngineChange::idle(IdleReason::Finished)
+            LlmEngineChange::to(LlmEngineState::Idle)
         );
         assert_eq!(fixture.starts(), 1);
         assert_eq!(

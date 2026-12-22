@@ -41,20 +41,30 @@ verbs:
                                                                     engine options unless an option says otherwise; name NAME,
                                                                     else SOURCE-fork; tags default to SOURCE's; prints its id;
                                                                     --engine-args ARGS replaces SOURCE's, as on create
-  ls [--parent ID] [--tag T] [--running|--ended] [--json]
+  process ls | open NAME --kind KIND [options] [-- COMMAND…] | close NAME
+                                                                    list agents and programs, open or close a program
+                                                                    (tx process lists commands and options)
+  ls [--all] [--parent ID] [--tag T] [--running|--ended] [--json]
                                                                     id, name, state, working directory per line
                                                                     of the running agents (the default, --running),
-                                                                    or of the ended ones (--ended);
+                                                                    or of the ended ones (--ended); --all also
+                                                                    includes cached agents on enabled remote hosts;
                                                                     --json: one array of {id, name, state,
-                                                                    idle_reason, working_directory, tags}, where
-                                                                    idle_reason says why an idle agent is idle
-                                                                    (finished, waiting on the operator, or null)
+                                                                    waiting_on, working_directory, tags} (plus
+                                                                    target, host, remote with --all), where
+                                                                    waiting_on gives {operator, shells, subagents}
+                                                                    while waiting (or null)
   show TARGET                                                       the record as JSON
   rename TARGET NAME
   tag TARGET [TAG]...                                               replace the tag list
-  send [--via NAME] TARGET [--] TEXT...                             type a message into the session; as the
+  send [--via NAME | --from-agent NAME] [--no-wait] TARGET [--] TEXT...
+                                                                    deliver a message into the session; as the
                                                                     agent this runs in, else as you from the
                                                                     view this runs in, else as you from NAME
+                                                                    (or as a remote peer agent with --from-agent);
+                                                                    peer sends wait for a running shell command
+                                                                    on TARGET to finish unless --no-wait is given;
+                                                                    a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session
   stop TARGET                                                       mark the agent ended and kill its tmux session
@@ -197,11 +207,14 @@ pub enum Verb {
         /// `--engine-args ARGS`, as `Create` carries them.
         engine_args: Vec<String>,
     },
+    Process(Vec<String>),
     Ls {
         parent: Option<String>,
         tag: Option<String>,
         /// `--ended`: the ended agents instead of the running ones.
         ended: bool,
+        /// `--all`: also include cached running agents on enabled remote hosts.
+        all: bool,
         json: bool,
     },
     Show {
@@ -220,6 +233,10 @@ pub enum Verb {
         text: String,
         /// Where the operator typed, when the CLI cannot tell (an nvim buffer).
         via: Option<String>,
+        /// Peer agent name forwarded across hosts (`--from-agent NAME`).
+        from_agent: Option<String>,
+        /// Deliver immediately without waiting for a running shell command on the recipient.
+        no_wait: bool,
     },
     Where {
         target: String,
@@ -453,6 +470,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
         },
         Some("create") => parse_create(&mut cursor)?,
         Some("fork") => parse_fork(&mut cursor)?,
+        Some("process") => Verb::Process(cursor.rest()),
         Some("ls") => parse_ls(&mut cursor)?,
         Some("show") => Verb::Show {
             target: target(&mut cursor, "show")?,
@@ -473,13 +491,32 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             }
         }
         Some("send") => {
-            let via = match cursor.peek() {
-                Some("--via") => {
-                    cursor.next();
-                    Some(via_name(cursor.value("--via")?)?)
+            let mut via = None;
+            let mut from_agent = None;
+            let mut no_wait = false;
+            loop {
+                match cursor.peek() {
+                    Some("--via") => {
+                        cursor.next();
+                        if from_agent.is_some() {
+                            return Err(usage("send: --via and --from-agent cannot both be given"));
+                        }
+                        via = Some(via_name(cursor.value("--via")?)?);
+                    }
+                    Some("--from-agent") => {
+                        cursor.next();
+                        if via.is_some() {
+                            return Err(usage("send: --via and --from-agent cannot both be given"));
+                        }
+                        from_agent = Some(via_name(cursor.value("--from-agent")?)?);
+                    }
+                    Some("--no-wait") => {
+                        cursor.next();
+                        no_wait = true;
+                    }
+                    _ => break,
                 }
-                _ => None,
-            };
+            }
             let target = target(&mut cursor, "send")?;
             if cursor.peek() == Some("--") {
                 cursor.next();
@@ -492,6 +529,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                 target,
                 text: words.join(" "),
                 via,
+                from_agent,
+                no_wait,
             }
         }
         Some("where") => Verb::Where {
@@ -790,6 +829,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let mut parent = None;
     let mut tag = None;
     let mut ended = false;
+    let mut all = false;
     let mut json = false;
     while let Some(flag) = cursor.next() {
         match flag {
@@ -797,6 +837,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
             "--tag" => tag = Some(cursor.value(flag)?.to_owned()),
             "--running" => ended = false,
             "--ended" => ended = true,
+            "--all" => all = true,
             "--json" => json = true,
             other => return Err(usage(format!("ls: unexpected argument {other:?}"))),
         }
@@ -805,6 +846,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
         parent,
         tag,
         ended,
+        all,
         json,
     })
 }
@@ -1156,7 +1198,18 @@ mod tests {
                 parent: Some("p".into()),
                 tag: Some("t".into()),
                 ended: true,
+                all: false,
                 json: false
+            }
+        );
+        assert_eq!(
+            parse_str("ls --all --json").unwrap().verb,
+            Verb::Ls {
+                parent: None,
+                tag: None,
+                ended: false,
+                all: true,
+                json: true
             }
         );
         assert!(matches!(
@@ -1220,6 +1273,8 @@ mod tests {
                 target: "x".into(),
                 text: "hello big world".into(),
                 via: None,
+                from_agent: None,
+                no_wait: false,
             }
         );
         assert_eq!(
@@ -1228,6 +1283,8 @@ mod tests {
                 target: "x".into(),
                 text: "--flag".into(),
                 via: None,
+                from_agent: None,
+                no_wait: false,
             }
         );
         assert_eq!(
@@ -1236,6 +1293,30 @@ mod tests {
                 target: "x".into(),
                 text: "hi".into(),
                 via: Some("plan.md".into()),
+                from_agent: None,
+                no_wait: false,
+            }
+        );
+        assert_eq!(
+            parse_str("send --from-agent worker-1 x hi").unwrap().verb,
+            Verb::Send {
+                target: "x".into(),
+                text: "hi".into(),
+                via: None,
+                from_agent: Some("worker-1".into()),
+                no_wait: false,
+            }
+        );
+        assert_eq!(
+            parse_str("send --no-wait --from-agent worker-1 x hi")
+                .unwrap()
+                .verb,
+            Verb::Send {
+                target: "x".into(),
+                text: "hi".into(),
+                via: None,
+                from_agent: Some("worker-1".into()),
+                no_wait: true,
             }
         );
         assert_eq!(
@@ -1244,6 +1325,8 @@ mod tests {
                 target: "x".into(),
                 text: "--via plan.md".into(),
                 via: None,
+                from_agent: None,
+                no_wait: false,
             }
         );
         assert!(parse_str("send --via").unwrap_err().0.contains("--via"));

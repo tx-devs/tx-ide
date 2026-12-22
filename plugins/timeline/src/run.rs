@@ -5,11 +5,11 @@
 //! hand edit of the file (the panel's `e`, or any editor) is picked up on the refresh tick. A
 //! change that can't be saved (a read-only config) is reported with the YAML to add by hand.
 //!
-//! Enter, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
-//! Enter focuses it (the pane already showing it, else opened from the pane the timeline was
-//! opened in), a lets the operator pick a pane to attach it into (attach-to), p nest-attaches it
-//! in a full-screen popup. Run in a pane, the loop does it itself. The
-//! resident (viewed through a popup) cannot reach the outer client, so it leaves `<mode> <name>`
+//! f, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
+//! f focuses the pane already showing it (with none, the timeline stays and says so), a lets the
+//! operator pick a pane to attach it into (attach-to), p nest-attaches it in a full-screen popup.
+//! Enter focuses the linked `timeline-peek` pane (or says there is none). Viewed in a pane, the
+//! loop does it itself. The resident viewed through the popup cannot reach the outer client, so it leaves `<mode> <name>`
 //! in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _timeline-attach`, which runs
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
 //! own server.
@@ -21,24 +21,29 @@ use std::time::{Duration, Instant};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 
-use tx_client::message::{resolve_via, send_as_operator, sent_confirmation};
+use tx_client::message::{Messenger, resolve_via, send_as_operator, sent_confirmation};
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
 use super::app::App;
+use super::focus::{self, FocusEntry, FocusPublisher};
+use super::identity::IdentityStore;
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
 
 /// How often the store and transcripts are re-read while idle.
 pub const TICK: Duration = Duration::from_secs(3);
+/// How often the event loop stats `<cache>/remotes/*.json` so pushed remote state updates render
+/// within ~200 ms instead of waiting for [`TICK`].
+const REMOTE_CACHE_POLL: Duration = Duration::from_millis(200);
 /// Terminals report several wheel events per physical notch: Ctrl+wheel zoom steps at most
 /// once per this interval.
 pub const WHEEL_ZOOM_INTERVAL: Duration = Duration::from_millis(150);
@@ -70,16 +75,52 @@ pub fn local_payload(
 pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io::Result<Payload> {
     let mut built = local_payload(core, builder, days, now)?;
     tx_client::remote::trigger_refresh(core);
-    let waiting_targets: std::collections::HashSet<String> = tx_client::remote::cached_agents(core)
-        .into_iter()
-        .filter(|entry| {
-            entry.agent.state == tx_core::LlmEngineState::Idle
-                && entry.agent.idle_reason == Some(tx_core::IdleReason::Waiting)
-        })
-        .map(|entry| entry.target)
+    let cached = tx_client::remote::cached_agents(core);
+    let waiting_targets: std::collections::HashSet<String> = cached
+        .iter()
+        .filter(|entry| entry.agent.needs_operator())
+        .map(|entry| entry.target.clone())
         .collect();
-    for (host_name, remote_tag, raw) in tx_client::remote::cached_timelines(core) {
-        built.merge_remote_json(&host_name, &remote_tag, &raw, &waiting_targets);
+    let remote_waiting_on: std::collections::HashMap<String, tx_core::WaitingOn> = cached
+        .iter()
+        .filter_map(|entry| {
+            (entry.agent.state == tx_core::LlmEngineState::Waiting)
+                .then_some(entry.agent.waiting_on)
+                .flatten()
+                .map(|waiting_on| (entry.target.clone(), waiting_on))
+        })
+        .collect();
+    let remote_tags: std::collections::HashMap<String, Vec<String>> = cached
+        .iter()
+        .filter(|entry| !entry.agent.tags.is_empty())
+        .map(|entry| (entry.target.clone(), entry.agent.tags.clone()))
+        .collect();
+    for (host_name, _remote_tag, raw) in tx_client::remote::cached_timelines(core) {
+        built.merge_remote_json(
+            &host_name,
+            &raw,
+            &waiting_targets,
+            &remote_waiting_on,
+            &remote_tags,
+        );
+    }
+    built.apply_live_remote_states(&cached, now);
+    let saved_order = super::model::load_group_order(&core.config().plugin_data_dir(PLUGIN_ID));
+    if !saved_order.is_empty() {
+        let position = |key: &str| {
+            saved_order
+                .iter()
+                .position(|known| known == key)
+                .unwrap_or(saved_order.len())
+        };
+        built.groups.sort_by_key(|group| position(&group.key));
+    }
+    let attached = Ui::from_core(core).attached_sessions();
+    for lane in &mut built.lanes {
+        let target = lane.target();
+        lane.attached = lane.live
+            && lane.state != "ended"
+            && tx_client::tmux::is_attached(&target, &attached);
     }
     Ok(built)
 }
@@ -105,13 +146,15 @@ pub fn initial_window(saved: &Values, run: &Values) -> f64 {
 }
 
 /// `run` holds the values the flags give for this run. `resident` is the tmux session name of
-/// a popup-hosted timeline: q and Enter detach it instead of quitting.
+/// a popup-hosted timeline: q and Enter detach it instead of quitting. `focus_key` names the
+/// shared tmux focus channel (`None` / `"default"` -> `@tx-timeline-focus`).
 pub fn run(
     core: &TxCore,
     mut builder: Builder,
     days: f64,
     run: Values,
     resident: Option<&str>,
+    focus_key: Option<&str>,
 ) -> io::Result<()> {
     let tmux = Ui::from_core(core);
     let mut store = store(core)?;
@@ -119,8 +162,10 @@ pub fn run(
     let now = tx_core::events::now();
     let first = days_for(days, initial_window(&saved, &run));
     let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
+    app.identity = IdentityStore::load(&core.config().plugin_data_dir(PLUGIN_ID), focus_key);
+    app.messenger = Messenger::from_core(core);
     let mut terminal = ratatui::try_init()?;
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let result = event_loop(
         &mut terminal,
         &mut app,
@@ -131,9 +176,10 @@ pub fn run(
             tmux: &tmux,
             store: &mut store,
             resident,
+            focus_key,
         },
     );
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -145,6 +191,16 @@ struct Context<'a> {
     tmux: &'a Ui,
     store: &'a mut Store,
     resident: Option<&'a str>,
+    focus_key: Option<&'a str>,
+}
+
+/// Enqueues the cursor lane on the background focus publisher without blocking the UI thread.
+/// `operator`: a key or the mouse asked, which takes the channel over from any other timeline.
+fn publish_cursor(app: &App, publisher: &FocusPublisher, operator: bool) {
+    let Some(lane) = app.cursor_lane() else {
+        return;
+    };
+    publisher.send(FocusEntry::from_lane(lane), operator);
 }
 
 fn event_loop(
@@ -159,18 +215,39 @@ fn event_loop(
         tmux,
         store,
         resident,
+        focus_key,
     } = context;
     terminal.draw(|frame| ui::render(app, frame))?;
     app.fit_initial();
+    let publisher = FocusPublisher::spawn(tmux.clone(), focus_key.map(str::to_owned));
+    // The resident starts because its popup is opening.
+    let shown = resident.is_some()
+        || tmux
+            .current_session_name()
+            .is_some_and(|session| tmux.session_attached(&session));
+    publish_cursor(app, &publisher, shown);
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
+    let mut last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+    let mut dirty = true;
     while !app.quit {
-        terminal.draw(|frame| ui::render(app, frame))?;
+        if dirty {
+            terminal.draw(|frame| ui::render(app, frame))?;
+            dirty = false;
+        }
         let first_event = match pending_event.take() {
             Some(event) => Some(event),
             None => {
-                let wait = next_tick.saturating_duration_since(Instant::now());
+                let remaining = next_tick.saturating_duration_since(Instant::now());
+                let mut wait = if tx_client::remote::available(core) {
+                    remaining.min(REMOTE_CACHE_POLL)
+                } else {
+                    remaining
+                };
+                if let Some(message_wait) = app.message_timeout() {
+                    wait = wait.min(message_wait);
+                }
                 if event::poll(wait)? {
                     Some(event::read()?)
                 } else {
@@ -179,12 +256,18 @@ fn event_loop(
             }
         };
         if let Some(event) = first_event {
+            let mut operator = is_input(&event);
             dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             // drain what arrived in the same burst (wheel notches, drag moves)
             while event::poll(Duration::ZERO)? {
-                dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
+                let event = event::read()?;
+                operator |= is_input(&event);
+                dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             }
+            publish_cursor(app, &publisher, operator);
+            dirty = true;
         }
+        app.poll_message_submit();
         if let Some((sid, name, text)) = app.send_message.take() {
             let outcome = if tx_client::remote::split_target(&name).is_some() {
                 tx_client::remote::send_message(core, &name, &text)
@@ -198,6 +281,17 @@ fn event_loop(
                 Ok(()) => app.status = Some(sent_confirmation(&name)),
                 Err(error) => app.notice = Some(error),
             }
+            dirty = true;
+        }
+        if app.identity_dirty {
+            app.identity_dirty = false;
+            if let Err(error) = app
+                .identity
+                .save(&core.config().plugin_data_dir(PLUGIN_ID), focus_key)
+            {
+                app.notice = Some(format!("save identity: {error}"));
+            }
+            dirty = true;
         }
         if let Some((key, value)) = app.save.take() {
             let outcome = match &value {
@@ -224,19 +318,32 @@ fn event_loop(
             }
         }
         if let Some(pick) = app.goto.take() {
-            jump(app, pick, core, tmux, resident)?;
+            jump(app, pick, core, tmux, resident);
+        }
+        if app.goto_peek {
+            app.goto_peek = false;
+            focus_peek(app, core, tmux, resident, focus_key);
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
         }
-        if Instant::now() >= next_tick {
-            reload(app, store);
+        let tick_due = Instant::now() >= next_tick;
+        let current_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+        if tick_due || current_remote_fingerprint != last_remote_fingerprint {
+            if tick_due {
+                reload(app, store);
+            }
             let now = tx_core::events::now();
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
+                publish_cursor(app, &publisher, false);
+                dirty = true;
             }
-            next_tick = Instant::now() + TICK;
+            last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+            if tick_due {
+                next_tick = Instant::now() + TICK;
+            }
         }
         if app.quit
             && let Some(session) = resident
@@ -244,7 +351,9 @@ fn event_loop(
             detach_session(tmux, session)?;
             app.quit = false;
             pending_event = wait_while_detached(tmux, session)?;
+            publish_cursor(app, &publisher, true);
             next_tick = Instant::now();
+            dirty = true;
         }
     }
     Ok(())
@@ -280,7 +389,7 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "nvim".to_owned());
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture)?;
     ratatui::restore();
     // through the shell, so an editor given with its flags (`code -w`) runs as written
     let status = std::process::Command::new("sh")
@@ -290,9 +399,52 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
         .arg(path)
         .status();
     *terminal = ratatui::try_init()?;
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     terminal.clear()?;
     status.map(drop)
+}
+
+/// Where the operator pressed the key.
+struct Viewer<'a> {
+    client: String,
+    pane: Option<String>,
+    /// The resident's session when it is viewed through prefix+T's popup: `_timeline-attach`
+    /// waits there to show a pick once the popup lets go. A resident attached into a pane, or on
+    /// a whole terminal, has nobody waiting, so the pick is shown from here.
+    popup: Option<&'a str>,
+}
+
+fn viewer<'a>(tmux: &Ui, resident: Option<&'a str>) -> Result<Viewer<'a>, String> {
+    let outside = || "not inside tmux".to_owned();
+    let Some(session) = resident else {
+        return Ok(Viewer {
+            client: tmux
+                .display_message("#{client_name}", None)
+                .ok_or_else(outside)?,
+            pane: tmux.current_pane_id(),
+            popup: None,
+        });
+    };
+    let client = tmux
+        .client_for_pane(&format!("={session}:"))
+        .ok_or_else(outside)?;
+    let hosting_pane = tmux
+        .resolve_outer_client(&client)
+        .and_then(|outer| outer.hosting_pane);
+    if hosting_pane.is_none()
+        && let Some(covered) = tmux.session_option(session, CLIENT_OPTION)
+    {
+        return Ok(Viewer {
+            client: covered,
+            pane: tmux.session_option(session, PANE_OPTION),
+            popup: Some(session),
+        });
+    }
+    Ok(Viewer {
+        client,
+        pane: hosting_pane,
+        popup: None,
+    })
 }
 
 /// A pick on lane `index`: show its session that way, or tell the user why not. A focus on a
@@ -303,41 +455,65 @@ fn jump(
     core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
-) -> io::Result<()> {
+) {
     let lane = &app.payload.lanes[index];
+    let target = lane.target();
     let outcome = if !lane.live {
         Err("not running".to_owned())
     } else {
-        match resident {
-            Some(session) => tmux
-                .set_session_option(
-                    session,
-                    GOTO_OPTION,
-                    &format!("{} {}", show.name(), lane.name),
-                )
-                .map_err(|error| error.to_string())
-                .and_then(|()| detach_session(tmux, session).map_err(|e| e.to_string())),
-            None => show_here(core, tmux, show, &lane.name),
-        }
+        show_from(core, tmux, resident, show, &target).map_err(|reason| match show {
+            Show::Focus => format!("{reason} (a attach, p popup)"),
+            _ => reason,
+        })
     };
     if let Err(reason) = outcome {
-        app.notice = Some(format!("{}: {reason}", lane.name));
+        app.notice = Some(format!("{target}: {reason}"));
     }
-    Ok(())
 }
 
-/// Shows session `name` from the pane this timeline runs in.
-fn show_here(core: &TxCore, tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
+/// Focuses the linked `timeline-peek[-<key>]` pane, or tells the user why not.
+fn focus_peek(
+    app: &mut App,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    focus_key: Option<&str>,
+) {
+    let peek_session = focus::peek_session_name(focus_key);
+    if let Err(reason) = show_from(core, tmux, resident, Show::Focus, &peek_session) {
+        let key = focus::normalize_key(focus_key)
+            .map(|key| format!(" --key {key}"))
+            .unwrap_or_default();
+        app.notice = Some(format!(
+            "{peek_session}: {reason} (tx timeline peek{key} --open shows it)"
+        ));
+    }
+}
+
+/// Shows session `name` from where the timeline is viewed. A popup lets go first, unless a focus
+/// has no pane to go to.
+fn show_from(
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    show: Show,
+    name: &str,
+) -> Result<(), String> {
+    let viewer = viewer(tmux, resident)?;
+    if show == Show::Focus {
+        tmux.check_focus(&viewer.client, name)?;
+    }
+    if let Some(session) = viewer.popup {
+        tmux.set_session_option(session, GOTO_OPTION, &format!("{} {name}", show.name()))
+            .map_err(|error| error.to_string())?;
+        return detach_session(tmux, session).map_err(|error| error.to_string());
+    }
     let session = if tx_client::remote::split_target(name).is_some() {
         tx_client::remote::ensure_proxy(core, tmux, name)?
     } else {
         name.to_owned()
     };
-    let client = tmux
-        .display_message("#{client_name}", None)
-        .ok_or_else(|| "not inside tmux".to_owned())?;
-    let pane = tmux.current_pane_id();
-    tmux.show_session(&client, show, &session, pane.as_deref())
+    tmux.show_session(&viewer.client, show, &session, viewer.pane.as_deref())
 }
 
 /// Opens the highlighted lane's artifact list as a centered modal over the timeline (works for
@@ -352,21 +528,18 @@ fn open_artifacts(
     terminal: &mut ratatui::DefaultTerminal,
 ) -> io::Result<()> {
     let lane = &app.payload.lanes[index];
-    let client = match resident {
-        Some(session) => tmux
-            .session_option(session, CLIENT_OPTION)
-            .or_else(|| tmux.display_message("#{client_name}", None)),
-        None => tmux.display_message("#{client_name}", None),
+    let Viewer {
+        client,
+        pane,
+        popup,
+    } = match viewer(tmux, resident) {
+        Ok(viewer) => viewer,
+        Err(reason) => {
+            app.notice = Some(format!("{}: {reason}", lane.name));
+            return Ok(());
+        }
     };
-    let Some(client) = client else {
-        app.notice = Some(format!("{}: not inside tmux", lane.name));
-        return Ok(());
-    };
-    let pane = match resident {
-        Some(session) => tmux.session_option(session, PANE_OPTION),
-        None => tmux.current_pane_id(),
-    };
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture)?;
     let mut command = Command::new(tx_core::sdk::tx_bin());
     command
         .args(core.config().cli_arguments())
@@ -374,7 +547,7 @@ fn open_artifacts(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
-    if resident.is_some() {
+    if popup.is_some() {
         command.arg("--after-popup");
     }
     command.args(["--client", &client]);
@@ -402,11 +575,11 @@ fn open_artifacts(
         }
         Err(error) => Err(error.to_string()),
     };
-    let _ = execute!(io::stdout(), EnableMouseCapture);
+    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     terminal.clear()?;
     match outcome {
         Ok(true) => {
-            if let Some(session) = resident {
+            if let Some(session) = popup {
                 detach_session(tmux, session)?;
             }
         }
@@ -414,6 +587,11 @@ fn open_artifacts(
         Err(reason) => app.notice = Some(format!("{}: {reason}", lane.name)),
     }
     Ok(())
+}
+
+/// The operator's own doing, unlike a resize.
+fn is_input(event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Mouse(_))
 }
 
 fn is_wheel_zoom(mouse: &ratatui::crossterm::event::MouseEvent) -> bool {
@@ -431,6 +609,7 @@ fn dispatch(
 ) -> io::Result<()> {
     match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
+        Event::Paste(text) => app.handle_paste(&text),
         Event::Mouse(mouse) if is_wheel_zoom(&mouse) => {
             let now = Instant::now();
             let throttled =
@@ -460,7 +639,21 @@ pub fn snapshot(
     columns: u16,
     rows: u16,
 ) -> String {
+    snapshot_with_identity(payload, now, saved, run, IdentityStore::default(), columns, rows)
+}
+
+/// One frame at `columns` × `rows` with a preloaded per-`focus_key` [`IdentityStore`].
+pub fn snapshot_with_identity(
+    payload: Payload,
+    now: f64,
+    saved: Values,
+    run: Values,
+    identity: IdentityStore,
+    columns: u16,
+    rows: u16,
+) -> String {
     let mut app = App::new(payload, now, saved, run);
+    app.identity = identity;
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
         .draw(|frame| ui::render(&mut app, frame))

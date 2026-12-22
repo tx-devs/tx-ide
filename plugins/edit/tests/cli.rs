@@ -1,0 +1,57 @@
+//! The edit plugin through the binary: `_edit-session`, and the plugin switch.
+
+use tx_tests::Cli;
+
+#[test]
+fn edit_session_on_view_home_exits_1() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["edit"]);
+    cli.create_fake("a");
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "Views", "sleep", "60"])
+            .status
+            .success()
+    );
+    assert!(
+        cli.tmux(&["set-option", "-t", "=Views:", "@tx-view", "1"])
+            .status
+            .success()
+    );
+    let pane = cli.tmux_out(&["display-message", "-p", "-t", "=Views:", "#{pane_id}"]);
+    let output = cli.run(&["_edit-session", &pane, "nonexistent-client"], &[], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("prefix+e: no tx session in this pane (view homes cannot be edited)"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn edit_is_listed_active() {
+    let cli = Cli::with_plugins(&["edit"]);
+    assert!(
+        cli.ok(&["plugins"])
+            .lines()
+            .any(|line| line == "edit\tactive"),
+        "{}",
+        cli.ok(&["plugins"])
+    );
+}
+
+#[test]
+fn disabled_edit_hides_its_verbs() {
+    let cli = Cli::with_plugins(&["edit"]);
+    cli.write_yaml("plugins:\n  edit: { enabled: false }\n");
+    cli.fails(&["_edit-session", "%0", "c"], 2);
+    cli.fails(&["_edit-tag", "x"], 2);
+    assert!(
+        cli.ok(&["plugins"])
+            .lines()
+            .any(|line| line == "edit\tdisabled"),
+        "{}",
+        cli.ok(&["plugins"])
+    );
+}

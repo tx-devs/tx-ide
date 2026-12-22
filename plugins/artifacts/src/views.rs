@@ -1,13 +1,20 @@
-//! An artifact's nvim view, bound to the artifact through `@tx-view-bound`: for a document a
+//! An artifact's editor view, bound to the artifact through `@tx-view-bound`: for a document a
 //! tx-client view of kind `editor` running the editor on `current<ext>`; for a diff one of kind
 //! `diff` running diffview against the base in the worktree (`kinds::open` decides). No core
-//! record. Shared by `artifact open` and prefix+a.
+//! record. Shared by `artifact open` and prefix+A.
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
+use tx_client::remote::{FetchedRemoteArtifact, remote_artifact_bound};
 use tx_client::tmux::Ui;
-use tx_client::views::{self, View, ViewKind, ViewRequest, sanitize};
-use tx_core::{Agent, AgentId, VerbError};
+use tx_client::views::{
+    self, REMOTE_ARTIFACT_OWNER_OPTION, View, ViewKind, ViewRequest, sanitize,
+};
+use tx_core::{Agent, AgentId, TxCore, VerbError};
+
+const REMOTE_RELOAD_DEBOUNCE_MS: u64 = 30;
 
 use crate::artifact::{Artifact, USER_ACTOR};
 use crate::kinds::view_suffix;
@@ -35,7 +42,7 @@ pub fn view_name(ui: &Ui, artifact: &Artifact) -> String {
     base
 }
 
-/// A tmux session prefix+a or `artifact open` shows: an agent's or a view's. The tags go on the popup's title.
+/// A tmux session prefix+A or `artifact open` shows: an agent's or a view's. The tags go on the popup's title.
 pub struct Shown {
     pub name: String,
     pub tags: Vec<String>,
@@ -73,6 +80,31 @@ fn failed(error: impl std::fmt::Display) -> VerbError {
     VerbError::Failed(error.to_string())
 }
 
+/// A live checkout needs no preparation. Only probe a configured Neovim ahead of
+/// time when opening the diff would otherwise create a temporary worktree.
+fn use_diffview(ui: &Ui, editor: &str, artifact: &Artifact) -> bool {
+    let Some(worktree) = artifact.kind.worktree() else {
+        return false;
+    };
+    if !views::is_nvim(editor) || !ui.nvim_runtime().join("plugin/tx.lua").is_file() {
+        return false;
+    }
+    worktree.is_dir()
+        || views::run_nvim_quietly(
+            Command::new(editor).args([
+                "--headless",
+                "-n",
+                "-i",
+                "NONE",
+                "-c",
+                "if exists(':DiffviewOpen') != 2 | cquit | endif",
+                "-c",
+                "qa!",
+            ]),
+            Duration::from_secs(5),
+        )
+}
+
 /// Starts the view, bound to the artifact, and logs the open. Close steps left by earlier views
 /// of the artifact that have ended run first; the one this open leaves (a diff's temporary
 /// worktree) is recorded under the view's name. `cwd` overrides where a document's editor runs.
@@ -92,7 +124,9 @@ pub fn open(
     artifacts
         .close_stale(&artifact.id, &|name| ui.has_session(name))
         .map_err(failed)?;
-    let (artifact, opened) = artifacts.open(&artifact.id, &actor).map_err(failed)?;
+    let (artifact, opened) = artifacts
+        .open(&artifact.id, &actor, use_diffview(ui, editor, artifact))
+        .map_err(failed)?;
     let tags = tags
         .or_else(|| (!opener.tags.is_empty()).then(|| opener.tags.clone()))
         .unwrap_or_else(|| vec!["artifact".to_owned()]);
@@ -126,5 +160,123 @@ pub fn open(
             .map_err(failed)?;
     }
     artifacts.opened(&artifact.id, &actor).map_err(failed)?;
+    Ok(view)
+}
+
+/// The local view name for a remote artifact: sanitized title (plus `-diff` / `-tour`), with
+/// the id's first 8 chars appended on collision (same convention as local [`view_name`]).
+pub fn remote_view_name(ui: &Ui, artifact: &FetchedRemoteArtifact) -> String {
+    let suffix = match artifact.kind.as_str() {
+        "diff" => "-diff",
+        "tour" => "-tour",
+        _ => "",
+    };
+    let base = sanitize(&format!("{}{suffix}", artifact.display_name()));
+    if ui.has_session(&base) {
+        let short: String = artifact.id.chars().take(8).collect();
+        return format!("{base}-{}", sanitize(&short));
+    }
+    base
+}
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Neovim `-c` command that watches the local mirror directory with `vim.uv.new_fs_event()`
+/// (plus a local `vim.uv.new_fs_poll()` backstop for macOS FSEvents startup/symlink races) and
+/// reloads the read-only buffer via `checktime` as soon as the host watcher atomically swaps
+/// `current<ext>` into place. Zero SSH calls from Neovim.
+pub fn remote_refresh_lua(watch_directory: &Path, local_path: &Path) -> String {
+    let quoted_dir = lua_string(&watch_directory.to_string_lossy());
+    let quoted_file = lua_string(&local_path.to_string_lossy());
+    format!(
+        "lua local uv = vim.uv or vim.loop; \
+         vim.api.nvim_create_autocmd({{'FocusGained', 'BufEnter'}}, {{ callback = function() pcall(vim.cmd, 'silent! checktime') end }}); \
+         if uv then \
+           local fs_event = uv.new_fs_event(); \
+           local fs_poll = uv.new_fs_poll(); \
+           local debounce = uv.new_timer(); \
+           _G.tx_remote_artifact_watch = {{ fs_event = fs_event, fs_poll = fs_poll, debounce = debounce }}; \
+           local function schedule_reload() \
+             debounce:stop(); \
+             debounce:start({REMOTE_RELOAD_DEBOUNCE_MS}, 0, vim.schedule_wrap(function() \
+               pcall(vim.cmd, 'silent! checktime') \
+             end)) \
+           end; \
+           local target_dir = uv.fs_realpath({quoted_dir}) or {quoted_dir}; \
+           fs_event:start(target_dir, {{}}, function(err) if not err then schedule_reload() end end); \
+           fs_poll:start({quoted_file}, 250, function(err) if not err then schedule_reload() end end); \
+           vim.api.nvim_create_autocmd('VimLeavePre', {{ callback = function() \
+             pcall(function() fs_event:stop(); fs_event:close() end); \
+             pcall(function() fs_poll:stop(); fs_poll:close() end); \
+             pcall(function() debounce:stop(); debounce:close() end) \
+           end }}) \
+         end"
+    )
+}
+
+/// Opens a read-only local editor view on a mirrored remote artifact copy, ensuring the per-host
+/// real-time watcher is running and wiring instant local `fs_event` reload in Neovim.
+pub fn open_remote(
+    core: &TxCore,
+    ui: &Ui,
+    host: &str,
+    owner_agent: &str,
+    artifact: &FetchedRemoteArtifact,
+    tags: &[String],
+    editor: &str,
+) -> Result<View, VerbError> {
+    tx_client::remote::ensure_artifact_watcher(core, host);
+    let name = remote_view_name(ui, artifact);
+    let bound = remote_artifact_bound(host, &artifact.id);
+    let local_path = artifact.local_path.to_string_lossy().into_owned();
+    let working_directory = artifact
+        .local_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"));
+    let arguments = if views::is_nvim(editor) {
+        vec![
+            "-R".to_owned(),
+            "-c".to_owned(),
+            "set autoread".to_owned(),
+            "-c".to_owned(),
+            remote_refresh_lua(working_directory, &artifact.local_path),
+            local_path,
+        ]
+    } else {
+        vec![local_path]
+    };
+    let view = views::open(
+        ui,
+        &ViewRequest {
+            name: &name,
+            kind: ViewKind::Editor,
+            program: editor,
+            arguments: &arguments,
+            working_directory,
+            tags,
+            parent_id: None,
+            bound: Some(&bound),
+        },
+    )
+    .map_err(failed)?;
+    let owner = format!("{host}:{owner_agent}");
+    ui.set_session_option(&view.name, REMOTE_ARTIFACT_OWNER_OPTION, &owner)
+        .map_err(failed)?;
     Ok(view)
 }

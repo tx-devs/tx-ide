@@ -7,9 +7,9 @@
 //! `<mode> <name>` in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _board-attach`,
 //! which runs on the outer client, picks it up: the timeline's arrangement.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,10 @@ pub const RECORDS_TICK: Duration = Duration::from_secs(3);
 pub const GITHUB_TICK: Duration = Duration::from_secs(60);
 /// Session option on the resident's tmux session: `<mode> <session name>` a show asked for.
 pub const GOTO_OPTION: &str = "@tx_board_goto";
+/// Session option on the resident's tmux session: the outer tmux client viewing the popup.
+pub const CLIENT_OPTION: &str = "@tx_board_client";
+/// Session option on the resident's tmux session: the pane where prefix+b was pressed.
+pub const PANE_OPTION: &str = "@tx_board_pane";
 /// The agent definition `s` starts.
 pub const AGENT_DEFINITION: &str = "developer";
 
@@ -246,6 +250,10 @@ fn perform(
         Request::ShowAgent(show, name) => {
             show_agent(tmux, context.resident, show, &name).map(|()| false)
         }
+        Request::Artifacts { id, name } => {
+            open_artifacts(app, &id, &name, context.core, tmux, context.resident, terminal)?;
+            return Ok(false);
+        }
     };
     match outcome {
         Ok(refetch) => Ok(refetch),
@@ -347,9 +355,89 @@ fn start_agent(
     Ok(Err(format!("tx create: {reason}")))
 }
 
+/// Opens the card's agent's artifact list as a centered modal over the board. Esc/q returns
+/// straight back to the board; picking a row detaches a resident popup so `_artifact-go` acts
+/// cleanly on the outer terminal.
+fn open_artifacts(
+    app: &mut App,
+    id: &str,
+    name: &str,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    terminal: &mut ratatui::DefaultTerminal,
+) -> io::Result<()> {
+    let Some(client) = viewing_client(tmux, resident) else {
+        app.notice = Some(format!("{name}: not inside tmux"));
+        return Ok(());
+    };
+    let pane = match resident {
+        Some(session) => tmux.session_option(session, PANE_OPTION),
+        None => tmux.current_pane_id(),
+    };
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args(["ui", "artifacts", id, "--overlay"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    if resident.is_some() {
+        command.arg("--after-popup");
+    }
+    command.args(["--client", &client]);
+    if let Some(pane) = pane.as_deref() {
+        command.args(["--pane", pane]);
+    }
+    let outcome = match command.spawn() {
+        Ok(mut child) => {
+            let mut stderr = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr);
+            }
+            match child.wait() {
+                Ok(status) => match status.code() {
+                    Some(0) => Ok(true),
+                    Some(3) => Ok(false),
+                    _ => Err(String::from_utf8_lossy(&stderr)
+                        .lines()
+                        .rfind(|line| !line.trim().is_empty())
+                        .unwrap_or("failed")
+                        .to_owned()),
+                },
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    terminal.clear()?;
+    match outcome {
+        Ok(true) => {
+            if let Some(session) = resident {
+                detach_session(tmux, session)?;
+            }
+        }
+        Ok(false) => {}
+        Err(reason) => app.notice = Some(format!("{name}: {reason}")),
+    }
+    Ok(())
+}
+
+/// The client the board is viewed on: for a resident, the one its popup covers.
+fn viewing_client(tmux: &Ui, resident: Option<&str>) -> Option<String> {
+    resident
+        .and_then(|session| tmux.session_option(session, CLIENT_OPTION))
+        .or_else(|| tmux.display_message("#{client_name}", None))
+}
+
 /// Shows agent `name` that way: through the popup's goto option when resident, else from the
-/// pane this board runs in.
+/// pane this board runs in. A focus with no pane to go to is declined, the board still open.
 fn show_agent(tmux: &Ui, resident: Option<&str>, show: Show, name: &str) -> Result<(), String> {
+    let client = viewing_client(tmux, resident).ok_or_else(|| "not inside tmux".to_owned())?;
+    if show == Show::Focus {
+        tmux.check_focus(&client, name)
+            .map_err(|reason| format!("{name}: {reason} (a attach, p popup)"))?;
+    }
     match resident {
         Some(session) => {
             tmux.set_session_option(session, GOTO_OPTION, &format!("{} {name}", show.name()))
@@ -357,9 +445,6 @@ fn show_agent(tmux: &Ui, resident: Option<&str>, show: Show, name: &str) -> Resu
             detach_session(tmux, session).map_err(|error| error.to_string())
         }
         None => {
-            let client = tmux
-                .display_message("#{client_name}", None)
-                .ok_or_else(|| "not inside tmux".to_owned())?;
             let pane = tmux.current_pane_id();
             tmux.show_session(&client, show, name, pane.as_deref())
         }
