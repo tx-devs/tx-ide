@@ -79,8 +79,8 @@ pub struct OuterClient {
     pub hosting_pane: Option<String>,
 }
 
-/// Where [`Ui::focus_session`] goes: `pane` (`host:window.pane`), and the terminal client to
-/// switch to it when it is outside the session that client is on.
+/// Where [`Ui::focus_session`] goes: `pane` (a tmux target), and the terminal client to switch to
+/// it when it is outside the session that client is on.
 struct FocusTarget {
     pane: String,
     switch: Option<String>,
@@ -656,14 +656,15 @@ impl Ui {
 
     /// Focus the pane showing session `name` for the terminal `client` is shown on. `client` may
     /// be a nested client, so the client to move is its outer one. A pane in the outer client's
-    /// session is selected in place; one in another plain session gets the outer client switched
-    /// to it; one in another view that hosts nested attaches (home, tutor) is reported, not
-    /// switched to. `Err` is the reason, for the user.
+    /// session is selected in place, also when the session shows in it through another nested one
+    /// (an agent in the peek session); one in another plain session gets the outer client switched
+    /// to it; one in another view that hosts nested attaches (home, tutor), or in a session that
+    /// is itself nested elsewhere, is reported, not switched to. `Err` is the reason, for the user.
     pub fn focus_session(&self, client: &str, name: &str) -> Result<(), String> {
         let FocusTarget { pane, switch } = self.focus_target(client, name)?;
         let focused = match switch {
             Some(outer) => {
-                self.quiet(&["switch-client", "-c", &outer, "-t", &format!("={pane}")])
+                self.quiet(&["switch-client", "-c", &outer, "-t", &pane])
                     .0
             }
             None => self.select_window(&pane) && self.select_pane(&pane),
@@ -687,18 +688,20 @@ impl Ui {
         let (outer, outer_session) = self
             .outer_client(client)
             .ok_or_else(|| "no terminal client to move".to_owned())?;
+        if let Some(pane) = self.hosting_pane_in(&outer_session, name) {
+            return Ok(FocusTarget { pane, switch: None });
+        }
         let pane = self
-            .pane_for_session(name, &outer_session)
+            .pane_for_session(name, "")
             .ok_or_else(|| "not attached to any pane".to_owned())?;
         let host = pane.split(':').next().unwrap_or_default();
-        let switch = if host == outer_session {
-            None
-        } else if self.hosts_nested_attaches(host) {
+        if self.hosts_nested_attaches(host) || !self.attached_to(host).is_empty() {
             return Err(format!("attached in view {host}, not in {outer_session}"));
-        } else {
-            Some(outer)
-        };
-        Ok(FocusTarget { pane, switch })
+        }
+        Ok(FocusTarget {
+            pane: format!("={pane}"),
+            switch: Some(outer),
+        })
     }
 
     /// Re-host `pane` on a nested attach of session `name`; what ran there ends. Never an

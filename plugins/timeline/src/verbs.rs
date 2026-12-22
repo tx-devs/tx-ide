@@ -484,6 +484,10 @@ impl Verb for TimelineAttach {
             .env_remove("TMUX")
             .status()
             .map_err(failed)?;
+        // The popup is gone: a resident viewed elsewhere shows its picks itself.
+        for option in [run::CLIENT_OPTION, run::PANE_OPTION] {
+            ui.quiet(&["set-option", "-u", "-t", &target_session, option]);
+        }
         // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
             ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);

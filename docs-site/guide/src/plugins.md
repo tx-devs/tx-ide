@@ -276,9 +276,10 @@ rendering. Use `:TourClear` to clear the current walkthrough. The older JSON loa
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
 (q detaches, it stays warm). On a lane, f focuses the pane showing its
 agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
-`timeline-peek` pane if one is attached, a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
+`timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup.
+popup. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
+session attached into a pane. The peek follows the timeline you last used a key or the mouse in.
 `C` opens its settings panel: the window, whether lanes whose agents have all ended
 hide, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space

@@ -11,7 +11,7 @@
 //! Attach-to is the key table [`TABLE`] (`plugins/ui/keys/ui.tmux`): h/j/k/l, the arrows, and a click
 //! pick a pane, Enter or a pane number attaches there; Esc / q leave.
 
-use crate::tmux::{Location, OuterClient, Ui, popup_args, shell_quote};
+use crate::tmux::{OuterClient, Ui, popup_args, shell_quote};
 use crate::views::HOME_FLOOR_OPTION;
 
 /// Foreground commands of a pane that may be replaced by a nested attach.
@@ -150,24 +150,22 @@ impl Ui {
         }
     }
 
-    /// Walks nested attachments from `inner_session` upward until a pane belonging to
-    /// `outer_session` is reached.
-    fn hosting_pane_in(&self, outer_session: &str, inner_session: &str) -> Option<String> {
+    /// The pane of `outer_session` that shows `inner_session`, directly or through sessions nested
+    /// in each other.
+    pub(crate) fn hosting_pane_in(&self, outer_session: &str, inner_session: &str) -> Option<String> {
         let attachments = self.attachment_join();
-        let mut current = inner_session;
-        for _ in 0..16 {
-            let candidates: Vec<&Location> = attachments
-                .iter()
-                .filter(|(inner, _)| inner == current)
-                .map(|(_, location)| location)
-                .collect();
-            if let Some(location) = candidates
-                .iter()
-                .find(|location| location.host == outer_session)
-            {
-                return Some(location.pane_id.clone());
+        let mut sessions = vec![inner_session];
+        let mut index = 0;
+        while let Some(&current) = sessions.get(index) {
+            for (_, location) in attachments.iter().filter(|(inner, _)| inner == current) {
+                if location.host == outer_session {
+                    return Some(location.pane_id.clone());
+                }
+                if !sessions.contains(&location.host.as_str()) {
+                    sessions.push(&location.host);
+                }
             }
-            current = candidates.first()?.host.as_str();
+            index += 1;
         }
         None
     }
