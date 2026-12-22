@@ -6,10 +6,10 @@
 //! change that can't be saved (a read-only config) is reported with the YAML to add by hand.
 //!
 //! f, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
-//! f focuses it (the pane already showing it, else opened from the pane the timeline was
-//! opened in), a lets the operator pick a pane to attach it into (attach-to), p nest-attaches it
-//! in a full-screen popup. Enter focuses the linked `timeline-peek` pane if one is attached
-//! (otherwise it does nothing). Run in a pane, the loop does it itself. The
+//! f focuses the pane already showing it (with none, the timeline stays and says so), a lets the
+//! operator pick a pane to attach it into (attach-to), p nest-attaches it in a full-screen popup.
+//! Enter focuses the linked `timeline-peek` pane if one is attached (otherwise it does nothing).
+//! Run in a pane, the loop does it itself. The
 //! resident (viewed through a popup) cannot reach the outer client, so it leaves `<mode> <name>`
 //! in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _timeline-attach`, which runs
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
@@ -347,6 +347,20 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
     status.map(drop)
 }
 
+/// The client the timeline is viewed on: for a resident, the one its popup covers.
+fn viewing_client(tmux: &Ui, resident: Option<&str>) -> Option<String> {
+    resident
+        .and_then(|session| tmux.session_option(session, CLIENT_OPTION))
+        .or_else(|| tmux.display_message("#{client_name}", None))
+}
+
+/// Why a focus on session `name` would find no pane to go to, with the keys that show it anyway.
+fn check_focus(tmux: &Ui, resident: Option<&str>, name: &str) -> Result<(), String> {
+    let client = viewing_client(tmux, resident).ok_or_else(|| "not inside tmux".to_owned())?;
+    tmux.check_focus(&client, name)
+        .map_err(|reason| format!("{reason} (a attach, p popup)"))
+}
+
 /// A pick on lane `index`: show its session that way, or tell the user why not. A focus on a
 /// session no pane shows is declined here, with the timeline still open.
 fn jump(
@@ -359,6 +373,10 @@ fn jump(
     let lane = &app.payload.lanes[index];
     let outcome = if !lane.live {
         Err("not running".to_owned())
+    } else if show == Show::Focus
+        && let Err(reason) = check_focus(tmux, resident, &lane.name)
+    {
+        Err(reason)
     } else {
         match resident {
             Some(session) => tmux
@@ -387,10 +405,7 @@ fn focus_peek(tmux: &Ui, resident: Option<&str>, focus_key: Option<&str>) -> io:
     }
     match resident {
         Some(session) => {
-            let client = tmux
-                .session_option(session, CLIENT_OPTION)
-                .or_else(|| tmux.display_message("#{client_name}", None));
-            let Some(client) = client else {
+            let Some(client) = viewing_client(tmux, resident) else {
                 return Ok(());
             };
             let Some((_, outer_session)) = tmux.outer_client(&client) else {
@@ -442,13 +457,7 @@ fn open_artifacts(
     terminal: &mut ratatui::DefaultTerminal,
 ) -> io::Result<()> {
     let lane = &app.payload.lanes[index];
-    let client = match resident {
-        Some(session) => tmux
-            .session_option(session, CLIENT_OPTION)
-            .or_else(|| tmux.display_message("#{client_name}", None)),
-        None => tmux.display_message("#{client_name}", None),
-    };
-    let Some(client) = client else {
+    let Some(client) = viewing_client(tmux, resident) else {
         app.notice = Some(format!("{}: not inside tmux", lane.name));
         return Ok(());
     };
