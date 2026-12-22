@@ -78,11 +78,11 @@ fn level_indent(level: Importance) -> String {
 }
 
 /// Trailing indicator placed after the lane name when deeper sessions sit beneath it:
-/// ` ▸ +N` when folded (at any level), ` ▾` when open on an indented level (never on top level).
+/// ` ▸ N` when folded (at any level), ` ▾` when open on an indented level (never on top level).
 fn nested_suffix(row: LaneRow, ascii: bool) -> String {
     if row.hidden_children > 0 {
         let glyph = if ascii { ">" } else { "▸" };
-        format!(" {glyph} +{}", row.hidden_children)
+        format!(" {glyph} {}", row.hidden_children)
     } else if row.has_nested && row.level > Importance::Top {
         let glyph = if ascii { "v" } else { "▾" };
         format!(" {glyph}")
@@ -1539,13 +1539,13 @@ mod tests {
         assert!(all_open.contains("●   canary"), "{all_open}");
         assert!(!all_open.contains("canary ▾"), "{all_open}");
 
-        // `h` on `mid-worker` folds `deep-worker` and switches trailing `▾` -> `▸ +1`.
+        // `h` on `mid-worker` folds `deep-worker` and switches trailing `▾` -> `▸ 1`.
         app.cursor = Some(1);
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_mid = buffer_text(terminal.backend().buffer());
         assert!(folded_mid.contains("TX-IDE (2/3)"), "{folded_mid}");
-        assert!(folded_mid.contains("●   mid-worker ▸ +1"), "{folded_mid}");
+        assert!(folded_mid.contains("●   mid-worker ▸ 1"), "{folded_mid}");
         assert!(!folded_mid.contains("deep-worker"), "{folded_mid}");
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
 
@@ -1555,7 +1555,7 @@ mod tests {
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_one = buffer_text(terminal.backend().buffer());
         assert!(folded_one.contains("TX-IDE (1/3)"), "{folded_one}");
-        assert!(folded_one.contains("● lead-session ▸ +2"), "{folded_one}");
+        assert!(folded_one.contains("● lead-session ▸ 2"), "{folded_one}");
         assert!(!folded_one.contains("mid-worker"), "{folded_one}");
         assert!(folded_one.contains("OPS (2)"), "{folded_one}");
         assert!(folded_one.contains("●   canary"), "{folded_one}");
