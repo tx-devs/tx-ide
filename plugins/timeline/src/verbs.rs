@@ -17,7 +17,7 @@ use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use crate::focus;
-use crate::identity::{IdentityStore, Importance};
+use crate::identity::IdentityStore;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
 use crate::peek;
 use crate::{PLUGIN_ID, run};
@@ -35,12 +35,10 @@ const POPUP_ROWS: &str = "30";
 const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
        tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]
-       tx timeline level <session> [1|2|3|clear] [--key NAME]
        tx timeline health
 ";
 const PEEK_USAGE: &str =
     "usage: tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
-const LEVEL_USAGE: &str = "usage: tx timeline level <session> [1|2|3|clear] [--key NAME]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -202,55 +200,6 @@ pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
     Ok(options)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LevelOptions {
-    pub target: String,
-    pub key: Option<String>,
-    /// `None` = inspect only, `Some(None)` = clear override, `Some(Some(level))` = set level.
-    pub level: Option<Option<Importance>>,
-}
-
-pub fn parse_level_options(argv: &[String]) -> Result<LevelOptions, String> {
-    let Some((target, rest)) = argv.split_first() else {
-        return Err("expected a session name or id".to_owned());
-    };
-    if target.starts_with('-') {
-        return Err(format!("expected a session name or id, got '{target}'"));
-    }
-    let mut options = LevelOptions {
-        target: target.clone(),
-        key: None,
-        level: None,
-    };
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--key" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "argument --key: expected a value".to_owned())?;
-                focus::validate_key(value)?;
-                options.key = Some(value.clone());
-            }
-            value if !value.starts_with('-') && options.level.is_none() => {
-                let parsed = if matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "clear" | "none" | "0" | "auto"
-                ) {
-                    None
-                } else {
-                    Some(Importance::parse(value).ok_or_else(|| {
-                        format!("invalid level '{value}': expected 1, 2, 3 or clear")
-                    })?)
-                };
-                options.level = Some(parsed);
-            }
-            _ => return Err(format!("unknown argument '{arg}'")),
-        }
-    }
-    Ok(options)
-}
-
 pub fn builder(core: &TxCore) -> Builder {
     Builder::new(core.config().plugin_data_dir(PLUGIN_ID))
 }
@@ -272,7 +221,7 @@ impl Verb for Timeline {
         if self.resident {
             "_timeline-resident [--last DURATION] [--key NAME]   the popup's resident timeline; q detaches (internal)"
         } else {
-            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | level <session> | health   swimlanes of session activity (q quits)"
+            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
         }
     }
 
@@ -307,16 +256,6 @@ impl Verb for Timeline {
             }
             peek::run(core, options.key.as_deref()).map_err(failed)?;
             return Ok(0);
-        }
-        if !self.resident && argv.first().map(String::as_str) == Some("level") {
-            let options = match parse_level_options(&argv[1..]) {
-                Ok(options) => options,
-                Err(message) => {
-                    say(io.stderr, &format!("tx timeline level: {message}\n{LEVEL_USAGE}"))?;
-                    return Ok(2);
-                }
-            };
-            return level_session(core, io, options);
         }
         let allowed = [
             "--days",
@@ -624,49 +563,6 @@ impl Verb for TimelineJson {
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
     }
-}
-
-/// Resolves `<target>` (local agent name/id, remote `<host>:<name>`, or raw lane `sid`) and
-/// reads or updates its per-`focus_key` importance level.
-fn level_session(
-    core: &TxCore,
-    io: &mut VerbIo<'_>,
-    options: LevelOptions,
-) -> Result<i32, VerbError> {
-    let sid = resolve_lane_sid(core, &options.target)?;
-    let data_dir = core.config().plugin_data_dir(PLUGIN_ID);
-    let mut store = IdentityStore::load(&data_dir, options.key.as_deref());
-    if let Some(level) = options.level {
-        store.set_level(&sid, level);
-        store.save(&data_dir, options.key.as_deref()).map_err(failed)?;
-    }
-    let display = store
-        .level_of(&sid)
-        .map_or("auto".to_owned(), |level| format!("{} ({})", level.number(), level.label()));
-    writeln!(io.stdout, "{sid}\t{display}").map_err(failed)?;
-    Ok(0)
-}
-
-fn resolve_lane_sid(core: &TxCore, target: &str) -> Result<String, VerbError> {
-    if let Ok(id) = core.resolve(target) {
-        return Ok(id.to_string());
-    }
-    let cached = tx_client::remote::cached_agents(core);
-    if let Some(entry) = cached
-        .iter()
-        .find(|entry| entry.target == target || format!("{}__{}", entry.host, entry.agent.id) == target)
-    {
-        return Ok(format!("{}__{}", entry.host, entry.agent.id));
-    }
-    let sessions = load_sessions(core)?;
-    if let Some(session) = sessions
-        .iter()
-        .rev()
-        .find(|session| session.name == target || session.id.as_str() == target)
-    {
-        return Ok(session.id.to_string());
-    }
-    Err(VerbError::Failed(format!("session '{target}' not found")))
 }
 
 /// One line per agent record: what the timeline can read for it. A conversation core cannot

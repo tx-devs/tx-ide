@@ -1219,8 +1219,6 @@ mod tests {
             live,
             state: if live { "idle" } else { "ended" }.to_owned(),
             meta: String::new(),
-            level: None,
-            parent: None,
         }
     }
 

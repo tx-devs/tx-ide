@@ -200,8 +200,7 @@ fn publish_cursor(app: &App, publisher: &FocusPublisher, operator: bool) {
     let Some(lane) = app.cursor_lane() else {
         return;
     };
-    let identity = app.lane_identity(lane);
-    publisher.send(FocusEntry::from_lane_with_identity(lane, identity), operator);
+    publisher.send(FocusEntry::from_lane(lane), operator);
 }
 
 fn event_loop(
@@ -292,7 +291,6 @@ fn event_loop(
             {
                 app.notice = Some(format!("save identity: {error}"));
             }
-            publish_cursor(app, &publisher, true);
             dirty = true;
         }
         if let Some((key, value)) = app.save.take() {
@@ -334,14 +332,6 @@ fn event_loop(
         if tick_due || current_remote_fingerprint != last_remote_fingerprint {
             if tick_due {
                 reload(app, store);
-                if !app.identity_dirty {
-                    let latest =
-                        IdentityStore::load(&core.config().plugin_data_dir(PLUGIN_ID), focus_key);
-                    if latest != app.identity {
-                        app.identity = latest;
-                        dirty = true;
-                    }
-                }
             }
             let now = tx_core::events::now();
             // A store hiccup keeps the last frame; the next tick retries.

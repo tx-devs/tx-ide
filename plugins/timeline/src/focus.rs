@@ -10,7 +10,6 @@ use std::thread::{self, JoinHandle};
 use serde_json::{Value, json};
 use tx_client::tmux::Ui;
 
-use crate::identity::LaneIdentity;
 use crate::model::Lane;
 
 pub const DEFAULT_KEY: &str = "default";
@@ -65,41 +64,28 @@ pub struct FocusEntry {
     pub live: bool,
     pub state: String,
     pub meta: String,
-    pub level: Option<u8>,
-    pub parent: Option<String>,
 }
 
 impl FocusEntry {
     pub fn from_lane(lane: &Lane) -> Self {
-        Self::from_lane_with_identity(lane, None)
-    }
-
-    pub fn from_lane_with_identity(lane: &Lane, identity: Option<&LaneIdentity>) -> Self {
         Self {
             name: lane.target(),
             sid: lane.sid.clone(),
             live: lane.live,
             state: lane.state.clone(),
             meta: lane.meta.clone(),
-            level: identity.and_then(|entry| entry.level).map(|level| level.number()),
-            parent: lane.parent_name.clone(),
         }
     }
 
     pub fn to_json_string(&self) -> String {
-        let mut object = serde_json::Map::new();
-        object.insert("name".into(), json!(self.name));
-        object.insert("sid".into(), json!(self.sid));
-        object.insert("live".into(), json!(self.live));
-        object.insert("state".into(), json!(self.state));
-        object.insert("meta".into(), json!(self.meta));
-        if let Some(level) = self.level {
-            object.insert("level".into(), json!(level));
-        }
-        if let Some(parent) = &self.parent {
-            object.insert("parent".into(), json!(parent));
-        }
-        Value::Object(object).to_string()
+        json!({
+            "name": self.name,
+            "sid": self.sid,
+            "live": self.live,
+            "state": self.state,
+            "meta": self.meta,
+        })
+        .to_string()
     }
 
     pub fn from_json_str(raw: &str) -> Option<Self> {
@@ -127,15 +113,6 @@ impl FocusEntry {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            level: object
-                .get("level")
-                .and_then(Value::as_u64)
-                .and_then(|value| u8::try_from(value).ok()),
-            parent: object
-                .get("parent")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned),
         })
     }
 }
@@ -309,8 +286,6 @@ mod tests {
             live: true,
             state: state.to_owned(),
             meta: String::new(),
-            level: None,
-            parent: None,
         };
         let (idle, working, other) = (
             entry("a", "idle"),
@@ -333,8 +308,6 @@ mod tests {
             live: true,
             state: "working".to_owned(),
             meta: "claude · working · 4 msgs".to_owned(),
-            level: Some(1),
-            parent: Some("lead".to_owned()),
         };
         let encoded = entry.to_json_string();
         assert_eq!(FocusEntry::from_json_str(&encoded), Some(entry));
@@ -349,8 +322,6 @@ mod tests {
             live: true,
             state: state.to_owned(),
             meta: String::new(),
-            level: None,
-            parent: None,
         }
     }
 

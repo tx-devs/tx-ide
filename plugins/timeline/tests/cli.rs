@@ -135,69 +135,9 @@ fn usage_mistakes_exit_2() {
         &["timeline", "--last", "soon"][..],
         &["timeline", "--bogus"],
         &["timeline", "health", "x"],
-        &["timeline", "level"],
-        &["timeline", "level", "lead", "bogus"],
         &["_timeline-json", "--snapshot"],
         &["_timeline-attach", "x"],
     ] {
         cli.fails(args, 2);
     }
-}
-
-#[test]
-fn timeline_level_persists_per_focus_key_and_renders_indentation_in_snapshot() {
-    let cli = Cli::with_plugins(&["timeline", "engine-claude", "engine-codex"]);
-    let world = seed(&cli);
-    let now = world["now"].to_string();
-
-    let updated = stdout(&utc(
-        &cli,
-        &["timeline", "level", "worker", "1", "--key", "work"],
-    ));
-    assert!(updated.contains("1 (top)"), "{updated}");
-
-    let work_all = stdout(&utc(
-        &cli,
-        &[
-            "timeline",
-            "--snapshot",
-            "--key",
-            "work",
-            "--days",
-            "1",
-            "--last",
-            "4h",
-            "--cols",
-            "120",
-            "--rows",
-            "20",
-            "--now",
-            &now,
-        ],
-    ));
-    assert!(work_all.contains("● lead"), "{work_all}");
-    // Under `--key work`, `worker` was promoted to top level (no indentation).
-    assert!(work_all.contains("○ worker"), "{work_all}");
-    assert!(!work_all.contains("○   worker"), "{work_all}");
-
-    // Default focus key remains independent (`worker` stays indented 2 spaces at automatic level 2).
-    let default_all = stdout(&utc(
-        &cli,
-        &[
-            "timeline",
-            "--snapshot",
-            "--days",
-            "1",
-            "--last",
-            "4h",
-            "--cols",
-            "120",
-            "--rows",
-            "20",
-            "--now",
-            &now,
-        ],
-    ));
-    assert!(default_all.contains("○   worker"), "{default_all}");
-    assert!(!default_all.contains("worker ▾"), "{default_all}");
 }

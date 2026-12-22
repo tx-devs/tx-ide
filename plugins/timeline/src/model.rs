@@ -111,8 +111,6 @@ pub struct Lane {
     pub tags: Vec<String>,
     /// Parent lane's `sid` (or raw parent agent id when the parent is outside the window).
     pub parent_sid: Option<String>,
-    /// Parent session's bare display name, if known.
-    pub parent_name: Option<String>,
     pub meta: String,
     pub metadata: Metadata,
     pub blurb: String,
@@ -313,9 +311,6 @@ impl Payload {
                 if let Some(parent_sid) = &lane.parent_sid {
                     object.insert("parent_sid".into(), json!(parent_sid));
                 }
-                if let Some(parent_name) = &lane.parent_name {
-                    object.insert("parent_name".into(), json!(parent_name));
-                }
             }
         }
         value
@@ -475,11 +470,6 @@ impl Payload {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(|value| format!("{host_name}__{value}"));
-            let parent_name = session
-                .get("parent_name")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
 
             self.lanes.push(Lane {
                 sid: format!("{host_name}__{remote_sid}"),
@@ -488,7 +478,6 @@ impl Payload {
                 group: remote_group,
                 tags,
                 parent_sid,
-                parent_name,
                 meta: session
                     .get("meta")
                     .and_then(Value::as_str)
@@ -583,15 +572,6 @@ impl Payload {
             .iter()
             .map(|entry| (entry.target.as_str(), &entry.agent))
             .collect();
-        let name_by_sid: HashMap<String, &str> = cached
-            .iter()
-            .map(|entry| {
-                (
-                    format!("{}__{}", entry.host, entry.agent.id),
-                    entry.agent.name.as_str(),
-                )
-            })
-            .collect();
         let epoch = self.epoch;
         let now_minutes = round2((now - epoch) / 60.0);
         for lane in &mut self.lanes {
@@ -608,9 +588,6 @@ impl Payload {
             {
                 let scoped = format!("{host}__{parent_id}");
                 if scoped != lane.sid {
-                    if lane.parent_name.is_none() {
-                        lane.parent_name = name_by_sid.get(&scoped).map(|name| (*name).to_owned());
-                    }
                     lane.parent_sid = Some(scoped);
                 }
             }
@@ -1358,9 +1335,6 @@ impl Builder {
                 group: session_group(primary, &by_id),
                 tags: lane_tags,
                 parent_sid: raw_parent_id.map(str::to_owned),
-                parent_name: raw_parent_id
-                    .and_then(|parent| names.get(parent).copied())
-                    .map(str::to_owned),
                 meta: format!("{} · {meta_state} · {message_count} msgs", engines.join("/")),
                 metadata,
                 blurb: if blurb.is_empty() {
@@ -1400,23 +1374,14 @@ impl Builder {
             }
             by_name.entry(base).or_default().push(index);
         }
-        // Normalize `parent_sid` / `parent_name` to the resolved parent lane's primary `sid` and
-        // display name when the parent belongs to a merged resume chain in this payload.
-        let lane_identities: Vec<(String, String)> = lanes
-            .iter()
-            .map(|lane| (lane.sid.clone(), lane.name.clone()))
-            .collect();
+        // Normalize `parent_sid` to the resolved parent lane's primary `sid` when the parent
+        // belongs to a merged resume chain in this payload.
+        let lane_sids: Vec<String> = lanes.iter().map(|lane| lane.sid.clone()).collect();
         for (index, lane) in lanes.iter_mut().enumerate() {
             if let Some(parent_id) = lane.parent_sid.as_deref()
                 && let Some(&parent_index) = by_id.get(parent_id)
             {
-                if parent_index == index {
-                    lane.parent_sid = None;
-                    lane.parent_name = None;
-                } else {
-                    lane.parent_sid = Some(lane_identities[parent_index].0.clone());
-                    lane.parent_name = Some(lane_identities[parent_index].1.clone());
-                }
+                lane.parent_sid = (parent_index != index).then(|| lane_sids[parent_index].clone());
             }
         }
         let lanes_ref = &lanes;
@@ -1629,7 +1594,6 @@ mod tests {
                 group: "local".into(),
                 tags: vec!["local".into()],
                 parent_sid: None,
-                parent_name: None,
                 meta: "antigravity · working · 2 msgs".into(),
                 metadata: Metadata::default(),
                 blurb: "hi".into(),
@@ -1667,7 +1631,6 @@ mod tests {
                 group: "work".into(),
                 tags: vec!["work".into(), "extra".into()],
                 parent_sid: Some("rem-parent".into()),
-                parent_name: Some("remote-lead".into()),
                 meta: "antigravity · waiting · 1 shell · 4 msgs".into(),
                 metadata: Metadata {
                     model: Some("gemini-4-neon".into()),
@@ -1723,7 +1686,6 @@ mod tests {
         assert_eq!(merged.group, "work");
         assert_eq!(merged.tags, vec!["work", "extra"]);
         assert_eq!(merged.parent_sid.as_deref(), Some("studio__rem-parent"));
-        assert_eq!(merged.parent_name.as_deref(), Some("remote-lead"));
         assert!(local.groups.iter().any(|group| group.key == "work"));
         assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
         assert_eq!(
