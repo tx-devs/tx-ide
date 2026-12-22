@@ -10,12 +10,13 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tx_client::message::{MessageAction, MessageBox, Messenger};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
+use super::identity::{IdentityLevel, IdentityStore, Importance, LaneIdentity, normalize_label};
 use super::model::{Edge, EdgeKind, Lane, Payload};
 use super::settings::{Settings, declarations};
 
@@ -30,6 +31,146 @@ pub const FINE_TIER_MAX: f64 = 10.0;
 pub enum RowItem {
     Group(usize),
     Lane(usize),
+}
+
+/// Display metadata for a single lane row inside its group's parent-child tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneRow {
+    pub index: usize,
+    pub depth: usize,
+    pub descendant_count: usize,
+    pub collapsed: bool,
+    pub parent_index: Option<usize>,
+}
+
+/// Group header or lane row with hierarchy metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowEntry {
+    Group(usize),
+    Lane(LaneRow),
+}
+
+/// Active field in the inline `e` lane-identity editor drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityField {
+    Label,
+    Level,
+}
+
+/// Inline bottom drawer for editing a lane's manual label and importance level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityEditor {
+    pub lane_index: usize,
+    pub sid: String,
+    pub name: String,
+    pub parent_name: Option<String>,
+    pub label: Vec<char>,
+    pub cursor: usize,
+    pub level: Option<Importance>,
+    pub field: IdentityField,
+}
+
+pub enum IdentityEditorAction {
+    Stay,
+    Cancel,
+    Save {
+        sid: String,
+        label: Option<String>,
+        level: Option<Importance>,
+    },
+}
+
+impl IdentityEditor {
+    pub fn open(lane_index: usize, lane: &Lane, existing: Option<&LaneIdentity>) -> Self {
+        let label: Vec<char> = existing
+            .and_then(|entry| entry.label.as_deref())
+            .unwrap_or("")
+            .chars()
+            .collect();
+        let cursor = label.len();
+        Self {
+            lane_index,
+            sid: lane.sid.clone(),
+            name: lane.target(),
+            parent_name: lane.parent_name.clone(),
+            label,
+            cursor,
+            level: existing.and_then(|entry| entry.level),
+            field: IdentityField::Label,
+        }
+    }
+
+    pub fn label_text(&self) -> String {
+        self.label.iter().collect()
+    }
+
+    pub fn height(&self) -> u16 {
+        4
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> IdentityEditorAction {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            return IdentityEditorAction::Cancel;
+        }
+        match key.code {
+            KeyCode::Esc => return IdentityEditorAction::Cancel,
+            KeyCode::Enter => {
+                let raw = self.label_text();
+                return IdentityEditorAction::Save {
+                    sid: self.sid.clone(),
+                    label: normalize_label(&raw),
+                    level: self.level,
+                };
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => {
+                self.field = match self.field {
+                    IdentityField::Label => IdentityField::Level,
+                    IdentityField::Level => IdentityField::Label,
+                };
+                return IdentityEditorAction::Stay;
+            }
+            _ => {}
+        }
+        match self.field {
+            IdentityField::Label => match key.code {
+                KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+                KeyCode::Right => self.cursor = (self.cursor + 1).min(self.label.len()),
+                KeyCode::Home => self.cursor = 0,
+                KeyCode::End => self.cursor = self.label.len(),
+                KeyCode::Backspace if self.cursor > 0 => {
+                    self.cursor -= 1;
+                    self.label.remove(self.cursor);
+                }
+                KeyCode::Delete if self.cursor < self.label.len() => {
+                    self.label.remove(self.cursor);
+                }
+                KeyCode::Char('u') if control => {
+                    self.label.clear();
+                    self.cursor = 0;
+                }
+                KeyCode::Char(character) if !control && !character.is_control() => {
+                    self.label.insert(self.cursor, character);
+                    self.cursor += 1;
+                }
+                _ => {}
+            },
+            IdentityField::Level => match key.code {
+                KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                    self.level = Importance::cycle_next(self.level);
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.level = Importance::cycle_prev(self.level);
+                }
+                KeyCode::Char('1') => self.level = Some(Importance::Focus),
+                KeyCode::Char('2') => self.level = Some(Importance::Normal),
+                KeyCode::Char('3') => self.level = Some(Importance::Low),
+                KeyCode::Char('0') | KeyCode::Backspace | KeyCode::Delete => self.level = None,
+                _ => {}
+            },
+        }
+        IdentityEditorAction::Stay
+    }
 }
 
 /// Where the last frame put things; mouse hits resolve against it.
@@ -85,6 +226,12 @@ pub struct App {
     pub status: Option<String>,
     /// The `C` settings panel, while open.
     pub panel: Option<Panel>,
+    /// The `e` lane-identity editor drawer, while open.
+    pub identity_editor: Option<IdentityEditor>,
+    /// Per-`focus_key` manual lane levels, labels, and parent fold states.
+    pub identity: IdentityStore,
+    /// Set when the operator changes manual identity state; the event loop persists it.
+    pub identity_dirty: bool,
     /// The message drawer for `(lane_index, box)`, while open.
     pub message_box: Option<(usize, MessageBox)>,
     /// Shared message drawer entry point.
@@ -135,6 +282,9 @@ impl App {
             notice,
             status: None,
             panel: None,
+            identity_editor: None,
+            identity: IdentityStore::default(),
+            identity_dirty: false,
             message_box: None,
             messenger: Messenger::text_only(),
             send_message: None,
@@ -335,6 +485,25 @@ impl App {
         let name = lane.name.to_lowercase();
         let group = lane.group.to_lowercase();
         let meta = lane.meta.to_lowercase();
+        let parent = lane
+            .parent_name
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let label = self
+            .identity
+            .label_of(&lane.sid)
+            .unwrap_or("")
+            .to_lowercase();
+        let level_name = self
+            .identity
+            .level_of(&lane.sid)
+            .map_or("", Importance::name);
+        let level_tag = self
+            .identity
+            .level_of(&lane.sid)
+            .map_or("", Importance::tag)
+            .to_lowercase();
         self.search.split_whitespace().all(|token| {
             let needle = token.to_lowercase();
             name.contains(&needle)
@@ -342,6 +511,10 @@ impl App {
                 || host.contains(&needle)
                 || group.contains(&needle)
                 || meta.contains(&needle)
+                || parent.contains(&needle)
+                || label.contains(&needle)
+                || level_name.contains(&needle)
+                || level_tag.contains(&needle)
                 || lane
                     .tags
                     .iter()
@@ -349,9 +522,18 @@ impl App {
         })
     }
 
-    /// Group headers and recently active lanes, after the sys / idle / host / search filters.
-    pub fn rows(&self) -> Vec<RowItem> {
-        let mut rows = Vec::new();
+    pub fn lane_identity(&self, lane: &Lane) -> Option<&LaneIdentity> {
+        self.identity.get(&lane.sid)
+    }
+
+    pub fn identity_level(&self) -> IdentityLevel {
+        self.settings.identity_level
+    }
+
+    /// Group headers and recently active lanes in parent-child tree order within each group,
+    /// after sys / idle / host / search / parent-fold filters.
+    pub fn row_entries(&self) -> Vec<RowEntry> {
+        let mut entries = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
             let lanes: Vec<usize> = self
                 .payload
@@ -384,10 +566,109 @@ impl App {
             if lanes.is_empty() {
                 continue;
             }
-            rows.push(RowItem::Group(group_index));
-            rows.extend(lanes.into_iter().map(RowItem::Lane));
+            entries.push(RowEntry::Group(group_index));
+            self.append_group_tree(&lanes, &mut entries);
         }
-        rows
+        entries
+    }
+
+    fn append_group_tree(&self, lanes: &[usize], out: &mut Vec<RowEntry>) {
+        let by_sid: HashMap<&str, usize> = lanes
+            .iter()
+            .map(|&index| (self.payload.lanes[index].sid.as_str(), index))
+            .collect();
+        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+        let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &index in lanes {
+            let lane = &self.payload.lanes[index];
+            if let Some(parent_sid) = lane.parent_sid.as_deref()
+                && let Some(&parent_index) = by_sid.get(parent_sid)
+                && parent_index != index
+            {
+                parent_of.insert(index, parent_index);
+                children_of.entry(parent_index).or_default().push(index);
+            }
+        }
+        // Break any parent cycles by detaching the earliest lane in the cycle into a root.
+        let mut roots: Vec<usize> = Vec::new();
+        for &index in lanes {
+            if !parent_of.contains_key(&index) {
+                roots.push(index);
+            }
+        }
+        let mut visited: HashSet<usize> = HashSet::new();
+        for root in &roots {
+            self.visit_tree_node(*root, 0, None, &children_of, &mut visited, out);
+        }
+        for &index in lanes {
+            if !visited.contains(&index) {
+                self.visit_tree_node(index, 0, None, &children_of, &mut visited, out);
+            }
+        }
+    }
+
+    fn count_descendants(
+        &self,
+        index: usize,
+        children_of: &HashMap<usize, Vec<usize>>,
+        seen: &mut HashSet<usize>,
+    ) -> usize {
+        let mut total = 0;
+        if let Some(children) = children_of.get(&index) {
+            for &child in children {
+                if seen.insert(child) {
+                    total += 1 + self.count_descendants(child, children_of, seen);
+                }
+            }
+        }
+        total
+    }
+
+    fn visit_tree_node(
+        &self,
+        index: usize,
+        depth: usize,
+        parent_index: Option<usize>,
+        children_of: &HashMap<usize, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<RowEntry>,
+    ) {
+        if !visited.insert(index) {
+            return;
+        }
+        let mut seen = HashSet::from([index]);
+        let descendant_count = self.count_descendants(index, children_of, &mut seen);
+        let collapsed = descendant_count > 0
+            && self.search.is_empty()
+            && self.identity.is_collapsed(&self.payload.lanes[index].sid);
+        out.push(RowEntry::Lane(LaneRow {
+            index,
+            depth,
+            descendant_count,
+            collapsed,
+            parent_index,
+        }));
+        if collapsed {
+            // Mark folded descendants visited so the post-pass doesn't emit them as orphan roots.
+            visited.extend(seen);
+            return;
+        }
+        if let Some(children) = children_of.get(&index) {
+            for &child in children {
+                self.visit_tree_node(child, depth + 1, Some(index), children_of, visited, out);
+            }
+        }
+    }
+
+    /// Group headers and recently active lanes, after the sys / idle / host / search filters.
+    pub fn rows(&self) -> Vec<RowItem> {
+        self.row_entries()
+            .into_iter()
+            .map(|entry| match entry {
+                RowEntry::Group(index) => RowItem::Group(index),
+                RowEntry::Lane(row) => RowItem::Lane(row.index),
+            })
+            .collect()
     }
 
     pub fn visible_lanes(&self) -> Vec<usize> {
@@ -526,6 +807,44 @@ impl App {
             }
             return;
         }
+        if let Some(mut editor) = self.identity_editor.take() {
+            match editor.handle_key(key) {
+                IdentityEditorAction::Stay => self.identity_editor = Some(editor),
+                IdentityEditorAction::Cancel => {}
+                IdentityEditorAction::Save { sid, label, level } => {
+                    let collapsed = self
+                        .identity
+                        .get(&sid)
+                        .and_then(|existing| existing.collapsed);
+                    self.identity.set_entry(
+                        &sid,
+                        LaneIdentity {
+                            level,
+                            label: label.clone(),
+                            collapsed,
+                        },
+                    );
+                    self.identity_dirty = true;
+                    let summary = match (level, label) {
+                        (Some(importance), Some(text)) => {
+                            format!("{}: {} · {text}", editor.name, importance.tag())
+                        }
+                        (Some(importance), None) => {
+                            format!(
+                                "{}: level {} ({})",
+                                editor.name,
+                                importance.number(),
+                                importance.name()
+                            )
+                        }
+                        (None, Some(text)) => format!("{}: {text}", editor.name),
+                        (None, None) => format!("{}: identity cleared", editor.name),
+                    };
+                    self.status = Some(summary);
+                }
+            }
+            return;
+        }
         if let Some((lane_index, mut message_box)) = self.message_box.take() {
             match message_box.handle_key(key) {
                 MessageAction::Stay => self.message_box = Some((lane_index, message_box)),
@@ -547,12 +866,23 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if control => self.quit = true,
-            KeyCode::Char('h') | KeyCode::Left if shift => self.pan(-quarter * 4.0),
-            KeyCode::Char('l') | KeyCode::Right if shift => self.pan(quarter * 4.0),
-            KeyCode::Char('H') => self.pan(-quarter * 4.0),
-            KeyCode::Char('L') => self.pan(quarter * 4.0),
+            KeyCode::Left if shift => self.pan(-quarter * 4.0),
+            KeyCode::Right if shift => self.pan(quarter * 4.0),
+            KeyCode::Char('H') => self.step_identity_back(),
+            KeyCode::Char('L') => self.step_identity_out(),
             KeyCode::Char('h') | KeyCode::Left => self.pan(-quarter),
             KeyCode::Char('l') | KeyCode::Right => self.pan(quarter),
+            KeyCode::Char('e') => {
+                if let Some(index) = self.cursor {
+                    let lane = &self.payload.lanes[index];
+                    let existing = self.identity.get(&lane.sid);
+                    self.identity_editor = Some(IdentityEditor::open(index, lane, existing));
+                }
+            }
+            KeyCode::Char('1') => self.toggle_cursor_importance(Importance::Focus),
+            KeyCode::Char('2') => self.toggle_cursor_importance(Importance::Normal),
+            KeyCode::Char('3') => self.toggle_cursor_importance(Importance::Low),
+            KeyCode::Char('0') => self.clear_cursor_importance(),
             KeyCode::Char('+' | '=' | ']') => self.zoom_by(-1),
             KeyCode::Char('-' | '[') => self.zoom_by(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
@@ -599,6 +929,17 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if let Some(editor) = &mut self.identity_editor {
+            if editor.field == IdentityField::Label {
+                for character in text.chars() {
+                    if !character.is_control() {
+                        editor.label.insert(editor.cursor, character);
+                        editor.cursor += 1;
+                    }
+                }
+            }
+            return;
+        }
         if let Some((_, message_box)) = &mut self.message_box {
             message_box.handle_paste(text);
         }
@@ -618,6 +959,87 @@ impl App {
             } else {
                 self.message_box = Some((lane_index, message_box));
             }
+        }
+    }
+
+    fn cursor_lane_row(&self) -> Option<LaneRow> {
+        let cursor = self.cursor?;
+        self.row_entries().into_iter().find_map(|entry| match entry {
+            RowEntry::Lane(row) if row.index == cursor => Some(row),
+            _ => None,
+        })
+    }
+
+    /// `L`: expand a collapsed parent lane first, otherwise step lane identification detail out
+    /// (`compact → label → full`).
+    fn step_identity_out(&mut self) {
+        if let Some(row) = self.cursor_lane_row()
+            && row.collapsed
+        {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, None);
+            self.identity_dirty = true;
+            return;
+        }
+        let next = self.settings.identity_level.step_out();
+        if next != self.settings.identity_level {
+            self.set_for_run("identity_level", next.as_str().into());
+        }
+    }
+
+    /// `H`: step lane identification detail back (`full → label → compact`); at `compact`, fold
+    /// an expanded parent lane (or fold a child's parent and move cursor to it).
+    fn step_identity_back(&mut self) {
+        let previous = self.settings.identity_level.step_back();
+        if previous != self.settings.identity_level {
+            self.set_for_run("identity_level", previous.as_str().into());
+            return;
+        }
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        if row.descendant_count > 0 && !row.collapsed {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, Some(true));
+            self.identity_dirty = true;
+        } else if let Some(parent_index) = row.parent_index {
+            let parent_sid = self.payload.lanes[parent_index].sid.clone();
+            self.identity.set_collapsed(&parent_sid, Some(true));
+            self.cursor = Some(parent_index);
+            self.identity_dirty = true;
+            self.ensure_cursor_row_visible();
+        }
+    }
+
+    fn toggle_cursor_importance(&mut self, importance: Importance) {
+        let Some(index) = self.cursor else {
+            return;
+        };
+        let sid = self.payload.lanes[index].sid.clone();
+        let target = self.payload.lanes[index].target();
+        let next = if self.identity.level_of(&sid) == Some(importance) {
+            None
+        } else {
+            Some(importance)
+        };
+        self.identity.set_level(&sid, next);
+        self.identity_dirty = true;
+        self.status = Some(match next {
+            Some(level) => format!("{target}: level {} ({})", level.number(), level.name()),
+            None => format!("{target}: level cleared"),
+        });
+    }
+
+    fn clear_cursor_importance(&mut self) {
+        let Some(index) = self.cursor else {
+            return;
+        };
+        let sid = self.payload.lanes[index].sid.clone();
+        let target = self.payload.lanes[index].target();
+        if self.identity.level_of(&sid).is_some() {
+            self.identity.set_level(&sid, None);
+            self.identity_dirty = true;
+            self.status = Some(format!("{target}: level cleared"));
         }
     }
 
@@ -896,10 +1318,19 @@ impl App {
             None => {
                 let messages = self.lane_messages().len();
                 let mut parts = vec![metadata];
+                if let Some(level) = self.identity.level_of(&lane.sid) {
+                    parts.push(format!("{} {}", level.tag(), level.name()));
+                }
+                if let Some(label) = self.identity.label_of(&lane.sid) {
+                    parts.push(format!("\"{label}\""));
+                }
                 if let Some(host) = &lane.host {
                     parts.push(host.clone());
                 }
                 parts.push(lane.name.clone());
+                if let Some(parent) = &lane.parent_name {
+                    parts.push(format!("← {parent}"));
+                }
                 let show_tags = lane.tags.len() > 1
                     || lane.tags.iter().any(|tag| tag != &lane.group);
                 if show_tags {
@@ -930,6 +1361,9 @@ impl App {
             scale.trim_end_matches('0').trim_end_matches('.')
         );
         let mut flags: Vec<String> = Vec::new();
+        if self.identity_level() != IdentityLevel::Compact {
+            flags.push(format!("id:{}", self.identity_level().as_str()));
+        }
         if let Some(host) = &self.host_filter {
             flags.push(format!("host:{host}"));
         }
@@ -952,7 +1386,7 @@ impl App {
         };
         let message_hint = self.messenger.key_hint();
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  {message_hint}  A artifacts  tab msg  / search{host_hint}  s/i  n now  C cfg  q   {zoom} {}",
+            "h/l pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  e/H/L id  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -980,6 +1414,8 @@ mod tests {
             host: None,
             group: group.into(),
             tags: vec![group.into()],
+            parent_sid: None,
+            parent_name: None,
             meta: "claude · alive · 3 msgs".into(),
             metadata: Default::default(),
             blurb: "hello".into(),
@@ -1435,5 +1871,109 @@ mod tests {
         // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));
         assert_eq!(app.visible_lanes(), vec![0, 1]);
+    }
+
+    #[test]
+    fn shift_hl_steps_identity_levels_and_folds_parent_trees() {
+        let mut world = payload();
+        let mut child = lane("worker", "alpha", 40.0, 500.0);
+        child.parent_sid = Some("sid-one".into());
+        child.parent_name = Some("one".into());
+        world.lanes.push(child);
+
+        let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
+        app.geometry.canvas = Rect::new(20, 3, 60, 10);
+        app.geometry.lanes = Rect::new(0, 3, 80, 10);
+        app.fit_initial();
+
+        // Tree places child (2) immediately under its parent (0) in group alpha.
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1]);
+        assert_eq!(app.identity_level(), IdentityLevel::Compact);
+
+        // `L` steps Compact -> Label -> Full.
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity_level(), IdentityLevel::Label);
+        assert!(app.hint_line().contains("id:label"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity_level(), IdentityLevel::Full);
+        assert!(app.hint_line().contains("id:full"));
+
+        // `H` steps Full -> Label -> Compact, then collapses parent lane `one` at Compact.
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.identity_level(), IdentityLevel::Label);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.identity_level(), IdentityLevel::Compact);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert!(app.identity.is_collapsed("sid-one"));
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+
+        // Search still finds folded child lanes.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for character in "worker".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.visible_lanes(), vec![2]);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+
+        // `L` on collapsed parent unfolds it first before stepping up to Label.
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert!(!app.identity.is_collapsed("sid-one"));
+        assert_eq!(app.identity_level(), IdentityLevel::Compact);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1]);
+
+        // `H` while cursor is on child collapses its parent and moves cursor to parent.
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.cursor, Some(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.cursor, Some(0));
+        assert!(app.identity.is_collapsed("sid-one"));
+    }
+
+    #[test]
+    fn importance_hotkeys_and_identity_editor_drawer() {
+        let mut app = app();
+        // `1` toggles Focus level on and off; `3` sets Low; `0` clears.
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert_eq!(app.identity.level_of("sid-one"), Some(Importance::Focus));
+        assert!(app.identity_dirty);
+        assert!(app.status_line().contains("level 1 (focus)"));
+        app.identity_dirty = false;
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert_eq!(app.identity.level_of("sid-one"), None);
+        assert!(app.identity_dirty);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        assert_eq!(app.identity.level_of("sid-one"), Some(Importance::Low));
+        app.handle_key(KeyEvent::from(KeyCode::Char('0')));
+        assert_eq!(app.identity.level_of("sid-one"), None);
+
+        // `e` opens the inline drawer, edits label + level, and saves on Enter.
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert!(app.identity_editor.is_some());
+        for character in "checkout fix".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.identity_editor.is_none());
+        assert_eq!(app.identity.label_of("sid-one"), Some("checkout fix"));
+        assert_eq!(app.identity.level_of("sid-one"), Some(Importance::Focus));
+
+        // Status line carries manual level and label once the confirmation clears.
+        app.status = None;
+        assert!(app.status_line().contains("L1 focus"));
+        assert!(app.status_line().contains("\"checkout fix\""));
+
+        // Search matches manual label and importance tag.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for character in "checkout l1".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.visible_lanes(), vec![0]);
     }
 }

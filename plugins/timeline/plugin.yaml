@@ -10,13 +10,14 @@ settings:
   engine_icons: true             # show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name
   attached_marker: true          # show the attached marker (◫) beside lanes that have an attached tmux client
   host_column: false             # show a plain host column (local / remote host) beside lane names when remotes exist
+  identity_level: compact        # initial lane identification level: compact, label or full (H/L steps back and out)
   arrows: true                   # message and spawn arrows between lanes; false: only a selected one shows
   keys:
     open: T                      # prefix+T: the timeline in a popup
 
 verbs:
   - name: timeline
-    usage: "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
+    usage: "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | label <session> | health   swimlanes of session activity (q quits)"
     bin: tx-timeline
     args: [timeline]
   - name: _timeline-resident

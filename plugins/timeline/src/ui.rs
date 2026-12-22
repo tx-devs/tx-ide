@@ -16,8 +16,9 @@ use tx_client::theme::{Polarity, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Geometry, RowItem};
+use super::app::{App, Geometry, IdentityEditor, IdentityField, LaneRow, RowEntry};
 use super::clock;
+use super::identity::{IdentityLevel, Importance, LaneIdentity};
 use super::turns::{ActivityKind, ActivitySpan};
 
 const AXIS_ROWS: u16 = 3;
@@ -32,8 +33,12 @@ const MAX_HOST_COLUMN_WIDTH: u16 = 14;
 /// The cursor lane's fill where the theme has no quiet selection colour.
 const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
+const MAX_TREE_DEPTH: usize = 3;
+
 struct LabelLayout {
     label_width: u16,
+    disclosure_offset: u16,
+    show_disclosure: bool,
     name_offset: u16,
     name_room: usize,
     show_engine: bool,
@@ -50,9 +55,9 @@ fn trailing_columns(show_engine: bool, show_attached: bool) -> usize {
 }
 
 /// Width reserved for the optional plain `HOST` column (including a leading gap space), or `0`
-/// when `host_column` is off or no remote lanes exist.
+/// when `host_column` is off (and identity level is not `Full`) or no remote lanes exist.
 fn host_column_width(app: &App) -> u16 {
-    if !app.settings.host_column {
+    if !app.settings.host_column && app.identity_level() != IdentityLevel::Full {
         return 0;
     }
     let has_remote = app.payload.lanes.iter().any(|lane| lane.host.is_some());
@@ -69,25 +74,147 @@ fn host_column_width(app: &App) -> u16 {
     longest.clamp(MIN_HOST_COLUMN_WIDTH, MAX_HOST_COLUMN_WIDTH) + 1
 }
 
+struct LaneTextParts {
+    indent: String,
+    level_badge: Option<(String, Importance)>,
+    primary: String,
+    primary_is_label: bool,
+    secondary: String,
+}
+
+fn lane_text_parts(app: &App, row: LaneRow, ascii: bool) -> LaneTextParts {
+    let lane = &app.payload.lanes[row.index];
+    let identity = app.lane_identity(lane);
+    let level = identity.and_then(|entry| entry.level);
+    let manual_label = identity.and_then(|entry| entry.label.as_deref());
+    let indent = if row.depth > 0 {
+        let clamped = row.depth.min(MAX_TREE_DEPTH);
+        let pad = "  ".repeat(clamped - 1);
+        let branch = if ascii { "> " } else { "↳ " };
+        format!("{pad}{branch}")
+    } else {
+        String::new()
+    };
+    let collapsed_suffix = if row.collapsed && row.descendant_count > 0 {
+        format!(" (+{})", row.descendant_count)
+    } else {
+        String::new()
+    };
+    let parent_arrow = if ascii { "<-" } else { "←" };
+    let separator = if ascii { " . " } else { " · " };
+    let secondary_tags: Vec<&str> = lane
+        .tags
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| *tag != lane.group)
+        .collect();
+
+    match app.identity_level() {
+        IdentityLevel::Compact => LaneTextParts {
+            indent,
+            level_badge: None,
+            primary: lane.name.clone(),
+            primary_is_label: false,
+            secondary: collapsed_suffix,
+        },
+        IdentityLevel::Label => {
+            let mut secondary = String::new();
+            let (primary, primary_is_label) = match manual_label {
+                Some(label) => {
+                    secondary.push_str(&format!("{separator}{}", lane.name));
+                    (label.to_owned(), true)
+                }
+                None => (lane.name.clone(), false),
+            };
+            secondary.push_str(&collapsed_suffix);
+            if row.depth == 0
+                && let Some(parent) = &lane.parent_name
+            {
+                secondary.push_str(&format!(" {parent_arrow} {parent}"));
+            }
+            LaneTextParts {
+                indent,
+                level_badge: None,
+                primary,
+                primary_is_label,
+                secondary,
+            }
+        }
+        IdentityLevel::Full => {
+            let mut secondary = String::new();
+            let (primary, primary_is_label) = match manual_label {
+                Some(label) => {
+                    secondary.push_str(&format!("{separator}{}", lane.name));
+                    (label.to_owned(), true)
+                }
+                None => (lane.name.clone(), false),
+            };
+            secondary.push_str(&collapsed_suffix);
+            if let Some(parent) = &lane.parent_name {
+                secondary.push_str(&format!(" {parent_arrow} {parent}"));
+            }
+            if !secondary_tags.is_empty() {
+                secondary.push_str(&format!(" [{}]", secondary_tags.join(", ")));
+            }
+            LaneTextParts {
+                indent,
+                level_badge: level.map(|importance| (format!("[{}] ", importance.tag()), importance)),
+                primary,
+                primary_is_label,
+                secondary,
+            }
+        }
+    }
+}
+
+impl LaneTextParts {
+    fn natural_width(&self) -> usize {
+        self.indent.width()
+            + self
+                .level_badge
+                .as_ref()
+                .map_or(0, |(text, _)| text.width())
+            + self.primary.width()
+            + self.secondary.width()
+    }
+}
+
 fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
-    let visible_lanes = app.visible_lanes();
+    let entries = app.row_entries();
+    let visible_rows: Vec<LaneRow> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            RowEntry::Lane(row) => Some(*row),
+            RowEntry::Group(_) => None,
+        })
+        .collect();
     let any_attached = app.settings.attached_marker
-        && visible_lanes.iter().any(|&index| {
-            let lane = &app.payload.lanes[index];
+        && visible_rows.iter().any(|row| {
+            let lane = &app.payload.lanes[row.index];
             lane.live && lane.state != "ended" && lane.attached
         });
-    let left_offset: usize = if app.settings.state_marker { 2 } else { 0 };
+    let any_disclosure = visible_rows.iter().any(|row| {
+        let lane = &app.payload.lanes[row.index];
+        row.descendant_count > 0
+            || app
+                .lane_identity(lane)
+                .is_some_and(LaneIdentity::has_manual_identity)
+    });
+    let ascii = active().glyph_tier == GlyphTier::Ascii;
+    let state_offset: usize = if app.settings.state_marker { 2 } else { 0 };
+    let disclosure_width: usize = if any_disclosure { 2 } else { 0 };
+    let left_offset = state_offset + disclosure_width;
     let want_engine = app.settings.engine_icons;
     let want_attached = any_attached;
     let desired_trailing = trailing_columns(want_engine, want_attached);
     let desired_host = usize::from(host_column_width(app));
-    let max_name_width = visible_lanes
+    let max_text_width = visible_rows
         .iter()
-        .map(|&index| app.payload.lanes[index].name.width())
+        .map(|&row| lane_text_parts(app, row, ascii).natural_width())
         .max()
         .unwrap_or(0);
     let natural_width =
-        (left_offset + max_name_width + desired_trailing + desired_host + LABEL_GAP)
+        (left_offset + max_text_width + desired_trailing + desired_host + LABEL_GAP)
             .min(usize::from(u16::MAX)) as u16;
     let max_label_width = if total_width > MIN_CANVAS_WIDTH + 16 {
         (total_width * MAX_LABEL_PERCENT / 100)
@@ -119,6 +246,8 @@ fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
         usize::from(label_width).saturating_sub(left_offset + used_trailing + used_host + gap);
     LabelLayout {
         label_width,
+        disclosure_offset: state_offset as u16,
+        show_disclosure: any_disclosure,
         name_offset: left_offset as u16,
         name_room,
         show_engine,
@@ -141,11 +270,18 @@ fn symbol_at(buffer: &Buffer, x: u16, y: u16) -> &str {
 /// Lay the frame out, remember the geometry for mouse hits, then draw every panel.
 pub fn render(app: &mut App, frame: &mut Frame) {
     let screen = frame.area();
-    // the `C` panel or `m` message box takes the bottom of the screen (at most half)
+    // the `C` panel, `e` identity editor, or `m` message box takes the bottom of the screen (at most half)
     let (area, drawer) = if let Some(panel) = &app.panel {
         let height = panel
             .height(&app.declarations(), &app.saved, &app.run_notes())
             .min(screen.height / 2);
+        let body = Rect::new(screen.x, screen.y, screen.width, screen.height - height);
+        (
+            body,
+            Rect::new(screen.x, body.y + body.height, screen.width, height),
+        )
+    } else if let Some(editor) = &app.identity_editor {
+        let height = editor.height().min(screen.height / 2);
         let body = Rect::new(screen.x, screen.y, screen.width, screen.height - height);
         (
             body,
@@ -207,6 +343,8 @@ pub fn render(app: &mut App, frame: &mut Frame) {
             &app.saved,
             &app.run_notes(),
         );
+    } else if let Some(editor) = &app.identity_editor {
+        draw_identity_editor(editor, buffer, drawer);
     } else if let Some((_, message_box)) = &mut app.message_box {
         message_box.render_drawer(buffer, drawer);
     }
@@ -374,9 +512,9 @@ fn age_label(minutes: f64) -> String {
 fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
     let lanes_rect = app.geometry.lanes;
     let canvas = app.geometry.canvas;
-    let rows = app.rows();
+    let rows = app.row_entries();
     let height = usize::from(lanes_rect.height);
-    let visible: Vec<(u16, RowItem)> = rows
+    let visible: Vec<(u16, RowEntry)> = rows
         .iter()
         .skip(app.row_scroll)
         .take(height)
@@ -418,8 +556,8 @@ fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
     let mut current_group: Option<usize> = None;
     for row in &rows {
         match row {
-            RowItem::Group(group_index) => current_group = Some(*group_index),
-            RowItem::Lane(_) => {
+            RowEntry::Group(group_index) => current_group = Some(*group_index),
+            RowEntry::Lane(_) => {
                 if let Some(group_index) = current_group {
                     group_total[group_index] += 1;
                 }
@@ -431,13 +569,13 @@ fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
         .take(app.row_scroll)
         .rev()
         .find_map(|row| match row {
-            RowItem::Group(group_index) => Some(*group_index),
-            RowItem::Lane(_) => None,
+            RowEntry::Group(group_index) => Some(*group_index),
+            RowEntry::Lane(_) => None,
         });
     for (_, row) in &visible {
         match row {
-            RowItem::Group(group_index) => visible_group = Some(*group_index),
-            RowItem::Lane(_) => {
+            RowEntry::Group(group_index) => visible_group = Some(*group_index),
+            RowEntry::Lane(_) => {
                 if let Some(group_index) = visible_group {
                     group_shown[group_index] += 1;
                 }
@@ -459,12 +597,12 @@ fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
     for (y, row) in &visible {
         match row {
-            RowItem::Group(index) => {
+            RowEntry::Group(index) => {
                 draw_group_header(app, buffer, *y, *index, group_total[*index], group_shown[*index])
             }
-            RowItem::Lane(index) => {
-                lane_row[*index] = Some(*y);
-                draw_lane(app, buffer, *y, *index, layout);
+            RowEntry::Lane(lane_entry) => {
+                lane_row[lane_entry.index] = Some(*y);
+                draw_lane(app, buffer, *y, *lane_entry, layout);
             }
         }
     }
@@ -661,12 +799,16 @@ fn draw_lane(
     app: &App,
     buffer: &mut Buffer,
     y: u16,
-    index: usize,
+    row: LaneRow,
     layout: &LabelLayout,
 ) {
+    let index = row.index;
     let theme = active();
     let glyphs = theme.glyphs;
+    let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let lane = &app.payload.lanes[index];
+    let identity = app.lane_identity(lane);
+    let importance = identity.and_then(|entry| entry.level);
     let canvas = app.geometry.canvas;
     let selected = app.cursor == Some(index);
     let live_active = lane.live
@@ -718,7 +860,57 @@ fn draw_lane(
         );
     }
 
-    let name_style = if !lane.live || lane.state == "ended" {
+    if layout.show_disclosure {
+        let collapsed_glyph = if ascii { ">" } else { "▸" };
+        let expanded_glyph = if ascii { "v" } else { "▾" };
+        let disclosure: Option<(&str, Style)> = if row.descendant_count > 0 {
+            let glyph = if row.collapsed {
+                collapsed_glyph
+            } else {
+                expanded_glyph
+            };
+            let style = match importance {
+                Some(Importance::Focus) => theme.bold(Role::Accent),
+                Some(Importance::Low) => theme.style(Role::Muted),
+                _ if row.collapsed || selected => theme.style(Role::Info),
+                _ => theme.style(Role::Muted),
+            };
+            Some((glyph, style))
+        } else {
+            let glyph = if app.identity_level() == IdentityLevel::Compact {
+                collapsed_glyph
+            } else {
+                expanded_glyph
+            };
+            match importance {
+                Some(Importance::Focus) => Some((glyph, theme.bold(Role::Accent))),
+                Some(Importance::Low) => Some((if ascii { "." } else { "·" }, theme.style(Role::Muted))),
+                Some(Importance::Normal) => {
+                    Some((glyph, theme.style(Role::Info).add_modifier(Modifier::DIM)))
+                }
+                None if identity.and_then(|entry| entry.label.as_deref()).is_some() => {
+                    Some((glyph, theme.style(Role::Info).add_modifier(Modifier::DIM)))
+                }
+                None => None,
+            }
+        };
+        if let Some((glyph, style)) = disclosure {
+            put(
+                buffer,
+                app.geometry.lanes.x + layout.disclosure_offset,
+                y,
+                glyph,
+                style,
+            );
+        }
+    }
+
+    let ended = !lane.live || lane.state == "ended";
+    let name_style = if ended {
+        theme.style(Role::Muted)
+    } else if importance == Some(Importance::Focus) {
+        theme.bold(Role::Accent)
+    } else if importance == Some(Importance::Low) && !selected {
         theme.style(Role::Muted)
     } else if live_active || selected {
         theme.bold(Role::Text)
@@ -726,10 +918,87 @@ fn draw_lane(
         theme.style(Role::Text)
     };
 
-    let name = truncate_middle(&lane.name, layout.name_room, glyphs.ellipsis);
     if layout.name_room > 0 {
-        let name_x = app.geometry.lanes.x + layout.name_offset;
-        buffer.set_stringn(name_x, y, &name, layout.name_room, name_style);
+        let parts = lane_text_parts(app, row, ascii);
+        let mut cursor_x = app.geometry.lanes.x + layout.name_offset;
+        let mut remaining = layout.name_room;
+
+        if !parts.indent.is_empty() && remaining > 0 {
+            let indent_width = parts.indent.width().min(remaining);
+            buffer.set_stringn(
+                cursor_x,
+                y,
+                &parts.indent,
+                indent_width,
+                theme.style(Role::Muted),
+            );
+            cursor_x += indent_width as u16;
+            remaining = remaining.saturating_sub(indent_width);
+        }
+
+        if let Some((badge, badge_level)) = &parts.level_badge
+            && remaining > badge.width() + 2
+        {
+            let badge_style = match badge_level {
+                Importance::Focus => theme.bold(Role::Accent),
+                Importance::Normal => theme.style(Role::Info),
+                Importance::Low => theme.style(Role::Muted),
+            };
+            let badge_width = badge.width();
+            buffer.set_stringn(cursor_x, y, badge, badge_width, badge_style);
+            cursor_x += badge_width as u16;
+            remaining = remaining.saturating_sub(badge_width);
+        }
+
+        let primary_style = if parts.primary_is_label && !ended && importance != Some(Importance::Low)
+        {
+            if importance == Some(Importance::Focus) {
+                theme.bold(Role::Accent)
+            } else if selected || live_active {
+                theme.bold(Role::Info)
+            } else {
+                theme.style(Role::Info)
+            }
+        } else {
+            name_style
+        };
+
+        let primary_natural = parts.primary.width();
+        let secondary_natural = parts.secondary.width();
+        if primary_natural + secondary_natural <= remaining {
+            buffer.set_stringn(cursor_x, y, &parts.primary, primary_natural, primary_style);
+            cursor_x += primary_natural as u16;
+            if secondary_natural > 0 {
+                buffer.set_stringn(
+                    cursor_x,
+                    y,
+                    &parts.secondary,
+                    secondary_natural,
+                    theme.style(Role::Muted),
+                );
+            }
+        } else if secondary_natural > 0 && remaining >= 10 {
+            let primary_budget = primary_natural.min((remaining * 3) / 5).max(6);
+            let primary_text = truncate_middle(&parts.primary, primary_budget, glyphs.ellipsis);
+            let drawn_primary = primary_text.width().min(remaining);
+            buffer.set_stringn(cursor_x, y, &primary_text, drawn_primary, primary_style);
+            cursor_x += drawn_primary as u16;
+            let secondary_budget = remaining.saturating_sub(drawn_primary);
+            if secondary_budget >= 4 {
+                let secondary_text =
+                    truncate_middle(&parts.secondary, secondary_budget, glyphs.ellipsis);
+                buffer.set_stringn(
+                    cursor_x,
+                    y,
+                    &secondary_text,
+                    secondary_budget,
+                    theme.style(Role::Muted),
+                );
+            }
+        } else if remaining > 0 {
+            let primary_text = truncate_middle(&parts.primary, remaining, glyphs.ellipsis);
+            buffer.set_stringn(cursor_x, y, &primary_text, remaining, primary_style);
+        }
     }
 
     // Secondary metadata (engine, attached, optional host) sits dimmed at the trailing edge of
@@ -774,7 +1043,6 @@ fn draw_lane(
     // Unselected rows use quiet thin dimmed lines (`─`, `·`) so names dominate; the cursor row
     // elevates to crisp `━` bars, and `needs you` amber stays vivid everywhere.
     let segments = app.segments(lane);
-    let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let bar_glyph = if ascii {
         "-"
     } else if selected {
@@ -965,6 +1233,133 @@ fn draw_message_arrows(app: &App, buffer: &mut Buffer, lane_row: &[Option<u16>])
     }
 }
 
+fn draw_identity_editor(editor: &IdentityEditor, buffer: &mut Buffer, rect: Rect) {
+    if rect.height == 0 || rect.width == 0 {
+        return;
+    }
+    let theme = active();
+    let rule = if theme.glyph_tier == GlyphTier::Ascii {
+        "-"
+    } else {
+        "─"
+    };
+    let rule_style = theme.style(Role::Rule);
+    for x in rect.x..rect.x + rect.width {
+        put(buffer, x, rect.y, rule, rule_style);
+    }
+    let parent_note = editor
+        .parent_name
+        .as_deref()
+        .map(|parent| format!("  ← {parent}"))
+        .unwrap_or_default();
+    let title = format!(" Lane identity · {}{parent_note} ", editor.name);
+    buffer.set_stringn(
+        rect.x + 1,
+        rect.y,
+        &title,
+        usize::from(rect.width.saturating_sub(2)),
+        theme.bold(Role::Accent),
+    );
+
+    if rect.height < 2 {
+        return;
+    }
+    let label_active = editor.field == IdentityField::Label;
+    let label_marker = if label_active { "›" } else { " " };
+    let label_title_style = if label_active {
+        theme.bold(Role::Accent)
+    } else {
+        theme.style(Role::Muted)
+    };
+    buffer.set_stringn(
+        rect.x + 1,
+        rect.y + 1,
+        format!("{label_marker} Label: "),
+        9,
+        label_title_style,
+    );
+    let value_x = rect.x + 10;
+    let value_width = usize::from(rect.width.saturating_sub(11));
+    if value_width > 0 {
+        let before: String = editor.label[..editor.cursor].iter().collect();
+        let after: String = editor.label[editor.cursor..].iter().collect();
+        let display = if label_active {
+            format!("{before}▏{after}")
+        } else if editor.label.is_empty() {
+            "(none — type a short note)".to_owned()
+        } else {
+            editor.label_text()
+        };
+        let value_style = if label_active {
+            theme.style(Role::Text)
+        } else if editor.label.is_empty() {
+            theme.style(Role::Muted)
+        } else {
+            theme.style(Role::Info)
+        };
+        buffer.set_stringn(value_x, rect.y + 1, &display, value_width, value_style);
+    }
+
+    if rect.height < 3 {
+        return;
+    }
+    let level_active = editor.field == IdentityField::Level;
+    let level_marker = if level_active { "›" } else { " " };
+    let level_title_style = if level_active {
+        theme.bold(Role::Accent)
+    } else {
+        theme.style(Role::Muted)
+    };
+    buffer.set_stringn(
+        rect.x + 1,
+        rect.y + 2,
+        format!("{level_marker} Level: "),
+        9,
+        level_title_style,
+    );
+    let choices: [(Option<Importance>, &str); 4] = [
+        (None, "0 none"),
+        (Some(Importance::Focus), "1 focus"),
+        (Some(Importance::Normal), "2 normal"),
+        (Some(Importance::Low), "3 low"),
+    ];
+    let mut choice_x = rect.x + 10;
+    for (value, text) in choices {
+        let selected = editor.level == value;
+        let rendered = if selected {
+            format!("[{text}]")
+        } else {
+            format!(" {text} ")
+        };
+        let width = rendered.chars().count() as u16;
+        if choice_x + width > rect.x + rect.width {
+            break;
+        }
+        let style = if selected {
+            match value {
+                Some(Importance::Focus) => theme.bold(Role::Accent),
+                Some(Importance::Normal) => theme.bold(Role::Info),
+                _ => theme.bold(Role::Text),
+            }
+        } else {
+            theme.style(Role::Muted)
+        };
+        buffer.set_stringn(choice_x, rect.y + 2, &rendered, usize::from(width), style);
+        choice_x += width + 1;
+    }
+
+    if rect.height < 4 {
+        return;
+    }
+    buffer.set_stringn(
+        rect.x + 1,
+        rect.y + 3,
+        "Tab/↑↓ field  ←/→/1/2/3/0 level  Ctrl-u clear  Enter save  Esc cancel",
+        usize::from(rect.width.saturating_sub(2)),
+        theme.style(Role::Muted),
+    );
+}
+
 fn draw_footer(app: &App, buffer: &mut Buffer, rect: Rect) {
     if rect.height == 0 {
         return;
@@ -1046,6 +1441,8 @@ mod tests {
             host: None,
             group: "work".into(),
             tags: vec!["work".into()],
+            parent_sid: None,
+            parent_name: None,
             meta: format!("{engine} · working · 2 msgs"),
             metadata: Default::default(),
             blurb: String::new(),
@@ -1284,6 +1681,8 @@ mod tests {
             host: host.map(str::to_owned),
             group: group.into(),
             tags: vec![group.into()],
+            parent_sid: None,
+            parent_name: None,
             meta: format!("antigravity · {state} · 1 msgs"),
             metadata: Default::default(),
             blurb: String::new(),
@@ -1393,5 +1792,116 @@ mod tests {
                 assert!(style.fg.is_some());
             }
         }
+    }
+
+    #[test]
+    fn renders_disclosure_triangles_parent_nesting_importance_levels_and_editor() {
+        use crate::model::{Day, Group, Lane, Payload};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        use tx_client::settings::Values;
+
+        let make_lane = |name: &str,
+                         host: Option<&str>,
+                         tags: Vec<&str>,
+                         parent_sid: Option<&str>,
+                         parent_name: Option<&str>| Lane {
+            sid: format!("sid-{name}"),
+            name: name.into(),
+            host: host.map(str::to_owned),
+            group: "tx-ide".into(),
+            tags: tags.into_iter().map(str::to_owned).collect(),
+            parent_sid: parent_sid.map(str::to_owned),
+            parent_name: parent_name.map(str::to_owned),
+            meta: "claude · working · 2 msgs".into(),
+            metadata: Default::default(),
+            blurb: String::new(),
+            state: "working".into(),
+            waiting: false,
+            waiting_on: None,
+            sys: false,
+            live: true,
+            attached: false,
+            kill: None,
+            a: 0.0,
+            b: 30.0,
+            segs: vec![(0.0, 30.0)],
+            fsegs: vec![(0.0, 30.0)],
+            work: vec![(5.0, 25.0)],
+            activities: Vec::new(),
+            events: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let payload = Payload {
+            epoch: 0.0,
+            t1: 30.0,
+            days: vec![Day {
+                offset: 0.0,
+                label: "Mon Dec 21".into(),
+                weekend: false,
+            }],
+            groups: vec![Group {
+                key: "tx-ide".into(),
+                cube: 210,
+            }],
+            lanes: vec![
+                make_lane("lead-session", None, vec!["tx-ide", "core"], None, None),
+                make_lane(
+                    "child-worker",
+                    Some("vps-test"),
+                    vec!["tx-ide", "qa"],
+                    Some("sid-lead-session"),
+                    Some("lead-session"),
+                ),
+            ],
+            edges: Vec::new(),
+        };
+
+        let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
+        app.identity.set_level("sid-lead-session", Some(Importance::Focus));
+        app.identity
+            .set_label("sid-lead-session", Some("lane identity".into()));
+
+        let mut terminal = Terminal::new(TestBackend::new(130, 14)).unwrap();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        app.fit_initial();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+
+        // Compact view: expanded parent shows `▾` and child indents with `↳`.
+        let compact = buffer_text(terminal.backend().buffer());
+        assert!(compact.contains("● ▾ lead-session"), "{compact}");
+        assert!(compact.contains("↳ child-worker"), "{compact}");
+        assert!(!compact.contains("lane identity   "), "{compact}");
+
+        // `H` folds the parent into `▸ lead-session (+1)` and hides the child.
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let folded = buffer_text(terminal.backend().buffer());
+        assert!(folded.contains("● ▸ lead-session (+1)"), "{folded}");
+        assert!(!folded.contains("↳ child-worker"), "{folded}");
+
+        // `L` unfolds parent, `L` steps to Label, `L` steps to Full (shows `[L1]`, tags, host).
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let label_view = buffer_text(terminal.backend().buffer());
+        assert!(label_view.contains("lane identity"), "{label_view}");
+        assert!(label_view.contains("id:label"), "{label_view}");
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let full_view = buffer_text(terminal.backend().buffer());
+        assert!(full_view.contains("[L1]"), "{full_view}");
+        assert!(full_view.contains("vps-test"), "{full_view}");
+        assert!(full_view.contains("id:full"), "{full_view}");
+
+        // `e` opens the inline identity editor drawer.
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let with_editor = buffer_text(terminal.backend().buffer());
+        assert!(with_editor.contains("Lane identity · lead-session"), "{with_editor}");
+        assert!(with_editor.contains("[1 focus]"), "{with_editor}");
     }
 }

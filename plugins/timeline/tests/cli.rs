@@ -135,9 +135,82 @@ fn usage_mistakes_exit_2() {
         &["timeline", "--last", "soon"][..],
         &["timeline", "--bogus"],
         &["timeline", "health", "x"],
+        &["timeline", "label"],
+        &["timeline", "label", "lead", "--level", "bogus"],
         &["_timeline-json", "--snapshot"],
         &["_timeline-attach", "x"],
     ] {
         cli.fails(args, 2);
     }
+}
+
+#[test]
+fn timeline_label_persists_per_focus_key_and_renders_in_snapshot() {
+    let cli = Cli::with_plugins(&["timeline", "engine-claude", "engine-codex"]);
+    let world = seed(&cli);
+    let now = world["now"].to_string();
+
+    let updated = stdout(&utc(
+        &cli,
+        &[
+            "timeline",
+            "label",
+            "lead",
+            "--key",
+            "work",
+            "--label",
+            "core refactor",
+            "--level",
+            "1",
+        ],
+    ));
+    assert!(updated.contains("1 (focus)"), "{updated}");
+    assert!(updated.contains("core refactor"), "{updated}");
+
+    let work_snapshot = stdout(&utc(
+        &cli,
+        &[
+            "timeline",
+            "--snapshot",
+            "--key",
+            "work",
+            "--identity",
+            "full",
+            "--days",
+            "1",
+            "--last",
+            "4h",
+            "--cols",
+            "120",
+            "--rows",
+            "20",
+            "--now",
+            &now,
+        ],
+    ));
+    assert!(work_snapshot.contains("[L1] core refactor"), "{work_snapshot}");
+    assert!(work_snapshot.contains("↳ worker"), "{work_snapshot}");
+    assert!(work_snapshot.contains("id:full"), "{work_snapshot}");
+
+    // Default focus key remains independent from `--key work`.
+    let default_snapshot = stdout(&utc(
+        &cli,
+        &[
+            "timeline",
+            "--snapshot",
+            "--identity",
+            "full",
+            "--days",
+            "1",
+            "--last",
+            "4h",
+            "--cols",
+            "120",
+            "--rows",
+            "20",
+            "--now",
+            &now,
+        ],
+    ));
+    assert!(!default_snapshot.contains("core refactor"), "{default_snapshot}");
 }
