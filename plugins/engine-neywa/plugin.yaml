@@ -6,7 +6,12 @@ needs: [claude, curl]
 settings:
   base_url: "http://127.0.0.1:8080"
   api_key: nativ
+  default_model: null            # the model of an agent created without --model
+  models: {}                     # short names for the server's model ids (`qwen4: org/Qwen4-MLX`)
+  endpoints: {}                  # a model's own server, by model id or short name; else base_url
   max_output_tokens: 16384
+  autocompact_pct: null          # compact at this share of the context, 1-100; null: Claude Code's
+  auto_start: false              # start Nativ when the server on this machine is down
   preload: true
   microphone: ":default"         # what `tx neywa talk` records: ffmpeg's avfoundation audio input
   speech_model: mlx-community/cohere-transcribe-2.0-nano-8bit   # what transcribes: Cohere
