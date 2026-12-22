@@ -6,7 +6,7 @@
 //! then has the server transcribe a second of silence, so that what it says works, does.
 //!
 //! Nothing is started at login. [`wake`] opens the server as a process of the IDE's
-//! ([`PROCESS`] in `tx process ls`, ended with `tx process close`) when nothing answers at an
+//! (`speech-server-<port>` in `tx process ls`, ended with `tx process close`) when nothing answers at an
 //! address on this machine. A server elsewhere, and Nativ, are their owner's to start.
 
 use std::io::ErrorKind;
@@ -20,14 +20,14 @@ use tx_core::host::sessions::KIND_OPTION;
 use tx_core::program::on_path;
 use tx_core::{TxCore, VerbIo};
 
-use crate::ide::{self, tx};
+use crate::ide::{self, bound, tx};
 use crate::speech::{RECORDER_BIN, hear_silence};
 use crate::{
     NATIV_APP, NeywaAdapter, Settings, is_localhost_url, server_health, try_auto_start_nativ,
 };
 
-/// The server's name among the processes of the IDE.
-pub const PROCESS: &str = "speech-server";
+/// The server's name among the processes of the IDE, before its port.
+const PROCESS: &str = "speech-server";
 const SERVER_PACKAGE: &str = "mlx-vlm";
 const SERVER_BIN: &str = "mlx_vlm.server";
 /// The first release of `mlx-audio` that reads Cohere Transcribe 2, which `mlx-vlm` alone does
@@ -72,10 +72,20 @@ fn installed(program: &str) -> Option<PathBuf> {
     program.exists().then_some(program)
 }
 
-fn running(core: &TxCore) -> bool {
-    ide::tmux(core)
-        .session_option(PROCESS, KIND_OPTION)
-        .is_some()
+/// The process of the IDE's that serves `base_url`, if [`wake`] started it: each port has its
+/// own.
+fn process(base_url: &str) -> Option<String> {
+    let authority = authority(base_url).filter(|_| is_localhost_url(base_url))?;
+    let (_, port) = authority.rsplit_once(':')?;
+    Some(format!("{PROCESS}-{port}"))
+}
+
+fn running(core: &TxCore, base_url: &str) -> bool {
+    process(base_url).is_some_and(|process| {
+        ide::tmux(core)
+            .session_option(&process, KIND_OPTION)
+            .is_some()
+    })
 }
 
 /// Sees to it that a server answers at `base_url`, or soon will: [`wait`] waits for it. One
@@ -94,14 +104,15 @@ pub fn wake(core: &TxCore, settings: &Settings, base_url: &str) -> Result<(), St
         }
         return Err(format!("{silent}: open Nativ"));
     }
-    if running(core) {
+    if running(core, base_url) {
         return Ok(());
     }
     let server = installed(SERVER_BIN)
         .ok_or_else(|| format!("{silent}, and none is installed: run `tx neywa setup`"))?;
-    let command = server_command(&server, settings, base_url)
+    let (process, command) = process(base_url)
+        .zip(server_command(&server, settings, base_url))
         .ok_or_else(|| format!("{silent}: a server on this machine needs an http:// address"))?;
-    let mut arguments = vec!["process", "open", PROCESS, "--kind", "shell", "--"];
+    let mut arguments = vec!["process", "open", &process, "--kind", "shell", "--"];
     arguments.extend(command.iter().map(String::as_str));
     // One that ends at once may be gone before tx has noted its process: that fails too.
     tx(core, &arguments).map(drop).map_err(|complaint| {
@@ -118,7 +129,8 @@ fn server_command(server: &Path, settings: &Settings, base_url: &str) -> Option<
     let (host, port) = authority.rsplit_once(':')?;
     let mut command = vec![server.display().to_string()];
     command.extend(["--host", host, "--port", port].map(str::to_owned));
-    if let Some(model) = settings.named_speech_model() {
+    let live = settings.live_speech_model.as_deref();
+    if let Some(model) = live.or(settings.named_speech_model()) {
         command.extend(["--stt-model".to_owned(), model.to_owned()]);
     }
     Some(command)
@@ -136,7 +148,7 @@ fn mend() -> String {
 /// has its model in memory, and refuses to transcribe until then.
 pub fn ready(core: &TxCore, settings: &Settings, base_url: &str) -> bool {
     answers(base_url)
-        && (!running(core)
+        && (!running(core, base_url)
             || server_health(base_url, &settings.api_key)
                 .is_ok_and(|health| health.preload_in_progress != Some(true)))
 }
@@ -145,17 +157,21 @@ pub fn ready(core: &TxCore, settings: &Settings, base_url: &str) -> bool {
 pub fn wait(core: &TxCore, settings: &Settings, base_url: &str) -> Result<(), String> {
     let since = Instant::now();
     while !ready(core, settings, base_url) {
-        if !running(core) {
-            return Err(format!(
-                "neywa: the model server at {base_url} has ended. {}",
-                mend()
-            ));
+        if !running(core, base_url) {
+            let gone = format!("neywa: the model server at {base_url} no longer answers");
+            return Err(
+                match is_localhost_url(base_url) && !Path::new(NATIV_APP).exists() {
+                    true => format!("{gone}. {}", mend()),
+                    false => gone,
+                },
+            );
         }
         if since.elapsed() > START_LIMIT {
             return Err(format!(
                 "neywa: the model server at {base_url} is not ready after {} seconds: \
-                 `tx process close {PROCESS}`, then `tx neywa setup`",
-                START_LIMIT.as_secs()
+                 `tx process close {}`, then `tx neywa setup`",
+                START_LIMIT.as_secs(),
+                process(base_url).unwrap_or_default()
             ));
         }
         thread::sleep(START_POLL);
@@ -270,8 +286,8 @@ pub fn setup(adapter: &NeywaAdapter, core: &TxCore, io: &mut VerbIo<'_>) -> Resu
     wake(core, settings, base_url)?;
     hear_silence(adapter, core)?;
     say(io, "✓ it transcribes")?;
-    match tx_core::keys::label(core, crate::PLUGIN_ID, "talk") {
-        unbound if unbound == crate::PLUGIN_ID => say(
+    match bound(core, "talk") {
+        None => say(
             io,
             &format!(
                 "\nLast, the keys. In {}, under plugins: engine-neywa: settings: add\n\n  \
@@ -280,7 +296,7 @@ pub fn setup(adapter: &NeywaAdapter, core: &TxCore, io: &mut VerbIo<'_>) -> Resu
                 tx(core, &["config", "--path"])?
             ),
         ),
-        key => say(
+        Some(key) => say(
             io,
             &format!("\n{key} records, and {key} again types what you said."),
         ),

@@ -700,7 +700,10 @@ fn bare_machine(cli: &Cli) -> String {
 
 #[test]
 fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answers() {
-    if !tx_tests::tmux_available() {
+    // With Nativ, or on another machine than a Mac with Apple silicon, there is nothing to install.
+    let installs = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && !std::path::Path::new("/Applications/Nativ.app").exists();
+    if !installs || !tx_tests::tmux_available() {
         return;
     }
     let cli = Cli::new();
@@ -760,7 +763,8 @@ fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answer
             address.port()
         )
     );
-    assert!(cli.ok(&["process", "ls"]).contains("speech-server"));
+    let process = format!("speech-server-{}", address.port());
+    assert!(cli.ok(&["process", "ls"]).contains(&process));
     let (_, seen) = answering.join().unwrap();
     let asked: Vec<_> = seen
         .lock()
@@ -784,13 +788,13 @@ fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answer
         format!("{installed}hf download {model} xet-off=1\n")
     );
 
-    // One that ends as it starts is said to, and what mends it.
+    // One that ends as it starts is said to, and what mends it. The one that runs is at another
+    // address, and is not waited for.
     let gone = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     configured(&cli, &format!("http://{gone}"));
-    cli.ok(&["process", "close", "speech-server"]);
     let server = machine.join("tools/mlx-vlm/bin/mlx_vlm.server");
     std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
     let complaint_of_setup = complaint(run(&["neywa", "setup"]));
@@ -913,11 +917,11 @@ fn a_bar_shows_that_the_microphone_is_open_and_holds_nothing_back() {
         );
         assert!(cli.wait_for(5, || !screen().contains("spawn a developer")));
         assert_eq!(options(), before);
+        assert_eq!(screen().contains("my footer"), footer);
     }
 
     // One that was killed leaves its bar up; the next press takes it down.
     let before = options();
-        assert_eq!(screen().contains("my footer"), footer);
     let mut recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
     assert!(cli.wait_for(10, || screen().contains("● REC")));
     recording.kill().unwrap();

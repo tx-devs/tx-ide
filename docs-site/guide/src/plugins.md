@@ -187,8 +187,8 @@ engine it has a verb for the server itself:
 - **The server starts when speech needs it.** When nothing answers at `settings.base_url` and
   that is an address on this Mac, the first press of a talk key, or `transcribe`, starts the
   server there, for this Mac alone. It is up by the time you have spoken, and stays, with the
-  model in memory: `speech-server` in `tx process ls`, ended with `tx process close
-  speech-server`. Nothing starts at login. Where Nativ is installed it is the server, and yours
+  model in memory: `speech-server-8080`, by its port, in `tx process ls`, ended with `tx process
+  close speech-server-8080`. Nothing starts at login. Where Nativ is installed it is the server, and yours
   to open (or `auto_start: true`); so is a server on another machine.
 - **Push to talk.** It has no keys until you give it some, then run `tx update`:
 
