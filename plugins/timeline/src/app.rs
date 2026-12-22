@@ -805,13 +805,12 @@ impl App {
             KeyCode::Char('c') if control => self.quit = true,
             KeyCode::Left if shift => self.pan(-quarter * 4.0),
             KeyCode::Right if shift => self.pan(quarter * 4.0),
-            KeyCode::Char('H') | KeyCode::Left => self.pan(-quarter),
-            KeyCode::Char('L') | KeyCode::Right => self.pan(quarter),
+            KeyCode::Left => self.pan(-quarter),
+            KeyCode::Right => self.pan(quarter),
+            KeyCode::Char('H') => self.step_cursor_importance(-1),
+            KeyCode::Char('L') => self.step_cursor_importance(1),
             KeyCode::Char('h') => self.close_level(),
             KeyCode::Char('l') => self.open_level(),
-            KeyCode::Char('1') => self.set_cursor_importance(Importance::Top),
-            KeyCode::Char('2') => self.set_cursor_importance(Importance::Mid),
-            KeyCode::Char('3') => self.set_cursor_importance(Importance::Low),
             KeyCode::Char('0') => self.clear_cursor_importance(),
             KeyCode::Char('+' | '=' | ']') => self.zoom_by(-1),
             KeyCode::Char('-' | '[') => self.zoom_by(1),
@@ -1002,7 +1001,7 @@ impl App {
                 let parent_pos = cursor_pos - 1;
                 if parent_pos == 0 {
                     self.notice =
-                        Some("already at top; press 1 to make top level".to_owned());
+                        Some("already at top; press H to make top level".to_owned());
                     return;
                 }
                 let above_pos = parent_pos - 1;
@@ -1010,7 +1009,7 @@ impl App {
                 let Some(visible_above) = self.previous_visible_in_group(lanes[parent_pos].0)
                 else {
                     self.notice =
-                        Some("already at top; press 1 to make top level".to_owned());
+                        Some("already at top; press H to make top level".to_owned());
                     return;
                 };
                 if visible_above.hidden_children > 0 {
@@ -1036,6 +1035,28 @@ impl App {
         self.identity.set_group_order(&group_key, new_order);
         self.identity_dirty = true;
         self.ensure_cursor_row_visible();
+    }
+
+    /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
+    /// enforcing the strict outline guards.
+    fn step_cursor_importance(&mut self, delta: i8) {
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        let next = if delta > 0 {
+            match row.level {
+                Importance::Top => Importance::Mid,
+                Importance::Mid => Importance::Low,
+                Importance::Low => return,
+            }
+        } else {
+            match row.level {
+                Importance::Low => Importance::Mid,
+                Importance::Mid => Importance::Top,
+                Importance::Top => return,
+            }
+        };
+        self.set_cursor_importance(next);
     }
 
     fn set_cursor_importance(&mut self, importance: Importance) {
@@ -1422,7 +1443,7 @@ impl App {
         };
         let message_hint = self.messenger.key_hint();
         format!(
-            "h/l fold  J/K move  1-3 lvl  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
+            "h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -1939,11 +1960,13 @@ mod tests {
         assert!(app.identity.is_collapsed("sid-one"));
         assert!(!app.identity.is_collapsed("sid-two"));
 
-        // Pressing `2` on `beta-worker` never unfolds `one`.
+        // Changing level with `H`/`L` on `beta-worker` never unfolds `one`.
         app.cursor = Some(4);
-        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert!(app.identity.is_collapsed("sid-one"));
         assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert!(app.identity.is_collapsed("sid-one"));
         app.handle_key(KeyEvent::from(KeyCode::Char('0')));
 
         // Search still finds folded lanes inside `one`.
@@ -1983,33 +2006,33 @@ mod tests {
         app.geometry.lanes = Rect::new(0, 3, 80, 10);
         app.fit_initial();
 
-        // First lane in group (`one`) cannot be set to level 2 or 3.
+        // First lane in group (`one`) cannot be indented with `L`.
         assert_eq!(app.cursor, Some(0));
-        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity.level_of("sid-one"), None);
         assert!(app.notice.as_deref().unwrap().contains("no session above"));
-        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
-        assert_eq!(app.identity.level_of("sid-one"), None);
 
-        // `second` sits below L1 `one`: level 3 is refused, level 2 succeeds.
+        // `second` sits below L1 `one`: one `L` sets level 2, second `L` is refused (no L3 below L1).
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         assert_eq!(app.cursor, Some(2));
-        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
-        assert_eq!(app.identity.level_of("sid-second"), None);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-second"), Some(Importance::Mid));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-second"), Some(Importance::Mid));
         assert!(app.notice.as_deref().unwrap().contains("cannot set level 3"));
 
-        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
-        assert_eq!(app.identity.level_of("sid-second"), Some(Importance::Mid));
-
-        // `third` sits below L2 `second`: level 3 now succeeds.
+        // `third` sits below L2 `second`: `L` -> L2, then `L` -> L3 succeeds.
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         assert_eq!(app.cursor, Some(3));
-        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-third"), Some(Importance::Mid));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity.level_of("sid-third"), Some(Importance::Low));
 
-        // Promoting `second` back to L1 clamps `third` to L2 (never L3 directly below L1).
+        // Outdenting `second` with `H` back to L1 clamps `third` to L2 (never L3 directly below L1).
         app.cursor = Some(2);
-        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.identity.level_of("sid-second"), Some(Importance::Top));
         let third_row = app
             .row_entries()
             .into_iter()
@@ -2064,6 +2087,6 @@ mod tests {
         app.cursor = Some(3);
         app.handle_key(KeyEvent::from(KeyCode::Char('K')));
         assert_eq!(app.visible_lanes(), vec![4, 3, 0, 2, 1]);
-        assert!(app.notice.as_deref().unwrap().contains("press 1"));
+        assert!(app.notice.as_deref().unwrap().contains("press H"));
     }
 }
