@@ -15,7 +15,10 @@ type Requests = Arc<Mutex<Vec<(String, String)>>>;
 /// A model server that holds a speech model and hears `heard` in whatever it is sent: the
 /// request lines it got, and the bodies of the transcriptions.
 fn serve_speech(heard: &'static str) -> (String, Requests) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    serve_speech_on(TcpListener::bind("127.0.0.1:0").unwrap(), heard)
+}
+
+fn serve_speech_on(listener: TcpListener, heard: &'static str) -> (String, Requests) {
     let address = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::clone(&seen);
@@ -24,7 +27,10 @@ fn serve_speech(heard: &'static str) -> (String, Requests) {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
+            // Whether anything listens is found out by connecting, and no more.
+            if reader.read_line(&mut request_line).unwrap() == 0 {
+                continue;
+            }
             let mut length = 0;
             let mut expects_continue = false;
             loop {
@@ -48,6 +54,8 @@ fn serve_speech(heard: &'static str) -> (String, Requests) {
             let answer = match request_line.as_str() {
                 "GET /health" => json!({
                     "status": "healthy", "loaded_model": "org/qwen4",
+                    // A server just started has its model still to load.
+                    "preload_in_progress": requests.lock().unwrap().is_empty(),
                     "loaded_models": {
                         "stt": { "model": "org/speech", "model_kind": "audio_stt" },
                         "text_generation": { "model": "org/qwen4", "model_kind": "text_generation" },
@@ -134,7 +142,10 @@ fn serve_live(
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
+            // Whether anything listens is found out by connecting, and no more.
+            if reader.read_line(&mut request_line).unwrap() == 0 {
+                continue;
+            }
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header).unwrap();
@@ -332,7 +343,9 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         assert!(form.contains("RIFF") && form.contains("WAVEfmt "));
         assert!(form.contains("abcdefabcdef"), "{form}");
         assert!(
-            form.contains("name=\"model\"\r\n\r\nmlx-community/cohere-transcribe-2.0-nano-8bit\r\n"),
+            form.contains(
+                "name=\"model\"\r\n\r\nmlx-community/cohere-transcribe-2.0-nano-8bit\r\n"
+            ),
             "{form}"
         );
     }
@@ -369,8 +382,10 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
 #[test]
 fn a_recording_that_could_not_be_transcribed_is_kept_and_its_file_named() {
     let cli = Cli::new();
-    // No server is there.
-    configured(&cli, "http://127.0.0.1:1");
+    // A server that takes no request: it hangs up on each.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    configured(&cli, &format!("http://{}", listener.local_addr().unwrap()));
+    thread::spawn(move || listener.incoming().for_each(drop));
     let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
     let recording = press(&cli, &path, &["%0", "nobody"]).spawn().unwrap();
     listening(&cli);
@@ -393,7 +408,7 @@ fn a_recording_that_could_not_be_transcribed_is_kept_and_its_file_named() {
 #[test]
 fn a_recorder_that_cannot_record_says_why() {
     let cli = Cli::new();
-    configured(&cli, "http://127.0.0.1:1");
+    configured(&cli, &serve_speech("").0);
     // At once, or after a while: the press that listens is there to say it either way.
     for recorder in [
         "echo 'Input/output error: no such device' >&2; exit 1",
@@ -514,7 +529,8 @@ fn a_speech_model_that_cannot_transcribe_live_is_said_at_the_first_press() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        // Twice it is found to listen; then a session is asked for.
+        let mut stream = listener.incoming().nth(2).unwrap().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         loop {
             let mut header = String::new();
@@ -625,4 +641,171 @@ fn a_live_recorder_out_of_pace_is_opened_again_and_what_it_garbled_is_not_sent()
     assert!(!cli.state().join("neywa-talk.json").exists());
     assert_eq!(sessions.lock().unwrap()[1].audio, 0);
     let _ = cli.tmux(&["kill-server"]);
+}
+
+/// A machine with `uv` and `brew` and nothing else for speech, as its `PATH`: both write what
+/// they were asked in the file `log`, and install stand-ins. The model server's says in the
+/// file `served` how it was called, and stays.
+fn bare_machine(cli: &Cli) -> String {
+    let machine = cli.dir.path().join("machine");
+    let shown = machine.display();
+    let hugging_face = format!("echo \"hf $* xet-off=$HF_HUB_DISABLE_XET\" >> '{shown}/log'");
+    let server = format!(
+        "echo \"$*\" > '{shown}/draft'; mv '{shown}/draft' '{shown}/served'; exec sleep 60"
+    );
+    tx_tests::shim_path_in(
+        &machine.join("packages"),
+        &[
+            ("ffmpeg", LIVE_RECORDER),
+            ("python", ""),
+            ("hf", &hugging_face),
+            ("mlx_vlm.server", &server),
+        ],
+    );
+    let uv = format!(
+        "tools='{shown}/tools'\n\
+         if [ \"$*\" = 'tool dir' ]; then echo \"$tools\"; exit; fi\n\
+         echo \"uv $*\" >> '{shown}/log'\n\
+         mkdir -p \"$tools/mlx-vlm/bin\"\n\
+         cd '{shown}/packages' && cp python hf mlx_vlm.server \"$tools/mlx-vlm/bin\""
+    );
+    let brew =
+        format!("echo \"brew $*\" >> '{shown}/log'\ncp '{shown}/packages/ffmpeg' '{shown}/ffmpeg'");
+    tx_tests::shim_path_in(&machine, &[("uv", &uv), ("brew", &brew)]);
+    // tmux is where this machine's own ffmpeg may be.
+    let path = std::env::var_os("PATH").unwrap();
+    let tmux = std::env::split_paths(&path)
+        .map(|directory| directory.join("tmux"))
+        .find(|tmux| tmux.exists())
+        .unwrap();
+    std::os::unix::fs::symlink(tmux, machine.join("tmux")).unwrap();
+    format!("{shown}:/usr/bin:/bin")
+}
+
+#[test]
+fn setup_installs_what_is_missing_and_a_press_starts_the_server_when_none_answers() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let path = bare_machine(&cli);
+    let machine = cli.dir.path().join("machine");
+    // An address nothing listens at, until the server that is started there does.
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    configured(&cli, &format!("http://{address}"));
+    let run = |arguments: &[&str]| {
+        cli.command(arguments, &[("PATH", path.as_str())])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let complaint = |output: std::process::Output| {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    // Before: a press says at once what to do, and nothing was recorded.
+    assert_eq!(
+        complaint(run(&["neywa", "talk", "%0", "nobody"])),
+        format!(
+            "tx: neywa: no model server answers at http://{address}, and none is installed: \
+             run `tx neywa setup`\n"
+        )
+    );
+
+    let served = machine.join("served");
+    let answering = thread::spawn({
+        let served = served.clone();
+        move || {
+            while !served.exists() {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+            serve_speech_on(TcpListener::bind(address).unwrap(), "hello")
+        }
+    });
+    let ready = said(run(&["neywa", "setup"]));
+    assert!(ready.contains("✓ it transcribes"), "{ready}");
+    assert!(ready.contains("keys: { talk: v, talk_assistant: V, talk_cancel: C-v }"));
+    assert!(ready.contains(cli.state().join("config.yaml").to_str().unwrap()));
+    let model = "mlx-community/cohere-transcribe-2.0-nano-8bit";
+    let installed = format!(
+        "brew install ffmpeg\nuv tool install mlx-vlm --with mlx-audio>=0.6.10\n\
+         hf download {model} xet-off=1\n"
+    );
+    let log = machine.join("log");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), installed);
+    assert_eq!(
+        std::fs::read_to_string(&served).unwrap(),
+        format!(
+            "--host 127.0.0.1 --port {} --stt-model {model}\n",
+            address.port()
+        )
+    );
+    assert!(cli.ok(&["process", "ls"]).contains("speech-server"));
+    let (_, seen) = answering.join().unwrap();
+    let asked: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, _)| line.clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "GET /health",
+            "GET /health",
+            "POST /v1/audio/transcriptions"
+        ]
+    );
+
+    // Again: nothing is installed twice, and one server is enough.
+    said(run(&["neywa", "setup"]));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("{installed}hf download {model} xet-off=1\n")
+    );
+
+    // One that ends as it starts is said to, and what mends it.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    configured(&cli, &format!("http://{gone}"));
+    cli.ok(&["process", "close", "speech-server"]);
+    let server = machine.join("tools/mlx-vlm/bin/mlx_vlm.server");
+    std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
+    let complaint_of_setup = complaint(run(&["neywa", "setup"]));
+    assert!(
+        complaint_of_setup
+            .contains("uv tool install --reinstall mlx-vlm --with 'mlx-audio>=0.6.10'"),
+        "{complaint_of_setup}"
+    );
+
+    // With the server elsewhere, it is not this machine's to start.
+    configured(&cli, "http://localhost.invalid:1");
+    assert_eq!(
+        complaint(run(&["neywa", "talk", "%0", "nobody"])),
+        "tx: neywa: no model server answers at http://localhost.invalid:1: start it on that machine\n"
+    );
+    let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn setup_without_homebrew_says_where_to_get_it() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    let path = bare_machine(&cli);
+    std::fs::remove_file(cli.dir.path().join("machine/brew")).unwrap();
+    let stopped = cli.run(&["neywa", "setup"], &[("PATH", &path)], "");
+    assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&stopped.stderr),
+        "tx: neywa: ffmpeg is not installed, and Homebrew, which would install it, is not \
+         either: install Homebrew (https://brew.sh), then run `tx neywa setup` again\n"
+    );
 }

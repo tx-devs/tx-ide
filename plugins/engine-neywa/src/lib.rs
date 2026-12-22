@@ -22,6 +22,7 @@
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
 pub mod live;
+pub mod local;
 pub mod models;
 pub mod speech;
 
@@ -76,6 +77,8 @@ pub const SERVER_TIMEOUT_SECONDS: &str = "5";
 pub const MODELS_RPC_TIMEOUT_SECONDS: &str = "2";
 /// Seconds the server has to cold-load a model via `POST /v1/models/load`.
 pub const LOAD_TIMEOUT_SECONDS: &str = "180";
+/// Where Nativ is installed.
+const NATIV_APP: &str = "/Applications/Nativ.app";
 /// Seconds `auto_start` waits for Nativ to come up after `open -g -a Nativ`.
 pub const AUTO_START_TIMEOUT_SECONDS: u64 = 15;
 
@@ -534,7 +537,7 @@ pub fn load_model(base_url: &str, api_key: &str, model: &str) -> Result<(), Engi
 }
 
 fn try_auto_start_nativ(base_url: &str, api_key: &str) -> bool {
-    if !is_localhost_url(base_url) || !Path::new("/Applications/Nativ.app").exists() {
+    if !is_localhost_url(base_url) || !Path::new(NATIV_APP).exists() {
         return false;
     }
     let launched = Command::new("open")

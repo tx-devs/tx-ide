@@ -167,32 +167,29 @@ engine it has a verb for the server itself:
 
 - `tx neywa models | load <model> | unload [--server URL]`: what the server holds, by hand; the
   `tune` plugin's menu is the screen over these ([Tune](tune.md#models)).
+- `tx neywa setup` makes this Mac ready for speech, in one step. It installs what is missing
+  (`ffmpeg` and `uv` with Homebrew; the model server, `mlx-vlm`, with uv, in an environment of
+  its own), downloads the speech model (0.6 GB), has the server transcribe a second of silence,
+  and says which line turns the keys on. It shows each command that installs something as it
+  runs it. Run again, it does what is left.
 - `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
   (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
   Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
   the speech model the server holds. `settings.speech_language` names the language (`en`,
   `pl`); without it the model's own default holds, which for Cohere Transcribe is English.
 - **The speech model.** Cohere Transcribe 2 has open weights (Apache 2.0) and runs on the
-  model server like the text model; no audio leaves the machine and no API key is needed. The
-  server needs `mlx-audio` 0.6.10 or newer, which a new install of `mlx-vlm` brings. Without
-  Nativ, this is a server for speech alone:
-
-  ```sh
-  uv tool install mlx-vlm
-  mlx_vlm.server --host 127.0.0.1 --port 8080 \
-    --stt-model mlx-community/cohere-transcribe-2.0-nano-8bit
-  ```
-
-  With `--stt-model` the server downloads the model (0.6 GB) when it starts. Otherwise it does so
-  at the first transcription, which has two minutes and fails if the download takes longer: run
-  `tx neywa transcribe` on any file until it answers before you dictate. A server holds one
-  speech model, so this one takes the place of another in use there; `speech_model: null` keeps
-  to the one it holds.
-
-  `--host` matters: without it the server listens on every network interface. Nano (0.45B
-  parameters, about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an
-  M2. It is weaker on very short utterances in languages other than English;
+  model server like the text model; no audio leaves the machine and no API key is needed. A
+  server holds one speech model, so this one takes the place of another in use there;
+  `speech_model: null` keeps to the one it holds. Nano (0.45B parameters,
+  about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an M2. It is
+  weaker on very short utterances in languages other than English;
   `mlx-community/cohere-transcribe-2.0-8bit` is the 2B model, a 2.6 GB download.
+- **The server starts when speech needs it.** When nothing answers at `settings.base_url` and
+  that is an address on this Mac, the first press of a talk key, or `transcribe`, starts the
+  server there, for this Mac alone. It is up by the time you have spoken, and stays, with the
+  model in memory: `speech-server` in `tx process ls`, ended with `tx process close
+  speech-server`. Nothing starts at login. Where Nativ is installed it is the server, and yours
+  to open (or `auto_start: true`); so is a server on another machine.
 - **Push to talk.** It has no keys until you give it some, then run `tx update`:
 
   ```yaml
@@ -222,7 +219,7 @@ engine it has a verb for the server itself:
   another speech model in use (Nativ's own dictation) is swapped with this one on demand. An
   utterance is two minutes at most, the server's limit. Nothing is written to disk.
 
-  The recorder is `ffmpeg` (`brew install ffmpeg`), on `settings.microphone`: `:default`, or
+  The recorder is `ffmpeg`, on `settings.microphone`: `:default`, or
   `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started

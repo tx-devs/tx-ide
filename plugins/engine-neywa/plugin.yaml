@@ -26,7 +26,7 @@ settings:
     talk_cancel: null            # `C-v`: drop the recording
 verbs:
   - name: neywa
-    usage: "neywa models | load <model> | unload | transcribe <file> | talk   a model server by hand: its models, and speech turned into text"
+    usage: "neywa setup | models | load <model> | unload | transcribe <file> | talk   speech turned into text: `setup` installs it; and a model server's models, by hand"
     bin: tx-engine-neywa
     args: [neywa]
 resources:

@@ -182,14 +182,8 @@ pub struct Session {
 /// A server that is not there, an address this cannot reach (`https`), and a model that cannot
 /// transcribe live are all an error, in the server's words where it has any.
 pub fn open(base_url: &str, api_key: &str, model: &str) -> Result<Session, String> {
-    let authority = base_url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("{base_url}: live transcription needs an http:// address"))?
-        .trim_end_matches('/');
-    let authority = match authority.contains(':') {
-        true => authority.to_owned(),
-        false => format!("{authority}:80"),
-    };
+    let authority = crate::local::authority(base_url)
+        .ok_or_else(|| format!("{base_url}: live transcription needs an http:// address"))?;
     let failed = |error: std::io::Error| format!("{base_url}: {error}");
     let mut stream = TcpStream::connect(&authority).map_err(failed)?;
     stream

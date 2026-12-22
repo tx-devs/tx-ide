@@ -1,5 +1,6 @@
 //! The `neywa` verb, and `tx neywa models | load | unload`: what a model server holds, changed
-//! by hand. Its other two subcommands, `transcribe` and `talk`, are [`crate::speech`]'s.
+//! by hand. Of its other subcommands, `transcribe` and `talk` are [`crate::speech`]'s, and
+//! `setup` is [`crate::local`]'s.
 //!
 //! A server holds one text model at a time, and `prepare` loads the one an agent names. These
 //! say what is there before an agent starts, put a model in ahead of time, and free the memory
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tx_core::{ListFilter, TxCore, Verb, VerbError, VerbIo};
 
+use crate::local;
 use crate::speech::{self, Listener};
 use crate::{
     BASE_URL_KEY, EXT_KEY, KIND, NeywaAdapter, SERVER_TIMEOUT_SECONDS, ServerHealth, curl_json,
@@ -25,7 +27,7 @@ use crate::{
 };
 use tx_engine_claude::MODEL_KEY;
 
-const USAGE: &str = "usage: tx neywa models [--server URL] [--json]\n       tx neywa load <model> [--server URL]\n       tx neywa unload [--server URL]\n       tx neywa transcribe <audio file> [--server URL]\n       tx neywa talk <pane> <client> | --assistant <client> | --cancel <client>\n";
+const USAGE: &str = "usage: tx neywa setup\n       tx neywa models [--server URL] [--json]\n       tx neywa load <model> [--server URL]\n       tx neywa unload [--server URL]\n       tx neywa transcribe <audio file> [--server URL]\n       tx neywa talk <pane> <client> | --assistant <client> | --cancel <client>\n";
 /// The kind of a model that answers an agent.
 const TEXT_KIND: &str = "text_generation";
 
@@ -198,7 +200,7 @@ impl Verb for Neywa {
     }
 
     fn usage(&self) -> &'static str {
-        "neywa models | load <model> | unload | transcribe <file> | talk   a model server by hand: its models, and speech turned into text"
+        "neywa setup | models | load <model> | unload | transcribe <file> | talk   speech turned into text: `setup` installs it; and a model server's models, by hand"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -257,10 +259,14 @@ impl Verb for Neywa {
                     },
                 )?;
             }
+            Some((["setup"], None)) => {
+                local::setup(&self.adapter, core, io).map_err(VerbError::Failed)?;
+            }
             Some((["transcribe", file], server)) => {
-                let heard = self
-                    .adapter
-                    .hear(&address(server), std::path::Path::new(file))
+                let base_url = address(server);
+                let heard = local::wake(core, settings, &base_url)
+                    .and_then(|()| local::wait(core, settings, &base_url))
+                    .and_then(|()| self.adapter.hear(&base_url, std::path::Path::new(file)))
                     .map_err(VerbError::Failed)?;
                 written(io, format!("{heard}\n"))?;
             }

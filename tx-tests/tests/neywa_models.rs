@@ -103,7 +103,7 @@ fn the_models_of_a_server_are_listed_loaded_and_unloaded() {
     );
     assert!(
         cli.fails(&["neywa"], 2)
-            .starts_with("usage: tx neywa models")
+            .contains("tx neywa models [--server URL]")
     );
 
     assert_eq!(

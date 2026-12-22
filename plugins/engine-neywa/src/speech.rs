@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use tx_core::{Tmux, TxCore, events};
 
 use crate::live::{self, Said};
-use crate::{NeywaAdapter, ServerHealth, curl, server_health};
+use crate::{NeywaAdapter, ServerHealth, Settings, curl, local, server_health};
 
 /// The program that records.
 pub const RECORDER_BIN: &str = "ffmpeg";
@@ -43,8 +43,11 @@ const STATE_FILE: &str = "neywa-talk.json";
 const LOG_FILE: &str = "neywa-talk.log";
 const STOP_FILE: &str = "neywa-talk.stop";
 const AUDIO_FILE: &str = "neywa-talk.wav";
+/// And what `setup` tries the server with.
+const SILENCE_FILE: &str = "neywa-silence.wav";
 /// How often a recording looks for that, and how long the one who asked waits for it: longer
-/// than the recording can take, which is [`TRANSCRIBE_LIMIT`] and then giving the text on.
+/// than the recording can take, which is [`local::START_LIMIT`], [`TRANSCRIBE_LIMIT`] and then
+/// giving the text on.
 const STOP_POLL: Duration = Duration::from_millis(50);
 const STOP_LIMIT: Duration = Duration::from_secs(180);
 /// How a recorder's pace is taken: its first bytes are let by, then those of one window are
@@ -114,15 +117,22 @@ pub fn transcribe(
     Ok(heard.text.trim().to_owned())
 }
 
+impl Settings {
+    /// The speech model the settings name. An empty name is none, as it is in a form left blank.
+    pub fn named_speech_model(&self) -> Option<&str> {
+        self.speech_model
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+    }
+}
+
 impl NeywaAdapter {
     /// What the server at `base_url` hears in `file`, with the speech model of the settings or
     /// the one it holds.
     pub fn hear(&self, base_url: &str, file: &Path) -> Result<String, String> {
         let settings = &self.settings;
-        // An empty name is none, as it is in a form left blank.
-        let named = settings.speech_model.clone();
-        let model = match named.filter(|name| !name.trim().is_empty()) {
-            Some(named) => named,
+        let model = match settings.named_speech_model() {
+            Some(named) => named.to_owned(),
             None => {
                 let health = server_health(base_url, &settings.api_key)
                     .map_err(|error| error.to_string())?;
@@ -250,16 +260,7 @@ fn unbroken(text: &str) -> String {
 
 /// Asks `text` of the tx-assistant.
 fn ask(core: &TxCore, text: &str) -> Result<(), String> {
-    let asked = Command::new(tx_core::sdk::tx_bin())
-        .args(core.config().cli_arguments())
-        .args(["assistant", "ask"])
-        .arg(text)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !asked.status.success() {
-        return Err(String::from_utf8_lossy(&asked.stderr).trim().to_owned());
-    }
-    Ok(())
+    local::tx(core, &["assistant", "ask", text]).map(drop)
 }
 
 /// What to tell the one who spoke, once `text` was heard.
@@ -408,7 +409,7 @@ fn record(
         .stdout(Stdio::piped())
         .stderr(log)
         .spawn()
-        .map_err(|error| format!("neywa: {RECORDER_BIN}: {error}"))?;
+        .map_err(|error| local::recorder_failed(&error))?;
     let mut audio = recorder
         .stdout
         .take()
@@ -492,10 +493,13 @@ fn listen(
         unbound if unbound == crate::PLUGIN_ID => String::new(),
         key => format!(", {key} drops it"),
     };
+    // Started now, a server is up by the time a recording ends.
+    local::wake(core, settings, base_url)?;
     let (reports, heard_events) = mpsc::channel();
     let kept = Arc::new(Mutex::new(Vec::new()));
     let (session, sink, sample_rate, started) = match &settings.live_speech_model {
         Some(model) => {
+            local::wait(core, settings, base_url)?;
             let live::Session {
                 sender,
                 mut receiver,
@@ -645,7 +649,7 @@ fn listen(
             let samples = std::mem::take(&mut *kept.lock().expect("no recorder panics"));
             match samples.is_empty() {
                 true => String::new(),
-                false => unbroken(&hear_whole(adapter, run, &wav(&samples, sample_rate))?),
+                false => unbroken(&hear_whole(adapter, core, &wav(&samples, sample_rate))?),
             }
         }
     };
@@ -662,20 +666,37 @@ fn listen(
 
 /// What is heard in `recording`, a WAV file's bytes. The server takes a file: it is one under
 /// `run` until it has been transcribed, and stays there when that fails, for another try.
-fn hear_whole(adapter: &NeywaAdapter, run: &Path, recording: &[u8]) -> Result<String, String> {
-    let audio = run.join(AUDIO_FILE);
+fn hear_whole(adapter: &NeywaAdapter, core: &TxCore, recording: &[u8]) -> Result<String, String> {
+    let audio = core.config().directories.run.join(AUDIO_FILE);
     std::fs::write(&audio, recording).map_err(|error| error.to_string())?;
-    let text = adapter
-        .hear(&adapter.settings.base_url, &audio)
-        .map_err(|error| {
-            let audio = audio.display();
-            format!("{error}; it is kept for `tx neywa transcribe {audio}`")
-        })?;
+    let text = hear_once_ready(adapter, core, &audio).map_err(|error| {
+        let audio = audio.display();
+        format!("{error}; it is kept for `tx neywa transcribe {audio}`")
+    })?;
     let _ = std::fs::remove_file(&audio);
     Ok(text)
 }
 
-fn tmux(core: &TxCore) -> Tmux {
+fn hear_once_ready(adapter: &NeywaAdapter, core: &TxCore, audio: &Path) -> Result<String, String> {
+    let settings = &adapter.settings;
+    let base_url = settings.base_url.trim_end_matches('/');
+    local::wait(core, settings, base_url)?;
+    adapter.hear(base_url, audio)
+}
+
+/// Has the server of the settings transcribe a second of silence: whether speech works.
+pub fn hear_silence(adapter: &NeywaAdapter, core: &TxCore) -> Result<(), String> {
+    let run = &core.config().directories.run;
+    std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
+    let silence = vec![0; WHOLE_SAMPLE_RATE as usize * 2];
+    let audio = run.join(SILENCE_FILE);
+    std::fs::write(&audio, wav(&silence, WHOLE_SAMPLE_RATE)).map_err(|error| error.to_string())?;
+    let heard = hear_once_ready(adapter, core, &audio);
+    let _ = std::fs::remove_file(&audio);
+    heard.map(drop)
+}
+
+pub fn tmux(core: &TxCore) -> Tmux {
     Tmux::new("tmux", core.socket_path(), core.config().tmux_conf_path())
 }
 
