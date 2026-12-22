@@ -221,8 +221,11 @@ engine it has a verb for the server itself:
 
   **While you speak.** The server is asked about twice a second for what was said so far, and
   the pane follows: a word heard differently once more is known is taken back and typed anew.
-  At the end the recording is transcribed once more, whole, and that is what stands. Do not
-  type into the pane meanwhile: what is taken back is taken from the end of the line. For the
+  At the end the recording is transcribed once more, whole, and that is what stands. The pane
+  stays yours: before each change it is checked that the cursor stands right behind what was
+  typed. If you have edited the line, moved the cursor or sent it, nothing more is changed, and
+  the whole text is in tmux's paste buffer at the end (prefix+]). A program that hides the
+  cursor gets the text once, at the end. For the
   tx-assistant nothing is shown before the end.
 
   **A streaming speech model.** With `settings.live_speech_model` the microphone goes to the

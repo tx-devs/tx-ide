@@ -25,7 +25,7 @@
 //! pressed, and an agent only ever gets text.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -33,10 +33,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tx_core::{Tmux, TxCore, events};
+use tx_core::{TxCore, events};
 
 use crate::bar::{self, Bar};
+use crate::ide::{self, bound, takes_text, tx};
 use crate::live::{self, Said};
+use crate::typist::Typist;
 use crate::{NeywaAdapter, ServerHealth, Settings, curl, local, server_health};
 
 /// The program that records.
@@ -55,6 +57,8 @@ const SILENCE_FILE: &str = "neywa-silence.wav";
 const PREVIEW_FILE: &str = "neywa-preview.wav";
 /// Between two transcriptions of what was said so far; longer where one takes longer.
 const PREVIEW_PAUSE: Duration = Duration::from_millis(400);
+/// How long one of them may take: whoever drops a recording waits for it.
+const PREVIEW_LIMIT: Duration = Duration::from_secs(10);
 /// How often a recording looks for that, and how long the one who asked waits for it: longer
 /// than the recording can take, which is [`local::START_LIMIT`], [`TRANSCRIBE_LIMIT`] and then
 /// giving the text on.
@@ -71,8 +75,6 @@ const RECORDER_TRIES: u32 = 4;
 const WHOLE_SAMPLE_RATE: u32 = 16_000;
 /// A recording nobody ends is dropped after this long: the microphone is not left open.
 const RECORDING_LIMIT: Duration = Duration::from_secs(600);
-/// A message on tmux's message line stays this long, in milliseconds.
-const MESSAGE_MILLISECONDS: &str = "4000";
 /// How much of what was heard a message repeats.
 const HEARD_CHARACTERS: usize = 80;
 
@@ -89,13 +91,14 @@ fn held_speech_model(health: ServerHealth) -> Option<String> {
 }
 
 /// The text the server at `base_url` hears in the audio `file` (`POST
-/// /v1/audio/transcriptions`), with the speech `model`.
+/// /v1/audio/transcriptions`), with the speech `model`, in no more than `limit`.
 pub fn transcribe(
     base_url: &str,
     api_key: &str,
     model: &str,
     language: Option<&str>,
     file: &Path,
+    limit: Duration,
 ) -> Result<String, String> {
     #[derive(Deserialize)]
     struct Heard {
@@ -111,7 +114,7 @@ pub fn transcribe(
     let mut command = Command::new(crate::CURL_BIN);
     command
         .args(["--silent", "--show-error", "--fail-with-body", "--max-time"])
-        .arg(TRANSCRIBE_LIMIT.as_secs().to_string())
+        .arg(limit.as_secs().to_string())
         .args(["--header", "@-", "--form"])
         .arg(format!("file=@\"{name}\""))
         .arg("--form-string")
@@ -140,6 +143,10 @@ impl NeywaAdapter {
     /// What the server at `base_url` hears in `file`, with the speech model of the settings or
     /// the one it holds.
     pub fn hear(&self, base_url: &str, file: &Path) -> Result<String, String> {
+        self.hear_within(TRANSCRIBE_LIMIT, base_url, file)
+    }
+
+    fn hear_within(&self, limit: Duration, base_url: &str, file: &Path) -> Result<String, String> {
         let settings = &self.settings;
         let model = match settings.named_speech_model() {
             Some(named) => named.to_owned(),
@@ -160,6 +167,7 @@ impl NeywaAdapter {
             &model,
             settings.speech_language.as_deref(),
             file,
+            limit,
         )
         .map_err(|detail| format!("neywa: transcription failed at {base_url}: {detail}"))
     }
@@ -198,6 +206,20 @@ fn note(run: &Path, recording: &Recording) -> Result<(), String> {
     std::fs::write(&draft, text)
         .and_then(|()| std::fs::rename(&draft, &file))
         .map_err(|error| error.to_string())
+}
+
+/// Makes `recording` the one under way, unless there is one: of two presses at once, one records.
+fn claim(run: &Path, recording: &Recording) -> Result<bool, String> {
+    let draft = run.join(format!("{STATE_FILE}.{}", recording.pid));
+    let text = serde_json::to_vec(recording).expect("a recording is JSON");
+    std::fs::write(&draft, text).map_err(|error| error.to_string())?;
+    let claimed = std::fs::hard_link(&draft, run.join(STATE_FILE));
+    let _ = std::fs::remove_file(&draft);
+    match claimed {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Whether there is a process `pid`.
@@ -242,23 +264,26 @@ fn end(run: &Path, ending: Ending) -> bool {
     let Some(recording) = under_way(run) else {
         return false;
     };
-    let state = run.join(STATE_FILE);
-    // One that is gone left its state behind: there is nothing to end.
+    // Its files are its own to remove, unless it is gone: then there is nothing to end.
+    let gone = || {
+        let _ = std::fs::remove_file(run.join(STATE_FILE));
+        let _ = std::fs::remove_file(run.join(STOP_FILE));
+    };
     if !alive(recording.pid) {
-        let _ = std::fs::remove_file(&state);
+        gone();
         return false;
     }
-    let request = run.join(STOP_FILE);
-    let _ = std::fs::write(&request, ending.word());
+    let _ = std::fs::write(run.join(STOP_FILE), ending.word());
     let asked = Instant::now();
-    // It removes its state when it is done; the next recording may already have its own there.
-    let noted = || under_way(run).is_some_and(|now| now.pid == recording.pid);
-    while noted() && alive(recording.pid) && asked.elapsed() < STOP_LIMIT {
+    // The next recording may already have its state there when this one is done.
+    while under_way(run).is_some_and(|now| now.pid == recording.pid) {
+        if !alive(recording.pid) {
+            gone();
+        }
+        if asked.elapsed() > STOP_LIMIT {
+            break;
+        }
         thread::sleep(STOP_POLL);
-    }
-    let _ = std::fs::remove_file(&request);
-    if noted() {
-        let _ = std::fs::remove_file(&state);
     }
     true
 }
@@ -266,30 +291,6 @@ fn end(run: &Path, ending: Ending) -> bool {
 /// `text` as it is typed: a line break in a prompt would send it.
 fn unbroken(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
-}
-
-/// Makes of `typed`, which stands in the pane, `text`: from where they part, one is taken back
-/// and the other typed.
-fn retype(core: &TxCore, pane: &str, typed: &str, text: &str) -> Result<(), String> {
-    let same = typed
-        .chars()
-        .zip(text.chars())
-        .take_while(|(before, now)| before == now)
-        .count();
-    let stale = typed.chars().count() - same;
-    if stale > 0 {
-        let _ = tmux_output(
-            core,
-            &["send-keys", "-t", pane, "-N", &stale.to_string(), "BSpace"],
-        );
-    }
-    let new: String = text.chars().skip(same).collect();
-    if new.is_empty() {
-        return Ok(());
-    }
-    tmux(core)
-        .send_keys_literal(pane, &new)
-        .map_err(|error| error.to_string())
 }
 
 /// Has what is `kept` of a recording transcribed over and over, and reports it, until the
@@ -306,16 +307,18 @@ fn preview(
     let audio = core.config().directories.run.join(PREVIEW_FILE);
     let mut pause = PREVIEW_PAUSE;
     let mut ready = false;
+    let mut heard = 0;
     while recording.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
         ready = ready || local::ready(core, &adapter.settings, base_url);
         let samples = kept.lock().expect("no recorder panics").clone();
-        if !ready || samples.is_empty() {
+        if !ready || samples.len() == heard {
             continue;
         }
+        heard = samples.len();
         let asked = Instant::now();
         let text = std::fs::write(&audio, wav(&samples, WHOLE_SAMPLE_RATE))
             .map_err(|error| error.to_string())
-            .and_then(|()| adapter.hear(base_url, &audio));
+            .and_then(|()| adapter.hear_within(PREVIEW_LIMIT, base_url, &audio));
         let _ = std::fs::remove_file(&audio);
         if let Ok(text) = text {
             // The model ends the sentence it is given; this one is not over.
@@ -328,7 +331,7 @@ fn preview(
 
 /// Asks `text` of the tx-assistant.
 fn ask(core: &TxCore, text: &str) -> Result<(), String> {
-    local::tx(core, &["assistant", "ask", text]).map(drop)
+    tx(core, &["assistant", "ask", text]).map(drop)
 }
 
 /// How a press went.
@@ -364,13 +367,6 @@ pub fn talk(
     if end(run, Ending::Commit) {
         return Ok(None);
     }
-    if let Listener::Pane(pane) = listener
-        && !takes_text(core, pane)
-    {
-        return Err(
-            "neywa: this screen would take your words for keys: talk in an agent's pane".to_owned(),
-        );
-    }
     std::fs::create_dir_all(run).map_err(|error| error.to_string())?;
     let request = run.join(STOP_FILE);
     let _ = std::fs::remove_file(&request);
@@ -380,33 +376,38 @@ pub fn talk(
         listener: listener.clone(),
         listening: false,
     };
-    note(run, &recording)?;
+    if !claim(run, &recording)? {
+        return Ok(None);
+    }
+    bar::take_down_left(core);
     let announce = || {
         recording.listening = true;
         let _ = note(run, &recording);
     };
-    bar::take_down_left(core);
-    let bar = Bar::new(core, client, directions(core, listener));
-    let outcome =
-        thread::scope(|scope| listen(scope, adapter, core, listener, bar, announce, &request));
+    let outcome = match listener {
+        Listener::Pane(pane) if !takes_text(core, pane) => Err(
+            "neywa: this screen would take your words for keys: talk in an agent's pane".to_owned(),
+        ),
+        _ => {
+            let bar = Bar::new(core, client, listener, directions(core, listener));
+            thread::scope(|scope| listen(scope, adapter, core, listener, bar, announce, &request))
+        }
+    };
+    let _ = std::fs::remove_file(&request);
     let _ = std::fs::remove_file(run.join(STATE_FILE));
     outcome.map(Some)
 }
 
-/// Where the text for `listener` goes, and the keys that end the recording.
+/// The keys that end a recording for `listener`.
 fn directions(core: &TxCore, listener: &Listener) -> String {
-    let key = |action| {
-        let key = tx_core::keys::label(core, crate::PLUGIN_ID, action);
-        (key != crate::PLUGIN_ID).then_some(key)
+    let ends = match listener {
+        Listener::Pane(_) => "talk",
+        Listener::Assistant => "talk_assistant",
     };
-    let (goes, ends) = match listener {
-        Listener::Pane(_) => ("typed here", key("talk")),
-        Listener::Assistant => ("to the tx-assistant", key("talk_assistant")),
-    };
-    let ends = ends.map(|key| format!(" · {key} ends it"));
-    let drops = key("talk_cancel").map(|key| format!(" · {key} drops it"));
+    let ends = bound(core, ends).map(|key| format!(" · {key} ends it"));
+    let drops = bound(core, "talk_cancel").map(|key| format!(" · {key} drops it"));
     // A `#` starts a tmux format.
-    [Some(goes.to_owned()), ends, drops]
+    [ends, drops]
         .into_iter()
         .flatten()
         .collect::<String>()
@@ -587,6 +588,32 @@ fn wav(samples: &[u8], sample_rate: u32) -> Vec<u8> {
     file
 }
 
+/// Opens a session with the live speech `model`, what it says going to `reports`: where the
+/// audio goes, and at which sample rate.
+fn open_live(
+    base_url: &str,
+    settings: &Settings,
+    model: &str,
+    reports: &mpsc::Sender<Heard>,
+) -> Result<(live::Sender, u32), String> {
+    let mut session = live::open(base_url, &settings.api_key, model)
+        .map_err(|detail| format!("neywa: no live transcription by {model}: {detail}"))?;
+    let reports = reports.clone();
+    thread::spawn(move || {
+        loop {
+            let said = session.receiver.receive().map_or_else(
+                || Said::Failed("the server closed the session".to_owned()),
+                |message| live::said(&message),
+            );
+            let last = matches!(said, Said::Completed | Said::Failed(_));
+            if reports.send(Heard::Said(said)).is_err() || last {
+                break;
+            }
+        }
+    });
+    Ok((session.sender, session.sample_rate))
+}
+
 /// Listens until a later press ends it (`request`, the file it leaves), and gives what was
 /// heard to `listener`. What to tell the one who spoke.
 ///
@@ -614,25 +641,7 @@ fn listen<'scope, 'env>(
     let (session, sink, sample_rate) = match &settings.live_speech_model {
         Some(model) => {
             local::wait(core, settings, base_url)?;
-            let live::Session {
-                sender,
-                mut receiver,
-                sample_rate,
-            } = live::open(base_url, &settings.api_key, model)
-                .map_err(|detail| format!("neywa: no live transcription by {model}: {detail}"))?;
-            let reports = reports.clone();
-            thread::spawn(move || {
-                loop {
-                    let said = receiver.receive().map_or_else(
-                        || Said::Failed("the server closed the session".to_owned()),
-                        |message| live::said(&message),
-                    );
-                    let last = matches!(said, Said::Completed | Said::Failed(_));
-                    if reports.send(Heard::Said(said)).is_err() || last {
-                        break;
-                    }
-                }
-            });
+            let (sender, sample_rate) = open_live(base_url, settings, model, &reports)?;
             (Some(sender.clone()), Sink::Server(sender), sample_rate)
         }
         None => (None, Sink::Memory(Arc::clone(&kept)), WHOLE_SAMPLE_RATE),
@@ -647,7 +656,10 @@ fn listen<'scope, 'env>(
     let mut recorder = open()?;
     let mut garbled = 0;
 
-    let tmux = tmux(core);
+    let mut typist = match listener {
+        Listener::Pane(pane) => Some(Typist::new(core, pane)),
+        Listener::Assistant => None,
+    };
     let since = Instant::now();
     let mut text = String::new();
     let mut ending = None;
@@ -690,20 +702,16 @@ fn listen<'scope, 'env>(
                     true => delta.trim_start(),
                     false => delta.as_str(),
                 };
-                if let Listener::Pane(pane) = listener
-                    && let Err(error) = tmux.send_keys_literal(pane, piece)
-                {
-                    break Err(error.to_string());
-                }
                 text.push_str(piece);
-            }
-            Ok(Heard::SoFar(so_far)) => {
-                if let Listener::Pane(pane) = listener
-                    && let Err(complaint) = retype(core, pane, &text, &so_far)
-                {
+                if let Some(Err(complaint)) = typist.as_mut().map(|typist| typist.follow(&text)) {
                     break Err(complaint);
                 }
+            }
+            Ok(Heard::SoFar(so_far)) => {
                 text = so_far;
+                if let Some(Err(complaint)) = typist.as_mut().map(|typist| typist.follow(&text)) {
+                    break Err(complaint);
+                }
             }
             Ok(Heard::Said(Said::Completed)) => break Ok(true),
             Ok(Heard::Said(Said::Failed(detail))) => {
@@ -753,20 +761,22 @@ fn listen<'scope, 'env>(
         }
         sender.close();
     }
-    // The server is asked one thing at a time, and no file of a preview is left behind.
+    if !outcome? {
+        // Dropped: what was typed is taken back.
+        let taken_back = typist.map(|mut typist| typist.finish("")).transpose()?;
+        return Ok(Outcome {
+            said: match taken_back {
+                Some(false) => "recording dropped; the pane has changed, and keeps what was typed",
+                _ => "recording dropped",
+            }
+            .to_owned(),
+            seen: taken_back == Some(true),
+        });
+    }
+    // The server is asked one thing at a time.
     if let Some((recording, asking)) = previews {
         drop(recording);
         asking.join().expect("no preview panics");
-    }
-    if !outcome? {
-        // Dropped: what was typed is taken back.
-        if let Listener::Pane(pane) = listener {
-            retype(core, pane, &text, "")?;
-        }
-        return Ok(Outcome {
-            said: "recording dropped".to_owned(),
-            seen: matches!(listener, Listener::Pane(_)),
-        });
     }
     let whole = match session {
         Some(_) => text.trim_end().to_owned(),
@@ -778,15 +788,21 @@ fn listen<'scope, 'env>(
             }
         }
     };
-    match listener {
-        Listener::Pane(pane) => retype(core, pane, &text, &whole)?,
-        Listener::Assistant if whole.is_empty() => {}
-        Listener::Assistant => ask(core, &whole)?,
+    let mut said = heard(&whole);
+    let mut seen = false;
+    match typist {
+        Some(mut typist) => {
+            let stands = typist.finish(&whole)?;
+            if !stands {
+                ide::run(core, &["set-buffer", "--", &whole])?;
+                said.push_str(" (the pane has changed: prefix+] pastes it)");
+            }
+            seen = stands && !whole.is_empty();
+        }
+        None if whole.is_empty() => {}
+        None => ask(core, &whole)?,
     }
-    Ok(Outcome {
-        said: heard(&whole),
-        seen: matches!(listener, Listener::Pane(_)) && !whole.is_empty(),
-    })
+    Ok(Outcome { said, seen })
 }
 
 /// What is heard in `recording`, a WAV file's bytes. The server takes a file: it is one under
@@ -819,69 +835,6 @@ pub fn hear_silence(adapter: &NeywaAdapter, core: &TxCore) -> Result<(), String>
     let heard = hear_once_ready(adapter, core, &audio);
     let _ = std::fs::remove_file(&audio);
     heard.map(drop)
-}
-
-pub fn tmux(core: &TxCore) -> Tmux {
-    Tmux::new("tmux", core.socket_path(), core.config().tmux_conf_path())
-}
-
-/// Runs one tmux command on the IDE's server: what it printed, if it did.
-pub fn tmux_output(core: &TxCore, arguments: &[&str]) -> Option<String> {
-    let tmux = tmux(core);
-    let arguments: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
-    let ran = Command::new(tmux.binary())
-        .args(tmux.argv(&arguments))
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let printed = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    (ran.status.success() && !printed.is_empty()).then_some(printed)
-}
-
-/// The session, as a tmux target, of the client whose `field` is `value`. `display-message -c`
-/// does not say: it goes by the session used last.
-pub fn client_session(core: &TxCore, field: &str, value: &str) -> Option<String> {
-    let format = format!("#{{{field}}}\t#{{client_session}}");
-    let clients = tmux_output(core, &["list-clients", "-F", &format])?;
-    clients
-        .lines()
-        .filter_map(|client| client.split_once('\t'))
-        .find(|(name, _)| *name == value)
-        .map(|(_, session)| format!("={session}:"))
-}
-
-/// Whether what is typed into `pane` is text. One of tx's own screens takes each letter for a
-/// key, and some of those stop agents. A pane that shows a session is asked about that one's.
-fn takes_text(core: &TxCore, pane: &str) -> bool {
-    let mut target = pane.to_owned();
-    loop {
-        let format = "#{pane_tty}\t#{pane_current_command}";
-        let shown = tmux_output(core, &["display-message", "-p", "-t", &target, format]);
-        let Some((terminal, program)) = shown.as_deref().and_then(|shown| shown.split_once('\t'))
-        else {
-            return true;
-        };
-        match client_session(core, "client_tty", terminal) {
-            Some(session) => target = session,
-            // An agent on another host is behind a program of tx's.
-            None => return !program.starts_with("tx-") || program == "tx-remote",
-        }
-    }
-}
-
-/// `text` on the message line of the tmux client `client`.
-pub fn tell(core: &TxCore, client: &str, text: &str) {
-    let _ = tmux_output(
-        core,
-        &[
-            "display-message",
-            "-c",
-            client,
-            "-d",
-            MESSAGE_MILLISECONDS,
-            text,
-        ],
-    );
 }
 
 #[cfg(test)]
@@ -928,6 +881,21 @@ mod tests {
         ending.wait().unwrap();
         assert!(ended);
         assert_eq!(under_way(run.path()).unwrap().pid, next);
+    }
+
+    #[test]
+    fn of_two_presses_at_once_one_records() {
+        let run = tempfile::tempdir().unwrap();
+        let recording = |pid| Recording {
+            pid,
+            started_at: 1.0,
+            listener: Listener::Assistant,
+            listening: false,
+        };
+        assert_eq!(claim(run.path(), &recording(1)), Ok(true));
+        assert_eq!(claim(run.path(), &recording(2)), Ok(false));
+        assert_eq!(under_way(run.path()).unwrap().pid, 1);
+        assert_eq!(std::fs::read_dir(run.path()).unwrap().count(), 1);
     }
 
     #[test]

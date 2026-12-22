@@ -20,6 +20,7 @@ use tx_core::host::sessions::KIND_OPTION;
 use tx_core::program::on_path;
 use tx_core::{TxCore, VerbIo};
 
+use crate::ide::{self, tx};
 use crate::speech::{RECORDER_BIN, hear_silence};
 use crate::{
     NATIV_APP, NeywaAdapter, Settings, is_localhost_url, server_health, try_auto_start_nativ,
@@ -71,22 +72,8 @@ fn installed(program: &str) -> Option<PathBuf> {
     program.exists().then_some(program)
 }
 
-/// Runs `tx` with `arguments` on this IDE: what it printed, or its complaint.
-pub fn tx(core: &TxCore, arguments: &[&str]) -> Result<String, String> {
-    let ran = Command::new(tx_core::sdk::tx_bin())
-        .args(core.config().cli_arguments())
-        .args(arguments)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !ran.status.success() {
-        let complaint = String::from_utf8_lossy(&ran.stderr);
-        return Err(complaint.trim().trim_start_matches("tx: ").to_owned());
-    }
-    Ok(String::from_utf8_lossy(&ran.stdout).trim().to_owned())
-}
-
 fn running(core: &TxCore) -> bool {
-    crate::speech::tmux(core)
+    ide::tmux(core)
         .session_option(PROCESS, KIND_OPTION)
         .is_some()
 }

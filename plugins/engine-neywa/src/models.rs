@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tx_core::{ListFilter, TxCore, Verb, VerbError, VerbIo};
 
+use crate::ide;
 use crate::local;
 use crate::speech::{self, Listener};
 use crate::{
@@ -295,14 +296,14 @@ impl Verb for Neywa {
                 match said {
                     Ok(Some(outcome)) => {
                         if !outcome.seen {
-                            speech::tell(core, client, &outcome.said);
+                            ide::tell(core, client, &outcome.said);
                         }
                         written(io, format!("{}\n", outcome.said))?;
                     }
                     // The recording was asked to end: the call that listens says how.
                     Ok(None) => {}
                     Err(complaint) => {
-                        speech::tell(core, client, &complaint);
+                        ide::tell(core, client, &complaint);
                         return Err(VerbError::Failed(complaint));
                     }
                 }

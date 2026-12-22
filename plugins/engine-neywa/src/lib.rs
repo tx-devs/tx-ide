@@ -22,10 +22,12 @@
 //!   the model and the server's figures, so an agent on a local model looks like one.
 
 pub mod bar;
+pub mod ide;
 pub mod live;
 pub mod local;
 pub mod models;
 pub mod speech;
+pub mod typist;
 
 use std::collections::BTreeMap;
 use std::io::Write;

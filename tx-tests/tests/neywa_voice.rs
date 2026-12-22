@@ -876,7 +876,18 @@ fn a_bar_shows_that_the_microphone_is_open_and_holds_nothing_back() {
     };
     let options = || cli.tmux_out(&["show-options", "-t", "=probe:"]);
 
-    for status in ["off", "on"] {
+    // Without a status line, with the server's, and with one of its own, as a popup's footer is.
+    let own = [
+        "set-option",
+        "-t",
+        "=probe:",
+        "status-format[0]",
+        " my footer",
+    ];
+    for (status, footer) in [("off", false), ("on", false), ("on", true)] {
+        if footer {
+            assert!(cli.tmux(&own).status.success());
+        }
         assert!(
             cli.tmux(&["set-option", "-g", "status", status])
                 .status
@@ -906,6 +917,7 @@ fn a_bar_shows_that_the_microphone_is_open_and_holds_nothing_back() {
 
     // One that was killed leaves its bar up; the next press takes it down.
     let before = options();
+        assert_eq!(screen().contains("my footer"), footer);
     let mut recording = press(&cli, &path, &[&pane, &client]).spawn().unwrap();
     assert!(cli.wait_for(10, || screen().contains("● REC")));
     recording.kill().unwrap();
@@ -952,5 +964,48 @@ fn a_screen_of_tx_that_would_take_words_for_keys_is_not_talked_to() {
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(String::from_utf8_lossy(&refused.stderr).contains("take your words for keys"));
     }
+    let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn a_pane_its_user_has_changed_is_left_alone_and_the_text_can_be_pasted() {
+    if !tx_tests::tmux_available() {
+        return;
+    }
+    let cli = Cli::new();
+    configured(&cli, &serve_speech("spawn a developer.").0);
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let pane = echo_pane(&cli);
+    let shown = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    for (last, outcome) in [
+        (
+            vec![pane.as_str(), "nobody"],
+            "heard: spawn a developer. (the pane has changed: prefix+] pastes it)\n",
+        ),
+        (
+            vec!["--cancel", "nobody"],
+            "recording dropped; the pane has changed, and keeps what was typed\n",
+        ),
+    ] {
+        let recording = press(&cli, &path, &[&pane, "nobody"]).spawn().unwrap();
+        assert!(cli.wait_for(10, || shown().ends_with("spawn a developer")));
+        // Its user takes the line, and writes another.
+        assert!(
+            cli.tmux(&["send-keys", "-t", &pane, "C-u", "mine"])
+                .status
+                .success()
+        );
+        assert!(cli.wait_for(5, || shown().ends_with("mine")));
+        said(press(&cli, &path, &last).output().unwrap());
+        assert_eq!(said(recording.wait_with_output().unwrap()), outcome);
+        assert_eq!(shown(), "mine");
+        assert!(
+            cli.tmux(&["send-keys", "-t", &pane, "C-u"])
+                .status
+                .success()
+        );
+        assert!(cli.wait_for(5, || shown().is_empty()));
+    }
+    assert_eq!(cli.tmux_out(&["show-buffer"]), "spawn a developer.");
     let _ = cli.tmux(&["kill-server"]);
 }

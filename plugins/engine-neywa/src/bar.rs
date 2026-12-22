@@ -7,20 +7,26 @@
 //! typed while it is said.
 //!
 //! The bar is the session's own `status-format[0]`, over the server's. A session without a
-//! status line (an agent's, attached to directly) gets one for as long as the bar is up; what
-//! it had is kept in [`BEFORE_OPTION`], so that a bar whose `talk` was killed can be taken
-//! down by the next.
+//! status line (an agent's, attached to directly) gets one for as long as the bar is up. What
+//! the session had of its own is kept on it ([`BEFORE_OPTION`], [`FORMAT_OPTION`]), so that a
+//! bar whose `talk` was killed can be taken down by the next.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use tx_core::TxCore;
 
-use crate::speech::{client_session, tmux_output};
+use crate::ide::{self, Shown};
+use crate::speech::Listener;
 
 /// On a session with a bar: its own `status` option before it, or [`INHERITED`].
 const BEFORE_OPTION: &str = "@tx-voice-before";
 const INHERITED: &str = "inherited";
+/// And its own `status-format[0]`, if it had one: a popup's footer is.
+const FORMAT_OPTION: &str = "@tx-voice-format";
+/// What every bar starts with. It shows nothing, and tells a bar from what someone else has
+/// put in its place since.
+const MARK: &str = "#{?@tx-voice-before,,}";
 const DRAW_PAUSE: Duration = Duration::from_millis(200);
 /// How many of the last loudnesses the meter shows, a column each.
 const METER_COLUMNS: usize = 12;
@@ -60,10 +66,11 @@ fn column(loudness: u16) -> char {
 pub struct Bar<'a> {
     core: &'a TxCore,
     client: &'a str,
-    /// Where the text goes, and the keys that end the recording.
-    note: String,
+    listener: &'a Listener,
+    /// The keys that end the recording.
+    keys: String,
     stage: Stage,
-    session: Option<String>,
+    shown: Option<Shown>,
     drawn: Instant,
     /// The loudest since it was drawn, and what was drawn before.
     loudest: u16,
@@ -73,14 +80,15 @@ pub struct Bar<'a> {
 }
 
 impl<'a> Bar<'a> {
-    pub fn new(core: &'a TxCore, client: &'a str, note: String) -> Self {
+    pub fn new(core: &'a TxCore, client: &'a str, listener: &'a Listener, keys: String) -> Self {
         let now = Instant::now();
         let mut bar = Self {
             core,
             client,
-            note,
+            listener,
+            keys,
             stage: Stage::Opening,
-            session: None,
+            shown: None,
             drawn: now,
             loudest: 0,
             meter: VecDeque::from([METER[0]; METER_COLUMNS]),
@@ -121,7 +129,14 @@ impl<'a> Bar<'a> {
     }
 
     fn text(&self) -> String {
-        let note = &self.note;
+        let goes = match self.listener {
+            Listener::Assistant => "to the tx-assistant",
+            Listener::Pane(pane) if self.shown.as_ref().is_some_and(|now| now.pane == *pane) => {
+                "typed here"
+            }
+            Listener::Pane(_) => "typed in the pane you started in",
+        };
+        let keys = &self.keys;
         match self.stage {
             Stage::Opening => {
                 "#[#{@tx-signal-style}] ◌ opening the microphone #[default]".to_owned()
@@ -136,7 +151,7 @@ impl<'a> Bar<'a> {
                 };
                 format!(
                     "#[fg=red,bold,reverse] ● REC {clock} #[default] {heard}#[default]  \
-                     #[#{{@tx-muted-style}}]{note}#[default]"
+                     #[#{{@tx-muted-style}}]{goes}{keys}#[default]"
                 )
             }
         }
@@ -145,26 +160,24 @@ impl<'a> Bar<'a> {
     /// Draws it on the session the client shows now: it follows to another view.
     fn draw(&mut self) {
         self.drawn = Instant::now();
-        let shown = client_session(self.core, "client_name", self.client);
-        if shown != self.session {
+        let shown = ide::shown(self.core, "client_name", self.client);
+        let session = |shown: &Option<Shown>| shown.as_ref().map(|shown| shown.session.clone());
+        if session(&shown) != session(&self.shown) {
             self.take_down();
-            if let Some(session) = &shown {
-                put_up(self.core, session);
-            }
-            self.session = shown;
+            // One that cannot be put up now is tried again at the next turn.
+            self.shown = shown.filter(|shown| put_up(self.core, &shown.session).is_ok());
+        } else {
+            self.shown = shown;
         }
-        if let Some(session) = &self.session {
-            let text = self.text();
-            let _ = tmux_output(
-                self.core,
-                &["set-option", "-t", session, "status-format[0]", &text],
-            );
+        if let Some(shown) = &self.shown {
+            let text = format!("{MARK}{}", self.text());
+            let _ = set(self.core, &shown.session, "status-format[0]", &text);
         }
     }
 
     fn take_down(&self) {
-        if let Some(session) = &self.session {
-            take_down(self.core, session);
+        if let Some(shown) = &self.shown {
+            let _ = take_down(self.core, &shown.session);
         }
     }
 }
@@ -175,36 +188,64 @@ impl Drop for Bar<'_> {
     }
 }
 
-fn put_up(core: &TxCore, session: &str) {
-    let own = tmux_output(core, &["show-options", "-qv", "-t", session, "status"]);
-    let before = own.as_deref().unwrap_or(INHERITED);
-    let _ = tmux_output(core, &["set-option", "-t", session, BEFORE_OPTION, before]);
-    let shown = tmux_output(core, &["show-options", "-Aqv", "-t", session, "status"]);
-    if shown.as_deref() == Some("off") {
-        let _ = tmux_output(core, &["set-option", "-t", session, "status", "on"]);
-    }
+/// The session's own value of `option`; empty if it has none.
+fn own(core: &TxCore, session: &str, option: &str) -> Result<String, String> {
+    ide::run(core, &["show-options", "-qv", "-t", session, option])
 }
 
-fn take_down(core: &TxCore, session: &str) {
-    let before = tmux_output(core, &["show-options", "-qv", "-t", session, BEFORE_OPTION]);
-    let _ = match before.as_deref() {
-        None => return,
-        Some(INHERITED) => tmux_output(core, &["set-option", "-u", "-t", session, "status"]),
-        Some(own) => tmux_output(core, &["set-option", "-t", session, "status", own]),
-    };
-    for option in ["status-format", BEFORE_OPTION] {
-        let _ = tmux_output(core, &["set-option", "-u", "-t", session, option]);
+fn set(core: &TxCore, session: &str, option: &str, value: &str) -> Result<String, String> {
+    ide::run(core, &["set-option", "-t", session, option, value])
+}
+
+fn unset(core: &TxCore, session: &str, option: &str) -> Result<String, String> {
+    ide::run(core, &["set-option", "-u", "-t", session, option])
+}
+
+/// Keeps what `session` has of its own, and gives it a status line.
+fn put_up(core: &TxCore, session: &str) -> Result<(), String> {
+    let status = own(core, session, "status")?;
+    let format = own(core, session, "status-format[0]")?;
+    let shown = ide::run(core, &["show-options", "-Aqv", "-t", session, "status"])?;
+    if !format.is_empty() {
+        set(core, session, FORMAT_OPTION, &format)?;
     }
+    let before = match status.is_empty() {
+        true => INHERITED,
+        false => &status,
+    };
+    set(core, session, BEFORE_OPTION, before)?;
+    if shown == "off" {
+        set(core, session, "status", "on")?;
+    }
+    Ok(())
+}
+
+/// Gives `session` back what it had. One whose bar someone else has replaced is theirs.
+fn take_down(core: &TxCore, session: &str) -> Result<(), String> {
+    let before = own(core, session, BEFORE_OPTION)?;
+    if own(core, session, "status-format[0]")?.starts_with(MARK) {
+        let format = own(core, session, FORMAT_OPTION)?;
+        // The whole array: without `[0]` alone the server's would not show.
+        unset(core, session, "status-format")?;
+        if !format.is_empty() {
+            set(core, session, "status-format[0]", &format)?;
+        }
+        match before == INHERITED {
+            true => unset(core, session, "status")?,
+            false => set(core, session, "status", &before)?,
+        };
+    }
+    unset(core, session, FORMAT_OPTION)?;
+    unset(core, session, BEFORE_OPTION)?;
+    Ok(())
 }
 
 /// Takes down the bar a `talk` that was killed left up.
 pub fn take_down_left(core: &TxCore) {
-    let with_a_bar = format!("#{{?{BEFORE_OPTION},=#{{session_name}}:,}}");
-    let sessions = tmux_output(core, &["list-sessions", "-F", &with_a_bar]);
-    for session in sessions.iter().flat_map(|sessions| sessions.lines()) {
-        if !session.is_empty() {
-            take_down(core, session);
-        }
+    let with_a_bar = format!("#{{?{BEFORE_OPTION},#{{session_id}},}}");
+    let sessions = ide::run(core, &["list-sessions", "-F", &with_a_bar]).unwrap_or_default();
+    for session in sessions.lines().filter(|session| !session.is_empty()) {
+        let _ = take_down(core, session);
     }
 }
 
