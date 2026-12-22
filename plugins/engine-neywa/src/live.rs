@@ -7,7 +7,7 @@
 //! `…transcription.completed` at the end. A session is one utterance, two minutes at most.
 //!
 //! Only some speech models can (the server refuses the session for the others, and [`open`]
-//! says so): `talk` then falls back to recording the whole utterance first.
+//! says so), and `talk` ends there: a recording kept whole is for a `talk` with no live model.
 //!
 //! The WebSocket client here is the little of the protocol this needs, over plain TCP: text
 //! frames, pings and the close. The engine depends on tx-core alone, and the server is on this

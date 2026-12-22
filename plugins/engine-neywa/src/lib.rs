@@ -855,7 +855,7 @@ impl LlmEngine for NeywaAdapter {
                             line: None,
                             message: format!(
                                 "apc_checkpoint_entries={entries} is low for hybrid models/multi-agent work; \
-                                 recommend >= 16 via PATCH /v1/settings"
+                                 recommend >= {RECOMMENDED_APC_CHECKPOINTS} via PATCH /v1/settings"
                             ),
                         });
                     }
@@ -866,10 +866,10 @@ impl LlmEngine for NeywaAdapter {
                         report.notes.push(Finding {
                             path: server_path,
                             line: None,
-                            message:
-                                "apc_memory_max_gb is unset (defaults to 8 GiB cap) or < 16 GiB; \
+                            message: format!(
+                                "apc_memory_max_gb is unset (defaults to 8 GiB cap) or < {RECOMMENDED_APC_MEMORY_GB} GiB; \
                                  recommend 24+ GiB on 128 GB machines via PATCH /v1/settings"
-                                    .to_owned(),
+                            ),
                         });
                     }
                 }
