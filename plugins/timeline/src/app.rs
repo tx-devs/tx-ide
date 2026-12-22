@@ -525,9 +525,6 @@ impl App {
             }
             KeyCode::Char('s') => self.show_sys = !self.show_sys,
             KeyCode::Char('i') => self.hide_idle = !self.hide_idle,
-            KeyCode::Char('v') => {
-                self.set_for_run("hide_inactive", (!self.settings.hide_inactive).into());
-            }
             KeyCode::Char('C') => self.panel = Some(Panel::default()),
             KeyCode::Char('/') => self.searching = true,
             _ => {}
@@ -832,7 +829,6 @@ impl App {
         let flags = [
             (self.show_sys, "sys"),
             (self.hide_idle, "no-idle"),
-            (self.settings.hide_inactive, "no-inactive"),
             (self.follow, "follow"),
         ]
         .iter()
@@ -841,7 +837,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i/v n now C cfg q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
         )
     }
 }
@@ -1223,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn hide_inactive_controls_live_lanes_outside_window_and_v_toggles_it() {
+    fn hide_inactive_controls_live_lanes_outside_window() {
         let mut world = payload();
         world.groups.push(Group {
             key: "⇄ remote:vps-test".into(),
@@ -1248,24 +1244,16 @@ mod tests {
         app.fit_initial();
 
         assert!(!app.settings.hide_inactive);
-        assert!(app.hint_line().contains("s/i/v"));
-        assert!(!app.hint_line().contains("no-inactive"));
         // Lanes 0, 1 (recent), 2 (old_live), 4 (remote_idle) are visible; 3 (old_ended) is hidden.
         assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
 
-        // Pressing `v` toggles hide_inactive on for this run without touching saved settings.
-        app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        // Enabling hide_inactive hides live lanes whose latest activity predates the window.
+        app.set_for_run("hide_inactive", true.into());
         assert!(app.settings.hide_inactive);
-        assert!(app.hint_line().contains("no-inactive"));
-        assert!(app.saved.is_empty());
-        assert_eq!(
-            app.run_notes().get("hide_inactive").map(String::as_str),
-            Some("on")
-        );
         assert_eq!(app.visible_lanes(), vec![0, 1]);
 
-        // Pressing `v` again restores all live lanes.
-        app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        // Disabling hide_inactive restores all live lanes.
+        app.set_for_run("hide_inactive", false.into());
         assert!(!app.settings.hide_inactive);
         assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
 

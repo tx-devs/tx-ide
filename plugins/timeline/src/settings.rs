@@ -44,7 +44,7 @@ pub fn declarations() -> Vec<Setting> {
             key: "hide_inactive",
             section: "lanes",
             label: "Hide inactive",
-            description: "Hide live agents whose last activity is outside the time window (v toggles for this run).",
+            description: "Hide live agents whose last activity is outside the time window.",
             kind: Kind::Toggle,
             default: json!(false),
         },

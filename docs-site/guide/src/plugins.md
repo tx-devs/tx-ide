@@ -278,7 +278,7 @@ a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a cli
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup.
 `C` opens its settings panel: the window, whether inactive live agents outside the window hide
-(`hide_inactive`, also toggled for the run with `v`), whether lanes whose agents have all ended
+(`hide_inactive`), whether lanes whose agents have all ended
 hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
@@ -286,8 +286,8 @@ changes a value, h/l step a choice, d restores the default, e opens
 `plugins.timeline.settings` in `config.yaml` (only that key is rewritten; comments and the rest
 of the file stay as they are), and a hand edit of that block is picked up while it runs. When
 the file can't be written (a read-only config), the panel shows the error and the YAML to add by
-hand, and the value stays as it was. `--last` and `v`
-change only the running timeline; the panel marks them "this run: …".
+hand, and the value stays as it was. `--last`
+changes only the running timeline; the panel marks it "this run: …".
 Tier `ui`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
 
 **`tune`**: `tune probe <definition>` starts the engine as tx would for that agent definition,
