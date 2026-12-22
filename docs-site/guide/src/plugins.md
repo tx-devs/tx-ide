@@ -174,13 +174,20 @@ engine it has a verb for the server itself:
   `pl`); without it the model's own default holds, which for Cohere Transcribe is English.
 - **The speech model.** Cohere Transcribe 2 has open weights (Apache 2.0) and runs on the
   model server like the text model; no audio leaves the machine and no API key is needed. The
-  server needs `mlx-audio` 0.6.10 or newer. Without Nativ, this is a server for speech alone:
+  server needs `mlx-audio` 0.6.10 or newer, which a new install of `mlx-vlm` brings. Without
+  Nativ, this is a server for speech alone:
 
   ```sh
   uv tool install mlx-vlm
   mlx_vlm.server --host 127.0.0.1 --port 8080 \
     --stt-model mlx-community/cohere-transcribe-2.0-nano-8bit
   ```
+
+  With `--stt-model` the server downloads the model (0.6 GB) when it starts. Otherwise it does so
+  at the first transcription, which has two minutes and fails if the download takes longer: run
+  `tx neywa transcribe` on any file until it answers before you dictate. A server holds one
+  speech model, so this one takes the place of another in use there; `speech_model: null` keeps
+  to the one it holds.
 
   `--host` matters: without it the server listens on every network interface. Nano (0.45B
   parameters, about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an
@@ -219,9 +226,11 @@ engine it has a verb for the server itself:
   `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
-  from. A recording that is not live is kept in memory, is a file in the run directory for
-  the moment the server transcribes it, and is dropped if nobody ends it in ten minutes;
-  nothing listens before the key is pressed, and an agent only ever gets text.
+  from. A recording that is not live is kept in memory, is a file in the run directory
+  while the server transcribes it, and is dropped if nobody ends it in ten minutes;
+  nothing listens before the key is pressed, and an agent only ever gets text. If the
+  transcription fails the file stays, until the next recording: the message names it, for
+  `tx neywa transcribe`.
 
   The message that it records (`● recording…`, `● listening…`) comes about a second after
   the key: what the recorder gives first is held back while its pace is taken, and is heard

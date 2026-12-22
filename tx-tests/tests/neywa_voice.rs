@@ -332,7 +332,7 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
         assert!(form.contains("RIFF") && form.contains("WAVEfmt "));
         assert!(form.contains("abcdefabcdef"), "{form}");
         assert!(
-            form.contains("\r\n\r\nmlx-community/cohere-transcribe-2.0-nano-8bit\r\n"),
+            form.contains("name=\"model\"\r\n\r\nmlx-community/cohere-transcribe-2.0-nano-8bit\r\n"),
             "{form}"
         );
     }
@@ -364,6 +364,30 @@ fn a_talk_key_records_and_its_second_press_types_what_was_heard_into_the_pane() 
     assert_eq!(seen.lock().unwrap().len(), 1);
     cli.fails(&["neywa", "talk"], 2);
     let _ = cli.tmux(&["kill-server"]);
+}
+
+#[test]
+fn a_recording_that_could_not_be_transcribed_is_kept_and_its_file_named() {
+    let cli = Cli::new();
+    // No server is there.
+    configured(&cli, "http://127.0.0.1:1");
+    let path = cli.shim_path(&[("ffmpeg", LIVE_RECORDER)]);
+    let recording = press(&cli, &path, &["%0", "nobody"]).spawn().unwrap();
+    listening(&cli);
+    assert_eq!(
+        said(press(&cli, &path, &["%0", "nobody"]).output().unwrap()),
+        ""
+    );
+    let failed = recording.wait_with_output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let audio = cli.state().join("neywa-talk.wav");
+    let complaint = String::from_utf8_lossy(&failed.stderr).into_owned();
+    assert!(
+        complaint.contains(&format!("`tx neywa transcribe {}`", audio.display())),
+        "{complaint}"
+    );
+    assert!(std::fs::read(&audio).unwrap().starts_with(b"RIFF"));
+    assert!(!cli.state().join("neywa-talk.json").exists());
 }
 
 #[test]

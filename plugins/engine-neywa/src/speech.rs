@@ -14,7 +14,7 @@
 //! With a live speech model in the settings (`live_speech_model`, one that transcribes while
 //! it is fed: [`crate::live`]) the text is typed while it is said. Without one the recording
 //! is kept in memory and transcribed whole at the end, as a file that is deleted once it has
-//! been.
+//! been, and only then.
 //!
 //! The recorder is `ffmpeg`, its samples read from a pipe. Nothing listens until the key is
 //! pressed, and an agent only ever gets text.
@@ -645,15 +645,7 @@ fn listen(
             let samples = std::mem::take(&mut *kept.lock().expect("no recorder panics"));
             match samples.is_empty() {
                 true => String::new(),
-                false => {
-                    // The server takes a file: it is one for as long as that takes.
-                    let audio = run.join(AUDIO_FILE);
-                    std::fs::write(&audio, wav(&samples, sample_rate))
-                        .map_err(|error| error.to_string())?;
-                    let text = adapter.hear(base_url, &audio);
-                    let _ = std::fs::remove_file(&audio);
-                    unbroken(&text?)
-                }
+                false => unbroken(&hear_whole(adapter, run, &wav(&samples, sample_rate))?),
             }
         }
     };
@@ -666,6 +658,21 @@ fn listen(
         }
     }
     Ok(heard(&text))
+}
+
+/// What is heard in `recording`, a WAV file's bytes. The server takes a file: it is one under
+/// `run` until it has been transcribed, and stays there when that fails, for another try.
+fn hear_whole(adapter: &NeywaAdapter, run: &Path, recording: &[u8]) -> Result<String, String> {
+    let audio = run.join(AUDIO_FILE);
+    std::fs::write(&audio, recording).map_err(|error| error.to_string())?;
+    let text = adapter
+        .hear(&adapter.settings.base_url, &audio)
+        .map_err(|error| {
+            let audio = audio.display();
+            format!("{error}; it is kept for `tx neywa transcribe {audio}`")
+        })?;
+    let _ = std::fs::remove_file(&audio);
+    Ok(text)
 }
 
 fn tmux(core: &TxCore) -> Tmux {
