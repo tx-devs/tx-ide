@@ -6,10 +6,10 @@
 //! at once; hosts serving many open remote panes need it raised.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
 use tx_client::remote::{
@@ -19,6 +19,8 @@ use tx_client::remote::{
 use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, application_name, process_environment};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
+
+use crate::watch_stop;
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
 /// socket at `<ControlPath>.<16 random chars>` before renaming it into place, so the configured path
@@ -572,7 +574,7 @@ pub fn parse_agent_artifacts_output(
 }
 
 /// Binary-safe incremental host sync event streamed by both one-shot [`sync_artifacts`] and
-/// persistent [`spawn_artifact_watcher`] (artifacts + live agent state/lifecycle events).
+/// persistent [`ArtifactWatcher`] (artifacts + live agent state/lifecycle events).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArtifactSyncEvent {
     LiveAgents(Vec<RemoteAgent>),
@@ -1145,27 +1147,54 @@ pub fn sync_artifacts(
     Ok(events)
 }
 
-/// Spawns the persistent real-time artifact watcher over the host's ControlMaster connection,
-/// writing the initial manifest on stdin and keeping stdin open so local disconnect triggers the
-/// remote EOF watchdog immediately.
-pub fn spawn_artifact_watcher(
-    host_name: &str,
-    host: &RemoteHost,
-    manifest: &[MirroredArtifactManifestEntry],
-) -> Result<Child, SshError> {
-    let script = build_artifact_sync_script(host, None, true);
-    let mut child = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(SshError::Spawn)?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        let encoded = encode_manifest(manifest);
-        stdin.write_all(&encoded).map_err(SshError::Spawn)?;
-        stdin.flush().map_err(SshError::Spawn)?;
+/// The live stream of a host's artifact and agent events. Dropping it ends its ssh session, and with
+/// it the script on the host.
+pub struct ArtifactWatcher {
+    host_name: String,
+    session: Child,
+    events: BufReader<ChildStdout>,
+}
+
+impl ArtifactWatcher {
+    /// Starts the watcher script over the host's ControlMaster connection and sends it `manifest`.
+    /// The session's stdin stays open, because its end is what tells the script to stop.
+    pub fn start(
+        host_name: &str,
+        host: &RemoteHost,
+        manifest: &[MirroredArtifactManifestEntry],
+    ) -> Result<Self, SshError> {
+        let script = build_artifact_sync_script(host, None, true);
+        let mut session = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(SshError::Spawn)?;
+        watch_stop::hold(&session);
+        let stdout = session.stdout.take().expect("stdout is piped");
+        let mut watcher = Self {
+            host_name: host_name.to_owned(),
+            session,
+            events: BufReader::new(stdout),
+        };
+        let stdin = watcher.session.stdin.as_mut().expect("stdin is piped");
+        stdin
+            .write_all(&encode_manifest(manifest))
+            .map_err(SshError::Spawn)?;
+        Ok(watcher)
     }
-    Ok(child)
+
+    pub fn next_event(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
+        read_next_sync_event(&self.host_name, &mut self.events)
+    }
+}
+
+impl Drop for ArtifactWatcher {
+    fn drop(&mut self) {
+        watch_stop::release();
+        let _ = self.session.kill();
+        let _ = self.session.wait();
+    }
 }
 
 /// Fetches a remote artifact's record and current working copy bytes, skipping the body transfer

@@ -1,9 +1,7 @@
 //! `tx remote` and `tx _remote-proxy` CLI verbs.
 
 use std::collections::BTreeSet;
-use std::io::BufReader;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -25,13 +23,7 @@ use tx_client::views::{
 use tx_core::host::args::Global;
 use tx_core::{LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
-use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync};
-
-static WATCH_STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_watch_stop(_signal: libc::c_int) {
-    WATCH_STOP.store(true, Ordering::SeqCst);
-}
+use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync, watch_stop};
 
 const REMOTE_USAGE: &str = "\
 usage: tx remote <subcommand> ...
@@ -261,17 +253,17 @@ impl Verb for RemoteArtifactWatchVerb {
         else {
             return Ok(0);
         };
-        install_watch_signal_handlers();
+        watch_stop::install_signal_handlers();
 
         let pid_path = watch_pid_path(core, host_name);
         let connected_path = watch_connected_path(core, host_name);
         let _ = atomic_write(&pid_path, format!("{}\n", std::process::id()).as_bytes());
 
         let mut backoff_seconds: u64 = 1;
-        while !WATCH_STOP.load(Ordering::Relaxed) && lock_path.exists() {
+        while !watch_stop::requested() && lock_path.exists() {
             let manifest = scan_mirrored_artifacts_manifest(core, host_name);
-            let mut child = match ssh::spawn_artifact_watcher(host_name, &host, &manifest) {
-                Ok(child) => child,
+            let mut watcher = match ssh::ArtifactWatcher::start(host_name, &host, &manifest) {
+                Ok(watcher) => watcher,
                 Err(_) => {
                     if !should_keep_watching(core, host_name, &host) {
                         break;
@@ -281,20 +273,14 @@ impl Verb for RemoteArtifactWatchVerb {
                     continue;
                 }
             };
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            };
-            let mut reader = BufReader::new(stdout);
             let mut state = read_artifacts_mirror_state(core, host_name).unwrap_or_default();
             let mut synced_once = false;
             let mut initial_live_ids: Option<BTreeSet<String>> = None;
             loop {
-                if WATCH_STOP.load(Ordering::Relaxed) || !lock_path.exists() {
+                if watch_stop::requested() || !lock_path.exists() {
                     break;
                 }
-                match ssh::read_next_sync_event(host_name, &mut reader) {
+                match watcher.next_event() {
                     Ok(Some(ssh::ArtifactSyncEvent::End)) | Ok(None) => break,
                     Ok(Some(event)) => {
                         let is_synced = matches!(event, ssh::ArtifactSyncEvent::Synced);
@@ -326,12 +312,9 @@ impl Verb for RemoteArtifactWatchVerb {
                 }
             }
             let _ = std::fs::remove_file(&connected_path);
-            // Drop stdin first so the remote EOF watchdog terminates `tail -F` immediately.
-            drop(child.stdin.take());
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(watcher);
 
-            if WATCH_STOP.load(Ordering::Relaxed) || !lock_path.exists() {
+            if watch_stop::requested() || !lock_path.exists() {
                 break;
             }
             if !should_keep_watching(core, host_name, &host) {
@@ -350,23 +333,10 @@ impl Verb for RemoteArtifactWatchVerb {
     }
 }
 
-fn install_watch_signal_handlers() {
-    WATCH_STOP.store(false, Ordering::SeqCst);
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handle_watch_stop as *const () as usize;
-    action.sa_flags = 0;
-    // SAFETY: async-signal-safe handler writing an AtomicBool; no SA_RESTART so blocking reads
-    // wake immediately on SIGTERM/SIGINT.
-    unsafe {
-        let _ = libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-    }
-}
-
 fn sleep_interruptible(seconds: u64) {
     let steps = seconds * 10;
     for _ in 0..steps {
-        if WATCH_STOP.load(Ordering::Relaxed) {
+        if watch_stop::requested() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
