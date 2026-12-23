@@ -233,6 +233,11 @@ mod tests {
 
     const RAW: &str = "HTTP/1.0 404 Not Found\r\nServer: x\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"error\": \"nope\"}";
 
+    const PACK_SERVER: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/packs/python/skeleton/server.py"
+    );
+
     fn check(toml: &str) -> HttpCheck {
         toml::from_str(&format!("label = \"l\"\npath = \"/\"\n{toml}")).unwrap()
     }
@@ -332,6 +337,30 @@ mod tests {
             error.contains("exited") && error.contains("boom"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_pack_server_starts_without_waiting_for_dns() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("skipped: python3 not on PATH");
+            return;
+        }
+        // Python imports `sitecustomize` at startup: here it makes every reverse lookup hang.
+        let slow_dns = tempfile::tempdir().unwrap();
+        std::fs::write(
+            slow_dns.path().join("sitecustomize.py"),
+            "import socket, time\nsocket.gethostbyaddr = lambda name: time.sleep(60)\n",
+        )
+        .unwrap();
+        let run = [
+            "env".into(),
+            format!("PYTHONPATH={}", slow_dns.path().display()),
+            "python3".into(),
+            PACK_SERVER.into(),
+        ];
+        let server = Server::start(&run, Path::new("."), None).unwrap();
+        let response = request(server.port, "GET", "/", None).unwrap();
+        assert_eq!(response.status, 200);
     }
 
     #[test]
