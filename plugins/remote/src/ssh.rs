@@ -232,13 +232,22 @@ pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> 
     Ok(output.status.success())
 }
 
+/// The one way to run anything on `host`: an ssh session over the shared ControlMaster connection
+/// that runs the shell text `command` in the remote user's login shell.
+fn remote_session(
+    host_name: &str,
+    host: &RemoteHost,
+    command: &str,
+) -> Result<Command, SshError> {
+    prepare_control_socket_directory()?;
+    let mut session = base_ssh_command(&control_socket_path(host_name), &host.ssh);
+    session.arg(login_shell_command(command));
+    Ok(session)
+}
+
 /// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection.
 pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<Output, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
-    let remote_command = login_shell_command(&remote_tx_command(host, arguments));
-    base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    remote_session(host_name, host, &remote_tx_command(host, arguments))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)
@@ -327,14 +336,11 @@ pub fn list_agents(
 
 /// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
 pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let script = format!(
         "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -408,8 +414,6 @@ pub fn list_agent_artifacts(
     host: &RemoteHost,
     agent: &str,
 ) -> Result<RemoteAgentArtifacts, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent);
     let script = format!(
@@ -434,8 +438,7 @@ pub fn list_agent_artifacts(
            fi\n\
          done"
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -1062,12 +1065,8 @@ pub fn sync_artifacts(
     agent_filter: Option<&str>,
     manifest: &[MirroredArtifactManifestEntry],
 ) -> Result<Vec<ArtifactSyncEvent>, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let script = build_artifact_sync_script(host, agent_filter, false);
-    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
-    let mut child = base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    let mut child = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1108,12 +1107,8 @@ pub fn spawn_artifact_watcher(
     host: &RemoteHost,
     manifest: &[MirroredArtifactManifestEntry],
 ) -> Result<Child, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let script = build_artifact_sync_script(host, None, true);
-    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
-    let mut child = base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    let mut child = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1135,8 +1130,6 @@ pub fn fetch_artifact(
     artifact_id: &str,
     held_stamp: Option<&str>,
 ) -> Result<RemoteArtifactTransfer, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let id_quoted = shell_quote(artifact_id);
     let held_quoted = shell_quote(held_stamp.unwrap_or(""));
@@ -1165,8 +1158,7 @@ pub fn fetch_artifact(
          cat \"$record\"\n\
          cat \"$current\""
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -1255,15 +1247,12 @@ pub fn spawn_tmux_control(
     host: &RemoteHost,
     location: &RemoteLocation,
 ) -> Result<Child, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tmux_command = format!(
         "exec tmux -S {} -C attach-session -f no-output -t {}",
         shell_quote(&location.socket),
         shell_quote(&location.session_target),
     );
-    base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&tmux_command))
+    remote_session(host_name, host, &tmux_command)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
