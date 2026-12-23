@@ -802,7 +802,6 @@ fn open_remote_agent(
             (REMOTE_AGENT_OPTION, agent),
             (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
             (REMOTE_TAG_OPTION, remote_tag.as_str()),
-            (REMOTE_STATE_OPTION, "connecting"),
             ("@tx-name", display_name.as_str()),
         ] {
             ui.set_session_option(&session, option, value)
