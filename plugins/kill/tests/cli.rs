@@ -189,6 +189,12 @@ esac"#,
     }
 }
 
+impl Drop for RemoteHost {
+    fn drop(&mut self) {
+        self.cli.end_background_programs();
+    }
+}
+
 #[test]
 fn kill_stops_the_agent_behind_a_proxy_even_after_a_rename() {
     tx_tests::require_tmux!();

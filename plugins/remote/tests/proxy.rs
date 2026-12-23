@@ -136,6 +136,12 @@ SHELL=/bin/sh exec /bin/sh -c "$*""#,
     }
 }
 
+impl Drop for Proxied {
+    fn drop(&mut self) {
+        self.local.end_background_programs();
+    }
+}
+
 struct Viewer(Child);
 
 impl Viewer {
