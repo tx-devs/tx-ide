@@ -16,6 +16,7 @@ use tx_client::remote::{
     MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
     is_valid_artifact_id, parse_artifact_summary,
 };
+use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, application_name, process_environment};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
 
@@ -257,8 +258,27 @@ pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> 
     Ok(output.status.success())
 }
 
+/// `command` as `host` runs it: in the instance its entry names, else unchanged. The instance is
+/// chosen inside the login shell, after the user's profile, and drops every `TX_*` variable the
+/// profile exports, so nothing there can lead back to the everyday instance. `tx` itself would
+/// quietly start an empty instance under an unknown name; this refuses instead.
+fn instance_command(host: &RemoteHost, command: &str) -> String {
+    let Some(appname) = &host.appname else {
+        return command.to_owned();
+    };
+    let script = format!(
+        r#"for variable in $(env | sed -n 's/^\(TX_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$variable"; done
+export {APPNAME_ENV}={appname}
+instance="${{XDG_DATA_HOME:-$HOME/.local/share}}/${APPNAME_ENV}"
+[ -d "$instance/{SHIPPED_PLUGINS_DIR}" ] || {{ echo "no tx instance '${APPNAME_ENV}' on this host (nothing installed in $instance)" >&2; exit 1; }}
+{command}"#,
+        appname = shell_quote(appname),
+    );
+    format!("exec sh -c {}", shell_quote(&script))
+}
+
 /// The one way to run anything on `host`: an ssh session over the shared ControlMaster connection
-/// that runs the shell text `command` in the remote user's login shell.
+/// that runs the shell text `command` in the remote user's login shell, in the entry's instance.
 fn remote_session(
     host_name: &str,
     host: &RemoteHost,
@@ -266,7 +286,7 @@ fn remote_session(
 ) -> Result<Command, SshError> {
     prepare_control_socket_directory()?;
     let mut session = base_ssh_command(&control_socket_path(host_name)?, &host.ssh);
-    session.arg(login_shell_command(command));
+    session.arg(login_shell_command(&instance_command(host, command)));
     Ok(session)
 }
 
@@ -1328,6 +1348,12 @@ mod tests {
     fn an_instance_name_too_long_for_a_socket_is_refused() {
         let error = instance_socket_path(&"a".repeat(80), "studio").unwrap_err();
         assert!(error.to_string().contains("too long"), "{error}");
+    }
+
+    #[test]
+    fn an_entry_without_an_appname_runs_its_command_unchanged() {
+        let host = RemoteHost::new("example.host");
+        assert_eq!(instance_command(&host, "'tx' 'ls'"), "'tx' 'ls'");
     }
 
     #[test]
