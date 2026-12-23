@@ -1486,8 +1486,8 @@ impl App {
                 }
             }
             // A click only focuses the pane; on the canvas it can start a drag.
-            MouseEventKind::Down(MouseButton::Left) if over_canvas => {
-                self.drag = Some((column, self.left));
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = over_canvas.then_some((column, self.left));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((start_column, start_left)) = self.drag {
@@ -2170,6 +2170,21 @@ mod tests {
         left_button(&mut app, MouseEventKind::Down, column, row);
         left_button(&mut app, MouseEventKind::Drag, column + 5, row);
         assert_eq!(app.left, left - 5.0 * app.minutes_per_column());
+    }
+
+    /// The button can come up over another tmux pane, which the timeline never hears of.
+    #[test]
+    fn a_drag_whose_release_was_lost_ends_at_the_next_press() {
+        let mut app = app();
+        app.zoom_by(-1);
+        app.pan(-60.0);
+        let left = app.left;
+        let (labels, canvas) = (app.geometry.lanes.x, app.geometry.canvas.x);
+        let row = app.geometry.canvas.y;
+        left_button(&mut app, MouseEventKind::Down, canvas + 10, row);
+        left_button(&mut app, MouseEventKind::Down, labels, row);
+        left_button(&mut app, MouseEventKind::Drag, labels + 1, row);
+        assert_eq!(app.left, left);
     }
 
     #[test]
