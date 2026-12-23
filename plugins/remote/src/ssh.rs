@@ -16,6 +16,7 @@ use tx_client::remote::{
     MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
     is_valid_artifact_id, parse_artifact_summary,
 };
+use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, application_name, process_environment};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
@@ -31,6 +32,11 @@ pub enum SshError {
     Spawn(#[source] io::Error),
     #[error("ssh control socket directory {}: {source}", path.display())]
     SocketDirectory { path: PathBuf, source: io::Error },
+    #[error(
+        "ssh control socket path {} is too long: shorten the `remotes:` name or {APPNAME_ENV}",
+        .0.display()
+    )]
+    SocketPathTooLong(PathBuf),
     #[error("remote {host}: {message}")]
     Remote { host: String, message: String },
     #[error("remote {host}: {message}")]
@@ -129,16 +135,33 @@ pub fn control_socket_directory() -> PathBuf {
     PathBuf::from(format!("/tmp/tx-{user_id}"))
 }
 
-/// Path of the SSH ControlMaster socket for `host_name`, always kept under
-/// [`MAX_SOCKET_PATH_BYTES`].
-pub fn control_socket_path(host_name: &str) -> PathBuf {
+/// Path of the SSH ControlMaster socket of this tx instance for `host_name`.
+pub fn control_socket_path(host_name: &str) -> Result<PathBuf, SshError> {
+    let application = application_name(&process_environment)
+        .expect("opening the core validated the application name");
+    instance_socket_path(&application, host_name)
+}
+
+/// The socket of the instance `application` for `host_name`, always kept under
+/// [`MAX_SOCKET_PATH_BYTES`]. Instances never share one: closing a connection in a test instance
+/// must not cut the panes of the everyday one. `@` separates the names because neither can hold it.
+fn instance_socket_path(application: &str, host_name: &str) -> Result<PathBuf, SshError> {
     let directory = control_socket_directory();
+    let fits = |path: &PathBuf| path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES;
+    if application != DEFAULT_APPNAME {
+        let path = directory.join(format!("ssh-{application}@{host_name}.sock"));
+        return if fits(&path) {
+            Ok(path)
+        } else {
+            Err(SshError::SocketPathTooLong(path))
+        };
+    }
     let direct = directory.join(format!("ssh-{host_name}.sock"));
-    if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
-        return direct;
+    if fits(&direct) {
+        return Ok(direct);
     }
     let hash = fnv1a_64(host_name.as_bytes());
-    directory.join(format!("ssh-{hash:016x}.sock"))
+    Ok(directory.join(format!("ssh-{hash:016x}.sock")))
 }
 
 /// Creates [`control_socket_directory`] with mode 0700, or verifies an existing one is a real
@@ -198,7 +221,9 @@ fn base_ssh_command(control_socket: &Path, ssh_target: &str) -> Command {
 
 /// Whether the ControlMaster socket for `host` is currently alive (local check, zero network RTT).
 pub fn is_connected(host_name: &str, host: &RemoteHost) -> bool {
-    let socket = control_socket_path(host_name);
+    let Ok(socket) = control_socket_path(host_name) else {
+        return false;
+    };
     if !socket.exists() {
         return false;
     }
@@ -217,7 +242,7 @@ pub fn is_connected(host_name: &str, host: &RemoteHost) -> bool {
 /// Closes the ControlMaster connection for `host`, if active. Returns `true` if a live master was
 /// closed.
 pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> {
-    let socket = control_socket_path(host_name);
+    let socket = control_socket_path(host_name)?;
     if !socket.exists() {
         return Ok(false);
     }
@@ -240,7 +265,7 @@ fn remote_session(
     command: &str,
 ) -> Result<Command, SshError> {
     prepare_control_socket_directory()?;
-    let mut session = base_ssh_command(&control_socket_path(host_name), &host.ssh);
+    let mut session = base_ssh_command(&control_socket_path(host_name)?, &host.ssh);
     session.arg(login_shell_command(command));
     Ok(session)
 }
@@ -1272,14 +1297,37 @@ mod tests {
 
     #[test]
     fn control_socket_stays_under_sun_path_limit() {
-        // SAFETY: `getuid` has no preconditions and cannot fail.
-    let user_id = unsafe { libc::getuid() };
         assert_eq!(
-            control_socket_path("studio"),
-            PathBuf::from(format!("/tmp/tx-{user_id}/ssh-studio.sock"))
+            instance_socket_path(DEFAULT_APPNAME, "studio").unwrap(),
+            control_socket_directory().join("ssh-studio.sock")
         );
-        let path = control_socket_path(&"a".repeat(64));
+        let path = instance_socket_path(DEFAULT_APPNAME, &"a".repeat(64)).unwrap();
         assert!(path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+    }
+
+    #[test]
+    fn instances_never_share_a_control_socket() {
+        let sockets = [
+            (DEFAULT_APPNAME, "studio"),
+            ("x", "studio"),
+            ("a.b", "c"),
+            ("a", "b-c"),
+            ("a-b", "c"),
+            ("ssh-studio.sock", "studio"),
+        ]
+        .map(|(application, host_name)| instance_socket_path(application, host_name).unwrap());
+        let distinct: std::collections::BTreeSet<_> = sockets.iter().collect();
+        assert_eq!(distinct.len(), sockets.len(), "{sockets:?}");
+        assert_eq!(
+            sockets[1],
+            control_socket_directory().join("ssh-x@studio.sock")
+        );
+    }
+
+    #[test]
+    fn an_instance_name_too_long_for_a_socket_is_refused() {
+        let error = instance_socket_path(&"a".repeat(80), "studio").unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 
     #[test]
