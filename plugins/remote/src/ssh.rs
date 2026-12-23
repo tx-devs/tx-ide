@@ -261,7 +261,8 @@ pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> 
 /// `command` as `host` runs it: in the instance its entry names, else unchanged. The instance is
 /// chosen inside the login shell, after the user's profile, and drops every `TX_*` variable the
 /// profile exports, so nothing there can lead back to the everyday instance. `tx` itself would
-/// quietly start an empty instance under an unknown name; this refuses instead.
+/// quietly start an empty instance under an unknown name; this refuses instead, looking for the data
+/// directory where `tx_core::host::setup::directories` puts it.
 fn instance_command(host: &RemoteHost, command: &str) -> String {
     let Some(appname) = &host.appname else {
         return command.to_owned();
