@@ -101,16 +101,16 @@ impl Verb for RemoteProxyVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_remote-proxy <host> <agent>   local tmux stdio proxy for a remote agent (internal)"
+        "_remote-proxy <host> <agent> <agent_id>   local tmux stdio proxy for a remote agent (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [host_name, agent] = argv else {
-            let _ = writeln!(io.stderr, "usage: tx _remote-proxy <host> <agent>");
+        let [host_name, agent, agent_id] = argv else {
+            let _ = writeln!(io.stderr, "usage: tx _remote-proxy <host> <agent> <agent_id>");
             return Ok(2);
         };
         let host = resolve_enabled_host(core, host_name)?;
-        proxy::run(core, host_name, &host, agent).map_err(VerbError::Failed)
+        proxy::run(core, host_name, &host, agent, agent_id).map_err(VerbError::Failed)
     }
 }
 
@@ -778,7 +778,7 @@ fn open_remote_agent(
         if record.state == LlmEngineState::Ended {
             return Err(VerbError::Failed(format!("{target_token} is not running")));
         }
-        let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
+        let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
         let remote_tag = host.effective_tag(host_name);
         let working_directory = core.config().directories.data.clone();
         views::open(
