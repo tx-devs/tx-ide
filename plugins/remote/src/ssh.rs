@@ -278,6 +278,11 @@ instance="${{XDG_DATA_HOME:-$HOME/.local/share}}/${APPNAME_ENV}"
     format!("exec sh -c {}", shell_quote(&script))
 }
 
+/// `body` as a script for `host` that calls tx as `"$tx_program"`.
+fn tx_script(host: &RemoteHost, body: &str) -> String {
+    format!("tx_program={}\n{body}", shell_quote(&host.tx))
+}
+
 /// The one way to run anything on `host`: an ssh session over the shared ControlMaster connection
 /// that runs the shell text `command` in the remote user's login shell, in the entry's instance.
 fn remote_session(
@@ -307,20 +312,7 @@ pub fn run_tx_checked(
 ) -> Result<String, SshError> {
     let output = run_tx(host_name, host, arguments)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let message = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("ssh/remote command exited with {}", output.status)
-        };
-        let host = host_name.to_owned();
-        return Err(match output.status.code() {
-            Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
-            _ => SshError::Remote { host, message },
-        });
+        return Err(remote_command_error(host_name, &output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -382,24 +374,16 @@ pub fn list_agents(
 
 /// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
 pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
-    let tx_program = shell_quote(&host.tx);
-    let script = format!(
-        "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
+    let script = tx_script(
+        host,
+        r#"for id in $("$tx_program" ls | cut -f1); do "$tx_program" show "$id"; printf '\n---TX-RECORD---\n'; done"#,
     );
     let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(SshError::Remote {
-            host: host_name.to_owned(),
-            message: if stderr.is_empty() {
-                format!("ssh exited with {}", output.status)
-            } else {
-                stderr
-            },
-        });
+        return Err(remote_command_error(host_name, &output));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut agents = Vec::new();
@@ -460,11 +444,9 @@ pub fn list_agent_artifacts(
     host: &RemoteHost,
     agent: &str,
 ) -> Result<RemoteAgentArtifacts, SshError> {
-    let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent);
-    let script = format!(
-        "tx_program={tx_program}\n\
-         agent={agent_quoted}\n\
+    let body = format!(
+        "agent={agent_quoted}\n\
          target_json=$(\"$tx_program\" show \"$agent\") || exit 1\n\
          listing=$(\"$tx_program\" artifact ls --session \"$agent\") || exit 1\n\
          printf '%s\\n---TX-SECTION---\\n' \"$target_json\"\n\
@@ -484,7 +466,7 @@ pub fn list_agent_artifacts(
            fi\n\
          done"
     );
-    let output = remote_session(host_name, host, &script)?
+    let output = remote_session(host_name, host, &tx_script(host, &body))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -636,12 +618,10 @@ pub fn build_artifact_sync_script(
     agent_filter: Option<&str>,
     watch_mode: bool,
 ) -> String {
-    let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent_filter.unwrap_or(""));
     let watch_flag = if watch_mode { "1" } else { "0" };
-    format!(
-        r#"tx_program={tx_program}
-agent_filter={agent_quoted}
+    let body = format!(
+        r#"agent_filter={agent_quoted}
 watch_mode={watch_flag}
 manifest=$(mktemp "${{TMPDIR:-/tmp}}/tx-art-manifest.XXXXXX") || exit 1
 fifo=""
@@ -957,7 +937,8 @@ while IFS= read -r log_line; do
   esac
 done <&4
 "#
-    )
+    );
+    tx_script(host, &body)
 }
 
 /// Reads the next binary-safe [`ArtifactSyncEvent`] frame from a sync or watch stream.
@@ -1219,12 +1200,10 @@ pub fn fetch_artifact(
     artifact_id: &str,
     held_stamp: Option<&str>,
 ) -> Result<RemoteArtifactTransfer, SshError> {
-    let tx_program = shell_quote(&host.tx);
     let id_quoted = shell_quote(artifact_id);
     let held_quoted = shell_quote(held_stamp.unwrap_or(""));
-    let script = format!(
-        "tx_program={tx_program}\n\
-         artifact_id={id_quoted}\n\
+    let body = format!(
+        "artifact_id={id_quoted}\n\
          held_stamp={held_quoted}\n\
          dir=$(\"$tx_program\" artifact path \"$artifact_id\") || exit 1\n\
          record=\"${{dir}}.json\"\n\
@@ -1247,7 +1226,7 @@ pub fn fetch_artifact(
          cat \"$record\"\n\
          cat \"$current\""
     );
-    let output = remote_session(host_name, host, &script)?
+    let output = remote_session(host_name, host, &tx_script(host, &body))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
