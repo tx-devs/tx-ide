@@ -48,7 +48,7 @@ subcommands:
   send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>
                                                  send a message to a remote agent
   interrupt <host>:<agent>                       interrupt a remote agent's turn
-  stop <host>:<agent>                            stop a remote agent on its host
+  stop <host>:<agent>                            stop a remote agent on its host and close its proxy
   disconnect <host>                              close the SSH control connection for <host>
 ";
 
