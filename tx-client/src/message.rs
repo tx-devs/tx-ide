@@ -48,7 +48,7 @@ const VOICE_AUTO_SUBMIT_DELAY: Duration = Duration::from_millis(350);
 
 /// How the operator opened the message drawer: typed (`m`) or voice-dictated (`M`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageMode {
+pub enum MessageMode {
     Text,
     Voice,
 }
@@ -629,13 +629,20 @@ impl Drop for RawOverlayGuard {
     }
 }
 
-/// Paint [`MessageBox::render_drawer`] at the bottom of the current terminal without clearing
-/// existing content or switching to the alternate screen.
-pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
-    run_drawer_overlay_box(MessageBox::new(target_name))
+/// Ask the operator for a message to `target_name`: `Ok(None)` on cancel, `Err` when the terminal
+/// or, in voice mode, the dictation command fails.
+fn prompt_message(
+    core: &TxCore,
+    target_name: &str,
+    mode: MessageMode,
+) -> Result<Option<String>, String> {
+    let message_box = MessageBox::open(target_name, mode, &crate::voice::from_core(core))?;
+    run_drawer_overlay(message_box).map_err(|error| format!("terminal: {error}"))
 }
 
-fn run_drawer_overlay_box(mut message_box: MessageBox) -> io::Result<Option<String>> {
+/// Paint [`MessageBox::render_drawer`] at the bottom of the current terminal without clearing
+/// existing content or switching to the alternate screen.
+fn run_drawer_overlay(mut message_box: MessageBox) -> io::Result<Option<String>> {
     let _guard = RawOverlayGuard::enter()?;
     let mut max_drawn_height: u16 = 0;
     let mut stdout = io::stdout();
@@ -675,15 +682,13 @@ fn run_drawer_overlay_box(mut message_box: MessageBox) -> io::Result<Option<Stri
     }
 }
 
-/// Validate `target` (rejecting views, missing, and ended agents), open the bottom drawer overlay,
-/// deliver as `<from-user>`, and show confirmation on tmux's status line when inside tmux.
+/// Validate `target` (rejecting views, missing, and ended agents), open the bottom drawer overlay
+/// in `mode`, deliver as `<from-user>`, and show confirmation on tmux's status line when inside tmux.
 /// Returns `Ok(Some(confirmation))` on send, `Ok(None)` on cancel, or `Err(reason)` on failure.
-pub fn compose(core: &TxCore, target: &str) -> Result<Option<String>, String> {
+pub fn compose(core: &TxCore, target: &str, mode: MessageMode) -> Result<Option<String>, String> {
     let ui = Ui::from_core(core);
     if crate::remote::split_target(target).is_some() {
-        let Some(text) =
-            run_drawer_overlay(target).map_err(|error| format!("terminal: {error}"))?
-        else {
+        let Some(text) = prompt_message(core, target, mode)? else {
             return Ok(None);
         };
         crate::remote::send_message(core, target, &text)
@@ -708,9 +713,7 @@ pub fn compose(core: &TxCore, target: &str) -> Result<Option<String>, String> {
     if agent.state == LlmEngineState::Ended {
         return Err(format!("\"{}\" has ended", agent.name));
     }
-    let Some(text) =
-        run_drawer_overlay(&agent.name).map_err(|error| format!("terminal: {error}"))?
-    else {
+    let Some(text) = prompt_message(core, &agent.name, mode)? else {
         return Ok(None);
     };
     send_as_operator(core, &id, &text, resolve_via(core))

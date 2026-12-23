@@ -22,7 +22,7 @@ use std::time::Duration;
 use tx_core::events::now;
 use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
-use tx_client::message::compose;
+use tx_client::message::{MessageMode, compose};
 use tx_client::render::{
     BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_hostw,
     picker_namew_with_host, picker_rows_with_host, role_of,
@@ -614,7 +614,7 @@ impl Verb for Pick {
                 query = returned_query.to_owned();
                 start_in_search = searching || !query.is_empty();
                 focus_target = Some(name.to_owned());
-                status_banner = match compose(core, name) {
+                status_banner = match compose(core, name, MessageMode::Text) {
                     Ok(Some(confirmation)) => Some(format!(
                         "{}{BOLD} {confirmation}{RESET}",
                         active().ansi_fg(Role::Working)
