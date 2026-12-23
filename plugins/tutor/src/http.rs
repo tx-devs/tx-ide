@@ -360,18 +360,6 @@ mod tests {
         ];
         let server = Server::start(&run, Path::new("."), None).unwrap();
         let response = request(server.port, "GET", "/", None).unwrap();
-        assert_eq!(response.status, 200);
-    }
-
-    #[test]
-    fn a_server_gets_its_port_from_the_environment() {
-        if Command::new("python3").arg("--version").output().is_err() {
-            eprintln!("skipped: python3 not on PATH");
-            return;
-        }
-        let run = ["python3".into(), PACK_SERVER.into()];
-        let server = Server::start(&run, Path::new("."), None).unwrap();
-        let response = request(server.port, "GET", "/", None).unwrap();
         assert_eq!(
             (response.status, response.body.as_str()),
             (200, "Welcome to your tx tutor server!\n")
