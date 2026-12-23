@@ -17,7 +17,8 @@ use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
 use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
-use super::model::{Edge, EdgeKind, Lane, Payload, saved_position};
+use super::model::{Edge, EdgeKind, Lane, Payload, SYSTEM_GROUP, saved_position};
+use super::regroup::Regroup;
 use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
@@ -124,6 +125,8 @@ pub struct App {
     pub messenger: Messenger,
     /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
     pub send_message: Option<(String, String, String)>,
+    /// `J` / `K` past the edge of a group: the move for the event loop to write to the records.
+    pub regroup: Option<Regroup>,
     /// A change made in the panel: `Some(value)` saves it to `config.yaml` and calls
     /// [`App::saved_setting`]; `None` removes the key and calls [`App::reset_setting`].
     pub save: Option<(&'static str, Option<Value>)>,
@@ -173,6 +176,7 @@ impl App {
             message_box: None,
             messenger: Messenger::text_only(),
             send_message: None,
+            regroup: None,
             save: None,
             edit_config: false,
             drag: None,
@@ -640,6 +644,13 @@ impl App {
         }
     }
 
+    fn group_index(&self, key: &str) -> Option<usize> {
+        self.payload
+            .groups
+            .iter()
+            .position(|group| group.key == key)
+    }
+
     fn move_cursor(&mut self, delta: i64) {
         let rows = self.rows();
         if rows.is_empty() {
@@ -949,22 +960,20 @@ impl App {
         }
     }
 
-    /// Move a group past the next one on screen; groups not on screen keep their saved place.
-    fn move_group(&mut self, group: usize, delta: i64) {
+    /// The next group on screen below (`delta > 0`) or above `group`.
+    fn neighbour_group(&self, group: usize, delta: i64) -> Option<usize> {
         let on_screen: Vec<usize> = self
             .group_lane_levels(|lane| self.lane_shown(lane))
             .into_iter()
             .map(|(index, _)| index)
             .collect();
-        let neighbour = on_screen
-            .iter()
-            .position(|&index| index == group)
-            .and_then(|position| position.checked_add_signed(delta as isize))
-            .and_then(|position| on_screen.get(position));
-        let Some(&neighbour) = neighbour else {
-            return;
-        };
+        let position = on_screen.iter().position(|&index| index == group)?;
+        let neighbour = position.checked_add_signed(delta as isize)?;
+        on_screen.get(neighbour).copied()
+    }
 
+    /// The saved group order, then the groups it does not hold yet.
+    fn full_group_order(&self) -> Vec<String> {
         let mut order = self.identity.order_of_groups.clone();
         for index in self.ordered_groups() {
             let key = &self.payload.groups[index].key;
@@ -972,6 +981,16 @@ impl App {
                 order.push(key.clone());
             }
         }
+        order
+    }
+
+    /// Move a group past the next one on screen; groups not on screen keep their saved place.
+    fn move_group(&mut self, group: usize, delta: i64) {
+        let Some(neighbour) = self.neighbour_group(group, delta) else {
+            return;
+        };
+
+        let mut order = self.full_group_order();
         let moved = &self.payload.groups[group].key;
         order.retain(|key| key != moved);
         let beside = saved_position(&order, &self.payload.groups[neighbour].key);
@@ -982,7 +1001,7 @@ impl App {
     }
 
     /// `J` / `K` on a session: move the cursor lane (and the lanes nested under it) within its
-    /// own group, enforcing the outline invariant. What is on screen decides where it goes; the
+    /// own group, enforcing the outline invariant, or past the group's edge into the next. What is on screen decides where it goes; the
     /// saved order is the unfiltered one, so hidden lanes keep their place.
     fn move_cursor_lane(&mut self, delta: i64) {
         let Some(outline) = self.cursor_group_lanes(|_| true) else {
@@ -1003,13 +1022,13 @@ impl App {
         let insert_at = if delta > 0 {
             let below = on_screen.position + shown_in_block;
             if below >= on_screen.lanes.len() {
-                return;
+                return self.leave_group(outline.group, &block, delta);
             }
             self.lane_to_follow(&on_screen.lanes, below, level)
                 .map(|lane| self.place_after(&order, lane, level))
         } else {
             if on_screen.position == 0 {
-                return;
+                return self.leave_group(outline.group, &block, delta);
             }
             self.lane_to_precede(&on_screen.lanes, on_screen.position, level)
                 .map(|lane| self.place_before(&order, lane, level))
@@ -1025,6 +1044,75 @@ impl App {
             }
             Err(refusal) => self.notice = Some(refusal),
         }
+    }
+
+    /// Ask for the block to move to the next group on screen: a change to its records, which the
+    /// run loop makes. [`Self::regrouped`] then moves it on screen.
+    fn leave_group(&mut self, group: usize, block: &[(usize, u8)], delta: i64) {
+        let Some(neighbour) = self.neighbour_group(group, delta) else {
+            return;
+        };
+        let from = self.payload.groups[group].key.clone();
+        let to = self.payload.groups[neighbour].key.clone();
+        if from == SYSTEM_GROUP || to == SYSTEM_GROUP {
+            self.notice = Some(format!("{SYSTEM_GROUP} is for tx's own sessions"));
+            return;
+        }
+        if let Some(&(remote, _)) = block
+            .iter()
+            .find(|&&(index, _)| self.payload.lanes[index].host.is_some())
+        {
+            self.notice = Some(format!(
+                "{}: a remote session can't change group from here",
+                self.outline_name(remote)
+            ));
+            return;
+        }
+        let sids = block
+            .iter()
+            .map(|&(index, _)| self.payload.lanes[index].sid.clone())
+            .collect();
+        self.regroup = Some(Regroup {
+            sids,
+            from,
+            to,
+            down: delta > 0,
+        });
+    }
+
+    /// The records are in their new group: move the block there on screen, at the top level.
+    pub fn regrouped(&mut self, regroup: &Regroup) {
+        let groups = (
+            self.group_index(&regroup.from),
+            self.group_index(&regroup.to),
+        );
+        let (Some(from), Some(to)) = groups else {
+            return;
+        };
+        let mut outline: HashMap<usize, Vec<(usize, u8)>> =
+            self.group_lane_levels(|_| true).into_iter().collect();
+        let (block, left): (Vec<_>, Vec<_>) = outline
+            .remove(&from)
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|&(index, _)| regroup.sids.contains(&self.payload.lanes[index].sid));
+        let block = shifted(&block, MIN_LEVEL);
+        let mut joined = outline.remove(&to).unwrap_or_default();
+        let insert_at = if regroup.down { 0 } else { joined.len() };
+        joined.splice(insert_at..insert_at, block.iter().copied());
+
+        for &(index, _) in &block {
+            self.payload.lanes[index].group = regroup.to.clone();
+        }
+        self.store_levels(&block);
+        self.save_group_order(from, &left);
+        self.save_group_order(to, &joined);
+        // The groups sort by their oldest session until an order is saved: keep them in place.
+        self.identity.order_of_groups = self.full_group_order();
+        self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
+        let moved = self.payload.lanes[block[0].0].target();
+        self.status = Some(format!("{moved}: moved to {}", regroup.to));
     }
 
     /// The lane a block at `level` lands after when it moves down past `lanes[below]`.
@@ -1430,13 +1518,7 @@ impl App {
         self.cursor = cursor_sid
             .and_then(|sid| self.payload.lanes.iter().position(|lane| lane.sid == sid))
             .map(Cursor::Lane)
-            .or_else(|| {
-                let groups = &self.payload.groups;
-                let index = groups
-                    .iter()
-                    .position(|group| Some(&group.key) == cursor_group.as_ref())?;
-                Some(Cursor::Group(index))
-            });
+            .or_else(|| Some(Cursor::Group(self.group_index(&cursor_group?)?)));
         self.keep_cursor_visible();
         self.message = message_at.and_then(|at| {
             self.messages()
@@ -2596,6 +2678,97 @@ mod tests {
         );
         app.set_for_run("hide_ended", true.into());
         assert_eq!(visible_levels(&app), vec![(0, 1), (4, 1), (3, 1), (1, 1)]);
+    }
+
+    fn regroup(app: &mut App) -> Regroup {
+        let regroup = app.regroup.take().expect("a move to another group");
+        app.regrouped(&regroup);
+        regroup
+    }
+
+    #[test]
+    fn jk_past_the_group_edge_moves_the_block_to_the_next_group() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("worker", "alpha", "lead", 30.0),
+            child_lane("old", "alpha", "worker", 40.0),
+        ]);
+        world.lanes[4].live = false;
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+
+        // `worker` leaves `lead` for the top of beta, with its hidden nested session.
+        app.cursor = Some(Cursor::Lane(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 2), (1, 1)]);
+        assert_eq!(
+            regroup(&mut app),
+            Regroup {
+                sids: vec!["sid-worker".into(), "sid-old".into()],
+                from: "alpha".into(),
+                to: "beta".into(),
+                down: true,
+            }
+        );
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
+        assert_eq!(app.cursor, Some(Cursor::Lane(3)));
+        assert_eq!(app.payload.lanes[4].group, "beta");
+        assert_eq!(app.identity.level_of("sid-old"), Some(2));
+        assert!(app.identity_dirty);
+
+        // `K` from the top of beta takes it to the bottom of alpha.
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert!(!regroup(&mut app).down);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
+        assert_eq!(app.payload.lanes[3].group, "alpha");
+
+        // Past the last group there is nowhere to go.
+        app.cursor = Some(Cursor::Lane(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(app.regroup, None);
+    }
+
+    /// Groups sort by their oldest session until an order is saved, so a move would shuffle them.
+    #[test]
+    fn a_move_to_another_group_leaves_the_groups_in_place() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Lane(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        regroup(&mut app);
+        let mut fresh = app.payload.clone();
+        fresh.groups.swap(1, 2);
+        app.refresh(fresh, 700.0 * 60.0);
+        assert_eq!(app.identity.order_of_groups, ["alpha", "beta", "gamma", "delta"]);
+        assert_eq!(visible_groups(&app), ["alpha", "gamma", "delta"]);
+    }
+
+    #[test]
+    fn remote_and_system_sessions_stay_in_their_group() {
+        let mut world = payload();
+        world.lanes.push(child_lane("worker", "alpha", "one", 20.0));
+        world.lanes[2].host = Some("studio".into());
+        let mut app = app_with(world);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(app.regroup, None);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("studio:worker: a remote session can't change group from here")
+        );
+
+        let mut world = payload();
+        world.groups[1].key = SYSTEM_GROUP.into();
+        world.lanes[1].group = SYSTEM_GROUP.into();
+        let mut app = app_with(world);
+        for (lane, key) in [(0, 'J'), (1, 'K')] {
+            app.cursor = Some(Cursor::Lane(lane));
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.regroup, None);
+            assert_eq!(
+                app.notice.as_deref(),
+                Some("tx-system is for tx's own sessions")
+            );
+        }
     }
 
     #[test]

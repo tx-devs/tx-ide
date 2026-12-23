@@ -280,6 +280,16 @@ fn event_loop(
             }
             dirty = true;
         }
+        if let Some(regroup) = app.regroup.take() {
+            match super::regroup::write(core, &regroup) {
+                Ok(()) => {
+                    app.regrouped(&regroup);
+                    next_tick = Instant::now();
+                }
+                Err(error) => app.notice = Some(error),
+            }
+            dirty = true;
+        }
         if app.identity_dirty {
             app.identity_dirty = false;
             if let Err(error) = app
