@@ -992,10 +992,10 @@ impl App {
             self.identity
                 .set_level(&self.payload.lanes[index].sid, shifted(level));
         }
-        // Outdenting: drop the block below any remaining siblings of its old parent so it never
-        // accidentally captures them.
+        // Moving up: drop the block below any remaining siblings of its old parent so it never
+        // accidentally captures them. Under hidden sessions an indent can move up here too.
         let parent_block_end = span_deeper(&lanes, block_end, new_level);
-        if new_level < row.level && parent_block_end > block_end {
+        if parent_block_end > block_end {
             lanes[cursor_pos..parent_block_end].rotate_left(block_end - cursor_pos);
             self.save_group_order(group_index, &lanes);
         }
@@ -2130,6 +2130,33 @@ mod tests {
         );
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), start);
+    }
+
+    /// Two hidden ancestors put `kid` and `sibling` at level 3 in the unfiltered outline and at
+    /// level 1 on screen, so an indent to level 2 moves `kid` up there.
+    #[test]
+    fn level_change_never_captures_a_sibling_under_hidden_ancestors() {
+        let mut world = payload();
+        let mut boss = lane("boss", "alpha", 10.0, 20.0);
+        boss.live = false;
+        let mut middle = child_lane("middle", "alpha", "boss", 15.0);
+        middle.b = 20.0;
+        middle.live = false;
+        world.lanes.extend([
+            boss,
+            middle,
+            child_lane("kid", "alpha", "middle", 30.0),
+            child_lane("sibling", "alpha", "middle", 40.0),
+        ]);
+        let mut app = app_with(world);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (4, 1), (5, 1), (1, 1)]);
+
+        app.cursor = Some(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (5, 1), (4, 2), (1, 1)]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (5, 1), (4, 1), (1, 1)]);
+        assert_eq!(app.identity.level_of("sid-sibling"), None);
     }
 
     #[test]
