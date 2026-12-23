@@ -35,6 +35,7 @@ use tx_core::{CoreError, TxCore};
 use super::app::App;
 use super::focus::{self, FocusEntry, FocusPublisher};
 use super::identity::IdentityStore;
+use super::regroup::Mover;
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
@@ -227,6 +228,7 @@ fn event_loop(
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
     let mut last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+    let mut mover = Mover::default();
     let mut dirty = true;
     while !app.quit {
         if dirty {
@@ -281,7 +283,7 @@ fn event_loop(
             dirty = true;
         }
         if let Some(regroup) = app.regroup.take() {
-            match super::regroup::write(core, &regroup) {
+            match mover.write(core, &regroup) {
                 Ok(()) => {
                     app.regrouped(&regroup);
                     next_tick = Instant::now();

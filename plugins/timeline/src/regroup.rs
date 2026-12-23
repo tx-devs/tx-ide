@@ -5,6 +5,8 @@
 //! in the graph and the artifacts. Where one would still win, the session gets its own under the
 //! same key, and no other: sessions that inherit from it would follow a new one.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use tx_core::{Agent, AgentId, CoreError, TxCore};
 
@@ -24,30 +26,73 @@ pub struct Regroup {
     pub down: bool,
 }
 
-/// Writes the move to every record, or to none: a failure restores the ones already written.
-pub fn write(core: &TxCore, regroup: &Regroup) -> Result<(), String> {
-    let mut sessions = load_sessions(core).map_err(|error| error.to_string())?;
-    let mut changes = Vec::new();
-    for sid in &regroup.sids {
-        let index = sessions
-            .iter()
-            .position(|session| session.id.as_str() == sid)
-            .ok_or_else(|| format!("no session {sid}"))?;
-        let before = sessions[index].clone();
-        sessions[index].tags = retagged(&before.tags, &regroup.from, &regroup.to);
-        for (position, key) in OVERRIDES.iter().enumerate() {
-            let by_id = sessions
-                .iter()
-                .map(|session| (session.id.as_str(), session))
-                .collect();
-            let group = group_by_overrides(&sessions[index], &by_id, &OVERRIDES[..=position]);
-            if group != regroup.to {
-                let ext = &mut sessions[index].ext;
-                set_group(ext.entry((*key).to_owned()).or_default(), &regroup.to);
+/// Writes moves to the records, and remembers what a session's record can't say while it is in a
+/// group: that it already had that group's tag before.
+#[derive(Default)]
+pub struct Mover {
+    /// `(session, tag)`: tags to keep when the session leaves the group of that name.
+    kept: HashSet<(String, String)>,
+}
+
+impl Mover {
+    /// Writes the move to every record, or to none.
+    pub fn write(&mut self, core: &TxCore, regroup: &Regroup) -> Result<(), String> {
+        let changes = self.plan(core, regroup)?;
+        save_all(core, &changes)?;
+        for (before, _) in changes {
+            let sid = before.id.to_string();
+            self.kept.remove(&(sid.clone(), regroup.from.clone()));
+            if before.tags.contains(&regroup.to) {
+                self.kept.insert((sid, regroup.to.clone()));
             }
         }
-        changes.push((before, sessions[index].clone()));
+        Ok(())
     }
+
+    /// Each session's record before and after the move, unwritten.
+    fn plan(&self, core: &TxCore, regroup: &Regroup) -> Result<Vec<(Agent, Agent)>, String> {
+        let mut sessions = load_sessions(core).map_err(|error| error.to_string())?;
+        let mut changes = Vec::new();
+        for sid in &regroup.sids {
+            let index = sessions
+                .iter()
+                .position(|session| session.id.as_str() == sid)
+                .ok_or_else(|| format!("no session {sid}"))?;
+            let before = sessions[index].clone();
+            sessions[index].tags = self.retagged(&before, regroup);
+            for (position, key) in OVERRIDES.iter().enumerate() {
+                let by_id = sessions
+                    .iter()
+                    .map(|session| (session.id.as_str(), session))
+                    .collect();
+                let group = group_by_overrides(&sessions[index], &by_id, &OVERRIDES[..=position]);
+                if group != regroup.to {
+                    let ext = &mut sessions[index].ext;
+                    set_group(ext.entry((*key).to_owned()).or_default(), &regroup.to);
+                }
+            }
+            changes.push((before, sessions[index].clone()));
+        }
+        Ok(changes)
+    }
+
+    /// The new group's tag first, in place of the old one's; every other tag stays.
+    fn retagged(&self, session: &Agent, regroup: &Regroup) -> Vec<String> {
+        let kept = (session.id.to_string(), regroup.from.clone());
+        let keeps_old = self.kept.contains(&kept);
+        let others = session
+            .tags
+            .iter()
+            .filter(|tag| **tag != regroup.to && (keeps_old || **tag != regroup.from));
+        std::iter::once(&regroup.to)
+            .chain(others)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Writes every record, or none: a failure restores the ones already written.
+fn save_all(core: &TxCore, changes: &[(Agent, Agent)]) -> Result<(), String> {
     for (done, (before, after)) in changes.iter().enumerate() {
         if let Err(error) = save(core, before, after) {
             let mut report = format!("{}: {error}", before.name);
@@ -60,14 +105,6 @@ pub fn write(core: &TxCore, regroup: &Regroup) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// `to` first, in place of `from`; every other tag stays.
-fn retagged(tags: &[String], from: &str, to: &str) -> Vec<String> {
-    let others = tags.iter().filter(|tag| *tag != from && *tag != to);
-    std::iter::once(to.to_owned())
-        .chain(others.cloned())
-        .collect()
 }
 
 fn set_group(ext: &mut Value, group: &str) {
@@ -110,6 +147,7 @@ mod tests {
     struct World {
         directory: tempfile::TempDir,
         core: TxCore,
+        mover: Mover,
     }
 
     impl World {
@@ -119,6 +157,7 @@ mod tests {
             let world = Self {
                 core: TxCore::open(CoreConfig::new(directories)).unwrap(),
                 directory,
+                mover: Mover::default(),
             };
             for (name, tags, parent, ext) in records {
                 let folder = world.folder(name);
@@ -157,8 +196,8 @@ mod tests {
                 .unwrap()
         }
 
-        fn move_to(&self, names: &[&str], from: &str, to: &str) -> Result<(), String> {
-            write(
+        fn move_to(&mut self, names: &[&str], from: &str, to: &str) -> Result<(), String> {
+            self.mover.write(
                 &self.core,
                 &Regroup {
                     sids: names.iter().map(|name| id(name)).collect(),
@@ -201,7 +240,7 @@ mod tests {
 
     #[test]
     fn the_group_tag_is_replaced_and_the_others_stay() {
-        let world = World::new(&[("one", &["alpha", "urgent"], None, json!({}))]);
+        let mut world = World::new(&[("one", &["alpha", "urgent"], None, json!({}))]);
         world.move_to(&["one"], "alpha", "beta").unwrap();
         assert_eq!(world.record("one").tags, ["beta", "urgent"]);
         assert!(!world.record("one").ext.contains_key("edit"));
@@ -209,8 +248,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_the_session_already_had_survives_the_group_of_that_name() {
+        let mut world = World::new(&[("one", &["alpha", "gamma", "keep"], None, json!({}))]);
+        world.move_to(&["one"], "alpha", "beta").unwrap();
+        world.move_to(&["one"], "beta", "gamma").unwrap();
+        assert_eq!(world.record("one").tags, ["gamma", "keep"]);
+        world.move_to(&["one"], "gamma", "delta").unwrap();
+        assert_eq!(world.record("one").tags, ["delta", "gamma", "keep"]);
+        world.move_to(&["one"], "delta", "beta").unwrap();
+        assert_eq!(world.record("one").tags, ["beta", "gamma", "keep"]);
+    }
+
+    #[test]
     fn a_session_moves_into_and_out_of_the_group_of_an_untagged_one() {
-        let world = World::new(&[
+        let mut world = World::new(&[
             ("loner", &[], None, json!({})),
             ("one", &["alpha"], None, json!({})),
         ]);
@@ -224,7 +275,7 @@ mod tests {
     #[test]
     fn an_override_that_would_keep_the_old_group_is_replaced() {
         for key in ["edit", "artifacts"] {
-            let world = World::new(&[
+            let mut world = World::new(&[
                 (
                     "own",
                     &["alpha"],
@@ -247,7 +298,7 @@ mod tests {
     /// session that inherits from the moved one follow on screen.
     #[test]
     fn a_tx_group_override_does_not_drag_a_child_that_stays() {
-        let world = World::new(&[
+        let mut world = World::new(&[
             (
                 "boss",
                 &["alpha"],
@@ -264,7 +315,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_restores_the_records_already_written() {
-        let world = World::new(&[
+        let mut world = World::new(&[
             ("one", &["alpha"], None, json!({"edit": {"group": "alpha"}})),
             ("two", &["alpha"], Some("one"), json!({})),
         ]);
@@ -303,16 +354,17 @@ mod tests {
         };
         let before = lanes();
         assert_eq!(before.len(), 1);
-        write(
-            &world.core,
-            &Regroup {
-                sids: vec![before[0].sid.clone()],
-                from: "alpha".into(),
-                to: "beta".into(),
-                down: true,
-            },
-        )
-        .unwrap();
+        Mover::default()
+            .write(
+                &world.core,
+                &Regroup {
+                    sids: vec![before[0].sid.clone()],
+                    from: "alpha".into(),
+                    to: "beta".into(),
+                    down: true,
+                },
+            )
+            .unwrap();
         let after = lanes();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].sid, before[0].sid);
@@ -321,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_missing_session_moves_nothing() {
-        let world = World::new(&[("one", &["alpha"], None, json!({}))]);
+        let mut world = World::new(&[("one", &["alpha"], None, json!({}))]);
         assert!(world.move_to(&["one", "gone"], "alpha", "beta").is_err());
         assert_eq!(world.record("one").tags, ["alpha"]);
     }
