@@ -648,16 +648,26 @@ fifo=""
 art_tail_pid=""
 core_tail_pid=""
 watchdog_pid=""
+starting_children=""
+ending=""
+# KILL, because a child that has only just started can lose a TERM.
 cleanup() {{
-  [ -n "$art_tail_pid" ] && kill "$art_tail_pid" 2>/dev/null
-  [ -n "$core_tail_pid" ] && kill "$core_tail_pid" 2>/dev/null
-  [ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null
+  [ -n "$art_tail_pid" ] && kill -KILL "$art_tail_pid" 2>/dev/null
+  [ -n "$core_tail_pid" ] && kill -KILL "$core_tail_pid" 2>/dev/null
+  [ -n "$watchdog_pid" ] && kill -KILL "$watchdog_pid" 2>/dev/null
   [ -n "$fifo" ] && rm -f "$fifo"
   rm -f "$manifest" "${{manifest}}.new"
 }}
 trap cleanup EXIT
-# Ignored from then on: zsh would raise PIPE again on its way out, without end.
-trap 'trap "" HUP INT TERM PIPE; exit 1' HUP INT TERM PIPE
+# While the children start, only notes the signal: `cleanup` doesn't know all of them yet.
+end_on_signal() {{
+  ending=1
+  [ -n "$starting_children" ] && return
+  # Ignored from then on: zsh would raise PIPE again on its way out, without end.
+  trap "" HUP INT TERM PIPE
+  exit 1
+}}
+trap end_on_signal HUP INT TERM PIPE
 
 while IFS= read -r line; do
   [ "$line" = "END_MANIFEST" ] && break
@@ -896,14 +906,18 @@ tail_when_ready() {{
   exec tail -F -n "+$((initial_lines + 1))" "$target_path" 2>/dev/null
 }}
 
+starting_children=1
 tail_when_ready "$core_log" "$core_start_lines" core >&4 &
 core_tail_pid=$!
 tail_when_ready "$log_file" "$start_lines" art >&4 &
 art_tail_pid=$!
 
-(while read -r _; do :; done <&3; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null) &
+# The line wakes a `read` that began to wait just after the signal, which would never see it.
+(while read -r _; do :; done <&3; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null; echo >&4) &
 watchdog_pid=$!
 exec 3<&-
+starting_children=""
+[ -n "$ending" ] && exit 1
 
 while IFS= read -r log_line; do
   meta_part=${{log_line%%,\"msg\":*}}
