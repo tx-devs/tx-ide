@@ -653,7 +653,9 @@ cleanup() {{
   [ -n "$fifo" ] && rm -f "$fifo"
   rm -f "$manifest" "${{manifest}}.new"
 }}
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+# Ignored from then on: zsh would raise PIPE again on its way out, without end.
+trap 'trap "" HUP INT TERM PIPE; exit 1' HUP INT TERM PIPE
 
 while IFS= read -r line; do
   [ "$line" = "END_MANIFEST" ] && break
@@ -897,7 +899,7 @@ core_tail_pid=$!
 tail_when_ready "$log_file" "$start_lines" art >&4 &
 art_tail_pid=$!
 
-(cat <&3 >/dev/null 2>&1; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null) &
+(while read -r _; do :; done <&3; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null) &
 watchdog_pid=$!
 exec 3<&-
 
@@ -1643,40 +1645,146 @@ mod tests {
         program
     }
 
+    /// The watcher script as a host runs it, with a stand-in `tx`, in a process group of its own.
+    struct WatcherScript {
+        directory: tempfile::TempDir,
+        script: Child,
+    }
+
+    impl WatcherScript {
+        fn start(shell: &[&str]) -> Self {
+            use std::os::unix::process::CommandExt;
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("log.jsonl"), "").unwrap();
+            std::fs::create_dir(directory.path().join("tmp")).unwrap();
+            let mut host = RemoteHost::new("example.host");
+            host.tx = write_stub_tx(directory.path()).display().to_string();
+            let mut script = Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", &build_artifact_sync_script(&host, None, true)])
+                .env("TMPDIR", directory.path().join("tmp"))
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let manifest = encode_manifest(&[]);
+            script.stdin.as_mut().unwrap().write_all(&manifest).unwrap();
+            Self { directory, script }
+        }
+
+        /// The first event after the initial sync, which is an agent that ended on the host.
+        fn stream_an_event(&mut self) -> ArtifactSyncEvent {
+            let mut stdout = io::BufReader::new(self.script.stdout.take().unwrap());
+            let (sender, events) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok(Some(event)) = read_next_sync_event("vps", &mut stdout) {
+                    let _ = sender.send(event);
+                }
+            });
+            let next_event = || {
+                events
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+            };
+            while next_event() != ArtifactSyncEvent::Synced {}
+            std::fs::write(
+                self.directory.path().join("log.jsonl"),
+                "{\"type\":\"stopped\",\"id\":\"a1\",\"msg\":\"\"}\n",
+            )
+            .unwrap();
+            next_event()
+        }
+
+        /// What still runs of the script, and the temporary files it left.
+        fn leftovers(&mut self) -> (String, Vec<PathBuf>) {
+            let _ = self.script.try_wait();
+            let running = Command::new("pgrep")
+                .args(["-l", "-g", &self.script.id().to_string()])
+                .output()
+                .unwrap();
+            let files = std::fs::read_dir(self.directory.path().join("tmp"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            (
+                String::from_utf8_lossy(&running.stdout).into_owned(),
+                files,
+            )
+        }
+
+        /// [`Self::leftovers`] once there are none, or those that stay.
+        fn lasting_leftovers(&mut self) -> (String, Vec<PathBuf>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let (running, files) = self.leftovers();
+                let clean = running.is_empty() && files.is_empty();
+                if clean || std::time::Instant::now() > deadline {
+                    return (running, files);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    impl Drop for WatcherScript {
+        fn drop(&mut self) {
+            // SAFETY: the script leads this process group, and is not reaped before the wait below.
+            unsafe { libc::kill(-(self.script.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.script.wait();
+        }
+    }
+
     #[test]
     fn watcher_streams_agent_events_before_the_host_has_any_artifact() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("log.jsonl");
-        std::fs::write(&log, "").unwrap();
-        let mut host = RemoteHost::new("example.host");
-        host.tx = write_stub_tx(directory.path()).display().to_string();
-        let mut watcher = Command::new("sh")
-            .args(["-c", &build_artifact_sync_script(&host, None, true)])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = watcher.stdin.take().unwrap();
-        stdin.write_all(&encode_manifest(&[])).unwrap();
-        let mut stdout = io::BufReader::new(watcher.stdout.take().unwrap());
-        let (sender, events) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok(Some(event)) = read_next_sync_event("vps", &mut stdout) {
-                let _ = sender.send(event);
-            }
-        });
-        let next_event = || events.recv_timeout(std::time::Duration::from_secs(5));
-        while next_event().unwrap() != ArtifactSyncEvent::Synced {}
-
-        std::fs::write(&log, "{\"type\":\"stopped\",\"id\":\"a1\",\"msg\":\"\"}\n").unwrap();
-        let event = next_event();
-        drop(stdin);
-        let _ = watcher.kill();
-        let _ = watcher.wait();
-
+        let event = WatcherScript::start(&["sh"]).stream_an_event();
         assert!(
-            matches!(&event, Ok(ArtifactSyncEvent::AgentRecord(agent)) if agent.name == "worker"),
+            matches!(&event, ArtifactSyncEvent::AgentRecord(agent) if agent.name == "worker"),
             "{event:?}"
         );
+    }
+
+    type Ending = dyn Fn(&mut WatcherScript);
+
+    #[test]
+    fn a_watcher_leaves_nothing_on_the_host_when_it_ends() {
+        let lose_connection = |watcher: &mut WatcherScript| {
+            watcher.stream_an_event();
+            drop(watcher.script.stdin.take());
+        };
+        let lose_connection_while_syncing = |watcher: &mut WatcherScript| {
+            drop(watcher.script.stdout.take());
+            drop(watcher.script.stdin.take());
+        };
+        let terminate = |watcher: &mut WatcherScript| {
+            watcher.stream_an_event();
+            // SAFETY: the script is a child of this test that is not reaped yet.
+            unsafe { libc::kill(watcher.script.id() as libc::pid_t, libc::SIGTERM) };
+        };
+        let endings: [(&str, &Ending); 3] = [
+            ("a lost connection", &lose_connection),
+            ("a connection lost while syncing", &lose_connection_while_syncing),
+            ("SIGTERM", &terminate),
+        ];
+        for shell in [
+            &["/bin/sh"][..],
+            &["/bin/bash"],
+            &["/bin/dash"],
+            &["/bin/zsh", "--emulate", "sh"],
+        ] {
+            if !Path::new(shell[0]).exists() {
+                continue;
+            }
+            for (ending, end) in endings {
+                let mut watcher = WatcherScript::start(shell);
+                end(&mut watcher);
+                let (running, files) = watcher.lasting_leftovers();
+                assert!(
+                    running.is_empty() && files.is_empty(),
+                    "{shell:?} after {ending}: {running:?} {files:?}"
+                );
+            }
+        }
     }
 }
