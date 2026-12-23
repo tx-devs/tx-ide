@@ -234,4 +234,27 @@ mod tests {
         .unwrap();
         assert_eq!(recipient.received("after-copy-mode\n"), "after-copy-mode\n");
     }
+
+    /// The message of issue #108. macOS hands a program at most 1022 bytes of terminal input per
+    /// read; without the paste markers Claude Code took each piece for an input of its own and
+    /// lost the first, `<from-agent>` tag and all.
+    #[test]
+    fn deliver_marks_a_long_line_as_one_paste() {
+        let Some(recipient) = Recipient::start("printf '\\033[?2004h'; stty raw; cat") else {
+            return;
+        };
+        let sender = EnvelopeSender::Agent {
+            name: "revise-organization-plan",
+        };
+        let envelope = build_envelope(&sender, &"x".repeat(1088));
+        deliver(
+            &recipient.tmux,
+            &recipient.pane,
+            &Input::line(&envelope),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        let expected = format!("\x1b[200~{envelope}\x1b[201~\r");
+        assert_eq!(recipient.received(&expected), expected);
+    }
 }
