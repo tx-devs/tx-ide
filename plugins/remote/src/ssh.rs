@@ -6,7 +6,7 @@
 //! at once; hosts serving many open remote panes need it raised.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
@@ -29,6 +29,16 @@ const MAX_SOCKET_PATH_BYTES: usize = 103 - 17;
 
 const SSH_CONNECTION_FAILED: i32 = 255;
 
+/// The shell's statuses for a program that it can't execute and for one that it can't find.
+const NOT_EXECUTABLE: i32 = 126;
+const NOT_FOUND: i32 = 127;
+
+/// How a script says that tx can't run on the host. A status of its own (`EX_UNAVAILABLE` of
+/// sysexits), because any other program that the script misses gives [`NOT_FOUND`] too.
+const TX_UNAVAILABLE: i32 = 69;
+
+const LONGEST_REASON: usize = 200;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     #[error("cannot run ssh: {0}")]
@@ -39,6 +49,8 @@ pub enum SshError {
     Remote { host: String, message: String },
     #[error("remote {host}: {message}")]
     Unreachable { host: String, message: String },
+    #[error("remote {host}: tx is not available there: {reason}")]
+    Unavailable { host: String, reason: String },
     #[error("remote {host}: malformed response: {detail}")]
     Malformed { host: String, detail: String },
 }
@@ -271,11 +283,23 @@ fn instance_command(host: &RemoteHost, command: &str) -> String {
         r#"for variable in $(env | sed -n 's/^\(TX_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$variable"; done
 export {APPNAME_ENV}={appname}
 instance="${{XDG_DATA_HOME:-$HOME/.local/share}}/${APPNAME_ENV}"
-[ -d "$instance/{SHIPPED_PLUGINS_DIR}" ] || {{ echo "no tx instance '${APPNAME_ENV}' on this host (nothing installed in $instance)" >&2; exit 1; }}
+[ -d "$instance/{SHIPPED_PLUGINS_DIR}" ] || {{ echo "no tx instance '${APPNAME_ENV}' on this host (nothing installed in $instance)" >&2; exit {TX_UNAVAILABLE}; }}
 {command}"#,
         appname = shell_quote(appname),
     );
     format!("exec sh -c {}", shell_quote(&script))
+}
+
+/// `body` as a script for `host` that calls tx as `"$tx_program"`. It ends with [`TX_UNAVAILABLE`]
+/// before `body` when tx can't run, because `body` would take that for a host without agents.
+fn tx_script(host: &RemoteHost, body: &str) -> String {
+    format!(
+        r#"tx_program={tx_program}
+"$tx_program" help </dev/null >/dev/null
+case $? in {NOT_EXECUTABLE}|{NOT_FOUND}) exit {TX_UNAVAILABLE} ;; esac
+{body}"#,
+        tx_program = shell_quote(&host.tx),
+    )
 }
 
 /// The one way to run anything on `host`: an ssh session over the shared ControlMaster connection
@@ -291,12 +315,21 @@ fn remote_session(
     Ok(session)
 }
 
-/// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection.
+/// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection. The output of
+/// a tx that ran, whatever its status.
 pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<Output, SshError> {
-    remote_session(host_name, host, &remote_tx_command(host, arguments))?
+    let output = remote_session(host_name, host, &remote_tx_command(host, arguments))?
         .stdin(Stdio::null())
         .output()
-        .map_err(SshError::Spawn)
+        .map_err(SshError::Spawn)?;
+    match output.status.code() {
+        // Only here is the program that can't run certainly tx.
+        Some(NOT_EXECUTABLE | NOT_FOUND) => Err(unavailable(host_name, &output.stderr)),
+        Some(TX_UNAVAILABLE | SSH_CONNECTION_FAILED) | None => {
+            Err(remote_command_error(host_name, &output))
+        }
+        _ => Ok(output),
+    }
 }
 
 /// Runs `<host.tx> <arguments...>` and returns trimmed stdout or a descriptive error.
@@ -307,20 +340,7 @@ pub fn run_tx_checked(
 ) -> Result<String, SshError> {
     let output = run_tx(host_name, host, arguments)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let message = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("ssh/remote command exited with {}", output.status)
-        };
-        let host = host_name.to_owned();
-        return Err(match output.status.code() {
-            Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
-            _ => SshError::Remote { host, message },
-        });
+        return Err(remote_command_error(host_name, &output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -382,24 +402,17 @@ pub fn list_agents(
 
 /// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
 pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
-    let tx_program = shell_quote(&host.tx);
-    let script = format!(
-        "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
+    let script = tx_script(
+        host,
+        r#"listing=$("$tx_program" ls) || exit 1
+for id in $(printf '%s\n' "$listing" | cut -f1); do "$tx_program" show "$id"; printf '\n---TX-RECORD---\n'; done"#,
     );
     let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(SshError::Remote {
-            host: host_name.to_owned(),
-            message: if stderr.is_empty() {
-                format!("ssh exited with {}", output.status)
-            } else {
-                stderr
-            },
-        });
+        return Err(remote_command_error(host_name, &output));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut agents = Vec::new();
@@ -460,11 +473,9 @@ pub fn list_agent_artifacts(
     host: &RemoteHost,
     agent: &str,
 ) -> Result<RemoteAgentArtifacts, SshError> {
-    let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent);
-    let script = format!(
-        "tx_program={tx_program}\n\
-         agent={agent_quoted}\n\
+    let body = format!(
+        "agent={agent_quoted}\n\
          target_json=$(\"$tx_program\" show \"$agent\") || exit 1\n\
          listing=$(\"$tx_program\" artifact ls --session \"$agent\") || exit 1\n\
          printf '%s\\n---TX-SECTION---\\n' \"$target_json\"\n\
@@ -484,7 +495,7 @@ pub fn list_agent_artifacts(
            fi\n\
          done"
     );
-    let output = remote_session(host_name, host, &script)?
+    let output = remote_session(host_name, host, &tx_script(host, &body))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -636,12 +647,10 @@ pub fn build_artifact_sync_script(
     agent_filter: Option<&str>,
     watch_mode: bool,
 ) -> String {
-    let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent_filter.unwrap_or(""));
     let watch_flag = if watch_mode { "1" } else { "0" };
-    format!(
-        r#"tx_program={tx_program}
-agent_filter={agent_quoted}
+    let body = format!(
+        r#"agent_filter={agent_quoted}
 watch_mode={watch_flag}
 manifest=$(mktemp "${{TMPDIR:-/tmp}}/tx-art-manifest.XXXXXX") || exit 1
 fifo=""
@@ -821,9 +830,9 @@ sync_one_artifact() {{
   update_manifest "$aid" "$rec_stamp" "$cur_stamp" "$held_revs"
 }}
 
-live_json=$("$tx_program" ls --json 2>/dev/null || printf '[]')
+# Nothing when tx fails: an empty list would say that no agent runs here.
+live_json=$("$tx_program" ls --json 2>/dev/null) && emit_blob LIVE_AGENTS "$live_json"
 ended_json=$("$tx_program" ls --ended --json 2>/dev/null || printf '[]')
-emit_blob LIVE_AGENTS "$live_json"
 emit_blob ENDED_AGENTS "$ended_json"
 
 seen_actors=","
@@ -957,7 +966,8 @@ while IFS= read -r log_line; do
   esac
 done <&4
 "#
-    )
+    );
+    tx_script(host, &body)
 }
 
 /// Reads the next binary-safe [`ArtifactSyncEvent`] frame from a sync or watch stream.
@@ -1192,14 +1202,31 @@ impl ArtifactWatcher {
             events: BufReader::new(stdout),
         };
         let stdin = watcher.session.stdin.as_mut().expect("stdin is piped");
-        stdin
-            .write_all(&encode_manifest(manifest))
-            .map_err(SshError::Spawn)?;
+        // Fails when the session ended already; `next_event` tells why.
+        let _ = stdin.write_all(&encode_manifest(manifest));
         Ok(watcher)
     }
 
+    /// The next event; `None` when the stream ended, unless it did because tx can't run there.
     pub fn next_event(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
-        read_next_sync_event(&self.host_name, &mut self.events)
+        match read_next_sync_event(&self.host_name, &mut self.events)? {
+            Some(event) => Ok(Some(event)),
+            None => self.end().map(|()| None),
+        }
+    }
+
+    fn end(&mut self) -> Result<(), SshError> {
+        watch_stop::release();
+        let status = self.session.wait().map_err(SshError::Spawn)?;
+        if status.code() != Some(TX_UNAVAILABLE) {
+            return Ok(());
+        }
+        // One read has all of it. Reading to the end could wait for a proxy command of the shared
+        // connection, which keeps stderr open.
+        let mut stderr = vec![0; 64 * 1024];
+        let pipe = self.session.stderr.as_mut().expect("stderr is piped");
+        let length = pipe.read(&mut stderr).map_err(SshError::Spawn)?;
+        Err(unavailable(&self.host_name, &stderr[..length]))
     }
 }
 
@@ -1219,12 +1246,10 @@ pub fn fetch_artifact(
     artifact_id: &str,
     held_stamp: Option<&str>,
 ) -> Result<RemoteArtifactTransfer, SshError> {
-    let tx_program = shell_quote(&host.tx);
     let id_quoted = shell_quote(artifact_id);
     let held_quoted = shell_quote(held_stamp.unwrap_or(""));
-    let script = format!(
-        "tx_program={tx_program}\n\
-         artifact_id={id_quoted}\n\
+    let body = format!(
+        "artifact_id={id_quoted}\n\
          held_stamp={held_quoted}\n\
          dir=$(\"$tx_program\" artifact path \"$artifact_id\") || exit 1\n\
          record=\"${{dir}}.json\"\n\
@@ -1247,7 +1272,7 @@ pub fn fetch_artifact(
          cat \"$record\"\n\
          cat \"$current\""
     );
-    let output = remote_session(host_name, host, &script)?
+    let output = remote_session(host_name, host, &tx_script(host, &body))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -1313,6 +1338,31 @@ pub fn parse_fetch_artifact_output(
     }
 }
 
+/// tx can't run on the host, for the reason in the last line of `stderr`: a login shell may print
+/// lines of its own before it.
+fn unavailable(host_name: &str, stderr: &[u8]) -> SshError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let last_line = stderr.lines().rfind(|line| !line.trim().is_empty());
+    SshError::Unavailable {
+        host: host_name.to_owned(),
+        reason: printable(last_line.unwrap_or("the host gave no reason")),
+    }
+}
+
+/// `text` from a host as one short line that is safe to print in a terminal and between tabs.
+fn printable(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let mut line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = line.char_indices().nth(LONGEST_REASON) {
+        line.truncate(end);
+        line.push('…');
+    }
+    line
+}
+
 fn remote_command_error(host_name: &str, output: &Output) -> SshError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -1325,7 +1375,9 @@ fn remote_command_error(host_name: &str, output: &Output) -> SshError {
     };
     let host = host_name.to_owned();
     match output.status.code() {
-        Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
+        Some(TX_UNAVAILABLE) => unavailable(host_name, &output.stderr),
+        // Without a status, ssh itself was killed.
+        Some(SSH_CONNECTION_FAILED) | None => SshError::Unreachable { host, message },
         _ => SshError::Remote { host, message },
     }
 }
@@ -1435,6 +1487,72 @@ mod tests {
             sockets[1],
             control_socket_directory().join("ssh-x@studio.sock")
         );
+    }
+
+    fn failed(status: i32, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+
+        Output {
+            status: std::process::ExitStatus::from_raw(status << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn another_program_that_a_script_misses_does_not_make_tx_unavailable() {
+        let error = remote_command_error("rbox", &failed(NOT_FOUND, "sh: awk: not found"));
+        assert!(matches!(error, SshError::Remote { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn an_ssh_that_was_killed_says_nothing_about_the_host() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let killed = Output {
+            status: std::process::ExitStatus::from_raw(libc::SIGTERM),
+            ..failed(0, "")
+        };
+        let error = remote_command_error("rbox", &killed);
+        assert!(matches!(error, SshError::Unreachable { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_script_says_when_tx_cannot_run_and_leaves_other_statuses_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let present = write_stub_tx(directory.path());
+        let not_executable = directory.path().join("plain-file");
+        std::fs::write(&not_executable, "").unwrap();
+        for (tx, body, expected) in [
+            (present.as_path(), "exit 0", 0),
+            (present.as_path(), "no-such-program", NOT_FOUND),
+            (not_executable.as_path(), "exit 0", TX_UNAVAILABLE),
+            (Path::new("/no/such/tx"), "exit 0", TX_UNAVAILABLE),
+        ] {
+            let mut host = RemoteHost::new("example.host");
+            host.tx = tx.display().to_string();
+            for shell in ["sh", "zsh"] {
+                let status = Command::new(shell)
+                    .args(["-c", &tx_script(&host, body)])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(expected), "{shell}: {tx:?} {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_reason_is_one_short_printable_line() {
+        let noisy = format!("Welcome!\n\x1b[31mtx:\tnot\rfound\u{7} {}\n\n", "é".repeat(300));
+        let SshError::Unavailable { reason, .. } =
+            remote_command_error("rbox", &failed(TX_UNAVAILABLE, &noisy))
+        else {
+            panic!("not unavailable");
+        };
+        assert!(reason.starts_with("[31mtx: not found é"), "{reason}");
+        assert!(!reason.chars().any(char::is_control));
+        assert_eq!(reason.chars().count(), LONGEST_REASON + 1);
     }
 
     #[test]

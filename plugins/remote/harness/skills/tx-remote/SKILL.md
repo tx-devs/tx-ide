@@ -35,6 +35,14 @@ tx remote artifacts <host>:<agent>  # artifacts touched by a remote agent
 tx remote enable|disable|toggle <host>
 ```
 
+## A host where tx can't run
+
+`connected` in `tx remote ls` is about ssh only. When tx isn't installed on the host, or the instance
+of the entry doesn't exist there, the line ends with `unavailable=<reason>`, as the last command on
+that host found it. Install tx there or correct the entry, then run `tx remote agents <host>`: once
+that works, the field is gone and live updates start again. Without it an open view notices within a
+minute.
+
 ## Reach another tx instance on the host
 
 An entry talks to the host's everyday tx. With `appname` it talks to the instance of that name
@@ -48,7 +56,7 @@ remotes:
 
 - The instance must exist on the host (`tx dev create my-test` there); otherwise every command
   fails with `no tx instance 'my-test' on this host` and creates nothing.
-- `tx remote ls` ends the line of such an entry with `appname=<name>`: check it before you send,
+- `tx remote ls` shows `appname=<name>` on the line of such an entry: check it before you send,
   stop or create anything.
 - Give a different instance a new entry name. Changing `appname` (or `ssh`) of an entry in use
   leaves its open proxies and its watcher on the old instance.

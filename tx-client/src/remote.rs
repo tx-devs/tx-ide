@@ -37,8 +37,12 @@ const ARTIFACTS_SYNC_LOCK_FILE: &str = ".artifacts-sync.lock";
 const WATCH_LOCK_FILE: &str = ".watch.lock";
 const WATCH_PID_FILE: &str = ".watch.pid";
 const WATCH_CONNECTED_FILE: &str = ".watch.connected";
+const UNAVAILABLE_FILE: &str = ".unavailable";
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const ARTIFACTS_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the background leaves a host alone where tx can't run. Short enough for a host to be back
+/// within a minute after tx was installed there.
+const UNAVAILABLE_RETRY_INTERVAL: Duration = Duration::from_secs(45);
 const ARTIFACTS_MENU_CACHE_TTL: Duration = Duration::from_secs(10);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -323,6 +327,18 @@ pub fn watch_connected_path(core: &TxCore, host: &str) -> PathBuf {
     host_directory(core, host).join(WATCH_CONNECTED_FILE)
 }
 
+/// Present while tx can't run on `host`, as far as the last command there could tell; holds the
+/// reason in one line (`<cache>/remotes/<host>/.unavailable`). The `remote` plugin writes it. No
+/// watcher runs meanwhile, so [`watch_connected_path`] is absent.
+pub fn unavailable_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(UNAVAILABLE_FILE)
+}
+
+/// Whether tx couldn't run on `host` so recently that the background should not try again yet.
+pub fn was_just_unavailable(core: &TxCore, host: &str) -> bool {
+    is_younger_than(&unavailable_path(core, host), UNAVAILABLE_RETRY_INTERVAL)
+}
+
 /// Advisory lock file coalescing concurrent one-shot artifact syncs per host.
 pub fn artifacts_sync_lock_path(core: &TxCore, host: &str) -> PathBuf {
     host_directory(core, host).join(ARTIFACTS_SYNC_LOCK_FILE)
@@ -402,7 +418,9 @@ pub fn remove_host_cache(directory: &Path, host: &str) {
     let _ = std::fs::remove_dir_all(directory.join(host));
 }
 
-fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `destination` in one step, with the directories it needs: a reader sees the old content or
+/// the new, never a part.
+pub fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1045,19 +1063,23 @@ pub fn trigger_refresh(core: &TxCore) {
 /// standard input. Nothing it leaves running may inherit that input, such as a watcher or an ssh
 /// `ControlPersist` master: the lock would stay with it and silently hold back later refreshes.
 fn start_refresh(core: &TxCore, stamp: &Path, minimum_interval: Duration, arguments: &[&str]) {
-    let began_recently = std::fs::metadata(stamp)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|began| {
-            SystemTime::now()
-                .duration_since(began)
-                .is_ok_and(|elapsed| elapsed < minimum_interval)
-        });
-    if began_recently {
+    if is_younger_than(stamp, minimum_interval) {
         return;
     }
     if let Ok(locked) = lock_stamp(stamp) {
         start_detached(core, arguments, Stdio::from(locked));
     }
+}
+
+/// Whether the file `path` exists and was modified less than `age` ago.
+fn is_younger_than(path: &Path, age: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| {
+            SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|elapsed| elapsed < age)
+        })
 }
 
 /// Dates `stamp` now and locks it; an error, without waiting, while another process has the lock.
@@ -1148,7 +1170,8 @@ fn try_lock_nonblocking(file: &File) -> LockProbe {
 }
 
 /// Ensures the per-host real-time artifact watcher (`tx _remote-artifact-watch <host>`) is
-/// running in the background. No-op (< 0.1ms) when already running, disabled, or unavailable.
+/// running in the background. No-op (< 0.1ms) when already running, disabled, or unavailable, and
+/// for a host where tx can't run: whoever finds out that it can again starts the watcher.
 pub fn ensure_artifact_watcher(core: &TxCore, host: &str) {
     if !available(core) || core.verb(REMOTE_ARTIFACT_WATCH_VERB).is_none() {
         return;
@@ -1156,7 +1179,10 @@ pub fn ensure_artifact_watcher(core: &TxCore, host: &str) {
     let Some(remote_host) = core.config().remotes.get(host) else {
         return;
     };
-    if !remote_host.enabled || is_artifact_watcher_running(core, host) {
+    if !remote_host.enabled
+        || unavailable_path(core, host).exists()
+        || is_artifact_watcher_running(core, host)
+    {
         return;
     }
     start_detached(core, &[REMOTE_ARTIFACT_WATCH_VERB, host], Stdio::null());
@@ -1196,7 +1222,7 @@ pub fn trigger_artifacts_refresh(core: &TxCore, host: &str, agent: Option<&str>)
         return;
     }
     ensure_artifact_watcher(core, host);
-    if core.verb(REMOTE_SYNC_VERB).is_none() {
+    if core.verb(REMOTE_SYNC_VERB).is_none() || was_just_unavailable(core, host) {
         return;
     }
     let mut arguments = vec![REMOTE_SYNC_VERB, "--host", host, "--artifacts-only"];

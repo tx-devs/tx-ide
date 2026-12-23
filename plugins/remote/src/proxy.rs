@@ -18,6 +18,7 @@ use tx_client::tmux::Ui;
 use tx_client::views::{self, REMOTE_AGENT_ID_OPTION, REMOTE_STATE_OPTION};
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
 
+use crate::availability::noted;
 use crate::control::{
     ControlLine, build_hydrate_sequence, format_cancel_mode_guard, format_send_keys_hex,
     parse_control_line, unescape_tmux_output,
@@ -413,9 +414,13 @@ fn connect_and_stream(
     winch_pipe: &WinchPipe,
     clear_existing: bool,
 ) -> Result<SessionEnd, String> {
-    let location = match ssh::where_session(host_name, host, remote_target) {
+    let located = ssh::where_session(host_name, host, remote_target);
+    let location = match noted(core, host_name, located) {
         Ok(location) => location,
-        Err(error @ ssh::SshError::Unreachable { .. }) => {
+        // tx is also missing for a moment while it is installed again.
+        Err(
+            error @ (ssh::SshError::Unreachable { .. } | ssh::SshError::Unavailable { .. }),
+        ) => {
             return Ok(SessionEnd::Disconnected(error.to_string()));
         }
         Err(error) => return Err(error.to_string()),
@@ -595,8 +600,8 @@ fn stream_child(
     for chunk in buffered_output.drain(..) {
         write_all_stdout(&chunk).map_err(|error| format!("stdout: {error}"))?;
     }
-    set_local_state(core, local_session, "connected");
     keep_when_unattached(&Ui::from_core(core), local_session);
+    set_local_state(core, local_session, "connected");
     tx_client::remote::ensure_artifact_watcher(core, host_name);
     if let Some(agent) = agent_name
         && tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none()

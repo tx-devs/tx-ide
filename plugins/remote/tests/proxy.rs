@@ -130,6 +130,14 @@ SHELL=/bin/sh exec /bin/sh -c "$*""#,
         Viewer(client)
     }
 
+    /// Ends the proxy's ssh session as a lost connection does.
+    fn lose_connection(&self) {
+        let client = self
+            .remote
+            .tmux_out(&["list-clients", "-F", "#{client_pid}"]);
+        Command::new("kill").args(["-KILL", &client]).status().unwrap();
+    }
+
     fn press_r(&self) {
         self.local
             .tmux_out(&["send-keys", "-t", &format!("={PROXY}:"), "r"]);
@@ -242,4 +250,25 @@ fn failed_stop_leaves_the_proxy_open() {
     let stopped = proxied.tx_remote(&["stop", "rbox:nobody"]);
     assert!(!stopped.status.success(), "{stopped:?}");
     assert!(proxied.is_open());
+}
+
+#[test]
+fn a_proxy_comes_back_by_itself_when_tx_was_missing_for_a_moment() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let programs = proxied.remote.state().join("programs");
+    let (present, taken_away) = (programs.join("remote-tx"), programs.join("reinstalling"));
+    std::fs::rename(&present, &taken_away).unwrap();
+    proxied.lose_connection();
+    let unavailable = proxied.local.state().join("remotes/rbox/.unavailable");
+    assert!(
+        proxied.local.wait_for(10, || unavailable.exists()),
+        "never tried without tx: {}",
+        proxied.state()
+    );
+
+    std::fs::rename(&taken_away, &present).unwrap();
+    proxied.wait_for_state("connected");
+    assert!(!unavailable.exists());
 }

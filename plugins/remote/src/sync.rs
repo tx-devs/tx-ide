@@ -16,13 +16,14 @@ use tx_client::remote::{
     cache_directory, copy_mirrored_revision_to_current, ensure_artifact_watcher,
     host_timeline_cache_path, is_artifact_watcher_running, read_artifacts_mirror_state,
     read_host_cache, remove_host_cache, remove_mirrored_artifact, scan_mirrored_artifacts_manifest,
-    stop_artifact_watcher, upsert_host_cache_agent, watch_connected_path,
+    stop_artifact_watcher, upsert_host_cache_agent, was_just_unavailable, watch_connected_path,
     write_artifacts_mirror_state, write_host_cache, write_host_timeline_cache,
     write_mirrored_current, write_mirrored_record, write_mirrored_revision,
 };
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
 
+use crate::availability::noted;
 use crate::{proxy, ssh};
 
 const SYNC_LOCK_FILE: &str = ".sync.lock";
@@ -103,7 +104,8 @@ pub fn refresh_host_agents(
     host: &RemoteHost,
 ) -> Result<(), String> {
     let previous = read_host_cache(core, host_name);
-    let records = ssh::list_full_agents(host_name, host).map_err(|error| error.to_string())?;
+    let records = noted(core, host_name, ssh::list_full_agents(host_name, host))
+        .map_err(|error| error.to_string())?;
     let remote_tag = host.effective_tag(host_name);
     let agents: Vec<CachedRemoteAgent> = records
         .into_iter()
@@ -140,8 +142,8 @@ pub fn sync_host_artifacts(
     let _lock = acquire_flock(&lock_path, true)
         .map_err(|error| format!("artifacts sync lock: {error}"))?;
     let manifest = scan_mirrored_artifacts_manifest(core, host_name);
-    let events = ssh::sync_artifacts(host_name, host, agent_filter, &manifest)
-        .map_err(|error| error.to_string())?;
+    let synced = ssh::sync_artifacts(host_name, host, agent_filter, &manifest);
+    let events = noted(core, host_name, synced).map_err(|error| error.to_string())?;
     let mut state = read_artifacts_mirror_state(core, host_name).unwrap_or_default();
     for event in events {
         apply_sync_event(core, host_name, host, &mut state, event);
@@ -255,6 +257,7 @@ pub fn apply_sync_event(
 /// Reconciles enabled remote hosts concurrently, coalescing overlapping periodic runs via
 /// `.sync.lock`. When a host's real-time watcher is connected, periodic runs skip all SSH work
 /// until [`RECONCILE_INTERVAL`] has elapsed (and skip artifact mirror reconciliation for 5 min).
+/// They leave a host where tx can't run alone for most of a minute ([`was_just_unavailable`]).
 pub fn sync_enabled_hosts(
     core: &TxCore,
     filter_host: Option<&str>,
@@ -342,6 +345,9 @@ fn sync_one_host(
         return errors;
     }
 
+    if !explicit_host && was_just_unavailable(core, host_name) {
+        return errors;
+    }
     ensure_artifact_watcher(core, host_name);
     let watcher_connected = is_watcher_connected(core, host_name);
     let timeline_due = explicit_host
