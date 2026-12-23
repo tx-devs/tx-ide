@@ -369,8 +369,30 @@ impl App {
         })
     }
 
-    /// All filtered lanes in each group, ordered with resolved outline levels (before folding).
-    fn group_lane_levels(&self) -> Vec<(usize, Vec<(usize, u8)>)> {
+    /// Whether every filter in effect (window, system, idle, ended, host, search) lets `lane` show.
+    fn lane_shown(&self, lane: &Lane) -> bool {
+        let latest = lane
+            .activities
+            .iter()
+            .map(|span| span.end)
+            .fold(lane.b, f64::max);
+        let in_window = latest >= self.observation_start() && lane.a <= self.now;
+        (in_window || (!self.settings.hide_inactive && lane.live))
+            && (self.show_sys || lane.hub() || !lane.sys)
+            && (!self.hide_idle || !self.lane_dim(lane))
+            && (!self.settings.hide_ended || lane.live)
+            && self
+                .host_filter
+                .as_deref()
+                .is_none_or(|host| lane.host_label() == host)
+            && self.lane_matches(lane)
+    }
+
+    /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
+    fn group_lane_levels(
+        &self,
+        included: impl Fn(&Lane) -> bool,
+    ) -> Vec<(usize, Vec<(usize, u8)>)> {
         let mut groups = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
             let lanes: Vec<usize> = self
@@ -378,27 +400,7 @@ impl App {
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(_, lane)| lane.group == group.key)
-                .filter(|(_, lane)| {
-                    if !self.settings.hide_inactive && lane.live {
-                        return true;
-                    }
-                    let latest = lane
-                        .activities
-                        .iter()
-                        .map(|span| span.end)
-                        .fold(lane.b, f64::max);
-                    latest >= self.observation_start() && lane.a <= self.now
-                })
-                .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
-                .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
-                .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
-                .filter(|(_, lane)| {
-                    self.host_filter
-                        .as_deref()
-                        .is_none_or(|host| lane.host_label() == host)
-                })
-                .filter(|(_, lane)| self.lane_matches(lane))
+                .filter(|(_, lane)| lane.group == group.key && included(lane))
                 .map(|(index, _)| index)
                 .collect();
             if !lanes.is_empty() {
@@ -515,7 +517,7 @@ impl App {
     pub fn rows(&self) -> Vec<RowItem> {
         let searching = !self.search.is_empty();
         let mut items = Vec::new();
-        for (group_index, lanes) in self.group_lane_levels() {
+        for (group_index, lanes) in self.group_lane_levels(|lane| self.lane_shown(lane)) {
             items.push(RowItem::Group {
                 index: group_index,
                 total: lanes.len(),
@@ -799,10 +801,11 @@ impl App {
         })
     }
 
-    fn cursor_group_lanes(&self) -> Option<CursorGroup> {
+    /// The `included` lanes of the cursor lane's group, and where the cursor lane sits in them.
+    fn cursor_group_lanes(&self, included: impl Fn(&Lane) -> bool) -> Option<CursorGroup> {
         let cursor = self.cursor?;
         let (group, lanes) = self
-            .group_lane_levels()
+            .group_lane_levels(included)
             .into_iter()
             .find(|(_, lanes)| lanes.iter().any(|&(index, _)| index == cursor))?;
         let position = lanes.iter().position(|&(index, _)| index == cursor)?;
@@ -873,7 +876,7 @@ impl App {
             group: group_index,
             position: cursor_pos,
             mut lanes,
-        }) = self.cursor_group_lanes()
+        }) = self.cursor_group_lanes(|lane| self.lane_shown(lane))
         else {
             return;
         };
@@ -976,7 +979,7 @@ impl App {
             group: group_index,
             position: cursor_pos,
             mut lanes,
-        }) = self.cursor_group_lanes()
+        }) = self.cursor_group_lanes(|lane| self.lane_shown(lane))
         {
             // Outdenting: drop this lane (and its deeper children) below any remaining siblings
             // of its old parent so it never accidentally captures them.
