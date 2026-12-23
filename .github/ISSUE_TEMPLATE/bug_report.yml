@@ -3,16 +3,10 @@ description: Something in tx does not behave as it should.
 labels: [bug]
 body:
   - type: textarea
-    id: what-happened
+    id: problem
     attributes:
-      label: What happened
-      description: What you saw, including any error output.
-    validations:
-      required: true
-  - type: textarea
-    id: expected
-    attributes:
-      label: What you expected
+      label: Problem
+      description: What happened and what you saw, including any error output.
     validations:
       required: true
   - type: textarea
@@ -25,18 +19,18 @@ body:
         2. ...
     validations:
       required: true
+  - type: textarea
+    id: wanted
+    attributes:
+      label: Wanted
+      description: What you expected to happen instead.
+    validations:
+      required: true
   - type: input
     id: version
     attributes:
       label: Version
-      description: Release tag or commit (`git rev-parse --short HEAD`).
-    validations:
-      required: true
-  - type: input
-    id: environment
-    attributes:
-      label: Environment
-      description: OS, terminal, tmux version, agent engine.
+      description: Release tag or commit (`git rev-parse --short HEAD`), OS, or engine.
     validations:
       required: false
   - type: textarea
