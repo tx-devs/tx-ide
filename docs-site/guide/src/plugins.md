@@ -388,8 +388,9 @@ agent (when no pane shows it, the timeline stays open and says so), Enter goes t
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
 kept per `--key`. On a session, J/K past the first or last place in its group move it and the
-sessions nested under it to the group above or below: its group tag changes (and `ext.edit.group`, when a
-group override would keep it where it was). Remote sessions and the `tx-system` group stay put. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
+sessions nested under it to the group above or below: its group tag changes, and so does a
+group override (prefix+e, `tx group`) that would keep it where it was. A session that stays behind but takes its group
+from a moved session's prefix+e override follows it on screen, with its own tags unchanged. Remote sessions and the `tx-system` group stay put. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
 session attached into a pane. The peek follows the timeline you last used a key or the mouse in; on a group header it stays on the last session.
 `C` opens its settings panel: the window, whether inactive live agents outside the window hide
 (`hide_inactive`), whether lanes whose agents have all ended

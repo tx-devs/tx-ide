@@ -1099,6 +1099,16 @@ impl App {
             .partition(|&(index, _)| regroup.sids.contains(&self.payload.lanes[index].sid));
         let block = shifted(&block, MIN_LEVEL);
         let mut joined = outline.remove(&to).unwrap_or_default();
+        let spawned_by_the_block: Vec<(usize, u8)> = joined
+            .iter()
+            .filter(|&&(index, _)| {
+                let spawner = &self.payload.lanes[index].parent_sid;
+                spawner
+                    .as_ref()
+                    .is_some_and(|sid| regroup.sids.contains(sid))
+            })
+            .copied()
+            .collect();
         let insert_at = if regroup.down { 0 } else { joined.len() };
         joined.splice(insert_at..insert_at, block.iter().copied());
 
@@ -1106,6 +1116,7 @@ impl App {
             self.payload.lanes[index].group = regroup.to.clone();
         }
         self.store_levels(&block);
+        self.store_levels(&spawned_by_the_block);
         self.save_group_order(from, &left);
         self.save_group_order(to, &joined);
         // The groups sort by their oldest session until an order is saved: keep them in place.
@@ -2730,6 +2741,20 @@ mod tests {
         assert_eq!(app.regroup, None);
     }
 
+    /// `kid` shows at the top level while its spawner is in another group. It must not slip under
+    /// `two` when the spawner arrives above them.
+    #[test]
+    fn a_spawner_arriving_in_the_group_leaves_its_sessions_level() {
+        let mut world = payload();
+        world.lanes.push(child_lane("kid", "beta", "one", 60.0));
+        let mut app = app_with(world);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (1, 1), (2, 1)]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        regroup(&mut app);
+        assert_eq!(app.payload.lanes[0].group, "beta");
+        assert_eq!(visible_levels(&app), vec![(0, 1), (1, 1), (2, 1)]);
+    }
+
     /// Groups sort by their oldest session until an order is saved, so a move would shuffle them.
     #[test]
     fn a_move_to_another_group_leaves_the_groups_in_place() {
@@ -2740,7 +2765,10 @@ mod tests {
         let mut fresh = app.payload.clone();
         fresh.groups.swap(1, 2);
         app.refresh(fresh, 700.0 * 60.0);
-        assert_eq!(app.identity.order_of_groups, ["alpha", "beta", "gamma", "delta"]);
+        assert_eq!(
+            app.identity.order_of_groups,
+            ["alpha", "beta", "gamma", "delta"]
+        );
         assert_eq!(visible_groups(&app), ["alpha", "gamma", "delta"]);
     }
 
