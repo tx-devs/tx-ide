@@ -413,7 +413,9 @@ impl App {
     fn ordered_groups(&self) -> Vec<usize> {
         let groups = &self.payload.groups;
         let mut ordered: Vec<usize> = (0..groups.len()).collect();
-        ordered.sort_by_key(|&index| saved_position(&self.identity.groups, &groups[index].key));
+        ordered.sort_by_key(|&index| {
+            saved_position(&self.identity.order_of_groups, &groups[index].key)
+        });
         ordered
     }
 
@@ -944,7 +946,7 @@ impl App {
             return;
         };
 
-        let mut order = self.identity.groups.clone();
+        let mut order = self.identity.order_of_groups.clone();
         for index in self.ordered_groups() {
             let key = &self.payload.groups[index].key;
             if !order.contains(key) {
@@ -955,7 +957,7 @@ impl App {
         order.retain(|key| key != moved);
         let beside = saved_position(&order, &self.payload.groups[neighbour].key);
         order.insert(beside + usize::from(delta > 0), moved.clone());
-        self.identity.groups = order;
+        self.identity.order_of_groups = order;
         self.identity_dirty = true;
         self.ensure_cursor_row_visible();
     }
@@ -1698,7 +1700,7 @@ mod tests {
     #[test]
     fn moving_a_group_keeps_the_place_of_groups_not_on_screen() {
         let mut app = app_with(four_groups());
-        app.identity.groups = ["alpha", "absent", "beta", "gamma"]
+        app.identity.order_of_groups = ["alpha", "absent", "beta", "gamma"]
             .map(String::from)
             .to_vec();
         app.payload.lanes[1].live = false;
@@ -1708,12 +1710,12 @@ mod tests {
         app.cursor = Some(Cursor::Group(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('K')));
         assert_eq!(
-            app.identity.groups,
+            app.identity.order_of_groups,
             ["gamma", "alpha", "absent", "beta", "delta"]
         );
         app.handle_key(KeyEvent::from(KeyCode::Char('J')));
         assert_eq!(
-            app.identity.groups,
+            app.identity.order_of_groups,
             ["alpha", "gamma", "absent", "beta", "delta"]
         );
     }
@@ -1769,7 +1771,7 @@ mod tests {
     fn a_loaded_order_starts_on_its_first_lane() {
         let mut app = app_with(four_groups());
         app.load_identity(IdentityStore {
-            groups: vec!["gamma".into()],
+            order_of_groups: vec!["gamma".into()],
             ..IdentityStore::default()
         });
         assert_eq!(visible_groups(&app), ["gamma", "alpha", "beta", "delta"]);

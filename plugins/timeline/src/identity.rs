@@ -31,7 +31,7 @@ pub struct IdentityStore {
     pub group_order: BTreeMap<String, Vec<String>>,
     /// The groups themselves, top to bottom; one missing here comes last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<String>,
+    pub order_of_groups: Vec<String>,
 }
 
 pub fn store_path(data_dir: &Path, focus_key: Option<&str>) -> PathBuf {
@@ -116,7 +116,7 @@ mod tests {
         default_store.set_level("sid-b", 3);
         default_store.set_collapsed("sid-a", true);
         default_store.set_group_order("tx-ide", vec!["sid-b".into(), "sid-a".into()]);
-        default_store.groups = vec!["tx-ide".into(), "docs".into()];
+        default_store.order_of_groups = vec!["tx-ide".into(), "docs".into()];
         default_store.save(dir.path(), None).unwrap();
 
         let mut work_store = IdentityStore::default();
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(loaded_default.level_of("sid-a"), Some(1));
         assert_eq!(loaded_default.level_of("sid-b"), Some(3));
         assert!(loaded_default.is_collapsed("sid-a"));
-        assert_eq!(loaded_default.groups, ["tx-ide", "docs"]);
+        assert_eq!(loaded_default.order_of_groups, ["tx-ide", "docs"]);
         assert_eq!(
             loaded_default.group_order("tx-ide"),
             Some(&["sid-b".to_owned(), "sid-a".to_owned()][..])
@@ -137,6 +137,6 @@ mod tests {
         assert_eq!(loaded_work.level_of("sid-a"), Some(2));
         assert_eq!(loaded_work.level_of("sid-b"), None);
         assert!(!loaded_work.is_collapsed("sid-a"));
-        assert!(loaded_work.groups.is_empty());
+        assert!(loaded_work.order_of_groups.is_empty());
     }
 }

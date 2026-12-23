@@ -112,7 +112,7 @@ fn groups_start_in_todays_order_until_one_is_moved() {
 
     std::fs::write(
         data.join("identity-default.json"),
-        r#"{"groups": ["tx-system", "alpha", "beta"]}"#,
+        r#"{"order_of_groups": ["tx-system", "alpha", "beta"]}"#,
     )
     .unwrap();
     assert_eq!(group_headers(&cli, &now), ["TX-SYSTEM", "ALPHA", "BETA"]);
