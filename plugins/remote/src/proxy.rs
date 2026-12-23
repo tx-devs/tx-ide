@@ -600,8 +600,8 @@ fn stream_child(
     for chunk in buffered_output.drain(..) {
         write_all_stdout(&chunk).map_err(|error| format!("stdout: {error}"))?;
     }
-    set_local_state(core, local_session, "connected");
     keep_when_unattached(&Ui::from_core(core), local_session);
+    set_local_state(core, local_session, "connected");
     tx_client::remote::ensure_artifact_watcher(core, host_name);
     if let Some(agent) = agent_name
         && tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none()
