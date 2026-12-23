@@ -11,7 +11,7 @@ use tx_client::remote::{
     FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_OPEN_VERB,
     REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, cache_directory, ensure_artifact_watcher,
     extension_of, is_valid_artifact_id, parse_remote_artifact_bound, read_artifacts_mirror_state,
-    read_host_cache, remote_artifact_record_path, remote_artifacts_cache_directory,
+    remote_artifact_record_path, remote_artifacts_cache_directory,
     remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher,
     watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
@@ -269,9 +269,6 @@ impl Verb for RemoteArtifactWatchVerb {
 
         let mut backoff_seconds: u64 = 1;
         while !WATCH_STOP.load(Ordering::Relaxed) && lock_path.exists() {
-            if read_host_cache(core, host_name).is_none() {
-                let _ = sync::refresh_host_agents(core, &cache_directory(core), host_name, &host);
-            }
             let manifest = scan_mirrored_artifacts_manifest(core, host_name);
             let mut child = match ssh::spawn_artifact_watcher(host_name, &host, &manifest) {
                 Ok(child) => child,
