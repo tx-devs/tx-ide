@@ -296,3 +296,27 @@ fn using_a_host_brings_it_back_at_once() {
     assert_eq!(host.reason("rbox"), None);
     assert!(host.becomes_watched());
 }
+
+#[test]
+fn the_host_list_says_why_tx_is_not_available() {
+    tx_tests::require_tmux!();
+    let host = Host::new();
+    host.remove_tx();
+    for entry in ["rbox", "rbox-typo"] {
+        assert!(!host.run(&["remote", "agents", entry]).status.success());
+    }
+    let sessions = host.sessions().len();
+    let listing = String::from_utf8(host.run(&["remote", "ls"]).stdout).unwrap();
+    let lines: Vec<&str> = listing.lines().collect();
+    let everyday = "rbox\trbox.example\tenabled\tconnected\tremote:rbox\tunavailable=";
+    let instance = "rbox-typo\trbox.example\tenabled\tconnected\tremote:rbox-typo\tappname=os-258\tunavailable=no tx instance 'os-258' on this host";
+    assert!(lines[0].starts_with(everyday) && lines[0].ends_with("not found"), "{listing}");
+    assert!(lines[1].starts_with(instance), "{listing}");
+    assert_eq!(lines.len(), 2, "{listing}");
+    assert_eq!(host.sessions().len(), sessions, "the list asks no host");
+
+    host.install_tx();
+    host.run(&["remote", "agents", "rbox"]);
+    let listing = String::from_utf8(host.run(&["remote", "ls"]).stdout).unwrap();
+    assert!(listing.starts_with("rbox\trbox.example\tenabled\tconnected\tremote:rbox\n"), "{listing}");
+}

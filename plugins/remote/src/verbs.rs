@@ -10,7 +10,7 @@ use tx_client::remote::{
     REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, cache_directory, ensure_artifact_watcher,
     extension_of, is_valid_artifact_id, parse_remote_artifact_bound, read_artifacts_mirror_state,
     remote_artifact_record_path, remote_artifacts_cache_directory,
-    remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher,
+    remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path,
     watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
 };
@@ -572,9 +572,12 @@ fn list_hosts(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
             .as_ref()
             .map(|appname| format!("\tappname={appname}"))
             .unwrap_or_default();
+        let unavailable = std::fs::read_to_string(unavailable_path(core, host_name))
+            .map(|reason| format!("\tunavailable={reason}"))
+            .unwrap_or_default();
         let _ = writeln!(
             io.stdout,
-            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}{appname}",
+            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}{appname}{unavailable}",
             host.ssh
         );
     }
