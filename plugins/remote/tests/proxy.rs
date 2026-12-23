@@ -213,6 +213,22 @@ fn explicit_stop_closes_the_proxy_under_its_viewer() {
 }
 
 #[test]
+fn stopping_an_agent_that_already_ended_closes_its_proxy_and_says_so() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let _viewer = proxied.view();
+    proxied.end_agent_under_viewer();
+    let stopped = proxied.tx_remote(&["stop", "rbox:worker"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(
+        String::from_utf8_lossy(&stopped.stdout).ends_with("\tended\n"),
+        "{stopped:?}"
+    );
+    assert!(!proxied.is_open());
+}
+
+#[test]
 fn failed_stop_leaves_the_proxy_open() {
     tx_tests::require_tmux!();
     tx_tests::require_python3!();

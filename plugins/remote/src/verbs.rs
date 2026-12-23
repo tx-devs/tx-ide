@@ -1022,7 +1022,9 @@ fn stop_remote_agent(
     };
     let record = ssh::show_agent(host_name, &host, agent)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
-    if record.state != LlmEngineState::Ended {
+    if record.state == LlmEngineState::Ended {
+        let _ = writeln!(io.stdout, "{}\tended", record.id);
+    } else {
         let status = forward_verb(core, io, host_name, &host, &["stop", record.id.as_str()])?;
         if status != 0 {
             return Ok(status);
