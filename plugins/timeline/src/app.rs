@@ -946,9 +946,26 @@ impl App {
     }
 
     /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
-    /// enforcing the strict outline guards. The sessions nested under the lane shift with it,
-    /// including those a filter or a fold hides.
+    /// enforcing the strict outline guards.
+    ///
+    /// What is on screen decides the lane's level and what it can nest under. The unfiltered
+    /// outline, which may hold the lane at another level under a hidden session, gives the
+    /// nested sessions that shift with it (hidden ones too) and the order to save.
     fn step_cursor_level(&mut self, delta: i8) {
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        let new_level = (row.level as i8 + delta).clamp(MIN_LEVEL as i8, MAX_LEVEL as i8) as u8;
+        if new_level == row.level {
+            return;
+        }
+        let target = self.payload.lanes[row.index].target();
+        if new_level > row.level
+            && let Some(refusal) = self.nesting_refusal(row.index, new_level)
+        {
+            self.notice = Some(format!("{target}: {refusal}"));
+            return;
+        }
         let Some(CursorGroup {
             group: group_index,
             position: cursor_pos,
@@ -957,29 +974,28 @@ impl App {
         else {
             return;
         };
-        let (cursor, level) = lanes[cursor_pos];
-        let new_level = (level as i8 + delta).clamp(MIN_LEVEL as i8, MAX_LEVEL as i8) as u8;
-        if new_level == level {
-            return;
-        }
-        let target = self.payload.lanes[cursor].target();
-        let block_end = span_deeper(&lanes, cursor_pos + 1, level);
-        if new_level > level
-            && let Some(refusal) = self.indent_refusal(&lanes[..block_end], cursor_pos)
+        let unfiltered_level = lanes[cursor_pos].1;
+        let block_end = span_deeper(&lanes, cursor_pos + 1, unfiltered_level);
+        let shifted = |level: u8| level + new_level - unfiltered_level;
+        if let Some(&(too_deep, _)) = lanes[cursor_pos..block_end]
+            .iter()
+            .find(|&&(_, level)| shifted(level) > MAX_LEVEL)
         {
-            self.notice = Some(format!("{target}: {refusal}"));
+            self.notice = Some(format!(
+                "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
+                self.outline_name(too_deep)
+            ));
             return;
         }
 
-        for &(index, lane_level) in &lanes[cursor_pos..block_end] {
-            let shifted = (lane_level as i8 + delta) as u8;
+        for &(index, level) in &lanes[cursor_pos..block_end] {
             self.identity
-                .set_level(&self.payload.lanes[index].sid, shifted);
+                .set_level(&self.payload.lanes[index].sid, shifted(level));
         }
         // Outdenting: drop the block below any remaining siblings of its old parent so it never
         // accidentally captures them.
         let parent_block_end = span_deeper(&lanes, block_end, new_level);
-        if new_level < level && parent_block_end > block_end {
+        if new_level < row.level && parent_block_end > block_end {
             lanes[cursor_pos..parent_block_end].rotate_left(block_end - cursor_pos);
             self.save_group_order(group_index, &lanes);
         }
@@ -988,34 +1004,21 @@ impl App {
         self.status = Some(format!("{target}: level {new_level}"));
     }
 
-    /// Why the lane at `position` cannot go one level deeper, if it can't. `lanes` is its group's
-    /// outline, hidden lanes included, up to the last lane nested under it.
-    fn indent_refusal(&self, lanes: &[(usize, u8)], position: usize) -> Option<String> {
-        let (cursor, level) = lanes[position];
-        let new_level = level + 1;
-        let (Some(previous), Some(&(above, above_level))) = (
-            self.previous_visible_in_group(cursor),
-            lanes[..position].last(),
-        ) else {
+    /// Why the visible lane above `lane` cannot take it in at `new_level`, if it can't.
+    fn nesting_refusal(&self, lane: usize, new_level: u8) -> Option<String> {
+        let Some(above) = self.previous_visible_in_group(lane) else {
             return Some("no session above to nest under".to_owned());
         };
-        if previous.hidden_children > 0 && new_level > previous.level {
-            let parent_name = self.payload.lanes[previous.index].target();
-            return Some(format!("unfold {parent_name} first to nest under it"));
+        if above.hidden_children > 0 && new_level > above.level {
+            let above_name = self.payload.lanes[above.index].target();
+            return Some(format!("unfold {above_name} first to nest under it"));
         }
-        if new_level > above_level + 1 {
-            return Some(format!(
-                "cannot set level {new_level} directly below {} at level {above_level}",
-                self.outline_name(above)
-            ));
-        }
-        let &(deepest, _) = lanes[position + 1..]
-            .iter()
-            .find(|&&(_, nested_level)| nested_level == MAX_LEVEL)?;
-        Some(format!(
-            "nested {} is already at level {MAX_LEVEL}",
-            self.outline_name(deepest)
-        ))
+        (new_level > above.level + 1).then(|| {
+            format!(
+                "cannot set level {new_level} directly below level {}",
+                above.level
+            )
+        })
     }
 
     /// The lane's name for a notice, marked when a filter or a fold keeps it off screen.
@@ -2062,14 +2065,14 @@ mod tests {
         assert!(!app.identity_dirty);
         assert_eq!(
             app.notice.as_deref(),
-            Some("lead: nested helper is already at level 3")
+            Some("lead: nested helper cannot go deeper than level 3")
         );
 
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(
             app.notice.as_deref(),
-            Some("lead: nested helper (hidden) is already at level 3")
+            Some("lead: nested helper (hidden) cannot go deeper than level 3")
         );
     }
 
@@ -2093,8 +2096,40 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(
             app.notice.as_deref(),
-            Some("lead: nested helper (hidden) is already at level 3")
+            Some("lead: nested helper (hidden) cannot go deeper than level 3")
         );
+    }
+
+    /// The visible outline decides the level: `kid` shows at level 1 although the unfiltered
+    /// outline has it at level 2, under the `boss` that spawned it and ended before the window.
+    #[test]
+    fn level_change_starts_from_the_level_on_screen() {
+        let mut world = payload();
+        let mut boss = lane("boss", "alpha", 10.0, 20.0);
+        boss.live = false;
+        world.lanes.extend([
+            boss,
+            lane("peer", "alpha", 20.0, 500.0),
+            child_lane("kid", "alpha", "boss", 30.0),
+            child_lane("helper", "alpha", "kid", 40.0),
+        ]);
+        let mut app = app_with(world);
+        let start = vec![(0, 1), (3, 1), (4, 1), (5, 2), (1, 1)];
+        assert_eq!(visible_levels(&app), start);
+
+        app.cursor = Some(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert!(!app.identity_dirty);
+        assert_eq!(app.status, None);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.notice, None);
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (3, 1), (4, 2), (5, 3), (1, 1)]
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(visible_levels(&app), start);
     }
 
     #[test]
