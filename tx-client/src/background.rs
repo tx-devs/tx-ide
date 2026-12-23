@@ -10,15 +10,13 @@ use std::thread;
 ///
 /// The thread is started first: when it can't be, nothing runs that nobody would reap.
 pub(crate) fn start(command: &mut Command) -> io::Result<()> {
-    let (started, children) = mpsc::channel::<Child>();
+    let (started, starting) = mpsc::channel::<Child>();
     thread::Builder::new().spawn(move || {
-        for mut child in children {
+        if let Ok(mut child) = starting.recv() {
             let _ = child.wait();
         }
     })?;
     let child = command.spawn()?;
-    started
-        .send(child)
-        .expect("the thread runs until this sender is dropped");
+    started.send(child).expect("the thread waits for the child");
     Ok(())
 }
