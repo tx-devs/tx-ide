@@ -11,7 +11,7 @@ settings:
 
 verbs:
   - name: board
-    usage: "board [fields] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name"
+    usage: "board [fields | send NAME COMMAND] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name; send: change an open board, as : does in it"
     bin: tx-board
     args: [board]
   - name: _board-resident

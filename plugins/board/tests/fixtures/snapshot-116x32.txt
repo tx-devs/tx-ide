@@ -29,4 +29,4 @@
 │                                                                                                                  │
 │                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- j/k h/l move  / query  b columns by  F fields  L labels  s start agent  Enter show agent  ? all keys  q quit
+ j/k h/l move  : command  / query  b columns by  F fields  L labels  s start agent  Enter show agent  ? keys  q quit

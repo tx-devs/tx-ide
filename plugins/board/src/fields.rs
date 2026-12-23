@@ -270,7 +270,7 @@ impl Fields {
 }
 
 /// The qualifiers of GitHub's issue search.
-const QUALIFIERS: [&str; 34] = [
+pub const QUALIFIERS: [&str; 34] = [
     "archived",
     "assignee",
     "author",
@@ -307,7 +307,7 @@ const QUALIFIERS: [&str; 34] = [
     "app",
 ];
 /// What `has:` and `no:` take.
-const PRESENCES: [&str; 7] = [
+pub const PRESENCES: [&str; 7] = [
     "assignee",
     "label",
     "milestone",

@@ -1,4 +1,5 @@
-//! `tx board` (the TUI in this pane, `--snapshot`; `fields`: what a query and `--by` can name),
+//! `tx board` (the TUI in this pane, `--snapshot`; `fields`: what a query and `--by` can name;
+//! `send`: a command line for an open board),
 //! `_board-resident` (the TUI a popup
 //! attaches to), `_board-open` (prefix+b: the popup on the client the key was pressed on),
 //! `_board-attach` (inside the popup: start or attach the resident of the checkout's
@@ -9,12 +10,14 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tx_client::show::Show;
 use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
+use crate::command::{self, Command};
 use crate::fields::{self, Field, Fields};
 use crate::github::{self, Counted, Fetched, Label, Repository};
 use crate::model::{Board, By, View, load_agents};
@@ -36,10 +39,13 @@ const POPUP_ROWS: &str = "34";
 const USAGE: &str = "\
 usage: tx board [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot [--cols N] [--rows N] [--issues FILE] [--now EPOCH]]
        tx board fields [--repo OWNER/NAME] [--cwd DIR]
+       tx board send NAME COMMAND
 
   --query Q    the issues to show, in GitHub's issue search language: 'is:open label:bug'
   --by FIELD   a column per value of the field: area, author, updated
   fields       every field --query and --by can name, with counts
+  send         changes the board open in the session NAME, as : does in it:
+               'query is:open label:bug | by area', 'plain', 'refresh'
 ";
 const JSON_USAGE: &str = "usage: tx _board-json [--repo OWNER/NAME] [--cwd DIR] [--issues FILE] [--query Q] [--by FIELD]\n";
 
@@ -302,6 +308,73 @@ fn print_fields(io: &mut VerbIo<'_>, repository: &Repository) -> Result<i32, Ver
     Ok(0)
 }
 
+/// How long a board has to take a command: it looks every [`run::RECORDS_TICK`].
+const SEND_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// The pane with a board among the window's `panes`, `<has a board><is active> <id>` a line: the
+/// active one if it has one, else the first.
+fn board_pane(panes: &str) -> Option<&str> {
+    ["11 ", "10 "]
+        .iter()
+        .find_map(|kind| panes.lines().find_map(|line| line.strip_prefix(kind)))
+}
+
+/// Leaves `line` for the board in the session `name` and waits until it took it. `Err`: why not.
+fn send(ui: &Ui, name: &str, line: &str) -> Result<(), String> {
+    if !ui.has_session(name) {
+        return Err(format!(
+            "{name}: no such session (tx process ls lists the boards)"
+        ));
+    }
+    let format = format!("#{{{}}}#{{pane_active}} #{{pane_id}}", run::PRESENT_OPTION);
+    let panes = ui
+        .run(&["list-panes", "-t", &format!("={name}:"), "-F", &format])
+        .map_err(|error| error.to_string())?;
+    let pane = board_pane(&panes).ok_or_else(|| format!("{name}: no board runs there"))?;
+    ui.run(&["set-option", "-p", "-t", pane, run::COMMAND_OPTION, line])
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    while Instant::now() < deadline {
+        if ui.pane_option(pane, run::COMMAND_OPTION).is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ui.quiet(&["set-option", "-p", "-u", "-t", pane, run::COMMAND_OPTION]);
+    Err(format!(
+        "{name}: the board did not take it (a popup board only does while it is open)"
+    ))
+}
+
+fn run_send(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+    let Some((name, words)) = argv.split_first().filter(|(_, words)| !words.is_empty()) else {
+        say(io.stderr, USAGE)?;
+        return Ok(2);
+    };
+    let line = words.join(" ");
+    match command::parse(&line) {
+        Ok(Command::View {
+            query: Some(query), ..
+        }) => {
+            if let Some(warning) = fields::query_warning(&query) {
+                say(io.stderr, &format!("tx board: {warning}\n"))?;
+            }
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            say(io.stderr, &format!("tx board: {reason}\n"))?;
+            return Ok(2);
+        }
+    }
+    match send(&Ui::from_core(core), name, &line) {
+        Ok(()) => Ok(0),
+        Err(reason) => {
+            say(io.stderr, &format!("tx board: {reason}\n"))?;
+            Ok(1)
+        }
+    }
+}
+
 struct BoardVerb {
     settings: Arc<Settings>,
     resident: bool,
@@ -320,12 +393,15 @@ impl Verb for BoardVerb {
         if self.resident {
             "_board-resident --repo OWNER/NAME [--cwd DIR]   the popup's resident board; q detaches (internal)"
         } else {
-            "board [fields] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name"
+            "board [fields | send NAME COMMAND] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name; send: change an open board, as : does in it"
         }
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let (listing_fields, argv) = match argv.split_first() {
+            Some((word, rest)) if word == "send" && !self.resident => {
+                return run_send(core, io, rest);
+            }
             Some((word, rest)) if word == "fields" => (true, rest),
             _ => (false, argv),
         };
@@ -709,6 +785,13 @@ mod tests {
         assert_eq!(options.view.by, By::Group("area".to_owned()));
         let options = parse_options(&argv(&["--query", " label:bug "]), &ALL).unwrap();
         assert_eq!(options.view.query, "label:bug");
+    }
+
+    #[test]
+    fn a_command_goes_to_the_pane_with_a_board() {
+        assert_eq!(board_pane("10 %1\n1 %2\n"), Some("%1"));
+        assert_eq!(board_pane("10 %1\n11 %2\n"), Some("%2"));
+        assert_eq!(board_pane("0 %1\n1 %2\n"), None);
     }
 
     #[test]

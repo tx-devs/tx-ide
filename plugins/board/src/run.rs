@@ -34,6 +34,10 @@ pub const GOTO_OPTION: &str = "@tx_board_goto";
 pub const CLIENT_OPTION: &str = "@tx_board_client";
 /// Session option on the resident's tmux session: the pane where prefix+b was pressed.
 pub const PANE_OPTION: &str = "@tx_board_pane";
+/// Pane option: set while a board runs there, so `tx board send` knows it does.
+pub const PRESENT_OPTION: &str = "@tx_board";
+/// Pane option: the command line `tx board send` left for the board in the pane.
+pub const COMMAND_OPTION: &str = "@tx_board_command";
 /// The agent definition `s` starts.
 pub const AGENT_DEFINITION: &str = "developer";
 
@@ -77,9 +81,44 @@ pub fn run(context: Context<'_>) -> io::Result<()> {
         now,
     );
     let mut terminal = ratatui::try_init()?;
-    let result = event_loop(&mut terminal, &mut app, &context, &tmux);
+    let inbox = Inbox::open(&tmux);
+    let result = event_loop(&mut terminal, &mut app, &context, &tmux, inbox.as_ref());
     ratatui::restore();
+    if let Some(inbox) = inbox {
+        inbox.close();
+    }
     result
+}
+
+/// Where `tx board send` leaves command lines: an option of the pane the board runs in.
+struct Inbox<'a> {
+    tmux: &'a Ui,
+    pane: String,
+}
+
+impl<'a> Inbox<'a> {
+    /// `None` outside tx's tmux server, where nothing can be sent.
+    fn open(tmux: &'a Ui) -> Option<Self> {
+        let pane = std::env::var("TMUX_PANE").ok().filter(|_| tmux.inside())?;
+        tmux.quiet(&["set-option", "-p", "-t", &pane, PRESENT_OPTION, "1"]);
+        Some(Self { tmux, pane })
+    }
+
+    fn take(&self) -> Option<String> {
+        let line = self.tmux.pane_option(&self.pane, COMMAND_OPTION)?;
+        self.unset(COMMAND_OPTION);
+        Some(line)
+    }
+
+    fn unset(&self, option: &str) {
+        self.tmux
+            .quiet(&["set-option", "-p", "-u", "-t", &self.pane, option]);
+    }
+
+    fn close(self) {
+        self.unset(PRESENT_OPTION);
+        self.unset(COMMAND_OPTION);
+    }
 }
 
 /// One question to GitHub at a time, on a thread; the answer is read on the loop's next pass.
@@ -125,6 +164,7 @@ fn event_loop(
     app: &mut App,
     context: &Context<'_>,
     tmux: &Ui,
+    inbox: Option<&Inbox<'_>>,
 ) -> io::Result<()> {
     let mut issues: Vec<Issue> = Vec::new();
     let mut fetcher = Asker { pending: None };
@@ -158,6 +198,11 @@ fn event_loop(
             && key.kind != KeyEventKind::Release
         {
             app.handle_key(key);
+        }
+        if Instant::now() >= next_records
+            && let Some(line) = inbox.and_then(Inbox::take)
+        {
+            app.run_line(&line);
         }
         match app.request.take() {
             // The old answer goes at once, so it never stands under the new query.

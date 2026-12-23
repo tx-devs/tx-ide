@@ -1,6 +1,6 @@
 //! Drawing the board: a header, the columns, the detail drawer of the selected card and a footer
-//! of keys (or the query being typed, the notice, what is wrong with the query); the label picker
-//! over it all, or the field list in place of the columns and the drawer.
+//! of keys (or the command being typed, with its completions above it, the notice, what is wrong
+//! with the query); the label picker over it all, or the field list in place of the columns and the drawer.
 //! Labels wear GitHub's own colours; everything else goes through the tx palette.
 
 use ratatui::Frame;
@@ -14,6 +14,7 @@ use tx_client::theme::{ColorDepth, Role, active};
 use tx_core::LlmEngineState;
 
 use super::app::{App, Picker};
+use super::command::Prompt;
 use super::fields::{COMBINING, Field};
 use super::github::{Failure, Issue, QUERY_LIMIT, age, rgb_of};
 use super::model::{By, Card, CardAgent, Column};
@@ -22,7 +23,7 @@ use super::model::{By, Card, CardAgent, Column};
 const COLUMN_WIDTH: u16 = 28;
 /// In a column narrower than this inside, a long title takes a second row.
 const WRAP_WIDTH: usize = 34;
-const KEYS: &str = "j/k h/l move  / query  b columns by  F fields  L labels  s start agent  Enter show agent  ? all keys  q quit";
+const KEYS: &str = "j/k h/l move  : command  / query  b columns by  F fields  L labels  s start agent  Enter show agent  ? keys  q quit";
 
 fn accent() -> Style {
     active().style(Role::Accent)
@@ -138,6 +139,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         draw_drawer(app, drawer, frame);
     }
     frame.render_widget(footer_line(app, footer.width), footer);
+    if let Some(prompt) = &app.prompt {
+        draw_completions(prompt, body, frame);
+    }
     if let Some(picker) = app.picker.as_mut() {
         draw_picker(picker, body, frame);
     }
@@ -590,9 +594,10 @@ fn help_lines() -> Vec<Line<'static>> {
         ),
         ("J/K", "scroll the issue body"),
         (
-            "/",
-            "ask GitHub for issues, in its search language: is:open label:bug",
+            ":",
+            "a command: query is:open label:bug | by area; plain, fields, refresh, help, quit; Tab completes, up recalls",
         ),
+        ("/", "the query, to edit: which issues, in GitHub's search language"),
         (
             "b  B",
             "columns by the next field, or the one before: area, author, updated…",
@@ -643,20 +648,20 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn footer_line(app: &App, width: u16) -> Line<'static> {
     let width = usize::from(width);
-    if let Some(typing) = &app.typing {
+    if let Some(prompt) = &app.prompt {
+        // The end of a line too long to fit is what is being typed.
+        let hidden = prompt.text.chars().count().saturating_sub(width - 3);
+        let shown: String = prompt.text.chars().skip(hidden).collect();
         return Line::from(vec![
-            Span::styled(" / ", accent().add_modifier(Modifier::BOLD)),
-            Span::styled(typing.clone(), text()),
+            Span::styled(" :", accent().add_modifier(Modifier::BOLD)),
+            Span::styled(shown, text()),
             Span::styled("█", accent()),
-            Span::styled(
-                "   e.g. is:open label:bug -linked:pr   Enter asks GitHub  Esc goes back",
-                dim(),
-            ),
+            Span::styled("   Tab completes  Enter runs  Esc goes back", dim()),
         ]);
     }
     if app.listing_fields {
         return Line::from(Span::styled(
-            " j/k scroll  / query  F back to the board  q quit",
+            " j/k scroll  : command  / query  F back to the board  q quit",
             dim(),
         ));
     }
@@ -667,6 +672,51 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
         )),
         None => Line::from(Span::styled(truncate(&format!(" {KEYS}"), width), dim())),
     }
+}
+
+/// The completions of the command line, over the bottom of `area`, where their word starts.
+fn draw_completions(prompt: &Prompt, area: Rect, frame: &mut Frame) {
+    const ROWS: usize = 10;
+    let words = &prompt.completion.words;
+    let Some(longest) = words.iter().map(|word| word.chars().count()).max() else {
+        return;
+    };
+    let rows = words
+        .len()
+        .min(ROWS)
+        .min(usize::from(area.height.saturating_sub(2)));
+    let width = (longest as u16 + 4).min(area.width);
+    let typed = prompt.text[..prompt.completion.start].chars().count() as u16;
+    let menu = Rect::new(
+        area.x + typed.min(area.width - width),
+        area.bottom() - rows as u16 - 2,
+        width,
+        rows as u16 + 2,
+    );
+    let theme = active();
+    let first = prompt
+        .chosen
+        .map_or(0, |chosen| (chosen + 1).saturating_sub(rows));
+    let lines: Vec<Line<'static>> = words
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(index, word)| {
+            let line = Line::from(format!(" {word:<longest$} "));
+            if prompt.chosen == Some(index) {
+                line.style(theme.selection_style())
+            } else {
+                line.style(text())
+            }
+        })
+        .collect();
+    frame.render_widget(Clear, menu);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(accent());
+    frame.render_widget(Paragraph::new(lines).block(block), menu);
 }
 
 /// What stands where the columns would be while `gh` cannot be used: what is wrong and the

@@ -424,7 +424,7 @@ and the body of the selected issue below. Labels wear their GitHub colours. A ca
 agents tagged `issue-<n>` and their state, and whether an open pull request closes the issue
 (ready or draft).
 
-`--query Q` (`/` in the board, Enter sends it) shows what GitHub's issue search finds for `Q`
+`--query Q` (`/` in the board) shows what GitHub's issue search finds for `Q`
 instead: `is:open label:bug -linked:pr`, up to 200 issues. The query goes to GitHub as it is. Where
 GitHub would silently ignore part of it or find nothing (`lable:bug`, `-no:assignee`, `@today`,
 `label:area:*`), the footer says so. `--by FIELD` (`b` and `B` step through the fields) makes one
@@ -434,7 +434,13 @@ with, else the `area` of a name like `area:core`. An issue with two values is in
 with none in the last; columns without issues are not drawn, so a query also decides which columns
 there are (`is:open` leaves out Done). Columns that do not fit scroll sideways with h and l. Esc
 clears the query, then the field: the plain board. `board fields` (`F`) lists every field a query
-and `--by` can name, with an example and the counts, those no issue uses in grey. The plugin also
+and `--by` can name, with an example and the counts, those no issue uses in grey.
+
+`:` opens a command line: `query is:open label:bug`, `by area`, both joined by `|`, `plain`,
+`fields`, `refresh`, `help`, `quit`. It completes commands, fields, GitHub's qualifiers, labels and
+people (Tab, Shift-Tab), and up and down recall earlier lines; `/` is `:query` with the current query
+to edit. `board send NAME COMMAND` runs such a line in the board open in the session NAME, from
+outside: how an agent changes a board you are looking at. The plugin also
 gives the `tx-assistant` the skill `tx-board`, so it can open a board for a request like "show me the
 open bugs by area"; with the plugin off, the assistant does not have it.
 

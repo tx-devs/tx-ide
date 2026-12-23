@@ -30,6 +30,20 @@ Without either it is the plain board, which the user also has on prefix+b.
 `<checkout>` is the project the user means: "here" is the directory of the pane they are looking at.
 For a repository without a checkout, pass `--repo OWNER/NAME` to `tx board`.
 
-- Open one board unless several are asked for: in it, `/` changes the query and `b` the columns.
-- To change a board you opened, `tx process close <name>` and open it again under the same name.
+## Changing an open one
+
+When a board is already open, change it instead of opening another. `tx process ls` lists them (kind
+`board`); send it what the user could type after `:` in the board:
+
+```bash
+tx board send open-bugs-by-area 'by updated'
+tx board send open-bugs-by-area 'query is:open label:bug -linked:pr | by area'
+```
+
+`query` and `by` each change their half of the view, joined by `|` they change both, `plain` goes
+back to Backlog, In progress, Done. It returns once the board took it; the popup of prefix+b
+(`tx-board-<owner>-<name>`) takes it only while it is open. A `tx board:` line on stderr says what is
+wrong. Rename a board whose name no longer fits by closing it and opening it anew.
+
+- Open a second board only when the user wants to see both.
 - A question about the issues ("how many bugs are open?") needs no board: answer from step 1 or 2.

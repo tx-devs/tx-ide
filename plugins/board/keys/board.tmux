@@ -2,7 +2,7 @@
 # keys: open
 # tx key plugin `board`: attaches the resident GitHub issue board of the pane's checkout
 # in a popup (`_board-open`); q detaches it while the resident stays warm. / asks GitHub in its
-# search language, b makes the columns from another field, F lists the fields, L edits the issue's labels. On a card: s starts a developer agent on the
+# search language, : takes a command, b makes the columns from another field, F lists the fields, L edits the issue's labels. On a card: s starts a developer agent on the
 # issue, Enter focuses the pane of the agent working on it, a picks a pane to attach it into, p
 # opens it in a popup; o opens the issue in the browser, c comments, n files a new issue, x
 # closes or reopens, m assigns or unassigns you.

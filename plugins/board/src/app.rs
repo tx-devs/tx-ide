@@ -1,10 +1,13 @@
 //! Board state and input, pure: keys in, state and requests out; [`super::ui`] draws it and
-//! [`super::run`] carries the requests out. The modes: the board, the query line (`/`, GitHub's
-//! search language, sent on Enter), the label picker (`L`) and the field list (`F`).
+//! [`super::run`] carries the requests out. The modes: the board, the command line (`:`, and `/`
+//! for its `query`), the label picker (`L`) and the field list (`F`).
+
+use std::collections::BTreeSet;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tx_client::show::Show;
 
+use super::command::{self, Command, Prompt};
 use super::fields::Fields;
 use super::github::{Failure, Label};
 use super::model::{Board, By, Card, View};
@@ -129,8 +132,10 @@ pub struct App {
     /// The login `gh` is signed in as; `m` toggles it.
     pub viewer: Option<String>,
     pub view: View,
-    /// The query being typed after `/`; Enter makes it the view's.
-    pub typing: Option<String>,
+    /// The command being typed after `:`.
+    pub prompt: Option<Prompt>,
+    /// The commands typed, the latest last.
+    pub history: Vec<String>,
     pub picker: Option<Picker>,
     /// The field list is shown in place of the board.
     pub listing_fields: bool,
@@ -168,7 +173,8 @@ impl App {
             labels: Vec::new(),
             viewer: None,
             view,
-            typing: None,
+            prompt: None,
+            history: Vec::new(),
             picker: None,
             listing_fields: false,
             fields: None,
@@ -333,8 +339,8 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.notice = None;
-        if self.typing.is_some() {
-            self.handle_search_key(key);
+        if self.prompt.is_some() {
+            self.handle_prompt_key(key);
         } else if self.picker.is_some() {
             self.handle_picker_key(key);
         } else if self.listing_fields {
@@ -344,26 +350,109 @@ impl App {
         }
     }
 
-    fn handle_search_key(&mut self, key: KeyEvent) {
+    fn open_prompt(&mut self, text: String) {
+        self.prompt = Some(Prompt::new(text, &self.labels, &self.people()));
+    }
+
+    /// Everyone who filed or is assigned an issue on the board.
+    fn people(&self) -> Vec<String> {
+        let people: BTreeSet<&str> = self
+            .board
+            .columns
+            .iter()
+            .flat_map(|column| &column.cards)
+            .flat_map(|card| std::iter::once(&card.issue.author).chain(&card.issue.assignees))
+            .map(|user| user.login.as_str())
+            .filter(|login| !login.is_empty())
+            .collect();
+        people.into_iter().map(str::to_owned).collect()
+    }
+
+    fn handle_prompt_key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let Some(text) = self.typing.as_mut() else {
+        let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
+        let mut text = prompt.text.clone();
         match key.code {
-            KeyCode::Char('c') if control => self.quit = true,
-            KeyCode::Char('u') if control => text.clear(),
-            KeyCode::Enter => {
-                let query = std::mem::take(text);
-                self.typing = None;
-                self.search(&query);
+            KeyCode::Char('c') if control => {
+                self.prompt = None;
+                return;
             }
-            KeyCode::Esc => self.typing = None,
+            KeyCode::Esc => {
+                self.prompt = None;
+                return;
+            }
+            KeyCode::Enter => {
+                self.prompt = None;
+                if !text.trim().is_empty() {
+                    self.history.retain(|line| *line != text);
+                    self.history.push(text.clone());
+                    self.run_line(&text);
+                }
+                return;
+            }
+            KeyCode::Tab => return prompt.step(true),
+            KeyCode::BackTab => return prompt.step(false),
+            KeyCode::Up | KeyCode::Down => {
+                let earlier = key.code == KeyCode::Up;
+                let Some(line) = prompt.recall(&self.history, earlier) else {
+                    return;
+                };
+                text = line;
+            }
+            KeyCode::Backspace if text.is_empty() => {
+                self.prompt = None;
+                return;
+            }
             KeyCode::Backspace => {
                 text.pop();
             }
+            KeyCode::Char('u') if control => text.clear(),
+            KeyCode::Char('w') if control => {
+                let kept = text.trim_end().rfind(' ').map_or(0, |space| space + 1);
+                text.truncate(kept);
+            }
             KeyCode::Char(character) if !control => text.push(character),
-            _ => {}
+            _ => return,
         }
+        let people = self.people();
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.set(text, &self.labels, &people);
+        }
+    }
+
+    /// Does what a command line says, typed here or sent by `tx board send`.
+    pub fn run_line(&mut self, line: &str) {
+        match command::parse(line) {
+            Ok(Command::View { query, by }) => {
+                self.listing_fields = false;
+                if let Some(by) = by {
+                    self.show_by(by);
+                }
+                if let Some(query) = query {
+                    self.search(&query);
+                }
+            }
+            Ok(Command::Fields) => self.list_fields(),
+            Ok(Command::Refresh) => self.request = Some(Request::Refresh),
+            Ok(Command::Help) => {
+                self.listing_fields = false;
+                self.help = true;
+            }
+            Ok(Command::Quit) => self.quit = true,
+            Err(reason) => self.notice = Some(reason),
+        }
+    }
+
+    fn list_fields(&mut self) {
+        self.listing_fields = true;
+        self.detail_scroll = 0;
+        self.request = Some(Request::CountFields);
+    }
+
+    fn query_line(&self) -> String {
+        format!("query {}", self.view.query)
     }
 
     fn handle_fields_key(&mut self, key: KeyEvent) {
@@ -371,10 +460,8 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if control => self.quit = true,
-            KeyCode::Char('/') => {
-                self.listing_fields = false;
-                self.typing = Some(self.view.query.clone());
-            }
+            KeyCode::Char('/') => self.open_prompt(self.query_line()),
+            KeyCode::Char(':') => self.open_prompt(String::new()),
             KeyCode::Char('F') | KeyCode::Esc => {
                 self.listing_fields = false;
                 self.detail_scroll = 0;
@@ -426,14 +513,11 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.help = !self.help,
-            KeyCode::Char('/') => self.typing = Some(self.view.query.clone()),
+            KeyCode::Char('/') => self.open_prompt(self.query_line()),
+            KeyCode::Char(':') => self.open_prompt(String::new()),
             KeyCode::Char('b') => self.step_field(1),
             KeyCode::Char('B') => self.step_field(-1),
-            KeyCode::Char('F') => {
-                self.listing_fields = true;
-                self.detail_scroll = 0;
-                self.request = Some(Request::CountFields);
-            }
+            KeyCode::Char('F') => self.list_fields(),
             KeyCode::Char('L') => self.open_picker(),
             KeyCode::Char('h') | KeyCode::Left => self.move_column(-1),
             KeyCode::Char('l') | KeyCode::Right => self.move_column(1),
@@ -627,12 +711,12 @@ mod tests {
     }
 
     #[test]
-    fn slash_types_a_query_and_enter_sends_it() {
+    fn slash_edits_the_query_and_enter_sends_it() {
         let mut app = app(board());
         typed(&mut app, "/is:opem");
         app.handle_key(key(KeyCode::Backspace));
         typed(&mut app, "n q");
-        assert_eq!(app.typing.as_deref(), Some("is:open q"));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "query is:open q");
         assert!(!app.quit && app.request.is_none() && app.view.query.is_empty());
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.view.query, "is:open q");
@@ -647,6 +731,50 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.view.query, "");
         assert_eq!(app.request, Some(Request::Search));
+    }
+
+    #[test]
+    fn a_command_changes_the_view_in_place() {
+        let mut app = app(board());
+        app.labels = labels();
+        typed(&mut app, ":by aut");
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!((&app.view.by, app.dirty), (&By::Author, true));
+        assert_eq!(app.request, None);
+        typed(&mut app, ":query is:open label:fe");
+        app.handle_key(key(KeyCode::Tab));
+        typed(&mut app, " | by label");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.view.query, "is:open label:feature");
+        assert_eq!(app.view.by, By::Label);
+        assert_eq!(app.request.take(), Some(Request::Search));
+        typed(&mut app, ":");
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "by author");
+        app.handle_key(key(KeyCode::Char('u')));
+        app.handle_key(key(KeyCode::Enter));
+        // a field no label group has: the warning says so, once the labels are here
+        app.fetched_at = Some(0.0);
+        assert!(app.warning().unwrap().contains("authoru"));
+        typed(&mut app, ":nonsense");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("not a board command")
+        );
+        typed(&mut app, ":plain");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.view, View::default());
+        typed(&mut app, ":");
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.prompt.is_none());
+        typed(&mut app, ":q");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.quit);
     }
 
     #[test]
@@ -676,7 +804,9 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(!app.listing_fields && app.detail_scroll == 0);
         typed(&mut app, "F/");
-        assert!(!app.listing_fields && app.typing.is_some());
+        assert!(app.prompt.is_some());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.listing_fields);
     }
 
     #[test]
