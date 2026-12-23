@@ -369,16 +369,13 @@ mod tests {
             eprintln!("skipped: python3 not on PATH");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("index.html"), "tutor").unwrap();
-        let run = [
-            "sh".into(),
-            "-c".into(),
-            "exec python3 -m http.server --bind 127.0.0.1 \"$PORT\"".into(),
-        ];
-        let server = Server::start(&run, dir.path(), None).unwrap();
-        let response = request(server.port, "GET", "/index.html", None).unwrap();
-        assert_eq!((response.status, response.body.as_str()), (200, "tutor"));
+        let run = ["python3".into(), PACK_SERVER.into()];
+        let server = Server::start(&run, Path::new("."), None).unwrap();
+        let response = request(server.port, "GET", "/", None).unwrap();
+        assert_eq!(
+            (response.status, response.body.as_str()),
+            (200, "Welcome to your tx tutor server!\n")
+        );
     }
 
     #[test]
@@ -393,7 +390,7 @@ mod tests {
             "sh".into(),
             "-c".into(),
             format!(
-                "sleep 60 & echo $! > '{}' ; exec python3 -m http.server --bind 127.0.0.1 \"$PORT\"",
+                "sleep 60 & echo $! > '{}' ; exec python3 '{PACK_SERVER}'",
                 pid_path.display()
             ),
         ];
