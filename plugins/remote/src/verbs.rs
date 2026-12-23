@@ -882,14 +882,7 @@ fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     for argument in rest {
         forwarded.push(argument.as_str());
     }
-    let output = ssh::run_tx(host_name, &host, &forwarded)
-        .map_err(|error| VerbError::Failed(error.to_string()))?;
-    let _ = io.stdout.write_all(&output.stdout);
-    let _ = io.stderr.write_all(&output.stderr);
-    if output.status.success() {
-        ensure_artifact_watcher(core, host_name);
-    }
-    Ok(output.status.code().unwrap_or(1))
+    forward_verb(core, io, host_name, &host, &forwarded)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1009,14 +1002,7 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     let host = resolve_enabled_host(core, host_name)?;
     let forwarded =
         build_forwarded_send_arguments(agent, &parsed.origin, parsed.no_wait, parsed.rest);
-    let output = ssh::run_tx(host_name, &host, &forwarded)
-        .map_err(|error| VerbError::Failed(error.to_string()))?;
-    let _ = io.stdout.write_all(&output.stdout);
-    let _ = io.stderr.write_all(&output.stderr);
-    if output.status.success() {
-        ensure_artifact_watcher(core, host_name);
-    }
-    Ok(output.status.code().unwrap_or(1))
+    forward_verb(core, io, host_name, &host, &forwarded)
 }
 
 /// The host and agent of a verb whose only argument is `<host>:<agent>`; `None` once the usage
