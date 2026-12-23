@@ -78,8 +78,8 @@ impl Verb for RemoteVerb {
             "attach" => open_remote_agent(core, io, rest, true),
             "create" => create_remote_agent(core, io, rest),
             "send" => send_remote_message(core, io, rest),
-            "interrupt" => forward_single_target(core, io, rest, "interrupt"),
-            "stop" => forward_single_target(core, io, rest, "stop"),
+            "interrupt" => interrupt_remote_agent(core, io, rest),
+            "stop" => stop_remote_agent(core, io, rest),
             "disconnect" => disconnect_host(core, io, rest),
             "help" | "--help" | "-h" => {
                 let _ = write!(io.stdout, "{REMOTE_USAGE}");
@@ -986,19 +986,53 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     Ok(output.status.code().unwrap_or(1))
 }
 
-fn forward_single_target(
+/// The host and agent of a verb whose only argument is `<host>:<agent>`; `None` once the usage
+/// has been printed.
+fn resolve_single_target<'a>(
     core: &TxCore,
     io: &mut VerbIo<'_>,
-    argv: &[String],
+    argv: &'a [String],
     verb: &str,
-) -> Result<i32, VerbError> {
+) -> Result<Option<(&'a str, RemoteHost, &'a str)>, VerbError> {
     let [target_token] = argv else {
         let _ = writeln!(io.stderr, "usage: tx remote {verb} <host>:<agent>");
-        return Ok(2);
+        return Ok(None);
     };
     let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let output = ssh::run_tx(host_name, &host, &[verb, agent])
+    Ok(Some((host_name, host, agent)))
+}
+
+fn interrupt_remote_agent(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    argv: &[String],
+) -> Result<i32, VerbError> {
+    let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "interrupt")? else {
+        return Ok(2);
+    };
+    forward_verb(core, io, host_name, &host, &["interrupt", agent])
+}
+
+fn stop_remote_agent(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    argv: &[String],
+) -> Result<i32, VerbError> {
+    let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
+        return Ok(2);
+    };
+    forward_verb(core, io, host_name, &host, &["stop", agent])
+}
+
+fn forward_verb(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    host_name: &str,
+    host: &RemoteHost,
+    arguments: &[&str],
+) -> Result<i32, VerbError> {
+    let output = ssh::run_tx(host_name, host, arguments)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
