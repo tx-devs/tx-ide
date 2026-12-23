@@ -46,7 +46,8 @@ if [[ -n "$tx_id" ]]; then
   fi
 fi
 
-# Silence successful kills, and treat `n` as cancellation. An error opens in this pane and stays
+# Silence successful kills, and treat `n` as cancellation. `-b`: a remote host may take long to
+# answer, and the terminal must take keys meanwhile. An error opens in this pane and stays
 # until it is dismissed with q.
 tmux confirm-before ${client:+-t "$client"} -p "kill \"$name\"? (y/n)" \
-  "run-shell -t '$pane_id' \"$TX kill '$target' 2>&1 >/dev/null\"" || true
+  "run-shell -b -t '$pane_id' \"$TX kill '$target' 2>&1 >/dev/null\"" || true

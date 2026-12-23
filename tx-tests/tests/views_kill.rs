@@ -123,9 +123,9 @@ fn prefix_x_shows_why_a_remote_agent_did_not_stop_until_dismissed() {
     cli.write_yaml(
         "plugins:\n  assistant: { enabled: false }\nremotes:\n  rbox: { ssh: rbox.example }\n",
     );
-    let path = cli.shim_path(&[("ssh", "echo 'host is down' >&2; exit 255")]);
+    let path = cli.shim_path(&[("ssh", "sleep 3; echo 'host is down' >&2; exit 255")]);
     cli.tmux_out(&["set-environment", "-g", "PATH", &path]);
-    cli.tmux_out(&["new-session", "-d", "-s", "worker@rbox", "sleep", "600"]);
+    cli.tmux_out(&["new-session", "-d", "-s", "worker@rbox", "cat"]);
     for (option, value) in [
         ("@tx-view", "1"),
         ("@tx-view-kind", "remote"),
@@ -135,13 +135,30 @@ fn prefix_x_shows_why_a_remote_agent_did_not_stop_until_dismissed() {
         cli.tmux_out(&["set-option", "-t", "=worker@rbox:", option, value]);
     }
     attach_outer_client(&cli, "worker@rbox");
-    press_prefix_x(&cli, "worker@rbox");
+    // The key itself: run in the background, the script could not hold up the keys typed after it.
+    assert!(
+        cli.wait_for(5, || cli
+            .tmux_out(&["list-keys", "-T", "prefix"])
+            .contains("tmux-kill-tx-session")),
+        "prefix+X is not bound"
+    );
+    outer_send_keys(
+        &cli,
+        cli.tmux_out(&["show-options", "-gv", "prefix"]).trim(),
+    );
+    outer_send_keys(&cli, "X");
     assert!(
         cli.wait_for(5, || outer_screen(&cli).contains("kill \"worker@rbox\"")),
         "no confirmation prompt: {}",
         outer_screen(&cli)
     );
     outer_send_keys(&cli, "y");
+    outer_send_keys(&cli, "typed");
+    assert!(
+        cli.wait_for(2, || outer_screen(&cli).contains("typed")),
+        "the terminal takes no input while the host does not answer: {}",
+        outer_screen(&cli)
+    );
     assert!(
         cli.wait_for(5, || outer_screen(&cli).contains("host is down")),
         "no error shown: {}",
