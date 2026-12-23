@@ -1001,8 +1001,9 @@ impl App {
     }
 
     /// `J` / `K` on a session: move the cursor lane (and the lanes nested under it) within its
-    /// own group, enforcing the outline invariant, or past the group's edge into the next. What is on screen decides where it goes; the
-    /// saved order is the unfiltered one, so hidden lanes keep their place.
+    /// own group, enforcing the outline invariant, or past the group's edge into the next. What
+    /// is on screen decides where it goes; the saved order is the unfiltered one, so hidden lanes
+    /// keep their place.
     fn move_cursor_lane(&mut self, delta: i64) {
         let Some(outline) = self.cursor_group_lanes(|_| true) else {
             return;

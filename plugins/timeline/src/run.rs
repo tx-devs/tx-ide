@@ -257,8 +257,9 @@ fn event_loop(
         if let Some(event) = first_event {
             let mut operator = is_input(&event);
             dispatch(app, terminal, event, &mut last_wheel_zoom)?;
-            // drain what arrived in the same burst (wheel notches, drag moves)
-            while event::poll(Duration::ZERO)? {
+            // drain what arrived in the same burst (wheel notches, drag moves), but only up to a
+            // move to another group: what follows acts on its outcome
+            while app.regroup.is_none() && event::poll(Duration::ZERO)? {
                 let event = event::read()?;
                 operator |= is_input(&event);
                 dispatch(app, terminal, event, &mut last_wheel_zoom)?;
