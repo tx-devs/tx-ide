@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod ssh;
 pub mod sync;
 pub mod verbs;
+mod watch_stop;
 
 use std::sync::Arc;
 
