@@ -657,6 +657,9 @@ fn draw_group_header(
         usize::from(app.geometry.lanes.width),
         style,
     );
+    if app.cursor == Some(Cursor::Group(index)) {
+        apply_selection_fill(app, buffer, y);
+    }
 }
 
 fn span_overlaps(span: &ActivitySpan, minute: f64, next: f64) -> bool {
@@ -1509,6 +1512,16 @@ mod tests {
         assert!(!all_open.contains("deep-worker ▾"), "{all_open}");
         assert!(all_open.contains("●   canary"), "{all_open}");
         assert!(!all_open.contains("canary ▾"), "{all_open}");
+
+        // A selected header is filled across the row, like a selected lane.
+        let header_background = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            terminal.draw(|frame| render(app, frame)).unwrap();
+            let lanes = app.geometry.lanes;
+            terminal.backend().buffer()[(lanes.x + lanes.width - 1, lanes.y)].bg
+        };
+        let unselected = header_background(&mut app, &mut terminal);
+        app.cursor = Some(Cursor::Group(0));
+        assert_ne!(header_background(&mut app, &mut terminal), unselected);
 
         // `h` on `mid-worker` folds `deep-worker` (`▾` -> `▸ 1`).
         app.cursor = Some(Cursor::Lane(1));

@@ -156,7 +156,10 @@ pub fn run(
     let now = tx_core::events::now();
     let first = days_for(days, initial_window(&saved, &run));
     let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
-    app.identity = IdentityStore::load(&core.config().plugin_data_dir(PLUGIN_ID), focus_key);
+    app.load_identity(IdentityStore::load(
+        &core.config().plugin_data_dir(PLUGIN_ID),
+        focus_key,
+    ));
     app.messenger = Messenger::from_core(core);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
@@ -647,7 +650,7 @@ pub fn snapshot_with_identity(
     rows: u16,
 ) -> String {
     let mut app = App::new(payload, now, saved, run);
-    app.identity = identity;
+    app.load_identity(identity);
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
         .draw(|frame| ui::render(&mut app, frame))

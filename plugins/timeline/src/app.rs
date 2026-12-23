@@ -17,7 +17,7 @@ use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
 use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
-use super::model::{Edge, EdgeKind, Lane, Payload};
+use super::model::{Edge, EdgeKind, Lane, Payload, saved_position};
 use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
@@ -179,6 +179,12 @@ impl App {
         };
         app.cursor = app.first_lane();
         app
+    }
+
+    /// Take the operator's saved outline, and start at the top of the order it gives.
+    pub fn load_identity(&mut self, identity: IdentityStore) {
+        self.identity = identity;
+        self.cursor = self.first_lane();
     }
 
     /// The rolling observation window, minutes: also what `fit_initial` makes fit.
@@ -403,13 +409,22 @@ impl App {
             && self.lane_matches(lane)
     }
 
+    /// Every group in the payload, in the operator's order.
+    fn ordered_groups(&self) -> Vec<usize> {
+        let groups = &self.payload.groups;
+        let mut ordered: Vec<usize> = (0..groups.len()).collect();
+        ordered.sort_by_key(|&index| saved_position(&self.identity.groups, &groups[index].key));
+        ordered
+    }
+
     /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
     fn group_lane_levels(
         &self,
         included: impl Fn(&Lane) -> bool,
     ) -> Vec<(usize, Vec<(usize, u8)>)> {
         let mut groups = Vec::new();
-        for (group_index, group) in self.payload.groups.iter().enumerate() {
+        for group_index in self.ordered_groups() {
+            let group = &self.payload.groups[group_index];
             let lanes: Vec<usize> = self
                 .payload
                 .lanes
@@ -597,19 +612,26 @@ impl App {
             .map(|index| &self.payload.lanes[index])
     }
 
+    fn cursor_group_key(&self) -> Option<String> {
+        match self.cursor? {
+            Cursor::Group(index) => Some(self.payload.groups[index].key.clone()),
+            Cursor::Lane(_) => None,
+        }
+    }
+
     fn move_cursor(&mut self, delta: i64) {
-        let lanes = self.visible_lanes();
-        if lanes.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             self.cursor = None;
             return;
         }
-        let position = self
-            .cursor_lane_index()
-            .and_then(|current| lanes.iter().position(|index| *index == current))
+        let position = rows
+            .iter()
+            .position(|row| Some(row.cursor()) == self.cursor)
             .map_or(0, |position| {
-                (position as i64 + delta).rem_euclid(lanes.len() as i64) as usize
+                (position as i64 + delta).rem_euclid(rows.len() as i64) as usize
             });
-        self.cursor = Some(Cursor::Lane(lanes[position]));
+        self.cursor = Some(rows[position].cursor());
         self.ensure_cursor_row_visible();
     }
 
@@ -752,8 +774,8 @@ impl App {
             KeyCode::Char('-' | '[') => self.zoom_by(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('J') => self.move_cursor_lane(1),
-            KeyCode::Char('K') => self.move_cursor_lane(-1),
+            KeyCode::Char('J') => self.move_cursor_row(1),
+            KeyCode::Char('K') => self.move_cursor_row(-1),
             KeyCode::Enter => self.goto_peek = self.cursor_lane().is_some(),
             KeyCode::Char('f') => self.show_cursor_lane(Show::Focus),
             KeyCode::Char('a') => self.show_cursor_lane(Show::AttachTo),
@@ -898,8 +920,48 @@ impl App {
         None
     }
 
-    /// `J` (`delta > 0`) / `K` (`delta < 0`): move the cursor lane (and its deeper subtree)
-    /// down or up within its own group, enforcing the outline invariant.
+    /// `J` (`delta > 0`) / `K` (`delta < 0`): move what the cursor is on down or up.
+    fn move_cursor_row(&mut self, delta: i64) {
+        match self.cursor {
+            Some(Cursor::Group(group)) => self.move_group(group, delta),
+            _ => self.move_cursor_lane(delta),
+        }
+    }
+
+    /// Move a group past the next one on screen; groups not on screen keep their saved place.
+    fn move_group(&mut self, group: usize, delta: i64) {
+        let on_screen: Vec<usize> = self
+            .group_lane_levels(|lane| self.lane_shown(lane))
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        let neighbour = on_screen
+            .iter()
+            .position(|&index| index == group)
+            .and_then(|position| position.checked_add_signed(delta as isize))
+            .and_then(|position| on_screen.get(position));
+        let Some(&neighbour) = neighbour else {
+            return;
+        };
+
+        let mut order = self.identity.groups.clone();
+        for index in self.ordered_groups() {
+            let key = &self.payload.groups[index].key;
+            if !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        let moved = &self.payload.groups[group].key;
+        order.retain(|key| key != moved);
+        let beside = saved_position(&order, &self.payload.groups[neighbour].key);
+        order.insert(beside + usize::from(delta > 0), moved.clone());
+        self.identity.groups = order;
+        self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
+    }
+
+    /// `J` / `K` on a session: move the cursor lane (and its deeper subtree)
+    /// within its own group, enforcing the outline invariant.
     fn move_cursor_lane(&mut self, delta: i64) {
         let Some(CursorGroup {
             group: group_index,
@@ -1276,10 +1338,11 @@ impl App {
         }
     }
 
-    /// A fresh payload from the refresh tick: keep the cursor by session id and the selected
-    /// message by time, keep following.
+    /// A fresh payload from the refresh tick: keep the cursor by session id or group
+    /// key and the selected message by time, keep following.
     pub fn refresh(&mut self, payload: Payload, now_seconds: f64) {
         let cursor_sid = self.cursor_lane().map(|lane| lane.sid.clone());
+        let cursor_group = self.cursor_group_key();
         let message_at = self.selected_message().map(|edge| edge.at);
         self.payload = payload;
         self.now = self.payload.minutes(now_seconds);
@@ -1290,7 +1353,14 @@ impl App {
         }
         self.cursor = cursor_sid
             .and_then(|sid| self.payload.lanes.iter().position(|lane| lane.sid == sid))
-            .map(Cursor::Lane);
+            .map(Cursor::Lane)
+            .or_else(|| {
+                let groups = &self.payload.groups;
+                let index = groups
+                    .iter()
+                    .position(|group| Some(&group.key) == cursor_group.as_ref())?;
+                Some(Cursor::Group(index))
+            });
         self.keep_cursor_visible();
         self.message = message_at.and_then(|at| {
             self.messages()
@@ -1313,10 +1383,11 @@ impl App {
         if let Some(status) = &self.status {
             return status.clone();
         }
-        let Some(lane) = self.cursor_lane() else {
-            return "no lanes in the window".to_owned();
+        let summary = match self.cursor {
+            None => return "no lanes in the window".to_owned(),
+            Some(Cursor::Group(index)) => self.group_summary(index),
+            Some(Cursor::Lane(index)) => self.payload.lanes[index].metadata.summary(),
         };
-        let metadata = lane.metadata.summary();
         match self.selected_message() {
             Some(edge) => {
                 let (sender, receiver) = self.message_parties(edge);
@@ -1326,14 +1397,17 @@ impl App {
                     EdgeKind::Resume => " · resumed",
                 };
                 format!(
-                    "{metadata} · {} · {sender} → {receiver}{verb}: {}",
+                    "{summary} · {} · {sender} → {receiver}{verb}: {}",
                     super::clock::short_time(self.payload.timestamp(edge.at)),
                     first_line(&edge.snippet)
                 )
             }
             None => {
+                let Some(lane) = self.cursor_lane() else {
+                    return summary;
+                };
                 let messages = self.lane_messages().len();
-                let mut parts = vec![metadata];
+                let mut parts = vec![summary];
                 if let Some(host) = &lane.host {
                     parts.push(host.clone());
                 }
@@ -1348,6 +1422,22 @@ impl App {
                 parts.join(" · ")
             }
         }
+    }
+
+    fn group_summary(&self, group: usize) -> String {
+        let sessions = self
+            .rows()
+            .into_iter()
+            .find_map(|row| match row {
+                RowItem::Group { index, total } if index == group => Some(total),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let plural = if sessions == 1 { "" } else { "s" };
+        format!(
+            "{} · {sessions} session{plural}",
+            self.payload.groups[group].key
+        )
     }
 
     pub fn hint_line(&self) -> String {
@@ -1543,10 +1633,130 @@ mod tests {
             .collect();
         assert_eq!(summary, vec![(true, 0), (false, 0), (true, 1), (false, 1)]);
         assert_eq!(app.cursor, Some(Cursor::Lane(0)));
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
-        assert_eq!(app.cursor, Some(Cursor::Lane(1)));
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        for expected in [
+            Cursor::Group(1),
+            Cursor::Lane(1),
+            Cursor::Group(0),
+            Cursor::Lane(0),
+        ] {
+            app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+            assert_eq!(app.cursor, Some(expected));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Char('k')));
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+    }
+
+    /// One lane in each of `alpha`, `beta`, `gamma` and `delta`: lane and group indices agree.
+    fn four_groups() -> Payload {
+        let mut world = payload();
+        for key in ["gamma", "delta"] {
+            world.groups.push(Group {
+                key: key.into(),
+                cube: 0,
+            });
+            world.lanes.push(lane(key, key, 60.0, 500.0));
+        }
+        world
+    }
+
+    fn visible_groups(app: &App) -> Vec<&str> {
+        app.rows()
+            .into_iter()
+            .filter_map(|item| match item {
+                RowItem::Group { index, .. } => Some(app.payload.groups[index].key.as_str()),
+                RowItem::Lane(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jk_on_a_header_moves_the_whole_group() {
+        let mut app = app_with(four_groups());
+        assert_eq!(visible_groups(&app), ["alpha", "beta", "gamma", "delta"]);
+
+        app.cursor = Some(Cursor::Group(0));
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert!(!app.identity_dirty);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert!(app.identity_dirty);
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
+        assert_eq!(app.visible_lanes(), vec![1, 0, 2, 3]);
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+
+        app.cursor = Some(Cursor::Group(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "delta", "gamma"]);
+    }
+
+    #[test]
+    fn moving_a_group_keeps_the_place_of_groups_not_on_screen() {
+        let mut app = app_with(four_groups());
+        app.identity.groups = ["alpha", "absent", "beta", "gamma"]
+            .map(String::from)
+            .to_vec();
+        app.payload.lanes[1].live = false;
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(visible_groups(&app), ["alpha", "gamma", "delta"]);
+
+        app.cursor = Some(Cursor::Group(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(
+            app.identity.groups,
+            ["gamma", "alpha", "absent", "beta", "delta"]
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(
+            app.identity.groups,
+            ["alpha", "gamma", "absent", "beta", "delta"]
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_a_selected_header() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(2));
+        let mut fresh = four_groups();
+        fresh.groups.swap(0, 2);
+        app.refresh(fresh, 700.0 * 60.0);
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+
+        let mut without_gamma = four_groups();
+        without_gamma.groups.remove(2);
+        without_gamma.lanes.remove(2);
+        app.refresh(without_gamma, 700.0 * 60.0);
         assert_eq!(app.cursor, Some(Cursor::Lane(0)));
+    }
+
+    #[test]
+    fn lane_keys_do_nothing_on_a_header() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(1));
+        let before = app.identity.clone();
+        for key in "hlHLfapAmM".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.identity, before);
+        assert_eq!(app.goto, None);
+        assert!(!app.goto_peek);
+        assert_eq!(app.artifacts, None);
+        assert!(app.message_box.is_none());
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+        assert_eq!(app.status_line(), "beta · 1 session");
+    }
+
+    #[test]
+    fn a_loaded_order_starts_on_its_first_lane() {
+        let mut app = app_with(four_groups());
+        app.load_identity(IdentityStore {
+            groups: vec!["gamma".into()],
+            ..IdentityStore::default()
+        });
+        assert_eq!(visible_groups(&app), ["gamma", "alpha", "beta", "delta"]);
+        assert_eq!(app.cursor, Some(Cursor::Lane(2)));
     }
 
     #[test]
@@ -1636,7 +1846,7 @@ mod tests {
     #[test]
     fn enter_requests_a_jump_and_a_notice_lasts_one_key() {
         let mut app = app();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(app.goto_peek);
         assert_eq!(app.goto, None);
@@ -1653,13 +1863,13 @@ mod tests {
         assert_eq!(app.notice, None);
         assert_eq!(app.goto, None);
         assert!(!app.goto_peek);
-        assert!(app.status_line().contains("one"));
+        assert_eq!(app.status_line(), "beta · 1 session");
     }
 
     #[test]
     fn refresh_keeps_cursor_and_message() {
         let mut app = app();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Tab));
         let selected_at = app.selected_message().unwrap().at;
         let mut next = payload();
