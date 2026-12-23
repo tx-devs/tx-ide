@@ -71,9 +71,9 @@ exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/sh PATH='{home}/bin:/usr/bi
         shim_path_in(&self.home().join("bin"), &[("tx", HOST_TX)]);
     }
 
-    /// A tx that starts, but fails whatever it is asked, as with a broken configuration.
-    fn break_tx(&self) {
-        shim_path_in(&self.home().join("bin"), &[("tx", "echo broken >&2; exit 1")]);
+    /// Puts a tx on the host that does `script` whatever it is asked.
+    fn replace_tx(&self, script: &str) {
+        shim_path_in(&self.home().join("bin"), &[("tx", script)]);
     }
 
     fn remove_tx(&self) {
@@ -101,6 +101,28 @@ exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/sh PATH='{home}/bin:/usr/bi
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    fn cache_the_agent(&self) {
+        assert!(self.run(&["_remote-sync", "--host", "rbox"]).status.success());
+        assert!(self.cached_agents().contains("worker"));
+    }
+
+    /// Runs a watcher until its first sync is done, after ending the one that runs now: that one may
+    /// have started before the host's tx was replaced.
+    fn let_a_new_watcher_catch_up(&self) {
+        self.run(&["remote", "disconnect", "rbox"]);
+        let lock = self.remote_file("rbox", ".watch.lock");
+        assert!(self.local.wait_for(10, || {
+            std::fs::File::open(&lock).is_ok_and(|file| file.try_lock().is_ok())
+        }));
+        assert!(!self.is_watched());
+        let mut watcher = self.start_watcher("rbox");
+        let watched = self.becomes_watched();
+        // SAFETY: the watcher is a child of this test that is not reaped yet.
+        unsafe { libc::kill(watcher.id() as libc::pid_t, libc::SIGTERM) };
+        watcher.wait().unwrap();
+        assert!(watched);
     }
 
     /// The control socket of every ssh session so far.
@@ -193,31 +215,39 @@ fn a_host_that_loses_its_tx_keeps_its_cached_agents() {
     assert!(host.cached_agents().contains("worker"));
 }
 
+const NO_AGENTS: &str = r#"case "$*" in *--json*) echo '[]' ;; esac"#;
+
 #[test]
 fn a_host_whose_tx_fails_keeps_its_cached_agents() {
     tx_tests::require_tmux!();
+    for failing in ["echo broken >&2; exit 1", "kill -KILL $$"] {
+        let host = Host::new();
+        host.cache_the_agent();
+        host.replace_tx(failing);
+
+        assert!(!host.run(&["_remote-sync", "--host", "rbox"]).status.success(), "{failing}");
+        assert!(host.cached_agents().contains("worker"), "{failing}: emptied by the sync");
+        assert_eq!(host.reason("rbox"), None, "{failing}: tx is there, it only fails");
+
+        host.let_a_new_watcher_catch_up();
+        assert!(host.cached_agents().contains("worker"), "{failing}: emptied by the watcher");
+    }
+}
+
+#[test]
+fn a_host_without_agents_empties_its_cached_agents() {
+    tx_tests::require_tmux!();
     let host = Host::new();
+    host.cache_the_agent();
+    host.replace_tx(NO_AGENTS);
     assert!(host.run(&["_remote-sync", "--host", "rbox"]).status.success());
-    host.break_tx();
+    assert!(!host.cached_agents().contains("worker"), "kept by the sync");
 
-    let output = host.run(&["_remote-sync", "--host", "rbox"]);
-    assert!(stderr(&output).contains("broken"), "{output:?}");
-    assert!(host.cached_agents().contains("worker"), "emptied by the sync");
-
-    // The watcher that the sync started may be the one from before tx broke.
-    host.run(&["remote", "disconnect", "rbox"]);
-    let lock = host.remote_file("rbox", ".watch.lock");
-    assert!(host.local.wait_for(10, || {
-        std::fs::File::open(&lock).is_ok_and(|file| file.try_lock().is_ok())
-    }));
-    assert!(!host.is_watched());
-    let mut watcher = host.start_watcher("rbox");
-    let watched = host.becomes_watched();
-    // SAFETY: the watcher is a child of this test that is not reaped yet.
-    unsafe { libc::kill(watcher.id() as libc::pid_t, libc::SIGTERM) };
-    watcher.wait().unwrap();
-    assert!(watched);
-    assert!(host.cached_agents().contains("worker"), "emptied by the watcher");
+    host.install_tx();
+    host.cache_the_agent();
+    host.replace_tx(NO_AGENTS);
+    host.let_a_new_watcher_catch_up();
+    assert!(!host.cached_agents().contains("worker"), "kept by the watcher");
 }
 
 #[test]
