@@ -1240,6 +1240,10 @@ impl App {
             KeyCode::Char(character) => self.search.push(character),
             _ => {}
         }
+        // A search is for a session: leave the header for the first match.
+        if !self.search.is_empty() && matches!(self.cursor, Some(Cursor::Group(_))) {
+            self.cursor = self.first_lane();
+        }
         self.keep_cursor_visible();
         let height = usize::from(self.geometry.lanes.height.max(1));
         self.row_scroll = self
@@ -1746,6 +1750,19 @@ mod tests {
         assert!(app.message_box.is_none());
         assert_eq!(app.cursor, Some(Cursor::Group(1)));
         assert_eq!(app.status_line(), "beta · 1 session");
+    }
+
+    #[test]
+    fn a_search_from_a_header_lands_on_the_first_match() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert_eq!(app.cursor, Some(Cursor::Group(2)));
+        for character in "gamma".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.cursor, Some(Cursor::Lane(2)));
     }
 
     #[test]
