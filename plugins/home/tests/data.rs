@@ -205,11 +205,11 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
         .tempdir_in("/tmp")
         .unwrap();
     let mut config = CoreConfig::new(tx_core::Directories::under(dir.path().join("state")));
-    for entry in ["studio", "studio-test"] {
-        config
-            .remotes
-            .insert(entry.to_owned(), RemoteHost::new("studio.example"));
-    }
+    let everyday = RemoteHost::new("studio.example");
+    let mut test = everyday.clone();
+    test.appname = Some("my-test".to_owned());
+    config.remotes.insert("studio".to_owned(), everyday);
+    config.remotes.insert("studio-test".to_owned(), test);
     let mut core = TxCore::open(config).unwrap();
     core.plug(
         vec![Box::new(HomePlugin), Box::new(Remote)],
@@ -241,19 +241,27 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
     }
 
     let gathered = context(&core, &Ui::from_core(&core), &mut ProjectCache::new(), None).unwrap();
-    let groups: Vec<(&str, &str)> = gathered
+    let groups: Vec<(&str, &str, &str)> = gathered
         .agents
         .iter()
         .map(|agent| {
             let group = &gathered.projects[agent.project];
-            (group.name.as_str(), agent.name.as_str())
+            (
+                group.name.as_str(),
+                group.path.to_str().unwrap(),
+                agent.name.as_str(),
+            )
         })
         .collect();
     assert_eq!(
         groups,
         [
-            ("studio", "studio:worker"),
-            ("studio-test", "studio-test:worker")
+            ("studio", "remote://studio.example", "studio:worker"),
+            (
+                "studio-test",
+                "remote://studio.example · my-test",
+                "studio-test:worker"
+            ),
         ]
     );
 }

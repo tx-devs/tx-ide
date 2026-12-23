@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use tx_core::{LlmEngineState, WaitingOn};
 
 /// A repository's main checkout: its directory name and path. Or the agents of one `remotes:`
-/// entry: its name and `remote://<ssh target>`, which several entries may share.
+/// entry: its name and `remote://<ssh target>[ · <appname>]`, which several entries may share.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub name: String,
