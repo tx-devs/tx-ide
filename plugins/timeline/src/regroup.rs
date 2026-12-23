@@ -1,16 +1,18 @@
 //! Moves sessions to another group in their records, so everything that shows groups follows.
 //!
 //! The first tag names a session's group. An override, its own or inherited from the session that
-//! spawned it, beats the tag: `ext.edit.group` everywhere, `ext.artifacts.group` (`tx group`) in
-//! the graph and the artifacts. Where one would still win, the session gets its own
-//! `ext.edit.group`, which beats them all.
-
-use std::collections::HashMap;
+//! spawned it, beats the tag: `ext.edit.group` everywhere, `ext.artifacts.group` (`tx group`) only
+//! in the graph and the artifacts. Where one would still win, the session gets its own under the
+//! same key, and no other: sessions that inherit from it would follow a new one.
 
 use serde_json::{Value, json};
 use tx_core::{Agent, AgentId, CoreError, TxCore};
 
 use crate::model::{ARTIFACTS_OVERRIDE, EDIT_OVERRIDE, group_by_overrides, load_sessions};
+
+/// The override keys, the stronger first. The timeline honours the first one only, the graph and
+/// the artifacts both.
+const OVERRIDES: [&str; 2] = [EDIT_OVERRIDE, ARTIFACTS_OVERRIDE];
 
 /// The sessions to move, as the timeline asked for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,14 +35,16 @@ pub fn write(core: &TxCore, regroup: &Regroup) -> Result<(), String> {
             .ok_or_else(|| format!("no session {sid}"))?;
         let before = sessions[index].clone();
         sessions[index].tags = retagged(&before.tags, &regroup.from, &regroup.to);
-        if !resolves_to(&sessions[index], &sessions, &regroup.to) {
-            set_group(
-                sessions[index]
-                    .ext
-                    .entry(EDIT_OVERRIDE.to_owned())
-                    .or_insert(Value::Null),
-                &regroup.to,
-            );
+        for (position, key) in OVERRIDES.iter().enumerate() {
+            let by_id = sessions
+                .iter()
+                .map(|session| (session.id.as_str(), session))
+                .collect();
+            let group = group_by_overrides(&sessions[index], &by_id, &OVERRIDES[..=position]);
+            if group != regroup.to {
+                let ext = &mut sessions[index].ext;
+                set_group(ext.entry((*key).to_owned()).or_default(), &regroup.to);
+            }
         }
         changes.push((before, sessions[index].clone()));
     }
@@ -66,26 +70,12 @@ fn retagged(tags: &[String], from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether both cascades, the timeline's and the graph's, put `session` in `group`.
-fn resolves_to(session: &Agent, sessions: &[Agent], group: &str) -> bool {
-    let by_id: HashMap<&str, &Agent> = sessions
-        .iter()
-        .map(|session| (session.id.as_str(), session))
-        .collect();
-    [
-        &[EDIT_OVERRIDE][..],
-        &[EDIT_OVERRIDE, ARTIFACTS_OVERRIDE][..],
-    ]
-    .iter()
-    .all(|overrides| group_by_overrides(session, &by_id, overrides) == group)
-}
-
-fn set_group(edit: &mut Value, group: &str) {
-    match edit.as_object_mut() {
+fn set_group(ext: &mut Value, group: &str) {
+    match ext.as_object_mut() {
         Some(object) => {
             object.insert("group".to_owned(), group.into());
         }
-        None => *edit = json!({ "group": group }),
+        None => *ext = json!({ "group": group }),
     }
 }
 
@@ -95,10 +85,12 @@ fn save(core: &TxCore, before: &Agent, after: &Agent) -> Result<(), CoreError> {
     if after.tags != before.tags {
         core.set_agent_tags(id, after.tags.clone())?;
     }
-    let edit = after.ext.get(EDIT_OVERRIDE);
-    if edit != before.ext.get(EDIT_OVERRIDE) {
-        let edit = edit.cloned().unwrap_or(Value::Null);
-        core.update_ext(id, EDIT_OVERRIDE, |value| *value = edit)?;
+    for key in OVERRIDES {
+        let ext = after.ext.get(key);
+        if ext != before.ext.get(key) {
+            let ext = ext.cloned().unwrap_or_default();
+            core.update_ext(id, key, |value| *value = ext)?;
+        }
     }
     Ok(())
 }
@@ -190,7 +182,7 @@ mod tests {
                 .unwrap();
             (
                 session_group(session, &by_id),
-                group_by_overrides(session, &by_id, &[EDIT_OVERRIDE, ARTIFACTS_OVERRIDE]),
+                group_by_overrides(session, &by_id, &OVERRIDES),
             )
         }
     }
@@ -249,6 +241,25 @@ mod tests {
             assert_eq!(world.groups("own"), both("beta"), "own ext.{key}");
             assert_eq!(world.record("own").ext[key]["kept"], 1);
         }
+    }
+
+    /// The timeline ignores `tx group`, so answering it with `ext.edit.group` would make every
+    /// session that inherits from the moved one follow on screen.
+    #[test]
+    fn a_tx_group_override_does_not_drag_a_child_that_stays() {
+        let world = World::new(&[
+            (
+                "boss",
+                &["alpha"],
+                None,
+                json!({"artifacts": {"group": "alpha"}}),
+            ),
+            ("child", &["gamma"], Some("boss"), json!({})),
+        ]);
+        world.move_to(&["boss"], "alpha", "beta").unwrap();
+        assert_eq!(world.groups("boss"), both("beta"));
+        assert_eq!(world.groups("child").0, "gamma");
+        assert!(!world.record("boss").ext.contains_key("edit"));
     }
 
     #[test]
