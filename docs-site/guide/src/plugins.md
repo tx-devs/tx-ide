@@ -434,7 +434,9 @@ with, else the `area` of a name like `area:core`. An issue with two values is in
 with none in the last; columns without issues are not drawn, so a query also decides which columns
 there are (`is:open` leaves out Done). Columns that do not fit scroll sideways with h and l. Esc
 clears the query, then the field: the plain board. `board fields` (`F`) lists every field a query
-and `--by` can name, with an example and the counts, those no issue uses in grey.
+and `--by` can name, with an example and the counts, those no issue uses in grey. The plugin also
+gives the `tx-assistant` the skill `tx-board`, so it can open a board for a request like "show me the
+open bugs by area"; with the plugin off, the assistant does not have it.
 
 `L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,

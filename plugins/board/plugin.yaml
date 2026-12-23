@@ -33,3 +33,5 @@ verbs:
 
 resources:
   - keys/board.tmux
+  - harness/agents/tx-assistant.d/board.md
+  - harness/skills/tx-board/SKILL.md
