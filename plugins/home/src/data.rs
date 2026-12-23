@@ -135,7 +135,7 @@ pub fn context(
         let remote_project_path = PathBuf::from(format!("remote://{remote_ssh}"));
         let project = match projects
             .iter()
-            .position(|project| project.path == remote_project_path)
+            .position(|project| project.name == entry.host && project.path == remote_project_path)
         {
             Some(index) => index,
             None => {
