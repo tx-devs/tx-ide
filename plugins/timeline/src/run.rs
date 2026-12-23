@@ -35,8 +35,8 @@ use tx_core::{CoreError, TxCore};
 use super::app::App;
 use super::focus::{self, FocusEntry, FocusPublisher};
 use super::identity::IdentityStore;
-use super::regroup::Mover;
 use super::model::{Builder, Payload, load_sessions, transcripts};
+use super::regroup::Mover;
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
 

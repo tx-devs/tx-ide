@@ -317,21 +317,29 @@ mod tests {
     fn a_failed_write_restores_the_records_already_written() {
         let mut world = World::new(&[
             ("one", &["alpha"], None, json!({"edit": {"group": "alpha"}})),
+            (
+                "grouped",
+                &["alpha"],
+                None,
+                json!({"artifacts": {"group": "alpha"}}),
+            ),
             ("two", &["alpha"], Some("one"), json!({})),
         ]);
         let locked = world.folder("two");
         fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
-        let outcome = world.move_to(&["one", "two"], "alpha", "beta");
+        let outcome = world.move_to(&["one", "grouped", "two"], "alpha", "beta");
         fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
 
         let report = outcome.unwrap_err();
         assert!(report.starts_with("two: "), "{report}");
         assert!(!report.contains("not restored"), "{report}");
-        for name in ["one", "two"] {
+        for name in ["one", "grouped", "two"] {
             assert_eq!(world.record(name).tags, ["alpha"]);
             assert_eq!(world.groups(name), both("alpha"));
         }
-        assert_eq!(world.record("one").ext["edit"], json!({"group": "alpha"}));
+        let alpha = json!({"group": "alpha"});
+        assert_eq!(world.record("one").ext["edit"], alpha);
+        assert_eq!(world.record("grouped").ext["artifacts"], alpha);
     }
 
     /// Two records of one name with no transcript share a lane, which shows the group of one.
