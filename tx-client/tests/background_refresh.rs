@@ -102,7 +102,9 @@ fn dead_children() -> usize {
 
 /// Whether the refresh that dated `stamp` has ended.
 fn is_unlocked(stamp: &Path) -> bool {
-    std::fs::File::open(stamp).unwrap().try_lock().is_ok()
+    let file = std::fs::File::open(stamp).unwrap();
+    // Closing the file is not enough: a program that another test is starting may hold a copy.
+    file.try_lock().is_ok() && file.unlock().is_ok()
 }
 
 fn set_age(stamp: &Path, modified: SystemTime) {
