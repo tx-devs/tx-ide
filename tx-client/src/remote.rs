@@ -418,7 +418,9 @@ pub fn remove_host_cache(directory: &Path, host: &str) {
     let _ = std::fs::remove_dir_all(directory.join(host));
 }
 
-fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `destination` in one step, with the directories it needs: a reader sees the old content or
+/// the new, never a part.
+pub fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }

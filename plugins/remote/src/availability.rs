@@ -2,12 +2,12 @@
 //! can say why. ssh works there, so nothing about the connection tells.
 
 use tx_client::remote::{
-    ensure_artifact_watcher, stop_artifact_watcher, unavailable_path, watch_connected_path,
+    atomic_write_bytes, ensure_artifact_watcher, stop_artifact_watcher, unavailable_path,
+    watch_connected_path,
 };
 use tx_core::TxCore;
 
 use crate::ssh::SshError;
-use crate::verbs::atomic_write;
 
 /// Passes on what a command on `host_name` gave, and remembers what it says about tx there. An
 /// error of tx itself also shows that tx runs; a host that can't be reached shows nothing.
@@ -29,9 +29,10 @@ pub fn noted<T>(
 }
 
 /// Remembers that tx can't run on `host_name`. A watcher that still runs there ends, since it needs
-/// tx for every event, and the next one catches up on what it missed.
+/// tx for every event, and the next one catches up on what it missed. When the watcher itself calls
+/// this, the signal is its own and only confirms that it ends.
 pub fn record(core: &TxCore, host_name: &str, reason: &str) {
-    let _ = atomic_write(&unavailable_path(core, host_name), reason.as_bytes());
+    let _ = atomic_write_bytes(&unavailable_path(core, host_name), reason.as_bytes());
     stop_artifact_watcher(core, host_name);
     let _ = std::fs::remove_file(watch_connected_path(core, host_name));
 }

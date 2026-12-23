@@ -7,9 +7,9 @@ use std::time::Duration;
 use serde_json::json;
 use tx_client::remote::{
     FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_OPEN_VERB,
-    REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, cache_directory, ensure_artifact_watcher,
-    extension_of, is_valid_artifact_id, parse_remote_artifact_bound, read_artifacts_mirror_state,
-    remote_artifact_record_path, remote_artifacts_cache_directory,
+    REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, atomic_write_bytes, cache_directory,
+    ensure_artifact_watcher, extension_of, is_valid_artifact_id, parse_remote_artifact_bound,
+    read_artifacts_mirror_state, remote_artifact_record_path, remote_artifacts_cache_directory,
     remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path,
     watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
@@ -258,7 +258,7 @@ impl Verb for RemoteArtifactWatchVerb {
 
         let pid_path = watch_pid_path(core, host_name);
         let connected_path = watch_connected_path(core, host_name);
-        let _ = atomic_write(&pid_path, format!("{}\n", std::process::id()).as_bytes());
+        let _ = atomic_write_bytes(&pid_path, format!("{}\n", std::process::id()).as_bytes());
 
         let mut backoff_seconds: u64 = 1;
         'watch: while !watch_stop::requested() && lock_path.exists() {
@@ -304,7 +304,7 @@ impl Verb for RemoteArtifactWatchVerb {
                             state.synced_at = tx_core::events::now();
                             let _ = write_artifacts_mirror_state(core, host_name, &state);
                             availability::clear(core, host_name);
-                            let _ = atomic_write(&connected_path, b"1\n");
+                            let _ = atomic_write_bytes(&connected_path, b"1\n");
                             Ui::from_core(core).refresh_labels();
                             synced_once = true;
                             backoff_seconds = 1;
@@ -481,7 +481,7 @@ impl Verb for RemoteArtifactFetchVerb {
                     .to_owned();
                 let extension = extension_of(&filename);
                 let local_path = artifact_directory.join(format!("current{extension}"));
-                atomic_write(&local_path, &content)
+                atomic_write_bytes(&local_path, &content)
                     .map_err(|error| VerbError::Failed(format!("write cache: {error}")))?;
                 let fetched = FetchedRemoteArtifact {
                     host: host_name.to_owned(),
@@ -494,12 +494,12 @@ impl Verb for RemoteArtifactFetchVerb {
                 };
                 let encoded_meta = serde_json::to_vec(&fetched)
                     .map_err(|error| VerbError::Failed(error.to_string()))?;
-                atomic_write(&meta_path, &encoded_meta)
+                atomic_write_bytes(&meta_path, &encoded_meta)
                     .map_err(|error| VerbError::Failed(format!("write meta: {error}")))?;
-                atomic_write(&stamp_path, stamp.as_bytes())
+                atomic_write_bytes(&stamp_path, stamp.as_bytes())
                     .map_err(|error| VerbError::Failed(format!("write stamp: {error}")))?;
                 if let Ok(encoded_record) = serde_json::to_vec_pretty(&record) {
-                    let _ = atomic_write(
+                    let _ = atomic_write_bytes(
                         &remote_artifact_record_path(core, host_name, &fetched.id),
                         &encoded_record,
                     );
@@ -517,19 +517,6 @@ impl Verb for RemoteArtifactFetchVerb {
 fn read_cached_meta(path: &Path) -> Option<FetchedRemoteArtifact> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-pub(crate) fn atomic_write(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file_name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    let temporary = destination.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, destination)
 }
 
 fn resolve_host<'a>(core: &'a TxCore, host_name: &str) -> Result<&'a RemoteHost, VerbError> {

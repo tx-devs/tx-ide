@@ -323,10 +323,11 @@ pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<
         .output()
         .map_err(SshError::Spawn)?;
     match output.status.code() {
-        Some(NOT_EXECUTABLE | NOT_FOUND | TX_UNAVAILABLE) => {
-            Err(unavailable(host_name, &output.stderr))
+        // Only here is the program that can't run certainly tx.
+        Some(NOT_EXECUTABLE | NOT_FOUND) => Err(unavailable(host_name, &output.stderr)),
+        Some(TX_UNAVAILABLE | SSH_CONNECTION_FAILED) | None => {
+            Err(remote_command_error(host_name, &output))
         }
-        Some(SSH_CONNECTION_FAILED) | None => Err(remote_command_error(host_name, &output)),
         _ => Ok(output),
     }
 }
@@ -1210,15 +1211,15 @@ impl ArtifactWatcher {
     pub fn next_event(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
         match read_next_sync_event(&self.host_name, &mut self.events)? {
             Some(event) => Ok(Some(event)),
-            None => self.end(),
+            None => self.end().map(|()| None),
         }
     }
 
-    fn end(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
+    fn end(&mut self) -> Result<(), SshError> {
         watch_stop::release();
         let status = self.session.wait().map_err(SshError::Spawn)?;
         if status.code() != Some(TX_UNAVAILABLE) {
-            return Ok(None);
+            return Ok(());
         }
         // One read has all of it. Reading to the end could wait for a proxy command of the shared
         // connection, which keeps stderr open.
