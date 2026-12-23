@@ -805,7 +805,10 @@ impl App {
             return;
         }
         let count = self.count.take();
-        if let KeyCode::Char(character) = key.code
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(character) = key.code
             && let Some(digit) = character.to_digit(10)
             && (digit > 0 || count.is_some())
         {
@@ -2027,6 +2030,16 @@ mod tests {
         assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
         press(&mut app, "/12");
         assert_eq!(app.search, "12");
+    }
+
+    /// Terminals send Ctrl-] as Ctrl-5.
+    #[test]
+    fn a_digit_with_ctrl_or_alt_is_no_count() {
+        let mut app = app_with(four_groups());
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('5'), modifiers));
+            assert_eq!(app.count, None);
+        }
     }
 
     #[test]
