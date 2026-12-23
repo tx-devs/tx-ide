@@ -233,10 +233,7 @@ mod tests {
 
     const RAW: &str = "HTTP/1.0 404 Not Found\r\nServer: x\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"error\": \"nope\"}";
 
-    const PACK_SERVER: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/packs/python/skeleton/server.py"
-    );
+    const SKELETON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/packs/python/skeleton");
 
     fn check(toml: &str) -> HttpCheck {
         toml::from_str(&format!("label = \"l\"\npath = \"/\"\n{toml}")).unwrap()
@@ -356,9 +353,9 @@ mod tests {
             "env".into(),
             format!("PYTHONPATH={}", slow_dns.path().display()),
             "python3".into(),
-            PACK_SERVER.into(),
+            "server.py".into(),
         ];
-        let server = Server::start(&run, Path::new("."), None).unwrap();
+        let server = Server::start(&run, Path::new(SKELETON), None).unwrap();
         let response = request(server.port, "GET", "/", None).unwrap();
         assert_eq!(
             (response.status, response.body.as_str()),
@@ -378,11 +375,11 @@ mod tests {
             "sh".into(),
             "-c".into(),
             format!(
-                "sleep 60 & echo $! > '{}' ; exec python3 '{PACK_SERVER}'",
+                "sleep 60 & echo $! > '{}' ; exec python3 server.py",
                 pid_path.display()
             ),
         ];
-        let server = Server::start(&run, dir.path(), None).unwrap();
+        let server = Server::start(&run, Path::new(SKELETON), None).unwrap();
         let grandchild_pid: i32 = std::fs::read_to_string(&pid_path)
             .unwrap()
             .trim()
