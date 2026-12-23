@@ -1021,14 +1021,16 @@ fn stop_remote_agent(
     let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
         return Ok(2);
     };
-    let agent_id = ssh::show_agent(host_name, &host, agent)
-        .map_err(|error| VerbError::Failed(error.to_string()))?
-        .id;
-    let status = forward_verb(core, io, host_name, &host, &["stop", agent_id.as_str()])?;
-    if status == 0 {
-        proxy::close(&Ui::from_core(core), agent_id.as_str());
+    let record = ssh::show_agent(host_name, &host, agent)
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
+    if record.state != LlmEngineState::Ended {
+        let status = forward_verb(core, io, host_name, &host, &["stop", record.id.as_str()])?;
+        if status != 0 {
+            return Ok(status);
+        }
     }
-    Ok(status)
+    proxy::close(&Ui::from_core(core), record.id.as_str());
+    Ok(0)
 }
 
 fn forward_verb(
