@@ -309,9 +309,10 @@ impl Ctx<'_, '_> {
                 let content = read_file(path)?;
                 let filename = path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
-                if kind == "html" {
-                    let filename = filename.expect("a file has a name");
+                    .expect("a file has a name")
+                    .to_string_lossy()
+                    .into_owned();
+                let kind = if kind == "html" {
                     let extension = path
                         .extension()
                         .map(|extension| extension.to_string_lossy());
@@ -323,29 +324,26 @@ impl Ctx<'_, '_> {
                             "an html artifact is a .html or .htm file, not {filename}"
                         )));
                     }
-                    let artifact = try_outcome!(self.artifacts.create_with_kind(
-                        &actor,
-                        Kind::Html,
-                        &content,
-                        title,
-                        filename,
-                        group,
-                    ));
-                    self.print(&format!(
+                    Kind::Html
+                } else {
+                    Kind::Document {
+                        file: filename.clone(),
+                    }
+                };
+                let artifact = try_outcome!(
+                    self.artifacts
+                        .create_with_kind(&actor, kind, &content, title, filename, group)
+                );
+                let created = if artifact.kind == Kind::Html {
+                    format!(
                         "Created html artifact {} ({})",
                         artifact.id,
                         self.artifacts.url(&artifact)
-                    ))?;
+                    )
                 } else {
-                    let artifact = try_outcome!(
-                        self.artifacts
-                            .create(&actor, &content, title, filename, group)
-                    );
-                    self.print(&format!(
-                        "Created artifact {} ({})",
-                        artifact.id, artifact.filename
-                    ))?;
-                }
+                    format!("Created artifact {} ({})", artifact.id, artifact.filename)
+                };
+                self.print(&created)?;
             }
             "diff" => {
                 try_outcome!(positionals(&args, 0, 0));

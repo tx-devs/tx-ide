@@ -15,6 +15,8 @@
 //! session: the artifact's most recent live non-`user` toucher, else its creator, else the view's
 //! parent agent; in another view, to its parent agent.
 
+use std::fmt::Display;
+
 use tx_client::remote::{
     RemoteAgentArtifacts, RemoteArtifactSummary, parse_remote_artifact_bound, proxy_session_name,
     remote_artifact_bound,
@@ -812,9 +814,7 @@ impl Nav<'_> {
                     let opened = self
                         .artifacts
                         .open_in_browser(&artifact, &record.id.to_string());
-                    return Ok(
-                        self.browser_opened(client, opened.map_err(|error| error.to_string()))
-                    );
+                    return Ok(self.browser_opened(client, opened));
                 }
                 if let Kind::Other { kind, .. } = &artifact.kind {
                     let Some(shown) =
@@ -888,9 +888,7 @@ impl Nav<'_> {
                 if fetched.kind == Kind::Html.name() {
                     let url = kinds::file_url(&fetched.local_path);
                     let opened = kinds::open_in_browser(&url).map(|()| url);
-                    return Ok(
-                        self.browser_opened(client, opened.map_err(|error| error.to_string()))
-                    );
+                    return Ok(self.browser_opened(client, opened));
                 }
                 let tags = self.remote_agent_tags(host, agent);
                 views::open_remote(
@@ -910,10 +908,10 @@ impl Nav<'_> {
 
     /// An html artifact has no view to show: report the URL the browser was given, or why the
     /// opener failed, on the client's status line.
-    fn browser_opened(&self, client: &str, opened: Result<String, String>) -> i32 {
+    fn browser_opened(&self, client: &str, opened: Result<String, impl Display>) -> i32 {
         let (message, code) = match opened {
             Ok(url) => (format!("opened in the browser: {url}"), 0),
-            Err(error) => (error, 1),
+            Err(error) => (error.to_string(), 1),
         };
         self.ui
             .display_status(client, &format!("{}: {message}", self.label()));

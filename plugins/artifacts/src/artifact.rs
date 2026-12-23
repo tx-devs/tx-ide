@@ -52,7 +52,7 @@ pub enum Kind {
         repository: Option<PathBuf>,
     },
     /// A hand-edited HTML page, versioned like a document; it opens in the browser on its
-    /// working copy `current.html` rather than in a view.
+    /// working copy rather than in a view.
     Html,
     /// A kind another plugin owns; `facts` are its subfields, kept as written.
     #[serde(untagged)]

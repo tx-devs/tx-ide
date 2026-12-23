@@ -226,26 +226,22 @@ pub fn file_url(path: &Path) -> String {
     url
 }
 
-/// Open `url` with the browser opener (`tx_client::browser`), waiting for the opener (not the
-/// browser) to exit; its stderr is the error when it fails.
+/// Open `url` with the browser opener (`tx_client::browser`), waiting for the opener to exit.
+/// Its stderr is discarded rather than piped: a browser the opener starts inherits the pipe, and
+/// reading it would wait for that browser to quit.
 pub fn open_in_browser(url: &str) -> Result<(), KindError> {
-    let output = tx_client::browser::command(url)
-        .output()
-        .map_err(|error| KindError::Browser {
-            url: url.to_owned(),
-            detail: error.to_string(),
-        })?;
-    if output.status.success() {
+    let failed = |detail: String| KindError::Browser {
+        url: url.to_owned(),
+        detail,
+    };
+    let status = tx_client::browser::command(url)
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| failed(error.to_string()))?;
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(KindError::Browser {
-        url: url.to_owned(),
-        detail: match stderr.trim() {
-            "" => output.status.to_string(),
-            detail => detail.to_owned(),
-        },
-    })
+    Err(failed(format!("the opener {status}")))
 }
 
 /// Open a document or a saved patch directly, without creating a checkout.
