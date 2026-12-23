@@ -11,7 +11,7 @@ settings:
 
 verbs:
   - name: board
-    usage: "board [--repo OWNER/NAME] [--cwd DIR] [--snapshot]   the GitHub issue board of a checkout (q quits)"
+    usage: "board [fields] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name"
     bin: tx-board
     args: [board]
   - name: _board-resident
@@ -27,7 +27,7 @@ verbs:
     bin: tx-board
     args: [_board-attach]
   - name: _board-json
-    usage: "_board-json [--repo OWNER/NAME] [--cwd DIR] [--query Q]   the board as JSON (internal)"
+    usage: "_board-json [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD]   the board as JSON (internal)"
     bin: tx-board
     args: [_board-json]
 

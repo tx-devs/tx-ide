@@ -1,5 +1,6 @@
-//! Drawing the board: a header, the three columns, the detail drawer of the selected card and a
-//! footer of keys (or the query being typed, or the notice); the label picker over it all.
+//! Drawing the board: a header, the columns, the detail drawer of the selected card and a footer
+//! of keys (or the query being typed, the notice, what is wrong with the query); the label picker
+//! over it all, or the field list in place of the columns and the drawer.
 //! Labels wear GitHub's own colours; everything else goes through the tx palette.
 
 use ratatui::Frame;
@@ -13,13 +14,15 @@ use tx_client::theme::{ColorDepth, Role, active};
 use tx_core::LlmEngineState;
 
 use super::app::{App, Picker};
-use super::github::{Failure, Issue, age, rgb_of};
-use super::model::{Card, CardAgent, ColumnKind};
+use super::fields::{COMBINING, Field};
+use super::github::{Failure, Issue, QUERY_LIMIT, age, rgb_of};
+use super::model::{By, Card, CardAgent, Column};
 
-/// Each card takes two rows: the number and title, then labels and agents.
-pub const CARD_ROWS: u16 = 2;
-const KEYS: &str =
-    "j/k h/l move  / filter  L labels  s start agent  Enter show agent  ? all keys  q quit";
+/// Columns narrower than this scroll sideways instead.
+const COLUMN_WIDTH: u16 = 28;
+/// In a column narrower than this inside, a long title takes a second row.
+const WRAP_WIDTH: usize = 34;
+const KEYS: &str = "j/k h/l move  / query  b columns by  F fields  L labels  s start agent  Enter show agent  ? all keys  q quit";
 
 fn accent() -> Style {
     active().style(Role::Accent)
@@ -110,26 +113,37 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         .min(body.height.saturating_sub(4));
     let [columns, drawer] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(drawer_rows)]).areas(body);
-    let visible = usize::from(columns.height.saturating_sub(2) / CARD_ROWS);
-    app.keep_cursor_visible(visible);
+    let shown = app
+        .board
+        .columns
+        .len()
+        .min(usize::from(columns.width / COLUMN_WIDTH).max(1));
+    app.keep_column_visible(shown);
 
-    frame.render_widget(header_line(app, header.width), header);
-    if let Some(problem) = &app.problem {
-        draw_problem(problem, columns, frame);
+    frame.render_widget(header_line(app, shown, header.width), header);
+    if app.listing_fields {
+        draw_fields(app, body, frame);
     } else {
-        let thirds = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(columns);
-        for (index, kind) in ColumnKind::ALL.into_iter().enumerate() {
-            draw_column(app, kind, thirds[index], frame);
+        if let Some(problem) = &app.problem {
+            draw_problem(problem, columns, frame);
+        } else if app.board.columns.is_empty() {
+            draw_nothing(app, columns, frame);
+        } else {
+            let areas =
+                Layout::horizontal(vec![Constraint::Ratio(1, shown as u32); shown]).split(columns);
+            for (offset, area) in areas.iter().enumerate() {
+                draw_column(app, app.first_column + offset, *area, frame);
+            }
         }
+        draw_drawer(app, drawer, frame);
     }
-    draw_drawer(app, drawer, frame);
     frame.render_widget(footer_line(app, footer.width), footer);
     if let Some(picker) = app.picker.as_mut() {
         draw_picker(picker, body, frame);
     }
 }
 
-fn header_line(app: &App, width: u16) -> Line<'static> {
+fn header_line(app: &App, shown: usize, width: u16) -> Line<'static> {
     let fetched = match (app.refreshing, app.fetched_at) {
         (true, _) => "refreshing…".to_owned(),
         (false, Some(at)) => format!("refreshed {}", ago(app.now - at)),
@@ -144,23 +158,52 @@ fn header_line(app: &App, width: u16) -> Line<'static> {
         Span::styled(app.board.repository.slug(), text()),
         Span::styled(format!("   {fetched}"), dim()),
     ];
-    if !app.query.is_empty() {
-        let room = usize::from(width).saturating_sub(
-            spans
-                .iter()
-                .map(|span| span.content.chars().count())
-                .sum::<usize>()
-                + 3,
-        );
-        let hidden = format!("  ({} hidden, Esc clears)", app.board.hidden);
-        let query = truncate(
-            &app.query.text,
-            room.saturating_sub(hidden.len() + "filter: ".len()),
-        );
-        spans.push(Span::styled("   filter: ", dim()));
-        spans.push(Span::styled(query, info()));
-        spans.push(Span::styled(hidden, dim()));
+    let mut after = Vec::new();
+    if app.view.by != By::Status {
+        after.push(Span::styled("   by: ", dim()));
+        after.push(Span::styled(app.view.by.name().to_owned(), info()));
     }
+    if !app.view.query.is_empty() && app.fetched_at.is_some() {
+        let count = match app.board.issues {
+            1 => "1 issue".to_owned(),
+            QUERY_LIMIT => format!("the first {QUERY_LIMIT} issues"),
+            count => format!("{count} issues"),
+        };
+        after.push(Span::styled(format!("   {count}"), dim()));
+    }
+    let left = app.first_column;
+    let right = app.board.columns.len() - shown - left;
+    if left > 0 {
+        after.push(Span::styled(
+            format!("   ‹ {left} more"),
+            active().style(Role::Signal),
+        ));
+    }
+    if right > 0 {
+        after.push(Span::styled(
+            format!("   {right} more ›"),
+            active().style(Role::Signal),
+        ));
+    }
+    if !app.view.query.is_empty() {
+        let label = "   query: ";
+        let length = |spans: &[Span<'_>]| -> usize {
+            spans.iter().map(|span| span.content.chars().count()).sum()
+        };
+        let query = app.view.query.chars().count();
+        // How fresh it is goes first when they do not all fit.
+        if length(&spans) + label.len() + query + length(&after) > usize::from(width)
+            && !app.refreshing
+        {
+            spans.pop();
+        }
+        let room = usize::from(width)
+            .saturating_sub(length(&spans) + label.len() + length(&after))
+            .max(8);
+        spans.push(Span::styled(label, dim()));
+        spans.push(Span::styled(truncate(&app.view.query, room), info()));
+    }
+    spans.extend(after);
     Line::from(spans)
 }
 
@@ -173,23 +216,43 @@ fn ago(seconds: f64) -> String {
     }
 }
 
-fn draw_column(app: &App, kind: ColumnKind, area: Rect, frame: &mut Frame) {
+/// The cards of a column that fit `room` rows, by their `heights`: from `scroll`, or as far past
+/// it as shows the card at `cursor` whole. A row is kept for "… more" when some come after.
+fn window(heights: &[usize], cursor: usize, scroll: usize, room: usize) -> std::ops::Range<usize> {
+    let fits = |range: std::ops::Range<usize>| {
+        let more = usize::from(range.end < heights.len());
+        heights[range].iter().sum::<usize>() + more <= room
+    };
+    let mut first = scroll.min(cursor);
+    while first < cursor && !fits(first..cursor + 1) {
+        first += 1;
+    }
+    let end = (first + 1..=heights.len())
+        .rev()
+        .find(|end| fits(first..*end))
+        .unwrap_or((first + 1).min(heights.len()));
+    first..end
+}
+
+fn draw_column(app: &mut App, index: usize, area: Rect, frame: &mut Frame) {
     let theme = active();
-    let index = kind as usize;
-    let cards = app.column_of(kind);
+    let column = &app.board.columns[index];
     let is_active = app.column == index;
     let border = if is_active {
         accent()
     } else {
         theme.style(Role::Rule)
     };
-    let title = tx_client::theme::titled(&format!("{} {}", kind.title(), cards.len()));
+    let title = truncate(
+        &format!("{} {}", column.title, column.cards.len()),
+        usize::from(area.width.saturating_sub(4)),
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
         .border_style(border)
         .title(Span::styled(
-            title,
+            tx_client::theme::titled(&title),
             if is_active {
                 accent().add_modifier(Modifier::BOLD)
             } else {
@@ -201,51 +264,104 @@ fn draw_column(app: &App, kind: ColumnKind, area: Rect, frame: &mut Frame) {
     if inner.width < 4 {
         return;
     }
-    let visible = usize::from(inner.height / CARD_ROWS);
-    let first = app.scroll[index];
+    let width = usize::from(inner.width);
+    let heights: Vec<usize> = column
+        .cards
+        .iter()
+        .map(|card| title_rows(card, width).len() + 1)
+        .collect();
+    let drawn = window(
+        &heights,
+        app.cursor[index],
+        app.scroll[index],
+        usize::from(inner.height),
+    );
+    app.scroll[index] = drawn.start;
     let selection = theme.selection_style();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (row, card) in cards.iter().enumerate().skip(first).take(visible) {
-        let selected = is_active && row == app.cursor[index];
-        let mut head = card_head(card, usize::from(inner.width));
-        let mut tail = card_tail(card, usize::from(inner.width));
-        if selected {
-            for line in [&mut head, &mut tail] {
+    for row in drawn.clone() {
+        let mut card = card_lines(&column.cards[row], column, width);
+        if is_active && row == app.cursor[index] {
+            for line in &mut card {
                 line.style = selection;
             }
         }
-        lines.push(head);
-        lines.push(tail);
+        lines.extend(card);
     }
-    if cards.len() > first + visible {
-        let more = cards.len() - first - visible;
-        if let Some(last) = lines.last_mut() {
-            *last = Line::from(Span::styled(format!("  … {more} more"), dim()));
-        }
+    let more = column.cards.len() - drawn.end;
+    if more > 0 {
+        lines.truncate(usize::from(inner.height).saturating_sub(1));
+        lines.push(Line::from(Span::styled(format!("  … {more} more"), dim())));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn card_head(card: &Card, width: usize) -> Line<'static> {
-    let number = format!("#{} ", card.issue.number);
-    let title = truncate(&card.issue.title, width.saturating_sub(number.len() + 1));
-    Line::from(vec![
-        Span::styled(" ", text()),
-        Span::styled(number, text().add_modifier(Modifier::BOLD)),
-        Span::styled(title, text()),
-    ])
+fn number_of(card: &Card) -> String {
+    format!("#{} ", card.issue.number)
 }
 
-fn card_tail(card: &Card, width: usize) -> Line<'static> {
+/// The title beside the number: one row, or in a narrow column up to two, broken at a space.
+fn title_rows(card: &Card, width: usize) -> Vec<String> {
+    let title = &card.issue.title;
+    let room = width.saturating_sub(number_of(card).len() + 1);
+    if width >= WRAP_WIDTH || title.chars().count() <= room {
+        return vec![truncate(title, room)];
+    }
+    let fitting: String = title.chars().take(room + 1).collect();
+    let Some(space) = fitting.rfind(' ') else {
+        return vec![truncate(title, room)];
+    };
+    vec![
+        title[..space].to_owned(),
+        truncate(title[space..].trim_start(), room),
+    ]
+}
+
+/// The number and title, then labels and agents.
+fn card_lines(card: &Card, column: &Column, width: usize) -> Vec<Line<'static>> {
+    let number = number_of(card);
+    let indent = " ".repeat(number.len() + 1);
+    let mut lines: Vec<Line<'static>> = title_rows(card, width)
+        .into_iter()
+        .enumerate()
+        .map(|(row, title)| {
+            let mut spans = if row == 0 {
+                vec![
+                    Span::styled(" ", text()),
+                    Span::styled(number.clone(), text().add_modifier(Modifier::BOLD)),
+                ]
+            } else {
+                vec![Span::styled(indent.clone(), text())]
+            };
+            spans.push(Span::styled(title, text()));
+            Line::from(spans)
+        })
+        .collect();
+    lines.push(card_tail(card, column, width));
+    lines
+}
+
+fn card_tail(card: &Card, column: &Column, width: usize) -> Line<'static> {
     let mut spans = vec![Span::styled("   ", text())];
     let mut used = 3;
-    for label in &card.issue.labels {
-        let word = format!("{} ", label.name);
+    let labels = card
+        .issue
+        .labels
+        .iter()
+        .filter(|label| column.label.as_ref() != Some(&label.name))
+        .map(|label| (format!("{} ", label.name), label_style(&label.color)));
+    let pull_request = card.issue.pull_request.iter().map(|pull_request| {
+        (
+            format!("PR {} ", pull_request.state()),
+            active().style(Role::Working),
+        )
+    });
+    for (word, style) in labels.chain(pull_request) {
         if used + word.chars().count() > width {
             break;
         }
         used += word.chars().count();
-        spans.push(Span::styled(word, label_style(&label.color)));
+        spans.push(Span::styled(word, style));
     }
     if let Some(agent) = card.agents.first() {
         let word = format!("{} {}", state_mark(agent.state, agent.waiting), agent.name);
@@ -258,11 +374,107 @@ fn card_tail(card: &Card, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Where the columns would be when there are none.
+fn draw_nothing(app: &App, area: Rect, frame: &mut Frame) {
+    let words = if app.fetched_at.is_some() {
+        "no issue matches the query (/ edits it, Esc clears it, F lists the fields)"
+    } else {
+        "asking GitHub…"
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(active().style(Role::Rule));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(format!(" {words}"), dim())),
+        inner,
+    );
+}
+
+/// The field list: name, example, counts, one or more rows each.
+fn draw_fields(app: &mut App, area: Rect, frame: &mut Frame) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(active().style(Role::Rule))
+        .title(Span::styled(
+            tx_client::theme::titled("fields"),
+            text().add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(fields) = &app.fields else {
+        frame.render_widget(
+            Paragraph::new(Span::styled(" counting the issues…", dim())),
+            inner,
+        );
+        return;
+    };
+    let heading = |by: &str, query: &str, values: &str| {
+        Line::from(Span::styled(
+            format!(" {by:<11} {query:<34} {values}"),
+            dim(),
+        ))
+    };
+    let width = usize::from(inner.width);
+    let mut lines = vec![heading("columns by", "in a query", "open issues")];
+    for field in &fields.columns {
+        lines.extend(field_lines(field, width));
+    }
+    lines.push(Line::default());
+    for field in &fields.queries {
+        lines.extend(field_lines(field, width));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(format!(" {COMBINING}"), dim())));
+    let last = (lines.len() as u16).saturating_sub(inner.height);
+    app.detail_scroll = app.detail_scroll.min(last);
+    frame.render_widget(Paragraph::new(lines).scroll((app.detail_scroll, 0)), inner);
+}
+
+fn field_lines(field: &Field, width: usize) -> Vec<Line<'static>> {
+    const VALUES_AT: usize = 48;
+    let grey = active().style(Role::Rule);
+    let or_grey = |style: Style| if field.used { style } else { grey };
+    let mut lines = Vec::new();
+    let mut spans = vec![
+        Span::styled(format!(" {:<11} ", field.name), or_grey(accent())),
+        Span::styled(
+            format!("{:<34} ", field.query),
+            or_grey(active().style(Role::Signal)),
+        ),
+    ];
+    let mut used = VALUES_AT;
+    let counts = field.counts.iter().map(|count| {
+        let style = match &count.color {
+            _ if count.count == 0 => grey,
+            Some(color) => label_style(color),
+            None => text(),
+        };
+        (format!("{} {}  ", count.name, count.count), style)
+    });
+    let note = (!field.note.is_empty()).then(|| (field.note.clone(), dim()));
+    for (word, style) in counts.chain(note) {
+        let length = word.trim_end().chars().count();
+        if used + length > width && used > VALUES_AT {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            spans.push(Span::raw(" ".repeat(VALUES_AT)));
+            used = VALUES_AT;
+        }
+        used += word.chars().count();
+        spans.push(Span::styled(word, or_grey(style)));
+    }
+    lines.push(Line::from(spans));
+    lines
+}
+
 fn draw_drawer(app: &App, area: Rect, frame: &mut Frame) {
     let theme = active();
     let border = theme.style(Role::Rule);
     let (title, lines) = match (app.help, app.selected()) {
-        (true, _) => ("keys".to_owned(), help_lines()),
+        (true, _) => ("keys (J/K scroll)".to_owned(), help_lines()),
         (false, Some(card)) => (
             format!("#{} {}", card.issue.number, card.issue.title),
             detail_lines(card, app.now),
@@ -270,11 +482,7 @@ fn draw_drawer(app: &App, area: Rect, frame: &mut Frame) {
         (false, None) => (
             "board".to_owned(),
             vec![Line::from(Span::styled(
-                if app.query.is_empty() {
-                    "no issue in this column (h/l to move, n files one)"
-                } else {
-                    "no issue in this column matches the filter (Esc clears it)"
-                },
+                "no issue selected (h/l to move, n files one)",
                 dim(),
             ))],
         ),
@@ -333,6 +541,12 @@ fn detail_lines(card: &Card, now: f64) -> Vec<Line<'static>> {
         ),
         dim(),
     ));
+    if let Some(pull_request) = &issue.pull_request {
+        first.push(Span::styled(
+            format!("  PR #{} {}", pull_request.number, pull_request.state()),
+            active().style(Role::Working),
+        ));
+    }
     let mut lines = vec![Line::from(first)];
     let mut agents = vec![Span::styled(" agents: ", dim())];
     if card.agents.is_empty() {
@@ -370,30 +584,57 @@ fn agent_span(agent: &CardAgent) -> Span<'static> {
 
 fn help_lines() -> Vec<Line<'static>> {
     [
-        ("j/k  h/l", "move between cards and columns; g/G first and last card"),
+        (
+            "j/k  h/l",
+            "move between cards and columns; g/G first and last card",
+        ),
         ("J/K", "scroll the issue body"),
         (
             "/",
-            "filter in GitHub's search language: label:bug -label:wip assignee:me no:assignee author:ada milestone:0.2 is:open \"free text\"; Enter keeps it, Esc clears it",
+            "ask GitHub for issues, in its search language: is:open label:bug",
         ),
-        ("L", "the issue's labels: space ticks, Enter applies, Esc cancels"),
-        ("s", "start a developer agent on the issue (tagged issue-<n>), in this checkout"),
+        (
+            "b  B",
+            "columns by the next field, or the one before: area, author, updated…",
+        ),
+        (
+            "Esc",
+            "clear the query, then the columns: back to the plain board",
+        ),
+        (
+            "F",
+            "every field a query and the columns can use, with counts",
+        ),
+        (
+            "L",
+            "the issue's labels: space ticks, Enter applies, Esc cancels",
+        ),
+        (
+            "s",
+            "start a developer agent on the issue (tagged issue-<n>), in this checkout",
+        ),
         (
             "Enter  f  a  p",
             "show the agent working on it: open it, focus its pane, attach it into a pane, popup",
         ),
         ("A", "the agent's artifacts"),
         ("o", "open the issue in the browser"),
-        ("c  n", "comment on the issue; file a new issue (gh opens your editor)"),
+        (
+            "c  n",
+            "comment on the issue; file a new issue (gh opens your editor)",
+        ),
         ("x", "close the issue, or reopen a closed one"),
         ("m", "assign yourself, or unassign"),
-        ("r", "fetch again now (every 60 s otherwise; agents every 3 s)"),
+        (
+            "r",
+            "fetch again now (every 60 s otherwise; agents every 3 s)",
+        ),
         ("?  q", "this list; quit (the popup's resident stays warm)"),
     ]
     .into_iter()
     .map(|(keys, what)| {
         Line::from(vec![
-            Span::styled(format!(" {keys:<12}"), accent()),
+            Span::styled(format!(" {keys:<15}"), accent()),
             Span::styled(what.to_owned(), text()),
         ])
     })
@@ -402,18 +643,24 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn footer_line(app: &App, width: u16) -> Line<'static> {
     let width = usize::from(width);
-    if app.searching {
+    if let Some(typing) = &app.typing {
         return Line::from(vec![
             Span::styled(" / ", accent().add_modifier(Modifier::BOLD)),
-            Span::styled(app.query.text.clone(), text()),
+            Span::styled(typing.clone(), text()),
             Span::styled("█", accent()),
             Span::styled(
-                "   label:  assignee:  no:assignee  author:  milestone:  is:open  -not  \"text\"   Enter keeps  Esc clears",
+                "   e.g. is:open label:bug -linked:pr   Enter asks GitHub  Esc goes back",
                 dim(),
             ),
         ]);
     }
-    match &app.notice {
+    if app.listing_fields {
+        return Line::from(Span::styled(
+            " j/k scroll  / query  F back to the board  q quit",
+            dim(),
+        ));
+    }
+    match app.notice.clone().or_else(|| app.warning()) {
         Some(notice) => Line::from(Span::styled(
             truncate(&format!(" {notice}"), width),
             active().style(Role::Signal),
@@ -579,13 +826,51 @@ mod tests {
     }
 
     #[test]
+    fn a_column_shows_the_selected_card_whole() {
+        assert_eq!(window(&[], 0, 0, 10), 0..0);
+        assert_eq!(window(&[2, 2, 2], 0, 0, 6), 0..3);
+        // a row goes to "… more"
+        assert_eq!(window(&[2, 2, 2, 2], 0, 0, 6), 0..2);
+        assert_eq!(window(&[2, 3, 2, 3], 2, 0, 6), 1..3);
+        assert_eq!(window(&[2, 3, 2, 3], 3, 0, 6), 2..4);
+        assert_eq!(window(&[2, 2, 2], 0, 2, 10), 0..3);
+        // too small for even one card: it is drawn all the same, cut
+        assert_eq!(window(&[2, 2], 1, 0, 1), 1..2);
+    }
+
+    #[test]
+    fn a_long_title_wraps_only_in_a_narrow_column() {
+        let card = |title: &str| Card {
+            issue: Issue {
+                number: 12,
+                title: title.to_owned(),
+                ..Issue::default()
+            },
+            agents: Vec::new(),
+        };
+        let long = card("remote: a host where tx can't run is shown as connected");
+        assert_eq!(
+            title_rows(&long, 26),
+            ["remote: a host where", "tx can't run is show…"]
+        );
+        assert_eq!(title_rows(&long, 40).len(), 1);
+        assert_eq!(title_rows(&card("short"), 26), ["short"]);
+        assert_eq!(title_rows(&card(&"x".repeat(40)), 26).len(), 1);
+        assert_eq!(title_rows(&card("żółć żółć żółć żółć żółć"), 20).len(), 2);
+    }
+
+    #[test]
     fn a_missing_or_signed_out_gh_is_explained_where_the_columns_were() {
         use crate::github::Repository;
-        use crate::model::Board;
+        use crate::model::{Board, View};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         let frame = |problem: Failure| {
-            let mut app = App::new(Board::empty(Repository::parse("o/n").unwrap()), 0.0);
+            let mut app = App::new(
+                Board::empty(Repository::parse("o/n").unwrap(), &View::default()),
+                View::default(),
+                0.0,
+            );
             app.problem = Some(problem);
             let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
             terminal.draw(|frame| render(&mut app, frame)).unwrap();

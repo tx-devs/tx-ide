@@ -1,194 +1,250 @@
-//! The board: three columns of cards built from the issues and the agent records, through a
-//! query in GitHub's search language. Pure: no `gh`, no tmux. An agent belongs to an issue through the tag `issue-<n>`
-//! (what `s` on a card gives the agent it starts).
+//! The board: columns of cards built from the issues GitHub returned and the agent records. A
+//! [`View`] is what to show: a query, which GitHub answers, and the field the columns come from.
+//! Pure: no `gh`, no tmux. An agent belongs to an issue through the tag `issue-<n>` (what `s` on
+//! a card gives the agent it starts).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::Value;
 use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, TxCore};
 
-use crate::github::{Issue, Repository};
+use crate::github::{Issue, Label, Repository, epoch_of};
 
 pub const TAG_PREFIX: &str = "issue-";
+const DAY: f64 = 86_400.0;
+pub const AGES: [&str; 4] = ["last 24 h", "last 7 days", "last 30 days", "older"];
 
 pub fn issue_tag(number: u64) -> String {
     format!("{TAG_PREFIX}{number}")
 }
 
-/// A filter in GitHub's issue search language, applied to the issues the board holds:
-/// `label:bug -label:wip assignee:sok no:assignee author:ada milestone:0.2 is:open "free text"`.
-/// Every term must hold; a `-` in front of a term negates it; `label:bug,core` is either label,
-/// as on GitHub, so a comma typed between terms costs nothing. Free words match the title, the
-/// body and the number; `in:`, `sort:` and `type:` are accepted and ignored.
+/// The field the columns come from: one column per value (`--by`, `b`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Query {
-    pub text: String,
-    terms: Vec<Term>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Term {
-    negated: bool,
-    kind: TermKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TermKind {
-    /// Any of the names.
-    Label(Vec<String>),
-    Assignee(Vec<String>),
-    Author(Vec<String>),
-    Milestone(Vec<String>),
-    NoAssignee,
-    NoLabel,
-    NoMilestone,
-    Open,
+pub enum By {
+    /// Backlog, In progress, Done: the board without `--by`.
+    #[default]
+    Status,
+    /// A group of labels ([`group_of`]): `area`, `type`, `priority`.
+    Group(String),
+    Label,
+    Author,
+    Assignee,
+    PullRequest,
+    Agent,
+    Milestone,
+    Created,
+    Updated,
     Closed,
-    Word(String),
-    Ignored,
 }
 
-impl Query {
-    pub fn parse(text: &str) -> Self {
-        let terms = tokens(text).into_iter().map(term).collect();
-        Self {
-            text: text.to_owned(),
-            terms,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.terms.is_empty()
-    }
-
-    pub fn matches(&self, issue: &Issue) -> bool {
-        self.terms
-            .iter()
-            .all(|term| holds(&term.kind, issue) != term.negated)
-    }
-}
-
-/// Whitespace-separated words, with double quotes keeping spaces inside a word (the quotes
-/// themselves dropped): `label:"help wanted"` is one token `label:help wanted`.
-fn tokens(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quoted = false;
-    for character in text.chars() {
-        match character {
-            '"' => quoted = !quoted,
-            character if character.is_whitespace() && !quoted => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            character => word.push(character),
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
-}
-
-fn term(token: String) -> Term {
-    let (negated, token) = match token.strip_prefix('-') {
-        Some(rest) if !rest.is_empty() => (true, rest.to_owned()),
-        _ => (false, token),
-    };
-    let token = token.trim_matches(',').to_owned();
-    let kind = match token.split_once(':') {
-        Some((qualifier, value)) if !value.is_empty() => {
-            let value = value.to_lowercase();
-            let values = || -> Vec<String> {
-                value
-                    .split(',')
-                    .filter(|word| !word.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            };
-            match qualifier.to_lowercase().as_str() {
-                "label" => TermKind::Label(values()),
-                "assignee" => TermKind::Assignee(values()),
-                "author" => TermKind::Author(values()),
-                "milestone" => TermKind::Milestone(values()),
-                "no" => match value.as_str() {
-                    "assignee" => TermKind::NoAssignee,
-                    "label" => TermKind::NoLabel,
-                    "milestone" => TermKind::NoMilestone,
-                    _ => TermKind::Word(token.to_lowercase()),
-                },
-                "is" | "state" => match value.as_str() {
-                    "open" => TermKind::Open,
-                    "closed" => TermKind::Closed,
-                    "issue" => TermKind::Ignored,
-                    _ => TermKind::Word(token.to_lowercase()),
-                },
-                "in" | "sort" | "type" | "repo" | "org" | "user" => TermKind::Ignored,
-                _ => TermKind::Word(token.to_lowercase()),
-            }
-        }
-        _ => TermKind::Word(token.to_lowercase()),
-    };
-    Term { negated, kind }
-}
-
-fn holds(kind: &TermKind, issue: &Issue) -> bool {
-    let same = |left: &str, right: &str| left.eq_ignore_ascii_case(right);
-    match kind {
-        TermKind::Label(names) => names
-            .iter()
-            .any(|name| issue.labels.iter().any(|label| same(&label.name, name))),
-        TermKind::Assignee(logins) => logins.iter().any(|login| {
-            (login == "@me" && !issue.assignees.is_empty())
-                || issue.assignees.iter().any(|user| same(&user.login, login))
-        }),
-        TermKind::Author(logins) => logins.iter().any(|login| same(&issue.author.login, login)),
-        TermKind::Milestone(titles) => titles.iter().any(|title| {
-            issue
-                .milestone
-                .as_ref()
-                .is_some_and(|milestone| same(&milestone.title, title))
-        }),
-        TermKind::NoAssignee => issue.assignees.is_empty(),
-        TermKind::NoLabel => issue.labels.is_empty(),
-        TermKind::NoMilestone => issue.milestone.is_none(),
-        TermKind::Open => issue.is_open(),
-        TermKind::Closed => !issue.is_open(),
-        TermKind::Word(word) => {
-            issue.title.to_lowercase().contains(word)
-                || issue.body.to_lowercase().contains(word)
-                || issue
-                    .number
-                    .to_string()
-                    .starts_with(word.trim_start_matches('#'))
-        }
-        TermKind::Ignored => true,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ColumnKind {
-    Backlog,
-    InProgress,
-    Done,
-}
-
-impl ColumnKind {
-    pub const ALL: [ColumnKind; 3] = [
-        ColumnKind::Backlog,
-        ColumnKind::InProgress,
-        ColumnKind::Done,
+impl By {
+    /// The fields every repository has, after its label groups.
+    pub const FIXED: [By; 9] = [
+        By::Label,
+        By::Author,
+        By::Assignee,
+        By::PullRequest,
+        By::Agent,
+        By::Milestone,
+        By::Created,
+        By::Updated,
+        By::Closed,
     ];
 
-    pub fn title(self) -> &'static str {
+    /// Any other word names a label group; whether the repository has it is known once its
+    /// labels are ([`View::warning`]).
+    pub fn parse(name: &str) -> Self {
+        let name = name.to_lowercase();
+        std::iter::once(By::Status)
+            .chain(By::FIXED)
+            .find(|by| by.name() == name)
+            .unwrap_or(By::Group(name))
+    }
+
+    pub fn name(&self) -> &str {
         match self {
-            ColumnKind::Backlog => "Backlog",
-            ColumnKind::InProgress => "In progress",
-            ColumnKind::Done => "Done",
+            By::Status => "status",
+            By::Group(group) => group,
+            By::Label => "label",
+            By::Author => "author",
+            By::Assignee => "assignee",
+            By::PullRequest => "pr",
+            By::Agent => "agent",
+            By::Milestone => "milestone",
+            By::Created => "created",
+            By::Updated => "updated",
+            By::Closed => "closed",
         }
+    }
+
+    /// Everything the columns can come from in a repository with these labels.
+    pub fn all(labels: &[Label]) -> Vec<By> {
+        std::iter::once(By::Status)
+            .chain(groups_of(labels).into_iter().map(By::Group))
+            .chain(By::FIXED)
+            .collect()
+    }
+
+    fn names_labels(&self) -> bool {
+        matches!(self, By::Group(_) | By::Label)
+    }
+
+    /// The columns `card` belongs in; none puts it in the last one.
+    fn values(&self, card: &Card, now: f64) -> Vec<String> {
+        let issue = &card.issue;
+        match self {
+            By::Status => vec![status_of(card).to_owned()],
+            By::Group(group) => issue
+                .labels
+                .iter()
+                .filter(|label| group_of(label).as_ref() == Some(group))
+                .map(|label| label.name.clone())
+                .collect(),
+            By::Label => issue
+                .labels
+                .iter()
+                .map(|label| label.name.clone())
+                .collect(),
+            By::Author => vec![issue.author.login.clone()],
+            By::Assignee => issue
+                .assignees
+                .iter()
+                .map(|user| user.login.clone())
+                .collect(),
+            By::PullRequest => issue
+                .pull_request
+                .iter()
+                .map(|pull_request| pull_request.state().to_owned())
+                .collect(),
+            By::Agent => agent_state_of(card)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            By::Milestone => issue
+                .milestone
+                .iter()
+                .map(|milestone| milestone.title.clone())
+                .collect(),
+            By::Created => vec![age_of(&issue.created_at, now).to_owned()],
+            By::Updated => vec![age_of(&issue.updated_at, now).to_owned()],
+            By::Closed => issue
+                .closed_at
+                .iter()
+                .map(|closed| age_of(closed, now).to_owned())
+                .collect(),
+        }
+    }
+
+    /// The order of values that have one; the others go by how many cards they hold.
+    fn order(&self) -> &'static [&'static str] {
+        match self {
+            By::Status => &STATUSES,
+            By::PullRequest => &["ready", "draft"],
+            By::Agent => &["needs you", "running", "ended"],
+            By::Created | By::Updated | By::Closed => &AGES,
+            _ => &[],
+        }
+    }
+
+    fn title_of_none(&self) -> String {
+        match self {
+            By::Assignee => "nobody".to_owned(),
+            By::PullRequest => "no open PR".to_owned(),
+            By::Closed => "still open".to_owned(),
+            other => format!("no {}", other.name()),
+        }
+    }
+}
+
+/// The group a label is in: the `[area]` its description starts with, else the `area` of a name
+/// like `area:core`.
+pub fn group_of(label: &Label) -> Option<String> {
+    let described = label
+        .description
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(group, _)| group);
+    let named = || label.name.split_once(':').map(|(group, _)| group);
+    described
+        .or_else(named)
+        .map(|group| group.trim().to_lowercase())
+        .filter(|group| !group.is_empty())
+}
+
+/// The groups of `labels`, each once, in the order of the labels.
+pub fn groups_of(labels: &[Label]) -> Vec<String> {
+    let mut groups = Vec::new();
+    for group in labels.iter().filter_map(group_of) {
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// Which of [`AGES`] `stamp` falls in.
+pub fn age_of(stamp: &str, now: f64) -> &'static str {
+    let days = epoch_of(stamp).map_or(f64::INFINITY, |then| (now - then) / DAY);
+    match days {
+        days if days < 1.0 => AGES[0],
+        days if days < 7.0 => AGES[1],
+        days if days < 30.0 => AGES[2],
+        _ => AGES[3],
+    }
+}
+
+/// What the board shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    /// GitHub's issue search language, handed to GitHub as it is; empty: the open issues and the
+    /// recently closed ones.
+    pub query: String,
+    pub by: By,
+}
+
+impl View {
+    /// What would otherwise look like an answer: a query GitHub reads differently than it
+    /// looks, or a label group the repository does not have.
+    pub fn warning(&self, labels: &[Label]) -> Option<String> {
+        if let Some(warning) = crate::fields::query_warning(&self.query) {
+            return Some(warning);
+        }
+        match &self.by {
+            By::Group(group) if !groups_of(labels).contains(group) => Some(format!(
+                "no labels are grouped as {group:?}; --by takes {}",
+                By::all(labels)
+                    .iter()
+                    .map(By::name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            _ => None,
+        }
+    }
+}
+
+const STATUSES: [&str; 3] = ["Backlog", "In progress", "Done"];
+
+/// Open and unassigned: Backlog. Open with an assignee or a running agent: In progress.
+/// Closed: Done.
+fn status_of(card: &Card) -> &'static str {
+    if !card.issue.is_open() {
+        STATUSES[2]
+    } else if !card.issue.assignees.is_empty() || card.live_agent().is_some() {
+        STATUSES[1]
+    } else {
+        STATUSES[0]
+    }
+}
+
+fn agent_state_of(card: &Card) -> Option<&'static str> {
+    if card.agents.iter().any(|agent| agent.waiting) {
+        Some("needs you")
+    } else if card.live_agent().is_some() {
+        Some("running")
+    } else {
+        card.agents.first().map(|_| "ended")
     }
 }
 
@@ -230,7 +286,10 @@ impl Card {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Column {
-    pub kind: ColumnKind,
+    pub title: String,
+    /// The label every card here has, so that the cards need not repeat it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub cards: Vec<Card>,
 }
 
@@ -238,70 +297,75 @@ pub struct Column {
 pub struct Board {
     pub repository: Repository,
     pub columns: Vec<Column>,
-    /// How many issues the query left out.
-    pub hidden: usize,
+    /// How many issues are on it; one with several values is in several columns.
+    pub issues: usize,
 }
 
 impl Board {
-    pub fn empty(repository: Repository) -> Self {
-        Self::build(repository, Vec::new(), &[], &Query::default())
+    pub fn empty(repository: Repository, view: &View) -> Self {
+        Self::build(repository, Vec::new(), &[], view, 0.0)
     }
 
-    /// Open and unassigned: Backlog. Open with an assignee or a running agent: In progress.
-    /// Closed: Done. The order of `issues` (as `gh` lists them, newest activity first) is kept;
-    /// the issues `query` does not match are counted and left out.
+    /// One column per value of `view.by`, an issue in every column it has the value of, and those
+    /// with none in a last column. Only the plain board draws columns without cards, its three.
+    /// The order of `issues` is kept.
     pub fn build(
         repository: Repository,
         issues: Vec<Issue>,
         agents: &[Agent],
-        query: &Query,
+        view: &View,
+        now: f64,
     ) -> Self {
-        let mut columns: Vec<Column> = ColumnKind::ALL
-            .into_iter()
-            .map(|kind| Column {
-                kind,
-                cards: Vec::new(),
-            })
-            .collect();
-        let mut hidden = 0;
+        let count = issues.len();
+        let mut found: BTreeMap<String, Vec<Card>> = BTreeMap::new();
+        if *view == View::default() {
+            found.extend(STATUSES.map(|status| (status.to_owned(), Vec::new())));
+        }
+        let mut without = Vec::new();
         for issue in issues {
-            if !query.matches(&issue) {
-                hidden += 1;
+            let agents = agents_of(&issue, agents);
+            let card = Card { issue, agents };
+            let values = view.by.values(&card, now);
+            if values.is_empty() {
+                without.push(card);
                 continue;
             }
-            let agents = agents_of(&issue, agents);
-            let kind = if !issue.is_open() {
-                ColumnKind::Done
-            } else if !issue.assignees.is_empty() || agents.iter().any(CardAgent::running) {
-                ColumnKind::InProgress
-            } else {
-                ColumnKind::Backlog
-            };
-            let column = columns
-                .iter_mut()
-                .find(|column| column.kind == kind)
-                .expect("every kind has a column");
-            column.cards.push(Card { issue, agents });
+            for value in values {
+                found.entry(value).or_default().push(card.clone());
+            }
+        }
+        let mut columns: Vec<Column> = found
+            .into_iter()
+            .map(|(title, cards)| Column {
+                label: view.by.names_labels().then(|| title.clone()),
+                title,
+                cards,
+            })
+            .collect();
+        let order = view.by.order();
+        columns.sort_by_key(|column| {
+            (
+                order.iter().position(|value| *value == column.title),
+                std::cmp::Reverse(column.cards.len()),
+            )
+        });
+        if !without.is_empty() {
+            columns.push(Column {
+                title: view.by.title_of_none(),
+                label: None,
+                cards: without,
+            });
         }
         Self {
             repository,
             columns,
-            hidden,
+            issues: count,
         }
     }
 
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).expect("the board serialises")
     }
-}
-
-/// The logins assigned to any of `issues`, each once, sorted.
-pub fn assignees_of(issues: &[Issue]) -> Vec<String> {
-    let logins: BTreeSet<&str> = issues
-        .iter()
-        .flat_map(|issue| issue.assignees.iter().map(|user| user.login.as_str()))
-        .collect();
-    logins.into_iter().map(str::to_owned).collect()
 }
 
 fn agents_of(issue: &Issue, agents: &[Agent]) -> Vec<CardAgent> {
@@ -335,7 +399,7 @@ pub fn load_agents(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::{Label, User};
+    use crate::github::{PullRequest, User};
 
     fn issue(number: u64, open: bool, assignee: Option<&str>) -> Issue {
         Issue {
@@ -353,11 +417,41 @@ mod tests {
         }
     }
 
-    fn label(name: &str) -> Label {
+    fn label(name: &str, description: &str) -> Label {
         Label {
             name: name.to_owned(),
-            color: String::new(),
+            description: description.to_owned(),
+            ..Label::default()
         }
+    }
+
+    fn view(query: &str, by: &str) -> View {
+        View {
+            query: query.to_owned(),
+            by: By::parse(by),
+        }
+    }
+
+    /// `title: numbers` of every column.
+    fn drawn(issues: &[Issue], agents: &[Agent], view: &View, now: f64) -> Vec<String> {
+        Board::build(
+            Repository::parse("o/n").unwrap(),
+            issues.to_vec(),
+            agents,
+            view,
+            now,
+        )
+        .columns
+        .iter()
+        .map(|column| {
+            let numbers: Vec<String> = column
+                .cards
+                .iter()
+                .map(|card| card.issue.number.to_string())
+                .collect();
+            format!("{}: {}", column.title, numbers.join(" "))
+        })
+        .collect()
     }
 
     fn agent(name: &str, tags: &[&str], state: LlmEngineState, created_at: f64) -> Agent {
@@ -378,36 +472,31 @@ mod tests {
     }
 
     #[test]
-    fn issues_land_in_their_columns() {
-        let repository = Repository::parse("o/n").unwrap();
+    fn the_plain_board_has_its_three_columns() {
         let agents = [
             agent("old", &["issue-3"], LlmEngineState::Ended, 1.0),
             agent("new", &["issue-3"], LlmEngineState::Working, 2.0),
             agent("done", &["issue-4"], LlmEngineState::Ended, 3.0),
         ];
-        let board = Board::build(
-            repository,
-            vec![
-                issue(1, true, None),
-                issue(2, true, Some("me")),
-                issue(3, true, None),
-                issue(4, true, None),
-                issue(5, false, Some("me")),
-            ],
-            &agents,
-            &Query::default(),
+        let issues = [
+            issue(1, true, None),
+            issue(2, true, Some("me")),
+            issue(3, true, None),
+            issue(4, true, None),
+            issue(5, false, Some("me")),
+        ];
+        assert_eq!(
+            drawn(&issues, &agents, &View::default(), 0.0),
+            ["Backlog: 1 4", "In progress: 2 3", "Done: 5"]
         );
-        let numbers = |kind: ColumnKind| -> Vec<u64> {
-            board.columns[kind as usize]
-                .cards
-                .iter()
-                .map(|card| card.issue.number)
-                .collect()
-        };
-        assert_eq!(numbers(ColumnKind::Backlog), [1, 4]);
-        assert_eq!(numbers(ColumnKind::InProgress), [2, 3]);
-        assert_eq!(numbers(ColumnKind::Done), [5]);
-        assert_eq!(board.hidden, 0);
+        let board = Board::build(
+            Repository::parse("o/n").unwrap(),
+            issues.to_vec(),
+            &agents,
+            &View::default(),
+            0.0,
+        );
+        assert_eq!(board.issues, 5);
         let card = &board.columns[1].cards[1];
         assert_eq!(
             card.agents
@@ -418,64 +507,104 @@ mod tests {
         );
         assert_eq!(card.live_agent().unwrap().name, "new");
         assert!(board.columns[0].cards[1].live_agent().is_none());
-    }
-
-    #[test]
-    fn a_query_speaks_github_search() {
-        let mut bug = issue(7, true, Some("me"));
-        bug.title = "tx send drops bytes".to_owned();
-        bug.body = "long lines".to_owned();
-        bug.labels = vec![label("bug"), label("help wanted")];
-        bug.author = User {
-            login: "ada".to_owned(),
-        };
-        bug.milestone = Some(crate::github::Milestone {
-            title: "0.2".to_owned(),
-        });
-        let plain = issue(8, false, None);
-        let holds = |text: &str, issue: &Issue| Query::parse(text).matches(issue);
-        assert!(Query::parse("  ").is_empty());
-        assert!(holds("", &bug) && holds("", &plain));
-        assert!(holds("label:bug", &bug) && !holds("label:bug", &plain));
-        assert!(holds("label:\"help wanted\"", &bug));
-        assert!(holds("-label:bug", &plain) && !holds("-label:bug", &bug));
-        assert!(holds("label:BUG assignee:me", &bug));
-        assert!(holds("assignee:@me", &bug) && !holds("assignee:@me", &plain));
-        assert!(holds("no:assignee", &plain) && !holds("no:assignee", &bug));
-        assert!(holds("no:label no:milestone", &plain));
-        assert!(holds("author:ada milestone:0.2", &bug));
-        assert!(holds("is:open", &bug) && !holds("is:open", &plain));
-        assert!(holds("state:closed", &plain) && holds("-is:open", &plain));
-        assert!(holds("send", &bug) && holds("LINES", &bug) && !holds("send", &plain));
-        assert!(holds("\"drops bytes\"", &bug) && !holds("\"bytes drops\"", &bug));
-        assert!(holds("#8", &plain) && holds("8", &plain) && !holds("#8", &bug));
-        assert!(holds(
-            "in:title sort:updated type:issue is:issue send",
-            &bug
-        ));
-        assert!(holds("weird:thing", &bug) == bug.title.contains("weird:thing"));
-        // commas: either of the names, and a stray one between terms is nothing
-        assert!(holds("label:docs,bug", &bug) && !holds("label:docs,wip", &bug));
-        assert!(holds("label:bug, assignee:me", &bug));
-        assert!(!holds("-label:bug,docs", &bug) && holds("-label:wip,docs", &bug));
-        assert!(holds("author:bob,ada milestone:0.1,0.2", &bug));
-        let board = Board::build(
-            Repository::parse("o/n").unwrap(),
-            vec![bug, plain],
-            &[],
-            &Query::parse("label:bug is:closed"),
+        assert_eq!(
+            drawn(&issues, &agents, &view("", "agent"), 0.0),
+            ["running: 3", "ended: 4", "no agent: 1 2 5"]
         );
-        assert_eq!(board.hidden, 2);
     }
 
     #[test]
-    fn the_assignees_of_the_issues_are_listed_once() {
-        let issues = [
-            issue(1, true, Some("zed")),
-            issue(2, true, Some("amy")),
-            issue(3, false, Some("zed")),
-            issue(4, true, None),
+    fn only_the_plain_board_draws_empty_columns() {
+        assert_eq!(
+            drawn(&[], &[], &View::default(), 0.0),
+            ["Backlog: ", "In progress: ", "Done: "]
+        );
+        assert_eq!(
+            drawn(
+                &[issue(1, true, None)],
+                &[],
+                &view("is:open", "status"),
+                0.0
+            ),
+            ["Backlog: 1"]
+        );
+        assert!(drawn(&[], &[], &view("is:open", "area"), 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_label_group_makes_a_column_per_label() {
+        let mut both = issue(1, true, None);
+        both.labels = vec![
+            label("area:core", "[area] the core"),
+            label("area:plugins", "[area] plugins"),
+            label("bug", "[type] broken"),
         ];
-        assert_eq!(assignees_of(&issues), ["amy", "zed"]);
+        let mut one = issue(2, true, None);
+        one.labels = vec![label("area:plugins", "[area] plugins")];
+        let issues = [both, one, issue(3, true, None)];
+        assert_eq!(
+            drawn(&issues, &[], &view("", "area"), 0.0),
+            ["area:plugins: 1 2", "area:core: 1", "no area: 3"]
+        );
+        assert_eq!(
+            drawn(&issues, &[], &view("", "TYPE"), 0.0),
+            ["bug: 1", "no type: 2 3"]
+        );
+    }
+
+    #[test]
+    fn a_label_is_grouped_by_its_description_else_its_name() {
+        let group = |name: &str, description: &str| group_of(&label(name, description));
+        assert_eq!(group("bug", "[Type] broken").as_deref(), Some("type"));
+        assert_eq!(group("area:core", "").as_deref(), Some("area"));
+        assert_eq!(group("bug", "broken"), None);
+        assert_eq!(group("bug", "[] broken"), None);
+    }
+
+    #[test]
+    fn dates_and_pull_requests_keep_their_order() {
+        let now = epoch_of("2026-12-23T12:00:00Z").unwrap();
+        let dated = |number: u64, created: &str| Issue {
+            created_at: created.to_owned(),
+            ..issue(number, true, None)
+        };
+        let mut issues = vec![
+            dated(1, "2026-10-01T00:00:00Z"),
+            dated(2, "2026-10-02T00:00:00Z"),
+            dated(3, "2026-12-23T11:00:00Z"),
+            dated(4, "2026-12-20T00:00:00Z"),
+        ];
+        assert_eq!(
+            drawn(&issues, &[], &view("", "created"), now),
+            ["last 24 h: 3", "last 7 days: 4", "older: 1 2"]
+        );
+        assert_eq!(
+            drawn(&issues, &[], &view("", "closed"), now),
+            ["still open: 1 2 3 4"]
+        );
+        for (index, draft) in [(0, true), (1, true), (2, false)] {
+            issues[index].pull_request = Some(PullRequest { number: 9, draft });
+        }
+        assert_eq!(
+            drawn(&issues, &[], &view("", "pr"), now),
+            ["ready: 3", "draft: 1 2", "no open PR: 4"]
+        );
+    }
+
+    #[test]
+    fn a_group_the_repository_lacks_is_warned_about() {
+        let labels = [label("area:core", "")];
+        assert_eq!(view("is:open", "area").warning(&labels), None);
+        assert_eq!(View::default().warning(&[]), None);
+        let warning = view("", "aera").warning(&labels).unwrap();
+        assert!(warning.contains("\"aera\""), "{warning}");
+        assert!(warning.contains("status, area, label, author"), "{warning}");
+    }
+
+    #[test]
+    fn every_field_is_parsed_back_from_its_name() {
+        for by in By::all(&[label("area:core", "")]) {
+            assert_eq!(By::parse(by.name()), by);
+        }
     }
 }

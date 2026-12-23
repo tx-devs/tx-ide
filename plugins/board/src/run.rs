@@ -21,8 +21,9 @@ use tx_client::tmux::Ui;
 use tx_core::{Agent, TxCore};
 
 use super::app::{App, Request};
-use super::github::{self, Failure, Fetched, Issue, Repository};
-use super::model::{self, Board, Query};
+use super::fields::Fields;
+use super::github::{self, Counted, Failure, Fetched, Issue, Label, Repository};
+use super::model::{self, Board, View};
 use super::ui;
 
 pub const RECORDS_TICK: Duration = Duration::from_secs(3);
@@ -45,6 +46,8 @@ pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
 pub struct Context<'a> {
     pub core: &'a TxCore,
     pub repository: Repository,
+    /// What to show at first.
+    pub view: View,
     /// The git checkout `s` creates agents from; `None` when the board was opened outside one.
     pub checkout: Option<PathBuf>,
     /// The tmux session name of a popup-hosted board: q detaches instead of quitting.
@@ -55,43 +58,66 @@ fn agents(core: &TxCore) -> io::Result<Vec<Agent>> {
     model::load_agents(core).map_err(io::Error::other)
 }
 
-fn board(repository: &Repository, issues: &[Issue], agents: &[Agent], query: &Query) -> Board {
-    Board::build(repository.clone(), issues.to_vec(), agents, query)
+fn board(
+    repository: &Repository,
+    issues: &[Issue],
+    agents: &[Agent],
+    view: &View,
+    now: f64,
+) -> Board {
+    Board::build(repository.clone(), issues.to_vec(), agents, view, now)
 }
 
 pub fn run(context: Context<'_>) -> io::Result<()> {
     let tmux = Ui::from_core(context.core);
     let now = tx_core::events::now();
-    let mut app = App::new(Board::empty(context.repository.clone()), now);
+    let mut app = App::new(
+        Board::empty(context.repository.clone(), &context.view),
+        context.view.clone(),
+        now,
+    );
     let mut terminal = ratatui::try_init()?;
     let result = event_loop(&mut terminal, &mut app, &context, &tmux);
     ratatui::restore();
     result
 }
 
-/// One fetch at a time, on a thread; its result is read on the loop's next pass.
-struct Fetcher {
-    pending: Option<Receiver<Result<Fetched, Failure>>>,
+/// One question to GitHub at a time, on a thread; the answer is read on the loop's next pass.
+struct Asker<T> {
+    pending: Option<Receiver<Result<T, Failure>>>,
 }
 
-impl Fetcher {
-    fn start(&mut self, repository: &Repository) {
-        if self.pending.is_some() {
-            return;
+impl<T: Send + 'static> Asker<T> {
+    /// Asks unless an answer is still awaited.
+    fn ask(&mut self, question: impl FnOnce() -> Result<T, Failure> + Send + 'static) {
+        if self.pending.is_none() {
+            self.ask_instead(question);
         }
+    }
+
+    /// Asks, and no longer waits for the answer to an earlier question.
+    fn ask_instead(&mut self, question: impl FnOnce() -> Result<T, Failure> + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
-        let repository = repository.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(github::fetch(&repository));
+            let _ = sender.send(question());
         });
         self.pending = Some(receiver);
     }
 
-    fn poll(&mut self) -> Option<Result<Fetched, Failure>> {
-        let outcome = self.pending.as_ref()?.try_recv().ok()?;
+    fn poll(&mut self) -> Option<Result<T, Failure>> {
+        let answer = self.pending.as_ref()?.try_recv().ok()?;
         self.pending = None;
-        Some(outcome)
+        Some(answer)
     }
+}
+
+/// What finds the issues of `view`.
+fn finding(
+    repository: &Repository,
+    view: &View,
+) -> impl FnOnce() -> Result<Fetched, Failure> + Send + 'static {
+    let (repository, query) = (repository.clone(), view.query.clone());
+    move || github::fetch(&repository, &query)
 }
 
 fn event_loop(
@@ -101,8 +127,9 @@ fn event_loop(
     tmux: &Ui,
 ) -> io::Result<()> {
     let mut issues: Vec<Issue> = Vec::new();
-    let mut fetcher = Fetcher { pending: None };
-    fetcher.start(&context.repository);
+    let mut fetcher = Asker { pending: None };
+    let mut counter: Asker<Counted> = Asker { pending: None };
+    fetcher.ask(finding(&context.repository, &app.view));
     app.refreshing = true;
     let mut viewer_asked = false;
     let mut next_records = Instant::now() + RECORDS_TICK;
@@ -113,14 +140,13 @@ fn event_loop(
         let first_event = match pending_event.take() {
             Some(event) => Some(event),
             None => {
-                let wait =
-                    next_records
-                        .saturating_duration_since(Instant::now())
-                        .min(if app.refreshing {
-                            Duration::from_millis(200)
-                        } else {
-                            RECORDS_TICK
-                        });
+                let wait = next_records.saturating_duration_since(Instant::now()).min(
+                    if app.refreshing || counter.pending.is_some() {
+                        Duration::from_millis(200)
+                    } else {
+                        RECORDS_TICK
+                    },
+                );
                 if event::poll(wait)? {
                     Some(event::read()?)
                 } else {
@@ -133,12 +159,37 @@ fn event_loop(
         {
             app.handle_key(key);
         }
-        if let Some(request) = app.request.take() {
-            let refetch = perform(app, request, context, tmux, terminal, &issues)?;
-            if refetch {
-                fetcher.start(&context.repository);
+        match app.request.take() {
+            // The old answer goes at once, so it never stands under the new query.
+            Some(Request::Search) => {
+                issues.clear();
+                app.fetched_at = None;
+                app.problem = None;
+                app.dirty = true;
+                fetcher.ask_instead(finding(&context.repository, &app.view));
                 app.refreshing = true;
             }
+            Some(Request::CountFields) => {
+                let repository = context.repository.clone();
+                counter.ask(move || github::fetch_counted(&repository));
+            }
+            Some(request) => {
+                if perform(app, request, context, tmux, terminal, &issues)? {
+                    fetcher.ask(finding(&context.repository, &app.view));
+                    app.refreshing = true;
+                }
+            }
+            None => {}
+        }
+        match counter.poll() {
+            Some(Ok(counted)) => {
+                app.fields = Some(Fields::count(&counted, tx_core::events::now()));
+            }
+            Some(Err(failure)) => {
+                app.listing_fields = false;
+                app.notice = Some(failure.to_string());
+            }
+            None => {}
         }
         if let Some(outcome) = fetcher.poll() {
             app.refreshing = false;
@@ -153,7 +204,8 @@ fn event_loop(
                         &context.repository,
                         &issues,
                         &agents(context.core)?,
-                        &app.query,
+                        &app.view,
+                        now,
                     );
                     app.refresh(built, now);
                     if !viewer_asked {
@@ -164,7 +216,9 @@ fn event_loop(
                 Err(failure @ (Failure::NotInstalled | Failure::NotLoggedIn(_))) => {
                     app.problem = Some(failure);
                 }
-                Err(Failure::Failed(reason)) => app.notice = Some(reason),
+                // With issues in hand the last frame stays.
+                Err(failure) if app.fetched_at.is_none() => app.problem = Some(failure),
+                Err(failure) => app.notice = Some(failure.to_string()),
             }
             next_github = Instant::now() + GITHUB_TICK;
         }
@@ -172,14 +226,14 @@ fn event_loop(
             let now = tx_core::events::now();
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(agents) = agents(context.core) {
-                let built = board(&context.repository, &issues, &agents, &app.query);
+                let built = board(&context.repository, &issues, &agents, &app.view, now);
                 app.refresh(built, now);
                 app.dirty = false;
             }
             next_records = Instant::now() + RECORDS_TICK;
         }
         if Instant::now() >= next_github && !app.refreshing {
-            fetcher.start(&context.repository);
+            fetcher.ask(finding(&context.repository, &app.view));
             app.refreshing = true;
         }
         if app.quit
@@ -223,6 +277,9 @@ fn perform(
     let repository = &context.repository;
     let outcome: Result<bool, String> = match request {
         Request::Refresh => Ok(true),
+        Request::Search | Request::CountFields => {
+            unreachable!("the event loop asks GitHub itself")
+        }
         Request::Browser(number) => github::open_in_browser(repository, number).map(|()| false),
         Request::Close(number) => github::close(repository, number)
             .map(|()| true)
@@ -251,7 +308,15 @@ fn perform(
             show_agent(tmux, context.resident, show, &name).map(|()| false)
         }
         Request::Artifacts { id, name } => {
-            open_artifacts(app, &id, &name, context.core, tmux, context.resident, terminal)?;
+            open_artifacts(
+                app,
+                &id,
+                &name,
+                context.core,
+                tmux,
+                context.resident,
+                terminal,
+            )?;
             return Ok(false);
         }
     };
@@ -454,14 +519,15 @@ fn show_agent(tmux: &Ui, resident: Option<&str>, show: Show, name: &str) -> Resu
 /// One frame at `columns` × `rows`, as plain text: no terminal and no `gh` needed.
 pub fn snapshot(
     board: Board,
-    query: Query,
+    labels: Vec<Label>,
+    view: View,
     now: f64,
     fetched_at: f64,
     columns: u16,
     rows: u16,
 ) -> String {
-    let mut app = App::new(board, now);
-    app.query = query;
+    let mut app = App::new(board, view, now);
+    app.labels = labels;
     app.fetched_at = Some(fetched_at);
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
