@@ -6,7 +6,7 @@
 //! at once; hosts serving many open remote panes need it raised.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
@@ -326,6 +326,7 @@ pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<
         Some(NOT_EXECUTABLE | NOT_FOUND | TX_UNAVAILABLE) => {
             Err(unavailable(host_name, &output.stderr))
         }
+        Some(SSH_CONNECTION_FAILED) => Err(remote_command_error(host_name, &output)),
         _ => Ok(output),
     }
 }
@@ -1199,14 +1200,31 @@ impl ArtifactWatcher {
             events: BufReader::new(stdout),
         };
         let stdin = watcher.session.stdin.as_mut().expect("stdin is piped");
-        stdin
-            .write_all(&encode_manifest(manifest))
-            .map_err(SshError::Spawn)?;
+        // Fails when the session ended already; `next_event` tells why.
+        let _ = stdin.write_all(&encode_manifest(manifest));
         Ok(watcher)
     }
 
+    /// The next event; `None` when the stream ended, unless it did because tx can't run there.
     pub fn next_event(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
-        read_next_sync_event(&self.host_name, &mut self.events)
+        match read_next_sync_event(&self.host_name, &mut self.events)? {
+            Some(event) => Ok(Some(event)),
+            None => self.end(),
+        }
+    }
+
+    fn end(&mut self) -> Result<Option<ArtifactSyncEvent>, SshError> {
+        watch_stop::release();
+        let status = self.session.wait().map_err(SshError::Spawn)?;
+        if status.code() != Some(TX_UNAVAILABLE) {
+            return Ok(None);
+        }
+        // One read has all of it. Reading to the end could wait for a proxy command of the shared
+        // connection, which keeps stderr open.
+        let mut stderr = vec![0; 64 * 1024];
+        let pipe = self.session.stderr.as_mut().expect("stderr is piped");
+        let length = pipe.read(&mut stderr).map_err(SshError::Spawn)?;
+        Err(unavailable(&self.host_name, &stderr[..length]))
     }
 }
 

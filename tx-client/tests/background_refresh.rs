@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tx_client::remote::{
     self, REMOTE_ARTIFACT_WATCH_VERB, REMOTE_SYNC_VERB, REMOTE_VERB, cache_directory,
-    host_directory,
+    host_directory, unavailable_path,
 };
 use tx_core::{
     CoreConfig, Directories, Plugin, PluginConfig, PluginError, Registry, RemoteHost, TxCore, Verb,
@@ -224,4 +224,26 @@ fn a_stamp_from_the_future_does_not_hold_a_refresh_back() {
     eventually("the sync ran", || {
         calls(temporary.path()).contains(&REMOTE_SYNC_VERB.to_owned())
     });
+}
+
+#[test]
+fn a_view_starts_no_watcher_for_a_host_where_tx_cannot_run() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path();
+    let core = core_with_host(directory, "without-tx");
+    let unavailable = unavailable_path(&core, "without-tx");
+    std::fs::create_dir_all(unavailable.parent().unwrap()).unwrap();
+    std::fs::write(&unavailable, "tx: not found").unwrap();
+    let refresh = || remote::trigger_artifacts_refresh(&core, "without-tx", None);
+    refresh();
+    settle();
+    assert_eq!(calls(directory), [""; 0]);
+
+    set_age(&unavailable, a_minute_ago());
+    refresh();
+    eventually("the sync tries the host again", || {
+        count(directory, REMOTE_SYNC_VERB) == 1
+    });
+    settle();
+    assert_eq!(count(directory, REMOTE_ARTIFACT_WATCH_VERB), 0);
 }

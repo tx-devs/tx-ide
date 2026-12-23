@@ -1,6 +1,7 @@
 //! tx-core plugin `remote`: remote agents over persistent stdio-over-SSH rendered natively in
 //! local tmux (issue #229).
 
+mod availability;
 pub mod config_edit;
 pub mod control;
 pub mod proxy;

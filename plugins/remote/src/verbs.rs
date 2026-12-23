@@ -23,6 +23,7 @@ use tx_client::views::{
 use tx_core::host::args::Global;
 use tx_core::{LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
+use crate::availability::{self, noted};
 use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync, watch_stop};
 
 const REMOTE_USAGE: &str = "\
@@ -156,7 +157,7 @@ impl Verb for RemoteArtifactOpenVerb {
             )));
         }
         let host = resolve_enabled_host(core, host_name)?;
-        let opened = ssh::open_artifact(host_name, &host, artifact_id)
+        let opened = noted(core, host_name, ssh::open_artifact(host_name, &host, artifact_id))
             .map_err(|error| VerbError::Failed(error.to_string()))?;
         if let Err(error) = ssh::where_session(host_name, &host, &opened.view_name) {
             if !opened.already_open {
@@ -260,7 +261,7 @@ impl Verb for RemoteArtifactWatchVerb {
         let _ = atomic_write(&pid_path, format!("{}\n", std::process::id()).as_bytes());
 
         let mut backoff_seconds: u64 = 1;
-        while !watch_stop::requested() && lock_path.exists() {
+        'watch: while !watch_stop::requested() && lock_path.exists() {
             let manifest = scan_mirrored_artifacts_manifest(core, host_name);
             let mut watcher = match ssh::ArtifactWatcher::start(host_name, &host, &manifest) {
                 Ok(watcher) => watcher,
@@ -302,11 +303,16 @@ impl Verb for RemoteArtifactWatchVerb {
                             state.full_synced = true;
                             state.synced_at = tx_core::events::now();
                             let _ = write_artifacts_mirror_state(core, host_name, &state);
+                            availability::clear(core, host_name);
                             let _ = atomic_write(&connected_path, b"1\n");
                             Ui::from_core(core).refresh_labels();
                             synced_once = true;
                             backoff_seconds = 1;
                         }
+                    }
+                    Err(ssh::SshError::Unavailable { reason, .. }) => {
+                        availability::record(core, host_name, &reason);
+                        break 'watch;
                     }
                     Err(_) => break,
                 }
@@ -437,7 +443,8 @@ impl Verb for RemoteArtifactFetchVerb {
             None
         };
 
-        let transfer = ssh::fetch_artifact(host_name, &host, artifact_id, held_stamp.as_deref())
+        let fetched = ssh::fetch_artifact(host_name, &host, artifact_id, held_stamp.as_deref());
+        let transfer = noted(core, host_name, fetched)
             .map_err(|error| VerbError::Failed(error.to_string()))?;
         let fetched = match transfer {
             ssh::RemoteArtifactTransfer::Unchanged { .. } => {
@@ -512,7 +519,7 @@ fn read_cached_meta(path: &Path) -> Option<FetchedRemoteArtifact> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn atomic_write(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -643,7 +650,7 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
     let mut json_rows = Vec::new();
     let mut had_error = false;
     for (host_name, host) in targets {
-        match ssh::list_agents(host_name, host, ended) {
+        match noted(core, host_name, ssh::list_agents(host_name, host, ended)) {
             Ok(agents) => {
                 for agent in agents {
                     let tags = &agent.tags;
@@ -725,7 +732,7 @@ fn list_remote_artifacts(
     };
     let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let payload = ssh::list_agent_artifacts(host_name, &host, agent)
+    let payload = noted(core, host_name, ssh::list_agent_artifacts(host_name, &host, agent))
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = write_remote_agent_artifacts_cache(core, host_name, agent, &payload);
     ensure_artifact_watcher(core, host_name);
@@ -808,7 +815,7 @@ fn open_remote_agent(
     let session = proxy_session_name(host_name, agent);
     if !ui.has_session(&session) {
         // Validate the remote agent is live before creating a local proxy session.
-        let record = ssh::show_agent(host_name, &host, agent)
+        let record = noted(core, host_name, ssh::show_agent(host_name, &host, agent))
             .map_err(|error| VerbError::Failed(error.to_string()))?;
         if record.state == LlmEngineState::Ended {
             return Err(VerbError::Failed(format!("{target_token} is not running")));
@@ -1041,7 +1048,7 @@ fn stop_remote_agent(
     let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
         return Ok(2);
     };
-    let record = ssh::show_agent(host_name, &host, agent)
+    let record = noted(core, host_name, ssh::show_agent(host_name, &host, agent))
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     if record.state == LlmEngineState::Ended {
         let _ = writeln!(io.stdout, "{}\tended", record.id);
@@ -1062,7 +1069,7 @@ fn forward_verb(
     host: &RemoteHost,
     arguments: &[&str],
 ) -> Result<i32, VerbError> {
-    let output = ssh::run_tx(host_name, host, arguments)
+    let output = noted(core, host_name, ssh::run_tx(host_name, host, arguments))
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
