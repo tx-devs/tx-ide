@@ -1,9 +1,11 @@
 //! tx-core plugin `board`: a GitHub issue board in the terminal (ratatui), the resident popup
 //! behind prefix+b. Issues come from `gh`; the tx agents on each issue (tagged `issue-<n>`)
-//! from the records. Data: [`github`] and [`model`]; state and input: [`app`]; drawing:
-//! [`ui`]; the terminal and the event loop: [`run`]; the verbs: [`verbs`].
+//! from the records. Data: [`github`] and [`model`]; what a query and `--by` can name:
+//! [`fields`]; the command line: [`command`]; state and input: [`app`]; drawing: [`ui`]; the terminal and the event loop: [`run`]; the verbs: [`verbs`].
 
 pub mod app;
+pub mod command;
+pub mod fields;
 pub mod github;
 pub mod model;
 pub mod run;

@@ -9,10 +9,14 @@ use serde::{Deserialize, Serialize};
 
 /// The fields `gh issue list --json` is asked for; [`Issue`] reads exactly these.
 pub const FIELDS: &str =
-    "number,title,state,labels,assignees,milestone,url,body,createdAt,updatedAt,author";
-/// Open issues are the board; closed ones only its Done column, the most recently updated.
-pub const OPEN_LIMIT: &str = "200";
-pub const CLOSED_LIMIT: &str = "20";
+    "number,title,state,labels,assignees,milestone,url,body,createdAt,updatedAt,closedAt,author";
+/// Open issues are the plain board; closed ones only its Done column, the most recently updated.
+const OPEN_LIMIT: usize = 200;
+const CLOSED_LIMIT: usize = 20;
+/// How many issues a query brings back at most.
+pub const QUERY_LIMIT: usize = 200;
+/// How many issues the field list counts.
+pub const FIELDS_LIMIT: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Repository {
@@ -88,6 +92,8 @@ pub struct Label {
     /// Six hex digits, as GitHub keeps it (`d73a4a`).
     #[serde(default)]
     pub color: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -100,7 +106,20 @@ pub struct Milestone {
     pub title: String,
 }
 
-/// One issue as `gh issue list --json` prints it.
+/// The open pull request that closes an issue once merged.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PullRequest {
+    pub number: u64,
+    pub draft: bool,
+}
+
+impl PullRequest {
+    pub fn state(&self) -> &'static str {
+        if self.draft { "draft" } else { "ready" }
+    }
+}
+
+/// One issue as `gh issue list --json` prints it, and its pull request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Issue {
     pub number: u64,
@@ -120,8 +139,17 @@ pub struct Issue {
     pub created_at: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
+    #[serde(default, rename = "closedAt")]
+    pub closed_at: Option<String>,
     #[serde(default)]
     pub author: User,
+    /// Not a field of `gh issue list`: [`fetch_pull_requests`] says it.
+    #[serde(
+        default,
+        rename = "pullRequest",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pull_request: Option<PullRequest>,
 }
 
 impl Issue {
@@ -138,16 +166,6 @@ impl Issue {
     }
 }
 
-/// One label of the repository, as `gh label list --json` prints it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct RepoLabel {
-    pub name: String,
-    #[serde(default)]
-    pub color: String,
-    #[serde(default)]
-    pub description: String,
-}
-
 /// `d73a4a` (GitHub's label colour, six hex digits, `#` optional) as channels.
 pub fn rgb_of(hex: &str) -> Option<(u8, u8, u8)> {
     let hex = hex.trim().trim_start_matches('#');
@@ -162,7 +180,7 @@ pub fn rgb_of(hex: &str) -> Option<(u8, u8, u8)> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fetched {
     pub issues: Vec<Issue>,
-    pub labels: Vec<RepoLabel>,
+    pub labels: Vec<Label>,
 }
 
 /// Why `gh` could not answer: the board tells the operator what to do about the first two and
@@ -230,21 +248,83 @@ fn parsed(json: &str) -> Result<Vec<Issue>, Failure> {
     parse_issues(json).map_err(Failure::Failed)
 }
 
-/// The open issues (newest activity first) followed by the recently closed ones.
-pub fn fetch_issues(repository: &Repository) -> Result<Vec<Issue>, Failure> {
-    let slug = repository.slug();
-    let mut issues = Vec::new();
-    for (state, limit) in [("open", OPEN_LIMIT), ("closed", CLOSED_LIMIT)] {
-        let json = gh(&[
-            "issue", "list", "--repo", &slug, "--state", state, "--limit", limit, "--json", FIELDS,
-        ])?;
-        issues.extend(parsed(&json)?);
+fn list_issues(
+    repository: &Repository,
+    state: &str,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<Vec<Issue>, Failure> {
+    let (slug, limit) = (repository.slug(), limit.to_string());
+    let mut arguments = vec![
+        "issue", "list", "--repo", &slug, "--state", state, "--limit", &limit, "--json", FIELDS,
+    ];
+    if let Some(query) = query {
+        arguments.extend(["--search", query]);
     }
+    parsed(&gh(&arguments)?)
+}
+
+/// What GitHub finds for `query`, in its order. No query: the open issues (newest activity
+/// first) followed by the recently closed ones.
+fn find_issues(repository: &Repository, query: &str) -> Result<Vec<Issue>, Failure> {
+    if !query.is_empty() {
+        return list_issues(repository, "all", QUERY_LIMIT, Some(query));
+    }
+    let mut issues = list_issues(repository, "open", OPEN_LIMIT, None)?;
+    issues.extend(list_issues(repository, "closed", CLOSED_LIMIT, None)?);
     Ok(issues)
 }
 
+#[derive(Deserialize)]
+struct OpenPullRequest {
+    number: u64,
+    #[serde(rename = "isDraft")]
+    draft: bool,
+    #[serde(rename = "closingIssuesReferences")]
+    closes: Vec<ClosedIssue>,
+}
+
+#[derive(Deserialize)]
+struct ClosedIssue {
+    number: u64,
+}
+
+fn fetch_pull_requests(repository: &Repository) -> Result<Vec<OpenPullRequest>, Failure> {
+    let json = gh(&[
+        "pr",
+        "list",
+        "--repo",
+        &repository.slug(),
+        "--state",
+        "open",
+        "--limit",
+        "200",
+        "--json",
+        "number,isDraft,closingIssuesReferences",
+    ])?;
+    serde_json::from_str(&json).map_err(|error| Failure::Failed(format!("gh pr list: {error}")))
+}
+
+/// Gives each issue the pull request that closes it; one that is ready wins over a draft.
+fn link(issues: &mut [Issue], pull_requests: &[OpenPullRequest]) {
+    for issue in issues {
+        issue.pull_request = pull_requests
+            .iter()
+            .filter(|open| {
+                open.closes
+                    .iter()
+                    .any(|closed| closed.number == issue.number)
+            })
+            .min_by_key(|open| open.draft)
+            .map(|open| PullRequest {
+                number: open.number,
+                draft: open.draft,
+            });
+    }
+}
+
 /// The repository's labels, by name.
-pub fn fetch_labels(repository: &Repository) -> Result<Vec<RepoLabel>, Failure> {
+fn fetch_labels(repository: &Repository) -> Result<Vec<Label>, Failure> {
     let json = gh(&[
         "label",
         "list",
@@ -255,18 +335,81 @@ pub fn fetch_labels(repository: &Repository) -> Result<Vec<RepoLabel>, Failure> 
         "--json",
         "name,color,description",
     ])?;
-    let mut labels: Vec<RepoLabel> = serde_json::from_str(&json)
+    let mut labels: Vec<Label> = serde_json::from_str(&json)
         .map_err(|error| Failure::Failed(format!("gh label list: {error}")))?;
     labels.sort_by_key(|label| label.name.to_lowercase());
     Ok(labels)
 }
 
-/// The issues and the labels.
-pub fn fetch(repository: &Repository) -> Result<Fetched, Failure> {
-    Ok(Fetched {
-        issues: fetch_issues(repository)?,
-        labels: fetch_labels(repository)?,
+/// Issues, with their pull requests, and the repository's labels: three questions at once.
+fn fetch_with(
+    repository: &Repository,
+    issues: impl FnOnce() -> Result<Vec<Issue>, Failure> + Send,
+) -> Result<Fetched, Failure> {
+    std::thread::scope(|scope| {
+        let issues = scope.spawn(issues);
+        let labels = scope.spawn(|| fetch_labels(repository));
+        let pull_requests = fetch_pull_requests(repository);
+        let mut issues = issues.join().expect("fetching issues does not panic")?;
+        let labels = labels.join().expect("fetching labels does not panic")?;
+        link(&mut issues, &pull_requests?);
+        Ok(Fetched { issues, labels })
     })
+}
+
+/// The issues `query` finds and the labels.
+pub fn fetch(repository: &Repository, query: &str) -> Result<Fetched, Failure> {
+    fetch_with(repository, || find_issues(repository, query))
+}
+
+/// What the field list counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    /// Every issue, open and closed.
+    pub issues: Vec<Issue>,
+    pub labels: Vec<Label>,
+    /// How many issues each of [`crate::fields::probes`] finds.
+    pub found: Vec<usize>,
+}
+
+pub fn fetch_counted(repository: &Repository) -> Result<Counted, Failure> {
+    std::thread::scope(|scope| {
+        let found = scope.spawn(|| count_found(repository, &crate::fields::probes()));
+        let fetched = fetch_with(repository, || {
+            list_issues(repository, "all", FIELDS_LIMIT, None)
+        })?;
+        Ok(Counted {
+            issues: fetched.issues,
+            labels: fetched.labels,
+            found: found.join().expect("counting does not panic")?,
+        })
+    })
+}
+
+/// How many issues each of `queries` finds, in one request.
+fn count_found(repository: &Repository, queries: &[&str]) -> Result<Vec<usize>, Failure> {
+    let searches: String = queries
+        .iter()
+        .enumerate()
+        .map(|(index, query)| {
+            let text = format!("repo:{} is:issue {query}", repository.slug());
+            format!(
+                "q{index}:search(query:{},type:ISSUE_ADVANCED,first:1){{issueCount}} ",
+                serde_json::Value::String(text)
+            )
+        })
+        .collect();
+    let json = gh(&["api", "graphql", "-f", &format!("query={{{searches}}}")])?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&json).map_err(|error| Failure::Failed(format!("gh api: {error}")))?;
+    (0..queries.len())
+        .map(|index| {
+            answer["data"][format!("q{index}")]["issueCount"]
+                .as_u64()
+                .map(|count| count as usize)
+                .ok_or_else(|| Failure::Failed("gh api: no issue count".to_owned()))
+        })
+        .collect()
 }
 
 /// The login `gh` is signed in as.
@@ -467,6 +610,31 @@ mod tests {
         assert_eq!(rgb_of("#A2EEEF"), Some((0xa2, 0xee, 0xef)));
         assert_eq!(rgb_of("red"), None);
         assert_eq!(rgb_of(""), None);
+    }
+
+    #[test]
+    fn an_issue_gets_the_pull_request_that_closes_it() {
+        let open: Vec<OpenPullRequest> = serde_json::from_str(
+            r#"[{"number":7,"isDraft":true,"closingIssuesReferences":[{"number":1},{"number":2}]},
+                {"number":8,"isDraft":false,"closingIssuesReferences":[{"number":2}]}]"#,
+        )
+        .unwrap();
+        let mut issues: Vec<Issue> = (1..=3)
+            .map(|number| Issue {
+                number,
+                ..Issue::default()
+            })
+            .collect();
+        link(&mut issues, &open);
+        let linked = |index: usize| {
+            issues[index]
+                .pull_request
+                .as_ref()
+                .map(|pull_request| (pull_request.number, pull_request.state()))
+        };
+        assert_eq!(linked(0), Some((7, "draft")));
+        assert_eq!(linked(1), Some((8, "ready")));
+        assert_eq!(linked(2), None);
     }
 
     #[test]

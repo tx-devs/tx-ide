@@ -421,10 +421,30 @@ checkout whose issues live in another repository), else its GitHub `origin`, els
 `plugins.board.settings.repository`. The columns: Backlog (open,
 unassigned), In progress (assigned, or with a tx agent on it), Done (closed, the 20 most recent),
 and the body of the selected issue below. Labels wear their GitHub colours. A card shows the
-agents tagged `issue-<n>` and their state. `/` filters in GitHub's own search language, applied
-as you type to the issues in hand (`label:bug -label:wip assignee:sok no:assignee author:ada
-milestone:0.2 is:open "free text"`; Enter keeps the filter, Esc clears it; the header counts
-what it hides). `L` opens the issue's labels, the repository's list ticked where the issue has
+agents tagged `issue-<n>` and their state, and whether an open pull request closes the issue
+(ready or draft).
+
+`--query Q` (`/` in the board) shows what GitHub's issue search finds for `Q`
+instead: `is:open label:bug -linked:pr`, up to 200 issues. The query goes to GitHub as it is. Where
+GitHub would silently ignore part of it or find nothing (`lable:bug`, `-no:assignee`, `@today`,
+`label:area:*`), the footer says so. `--by FIELD` (`b` and `B` step through the fields) makes one
+column per value of a field: `author`, `assignee`, `pr`, `agent`, `milestone`, `label`, `created`,
+`updated`, `closed`, or a group of labels. A label's group is the `[area]` its description starts
+with, else the `area` of a name like `area:core`. An issue with two values is in both columns, one
+with none in the last; columns without issues are not drawn, so a query also decides which columns
+there are (`is:open` leaves out Done). Columns that do not fit scroll sideways with h and l. Esc
+clears the query, then the field: the plain board. `board fields` (`F`) lists every field a query
+and `--by` can name, with an example and the counts, those no issue uses in grey.
+
+`:` opens a command line: `query is:open label:bug`, `by area`, both joined by `|`, `plain`,
+`fields`, `refresh`, `help`, `quit`. It completes commands, fields, GitHub's qualifiers, labels and
+people (Tab, Shift-Tab), and up and down recall earlier lines; `/` is `:query` with the current query
+to edit. `board send NAME COMMAND` runs such a line in the board open in the session NAME, from
+outside: how an agent changes a board you are looking at. The plugin also
+gives the `tx-assistant` the skill `tx-board`, so it can open a board for a request like "show me the
+open bugs by area"; with the plugin off, the assistant does not have it.
+
+`L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,
 tagged and prompted with it; Enter opens the agent working on it, f, a and p show it as the timeline shows a
 lane, and `A` opens its artifacts; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your

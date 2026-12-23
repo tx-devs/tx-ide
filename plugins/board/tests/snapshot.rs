@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use tx_board::github::{Repository, parse_issues};
-use tx_board::model::{Board, Query};
+use tx_board::model::{Board, By, View};
 use tx_board::run::snapshot;
 use tx_core::{Agent, LlmEngineState};
 
@@ -41,9 +41,10 @@ fn a_frame_over_the_fixture() {
         Repository::parse("tx-devs/tx-ide").unwrap(),
         issues,
         &agents,
-        &Query::default(),
+        &View::default(),
+        NOW,
     );
-    let text = snapshot(board, Query::default(), NOW, NOW - 12.0, 116, 32);
+    let text = snapshot(board, Vec::new(), View::default(), NOW, NOW - 12.0, 116, 32);
     let expected = fixtures.join("snapshot-116x32.txt");
     if std::env::var_os("TX_BOARD_WRITE_SNAPSHOT").is_some() {
         std::fs::write(&expected, format!("{text}\n")).unwrap();
@@ -53,24 +54,38 @@ fn a_frame_over_the_fixture() {
 }
 
 #[test]
-fn a_filtered_frame_names_the_filter_and_what_it_hides() {
+fn a_frame_by_a_field_names_the_query_and_the_field() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let issues =
         parse_issues(&std::fs::read_to_string(fixtures.join("issues.json")).unwrap()).unwrap();
-    let query = Query::parse("label:bug");
+    let view = View {
+        query: "is:open".to_owned(),
+        by: By::Label,
+    };
     let board = Board::build(
         Repository::parse("tx-devs/tx-ide").unwrap(),
         issues,
         &[],
-        &query,
+        &view,
+        NOW,
     );
-    let text = snapshot(board, query, NOW, NOW - 12.0, 116, 20);
+    let text = snapshot(board, Vec::new(), view, NOW, NOW - 12.0, 80, 20);
     let first = text.lines().next().unwrap();
-    assert!(first.contains("filter: label:bug"), "{first}");
-    assert!(first.contains("(4 hidden, Esc clears)"), "{first}");
-    assert!(
-        text.contains("Backlog 1 ") && text.contains("#108"),
-        "\n{text}"
-    );
-    assert!(!text.contains("#116"), "\n{text}");
+    assert!(first.contains("query: is:open   by: label"), "{first}");
+    assert!(first.contains("2 more ›"), "{first}");
+    assert!(text.contains(" feature 4 "), "\n{text}");
+    assert!(!text.contains("Backlog"), "\n{text}");
+}
+
+#[test]
+fn a_query_that_finds_nothing_says_so() {
+    let view = View {
+        query: "is:open label:none-such".to_owned(),
+        by: By::Status,
+    };
+    let repository = Repository::parse("tx-devs/tx-ide").unwrap();
+    let board = Board::build(repository, Vec::new(), &[], &view, NOW);
+    let text = snapshot(board, Vec::new(), view, NOW, NOW, 116, 20);
+    assert!(text.contains("no issue matches the query"), "\n{text}");
+    assert!(text.contains("0 issues"), "\n{text}");
 }

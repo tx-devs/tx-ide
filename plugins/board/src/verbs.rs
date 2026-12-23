@@ -1,21 +1,26 @@
-//! `tx board` (the TUI in this pane, `--snapshot`), `_board-resident` (the TUI a popup
+//! `tx board` (the TUI in this pane, `--snapshot`; `fields`: what a query and `--by` can name;
+//! `send`: a command line for an open board),
+//! `_board-resident` (the TUI a popup
 //! attaches to), `_board-open` (prefix+b: the popup on the client the key was pressed on),
 //! `_board-attach` (inside the popup: start or attach the resident of the checkout's
 //! repository, then show what a key asked for) and `_board-json` (the board as JSON).
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tx_client::show::Show;
 use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
-use crate::github::{self, Repository};
-use crate::model::{Board, Query, load_agents};
+use crate::command::{self, Command};
+use crate::fields::{self, Field, Fields};
+use crate::github::{self, Counted, Fetched, Label, Repository};
+use crate::model::{Board, By, View, load_agents};
 use crate::{PLUGIN_ID, run};
 
 pub const RESIDENT_VERB: &str = "_board-resident";
@@ -32,10 +37,17 @@ const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "34";
 
 const USAGE: &str = "\
-usage: tx board [--repo OWNER/NAME] [--cwd DIR] [--snapshot [--cols N] [--rows N] [--issues FILE] [--query Q] [--now EPOCH]]
+usage: tx board [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot [--cols N] [--rows N] [--issues FILE] [--now EPOCH]]
+       tx board fields [--repo OWNER/NAME] [--cwd DIR]
+       tx board send NAME COMMAND
+
+  --query Q    the issues to show, in GitHub's issue search language: 'is:open label:bug'
+  --by FIELD   a column per value of the field: area, author, updated
+  fields       every field --query and --by can name, with counts
+  send         changes the board open in the session NAME, as : does in it:
+               'query is:open label:bug | by area', 'plain', 'refresh'
 ";
-const JSON_USAGE: &str =
-    "usage: tx _board-json [--repo OWNER/NAME] [--cwd DIR] [--issues FILE] [--query Q]\n";
+const JSON_USAGE: &str = "usage: tx _board-json [--repo OWNER/NAME] [--cwd DIR] [--issues FILE] [--query Q] [--by FIELD]\n";
 
 /// `plugins.board.settings`: the repository to fall back on when the checkout has no GitHub
 /// `origin`.
@@ -100,8 +112,7 @@ pub struct Options {
     pub rows: u16,
     /// A file of issues as `gh issue list --json` prints them, instead of asking GitHub.
     pub issues: Option<PathBuf>,
-    /// A filter in GitHub's search language, as `/` takes it.
-    pub query: Option<String>,
+    pub view: View,
     /// Epoch seconds the view takes as now; the clock unless given (reproducible output).
     pub now: Option<f64>,
 }
@@ -133,7 +144,8 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
             }
             "--cwd" => options.cwd = Some(PathBuf::from(value)),
             "--issues" => options.issues = Some(PathBuf::from(value)),
-            "--query" => options.query = Some(value.clone()),
+            "--query" => options.view.query = value.trim().to_owned(),
+            "--by" => options.view.by = By::parse(value),
             "--cols" | "--rows" => {
                 let number: i64 = value.parse().map_err(|_| bad("expected an integer"))?;
                 if flag == "--cols" {
@@ -153,6 +165,9 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
             }
             _ => unreachable!("allowed flags are matched above"),
         }
+    }
+    if options.issues.is_some() && !options.view.query.is_empty() {
+        return Err("--query asks GitHub: it does not go with --issues".to_owned());
     }
     Ok(options)
 }
@@ -204,15 +219,159 @@ fn current_directory() -> Result<PathBuf, VerbError> {
     std::env::current_dir().map_err(|error| failed(format!("current directory: {error}")))
 }
 
-/// The issues: the `--issues` file, else GitHub.
-fn issues(options: &Options, repository: &Repository) -> Result<Vec<github::Issue>, VerbError> {
-    match &options.issues {
+/// One board, not on a terminal: from the `--issues` file, else GitHub. What is wrong with the
+/// view goes to stderr. With it the labels it was checked against.
+fn build_once(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    options: &Options,
+    repository: Repository,
+    now: f64,
+) -> Result<(Board, Vec<Label>), VerbError> {
+    let fetched = match &options.issues {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| failed(format!("{}: {error}", path.display())))?;
-            github::parse_issues(&text).map_err(failed)
+            let issues = github::parse_issues(&text).map_err(failed)?;
+            let labels = issues
+                .iter()
+                .flat_map(|issue| issue.labels.clone())
+                .collect();
+            Fetched { issues, labels }
         }
-        None => github::fetch_issues(repository).map_err(failed),
+        None => github::fetch(&repository, &options.view.query).map_err(failed)?,
+    };
+    if let Some(warning) = options.view.warning(&fetched.labels) {
+        say(io.stderr, &format!("tx board: {warning}\n"))?;
+    }
+    let board = Board::build(
+        repository,
+        fetched.issues,
+        &load_agents(core)?,
+        &options.view,
+        now,
+    );
+    Ok((board, fetched.labels))
+}
+
+const GREY: &str = "\x1b[90m";
+const RESET: &str = "\x1b[0m";
+
+/// The field list as text: name, example, counts. `color` greys what no issue uses.
+fn fields_text(fields: &Fields, color: bool) -> String {
+    let line = |field: &Field| {
+        let mut values: Vec<String> = field
+            .counts
+            .iter()
+            .map(|count| format!("{} {}", count.name, count.count))
+            .collect();
+        if !field.note.is_empty() {
+            values.push(format!("({})", field.note));
+        }
+        let line = format!(
+            "{:<11} {:<34} {}",
+            field.name,
+            field.query,
+            values.join("  ")
+        );
+        let line = line.trim_end();
+        if color && !field.used {
+            format!("{GREY}{line}{RESET}\n")
+        } else {
+            format!("{line}\n")
+        }
+    };
+    let mut text = format!("{:<11} {:<34} OPEN ISSUES\n", "--by", "--query");
+    text.extend(fields.columns.iter().map(line));
+    text.push_str("\nin --query only\n");
+    text.extend(fields.queries.iter().map(line));
+    text.push_str(&format!("\n{}\n", fields::COMBINING));
+    text
+}
+
+fn print_fields(io: &mut VerbIo<'_>, repository: &Repository) -> Result<i32, VerbError> {
+    let counted: Counted = github::fetch_counted(repository).map_err(failed)?;
+    let fields = Fields::count(&counted, tx_core::events::now());
+    say(
+        io.stdout,
+        &fields_text(&fields, std::io::stdout().is_terminal()),
+    )?;
+    if counted.issues.len() == github::FIELDS_LIMIT {
+        say(
+            io.stderr,
+            &format!(
+                "tx board: counted the newest {} issues only\n",
+                github::FIELDS_LIMIT
+            ),
+        )?;
+    }
+    Ok(0)
+}
+
+/// How long a board has to take a command: it looks every [`run::RECORDS_TICK`].
+const SEND_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// The pane with a board among the window's `panes`, `<has a board><is active> <id>` a line: the
+/// active one if it has one, else the first.
+fn board_pane(panes: &str) -> Option<&str> {
+    ["11 ", "10 "]
+        .iter()
+        .find_map(|kind| panes.lines().find_map(|line| line.strip_prefix(kind)))
+}
+
+/// Leaves `line` for the board in the session `name` and waits until it took it. `Err`: why not.
+fn send(ui: &Ui, name: &str, line: &str) -> Result<(), String> {
+    if !ui.has_session(name) {
+        return Err(format!(
+            "{name}: no such session (tx process ls lists the boards)"
+        ));
+    }
+    let format = format!("#{{{}}}#{{pane_active}} #{{pane_id}}", run::PRESENT_OPTION);
+    let panes = ui
+        .run(&["list-panes", "-t", &format!("={name}:"), "-F", &format])
+        .map_err(|error| error.to_string())?;
+    let pane = board_pane(&panes).ok_or_else(|| format!("{name}: no board runs there"))?;
+    ui.run(&["set-option", "-p", "-t", pane, run::COMMAND_OPTION, line])
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    while Instant::now() < deadline {
+        if ui.pane_option(pane, run::COMMAND_OPTION).is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ui.quiet(&["set-option", "-p", "-u", "-t", pane, run::COMMAND_OPTION]);
+    Err(format!(
+        "{name}: the board did not take it (a popup board only does while it is open)"
+    ))
+}
+
+fn run_send(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+    let Some((name, words)) = argv.split_first().filter(|(_, words)| !words.is_empty()) else {
+        say(io.stderr, USAGE)?;
+        return Ok(2);
+    };
+    let line = words.join(" ");
+    match command::parse(&line) {
+        Ok(Command::View {
+            query: Some(query), ..
+        }) => {
+            if let Some(warning) = fields::query_warning(&query) {
+                say(io.stderr, &format!("tx board: {warning}\n"))?;
+            }
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            say(io.stderr, &format!("tx board: {reason}\n"))?;
+            return Ok(2);
+        }
+    }
+    match send(&Ui::from_core(core), name, &line) {
+        Ok(()) => Ok(0),
+        Err(reason) => {
+            say(io.stderr, &format!("tx board: {reason}\n"))?;
+            Ok(1)
+        }
     }
 }
 
@@ -234,22 +393,34 @@ impl Verb for BoardVerb {
         if self.resident {
             "_board-resident --repo OWNER/NAME [--cwd DIR]   the popup's resident board; q detaches (internal)"
         } else {
-            "board [--repo OWNER/NAME] [--cwd DIR] [--snapshot]   the GitHub issue board of a checkout (q quits)"
+            "board [fields | send NAME COMMAND] [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD] [--snapshot]   the GitHub issue board of a checkout (q quits); --query: a GitHub issue search; --by: the field the columns come from; fields: list what both can name; send: change an open board, as : does in it"
         }
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let allowed = [
-            "--repo",
-            "--cwd",
-            "--snapshot",
-            "--cols",
-            "--rows",
-            "--issues",
-            "--query",
-            "--now",
-        ];
-        let options = match parse_options(argv, &allowed) {
+        let (listing_fields, argv) = match argv.split_first() {
+            Some((word, rest)) if word == "send" && !self.resident => {
+                return run_send(core, io, rest);
+            }
+            Some((word, rest)) if word == "fields" => (true, rest),
+            _ => (false, argv),
+        };
+        let allowed: &[&str] = if listing_fields {
+            &["--repo", "--cwd"]
+        } else {
+            &[
+                "--repo",
+                "--cwd",
+                "--snapshot",
+                "--cols",
+                "--rows",
+                "--issues",
+                "--query",
+                "--by",
+                "--now",
+            ]
+        };
+        let options = match parse_options(argv, allowed) {
             Ok(options) => options,
             Err(message) => {
                 say(
@@ -270,12 +441,21 @@ impl Verb for BoardVerb {
                 return Ok(1);
             }
         };
+        if listing_fields {
+            return print_fields(io, &place.repository);
+        }
         if options.snapshot {
             let now = options.now.unwrap_or_else(tx_core::events::now);
-            let issues = issues(&options, &place.repository)?;
-            let query = Query::parse(options.query.as_deref().unwrap_or(""));
-            let board = Board::build(place.repository, issues, &load_agents(core)?, &query);
-            let text = run::snapshot(board, query, now, now, options.columns, options.rows);
+            let (board, labels) = build_once(core, io, &options, place.repository, now)?;
+            let text = run::snapshot(
+                board,
+                labels,
+                options.view,
+                now,
+                now,
+                options.columns,
+                options.rows,
+            );
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
         }
@@ -283,6 +463,7 @@ impl Verb for BoardVerb {
         run::run(run::Context {
             core,
             repository: place.repository,
+            view: options.view,
             checkout: place.checkout,
             resident: resident.as_deref(),
         })
@@ -520,11 +701,12 @@ impl Verb for BoardJson {
     }
 
     fn usage(&self) -> &'static str {
-        "_board-json [--repo OWNER/NAME] [--cwd DIR] [--query Q]   the board as JSON (internal)"
+        "_board-json [--repo OWNER/NAME] [--cwd DIR] [--query Q] [--by FIELD]   the board as JSON (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let options = match parse_options(argv, &["--repo", "--cwd", "--issues", "--query"]) {
+        let options = match parse_options(argv, &["--repo", "--cwd", "--issues", "--query", "--by"])
+        {
             Ok(options) => options,
             Err(message) => {
                 say(
@@ -540,9 +722,8 @@ impl Verb for BoardJson {
         };
         let place =
             place(&self.settings, options.repository.as_deref(), &directory).map_err(failed)?;
-        let issues = issues(&options, &place.repository)?;
-        let query = Query::parse(options.query.as_deref().unwrap_or(""));
-        let board = Board::build(place.repository, issues, &load_agents(core)?, &query);
+        let now = tx_core::events::now();
+        let (board, _) = build_once(core, io, &options, place.repository, now)?;
         let text = serde_json::to_string_pretty(&board.to_json()).map_err(failed)?;
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
@@ -557,7 +738,7 @@ mod tests {
         words.iter().map(|word| (*word).to_owned()).collect()
     }
 
-    const ALL: [&str; 8] = [
+    const ALL: [&str; 9] = [
         "--repo",
         "--cwd",
         "--snapshot",
@@ -565,6 +746,7 @@ mod tests {
         "--rows",
         "--issues",
         "--query",
+        "--by",
         "--now",
     ];
 
@@ -590,8 +772,8 @@ mod tests {
                 "9",
                 "--issues",
                 "f",
-                "--query",
-                "label:bug",
+                "--by",
+                "area",
             ]),
             &ALL,
         )
@@ -600,7 +782,16 @@ mod tests {
         assert!(options.snapshot);
         assert_eq!((options.columns, options.now), (20, Some(9.0)));
         assert_eq!(options.issues, Some(PathBuf::from("f")));
-        assert_eq!(options.query.as_deref(), Some("label:bug"));
+        assert_eq!(options.view.by, By::Group("area".to_owned()));
+        let options = parse_options(&argv(&["--query", " label:bug "]), &ALL).unwrap();
+        assert_eq!(options.view.query, "label:bug");
+    }
+
+    #[test]
+    fn a_command_goes_to_the_pane_with_a_board() {
+        assert_eq!(board_pane("10 %1\n1 %2\n"), Some("%1"));
+        assert_eq!(board_pane("10 %1\n11 %2\n"), Some("%2"));
+        assert_eq!(board_pane("0 %1\n1 %2\n"), None);
     }
 
     #[test]
@@ -610,6 +801,7 @@ mod tests {
             &["--cols"],
             &["--now", "soon"],
             &["--bogus"],
+            &["--issues", "f", "--query", "is:open"],
         ] {
             assert!(parse_options(&argv(bad), &ALL).is_err(), "{bad:?}");
         }
