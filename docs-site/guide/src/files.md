@@ -293,4 +293,5 @@ proxy or watcher that already runs keeps the `ssh` and `appname` it started with
 
 The ssh connection is shared by everything one local instance does with an entry, over a socket in
 `/tmp/tx-<uid>/`: `ssh-<entry>.sock`, or `ssh-<TX_APPNAME>@<entry>.sock` for an instance other than
-`tx-ide`, so that no instance closes the connection of another.
+`tx-ide`, so that no instance closes the connection of another. A name too long for a socket path
+is replaced by its hash: `ssh-<hash>.sock`, or `ssh-@<hash>.sock`.
