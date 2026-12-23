@@ -419,7 +419,8 @@ impl App {
         ordered
     }
 
-    /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
+    /// The `included` lanes of each group with their outline levels (before folding). The order
+    /// is the whole group's, so a filter never reshuffles the lanes it leaves.
     fn group_lane_levels(
         &self,
         included: impl Fn(&Lane) -> bool,
@@ -432,30 +433,75 @@ impl App {
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(_, lane)| lane.group == group.key && included(lane))
+                .filter(|(_, lane)| lane.group == group.key)
                 .map(|(index, _)| index)
                 .collect();
-            if !lanes.is_empty() {
-                groups.push((group_index, self.order_group_lanes(&group.key, &lanes)));
+            let mut ordered = self.order_group_lanes(&group.key, &lanes);
+            ordered.retain(|&index| included(&self.payload.lanes[index]));
+            if !ordered.is_empty() {
+                groups.push((group_index, self.outline_levels(ordered)));
             }
         }
         groups
     }
 
-    fn order_group_lanes(&self, group_key: &str, lanes: &[usize]) -> Vec<(usize, u8)> {
-        let by_sid: HashMap<&str, usize> = lanes
+    fn index_by_sid(&self, lanes: &[usize]) -> HashMap<&str, usize> {
+        lanes
             .iter()
             .map(|&index| (self.payload.lanes[index].sid.as_str(), index))
-            .collect();
-        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+            .collect()
+    }
+
+    /// Which of `lanes` spawned which other of them, by child.
+    fn spawners(&self, lanes: &[usize]) -> HashMap<usize, usize> {
+        let by_sid = self.index_by_sid(lanes);
+        lanes
+            .iter()
+            .filter_map(|&index| {
+                let parent_sid = self.payload.lanes[index].parent_sid.as_deref()?;
+                let parent = *by_sid.get(parent_sid)?;
+                (parent != index).then_some((index, parent))
+            })
+            .collect()
+    }
+
+    /// The lane's stored level, else one below its spawner's.
+    fn desired_level(&self, index: usize, parent_of: &HashMap<usize, usize>) -> u8 {
+        let mut current = index;
+        for hops in 0..MAX_LEVEL {
+            if let Some(manual) = self.identity.level_of(&self.payload.lanes[current].sid) {
+                return (manual + hops).min(MAX_LEVEL);
+            }
+            let Some(&parent) = parent_of.get(&current) else {
+                return (MIN_LEVEL + hops).min(MAX_LEVEL);
+            };
+            current = parent;
+        }
+        MAX_LEVEL
+    }
+
+    /// `ordered` with its levels, under the strict outline invariant: the top is level 1, each
+    /// lane at most one deeper than the one before.
+    fn outline_levels(&self, ordered: Vec<usize>) -> Vec<(usize, u8)> {
+        let parent_of = self.spawners(&ordered);
+        let mut max_allowed = MIN_LEVEL;
+        ordered
+            .into_iter()
+            .map(|index| {
+                let level = self.desired_level(index, &parent_of).min(max_allowed);
+                max_allowed = (level + 1).min(MAX_LEVEL);
+                (index, level)
+            })
+            .collect()
+    }
+
+    fn order_group_lanes(&self, group_key: &str, lanes: &[usize]) -> Vec<usize> {
+        let by_sid = self.index_by_sid(lanes);
+        let parent_of = self.spawners(lanes);
         let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
         for &index in lanes {
-            if let Some(parent_sid) = self.payload.lanes[index].parent_sid.as_deref()
-                && let Some(&parent_index) = by_sid.get(parent_sid)
-                && parent_index != index
-            {
-                parent_of.insert(index, parent_index);
-                children_of.entry(parent_index).or_default().push(index);
+            if let Some(&parent) = parent_of.get(&index) {
+                children_of.entry(parent).or_default().push(index);
             }
         }
 
@@ -483,21 +529,7 @@ impl App {
             }
         }
 
-        let desired_level = |index: usize| -> u8 {
-            let mut current = index;
-            for hops in 0..MAX_LEVEL {
-                if let Some(manual) = self.identity.level_of(&self.payload.lanes[current].sid) {
-                    return (manual + hops).min(MAX_LEVEL);
-                }
-                let Some(&parent) = parent_of.get(&current) else {
-                    return (MIN_LEVEL + hops).min(MAX_LEVEL);
-                };
-                current = parent;
-            }
-            MAX_LEVEL
-        };
-
-        let ordered = if let Some(saved) = self.identity.group_order(group_key) {
+        if let Some(saved) = self.identity.group_order(group_key) {
             let mut merged = Vec::with_capacity(lanes.len());
             let mut placed = HashSet::new();
             for sid in saved {
@@ -514,10 +546,10 @@ impl App {
                 if let Some(&parent_index) = parent_of.get(&index)
                     && let Some(parent_pos) = merged.iter().position(|&item| item == parent_index)
                 {
-                    let parent_level = desired_level(parent_index);
+                    let parent_level = self.desired_level(parent_index, &parent_of);
                     let mut insert_at = parent_pos + 1;
                     while insert_at < merged.len()
-                        && desired_level(merged[insert_at]) > parent_level
+                        && self.desired_level(merged[insert_at], &parent_of) > parent_level
                     {
                         insert_at += 1;
                     }
@@ -529,20 +561,7 @@ impl App {
             merged
         } else {
             natural
-        };
-
-        // Strict outline invariant: top of group is level 1, each lane <= prev + 1.
-        let mut previous_level = None;
-        ordered
-            .into_iter()
-            .map(|index| {
-                let max_allowed =
-                    previous_level.map_or(MIN_LEVEL, |previous: u8| (previous + 1).min(MAX_LEVEL));
-                let level = desired_level(index).min(max_allowed);
-                previous_level = Some(level);
-                (index, level)
-            })
-            .collect()
+        }
     }
 
     /// Group headers and visible lanes after per-session folding (search shows folded lanes too).
@@ -2371,7 +2390,7 @@ mod tests {
             child_lane("helper", "alpha", "kid", 40.0),
         ]);
         let mut app = app_with(world);
-        let start = vec![(0, 1), (3, 1), (4, 1), (5, 2), (1, 1)];
+        let start = vec![(0, 1), (4, 1), (5, 2), (3, 1), (1, 1)];
         assert_eq!(visible_levels(&app), start);
 
         app.cursor = Some(Cursor::Lane(4));
@@ -2383,7 +2402,7 @@ mod tests {
         assert_eq!(app.notice, None);
         assert_eq!(
             visible_levels(&app),
-            vec![(0, 1), (3, 1), (4, 2), (5, 3), (1, 1)]
+            vec![(0, 1), (4, 2), (5, 3), (3, 1), (1, 1)]
         );
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), start);
@@ -2440,6 +2459,24 @@ mod tests {
             visible_levels(&app),
             vec![(0, 1), (3, 2), (4, 2), (2, 1), (1, 1)]
         );
+    }
+
+    #[test]
+    fn hiding_a_spawner_leaves_its_sessions_in_place() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("boss", "alpha", 20.0, 500.0),
+            lane("peer", "alpha", 30.0, 500.0),
+            child_lane("kid", "alpha", "boss", 40.0),
+        ]);
+        world.lanes[2].live = false;
+        let mut app = app_with(world);
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 1), (4, 2), (3, 1), (1, 1)]
+        );
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(visible_levels(&app), vec![(0, 1), (4, 1), (3, 1), (1, 1)]);
     }
 
     #[test]
