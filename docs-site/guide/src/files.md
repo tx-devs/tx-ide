@@ -293,8 +293,9 @@ proxy or watcher that already runs keeps the `ssh` and `appname` it started with
 
 When ssh reaches a host but tx can't run there, because it isn't installed or the instance doesn't
 exist, `tx remote ls` ends that line with `unavailable=<reason>`. The background then leaves the host
-alone: no watcher runs, and an open view tries again after about a minute. Any `tx remote` command
-for the host tries at once. The agents last seen there stay in the lists, as they do for a host that
+alone: no watcher runs, and an open view tries again after about a minute. Only an open pane that
+lost its connection keeps trying, every 30 s at most. Any `tx remote` command for the host tries at
+once. The agents last seen there stay in the lists, as they do for a host that
 can't be reached. The reason is kept in `remotes/<entry>/.unavailable` in the cache directory.
 
 The ssh connection is shared by everything one local instance does with an entry, over a socket in

@@ -326,7 +326,7 @@ pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<
         Some(NOT_EXECUTABLE | NOT_FOUND | TX_UNAVAILABLE) => {
             Err(unavailable(host_name, &output.stderr))
         }
-        Some(SSH_CONNECTION_FAILED) => Err(remote_command_error(host_name, &output)),
+        Some(SSH_CONNECTION_FAILED) | None => Err(remote_command_error(host_name, &output)),
         _ => Ok(output),
     }
 }
@@ -403,7 +403,8 @@ pub fn list_agents(
 pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
     let script = tx_script(
         host,
-        r#"for id in $("$tx_program" ls | cut -f1); do "$tx_program" show "$id"; printf '\n---TX-RECORD---\n'; done"#,
+        r#"listing=$("$tx_program" ls) || exit 1
+for id in $(printf '%s\n' "$listing" | cut -f1); do "$tx_program" show "$id"; printf '\n---TX-RECORD---\n'; done"#,
     );
     let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
@@ -828,9 +829,9 @@ sync_one_artifact() {{
   update_manifest "$aid" "$rec_stamp" "$cur_stamp" "$held_revs"
 }}
 
-live_json=$("$tx_program" ls --json 2>/dev/null || printf '[]')
+# Nothing when tx fails: an empty list would say that no agent runs here.
+live_json=$("$tx_program" ls --json 2>/dev/null) && emit_blob LIVE_AGENTS "$live_json"
 ended_json=$("$tx_program" ls --ended --json 2>/dev/null || printf '[]')
-emit_blob LIVE_AGENTS "$live_json"
 emit_blob ENDED_AGENTS "$ended_json"
 
 seen_actors=","
@@ -1374,7 +1375,8 @@ fn remote_command_error(host_name: &str, output: &Output) -> SshError {
     let host = host_name.to_owned();
     match output.status.code() {
         Some(TX_UNAVAILABLE) => unavailable(host_name, &output.stderr),
-        Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
+        // Without a status, ssh itself was killed.
+        Some(SSH_CONNECTION_FAILED) | None => SshError::Unreachable { host, message },
         _ => SshError::Remote { host, message },
     }
 }
@@ -1500,6 +1502,18 @@ mod tests {
     fn another_program_that_a_script_misses_does_not_make_tx_unavailable() {
         let error = remote_command_error("rbox", &failed(NOT_FOUND, "sh: awk: not found"));
         assert!(matches!(error, SshError::Remote { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn an_ssh_that_was_killed_says_nothing_about_the_host() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let killed = Output {
+            status: std::process::ExitStatus::from_raw(libc::SIGTERM),
+            ..failed(0, "")
+        };
+        let error = remote_command_error("rbox", &killed);
+        assert!(matches!(error, SshError::Unreachable { .. }), "{error:?}");
     }
 
     #[test]
