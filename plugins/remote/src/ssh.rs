@@ -270,6 +270,15 @@ pub fn run_tx_checked(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The agent's record on `host`, running or ended, via `tx show <agent>`.
+pub fn show_agent(host_name: &str, host: &RemoteHost, agent: &str) -> Result<Agent, SshError> {
+    let stdout = run_tx_checked(host_name, host, &["show", agent])?;
+    serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
+        host: host_name.to_owned(),
+        detail: format!("`tx show`: {error}"),
+    })
+}
+
 /// Resolves a running agent's tmux targets on `host` via `tx where <agent>`.
 pub fn where_agent(
     host_name: &str,

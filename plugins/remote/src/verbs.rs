@@ -19,11 +19,11 @@ use tx_client::remote::{
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_client::views::{
-    self, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
-    ViewKind, ViewRequest,
+    self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION,
+    REMOTE_TAG_OPTION, ViewKind, ViewRequest,
 };
 use tx_core::host::args::Global;
-use tx_core::{RemoteHost, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync};
 
@@ -773,15 +773,13 @@ fn open_remote_agent(
     let session = proxy_session_name(host_name, agent);
     if !ui.has_session(&session) {
         // Validate the remote agent is live before creating a local proxy session.
-        ssh::where_agent(host_name, &host, agent)
+        let record = ssh::show_agent(host_name, &host, agent)
             .map_err(|error| VerbError::Failed(error.to_string()))?;
+        if record.state == LlmEngineState::Ended {
+            return Err(VerbError::Failed(format!("{target_token} is not running")));
+        }
         let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
         let remote_tag = host.effective_tag(host_name);
-        let tags: Vec<String> = tx_client::remote::cached_agents(core)
-            .into_iter()
-            .find(|entry| entry.host == host_name && entry.agent.name == agent)
-            .map(|entry| entry.agent.tags)
-            .unwrap_or_default();
         let working_directory = core.config().directories.data.clone();
         views::open(
             &ui,
@@ -791,7 +789,7 @@ fn open_remote_agent(
                 program: &argv[0],
                 arguments: &argv[1..],
                 working_directory: &working_directory,
-                tags: &tags,
+                tags: &record.tags,
                 parent_id: None,
                 bound: Some(&format!("{host_name}:{agent}")),
             },
@@ -802,6 +800,7 @@ fn open_remote_agent(
         for (option, value) in [
             (REMOTE_HOST_OPTION, host_name),
             (REMOTE_AGENT_OPTION, agent),
+            (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
             (REMOTE_TAG_OPTION, remote_tag.as_str()),
             (REMOTE_STATE_OPTION, "connecting"),
             ("@tx-name", display_name.as_str()),
@@ -1022,7 +1021,14 @@ fn stop_remote_agent(
     let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
         return Ok(2);
     };
-    forward_verb(core, io, host_name, &host, &["stop", agent])
+    let agent_id = ssh::show_agent(host_name, &host, agent)
+        .map_err(|error| VerbError::Failed(error.to_string()))?
+        .id;
+    let status = forward_verb(core, io, host_name, &host, &["stop", agent_id.as_str()])?;
+    if status == 0 {
+        proxy::close(&Ui::from_core(core), agent_id.as_str());
+    }
+    Ok(status)
 }
 
 fn forward_verb(
