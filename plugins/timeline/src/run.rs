@@ -106,15 +106,9 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     }
     built.apply_live_remote_states(&cached, now);
     let saved_order = super::model::load_group_order(&core.config().plugin_data_dir(PLUGIN_ID));
-    if !saved_order.is_empty() {
-        let position = |key: &str| {
-            saved_order
-                .iter()
-                .position(|known| known == key)
-                .unwrap_or(saved_order.len())
-        };
-        built.groups.sort_by_key(|group| position(&group.key));
-    }
+    built
+        .groups
+        .sort_by_key(|group| super::model::saved_position(&saved_order, &group.key));
     let attached = Ui::from_core(core).attached_sessions();
     for lane in &mut built.lanes {
         let target = lane.target();

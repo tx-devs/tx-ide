@@ -16,7 +16,7 @@ use tx_client::theme::{Polarity, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Geometry, LaneRow, RowItem};
+use super::app::{App, Cursor, Geometry, LaneRow, RowItem};
 use super::clock;
 use super::identity::{MAX_LEVEL, MIN_LEVEL};
 use super::turns::{ActivityKind, ActivitySpan};
@@ -684,7 +684,7 @@ fn draw_lane(
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let lane = &app.payload.lanes[index];
     let canvas = app.geometry.canvas;
-    let selected = app.cursor == Some(index);
+    let selected = app.cursor == Some(Cursor::Lane(index));
     let live_active = lane.live
         && lane.state != "ended"
         && (lane.waiting || matches!(lane.state.as_str(), "working" | "waiting"));
@@ -1511,7 +1511,7 @@ mod tests {
         assert!(!all_open.contains("canary ▾"), "{all_open}");
 
         // `h` on `mid-worker` folds `deep-worker` (`▾` -> `▸ 1`).
-        app.cursor = Some(1);
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_mid = buffer_text(terminal.backend().buffer());
@@ -1521,7 +1521,7 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
 
         // `h` on `lead-session` folds ONLY TX-IDE; OPS stays open.
-        app.cursor = Some(0);
+        app.cursor = Some(Cursor::Lane(0));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_one = buffer_text(terminal.backend().buffer());
