@@ -981,80 +981,137 @@ impl App {
         self.ensure_cursor_row_visible();
     }
 
-    /// `J` / `K` on a session: move the cursor lane (and its deeper subtree)
-    /// within its own group, enforcing the outline invariant.
+    /// `J` / `K` on a session: move the cursor lane (and the lanes nested under it) within its
+    /// own group, enforcing the outline invariant. What is on screen decides where it goes; the
+    /// saved order is the unfiltered one, so hidden lanes keep their place.
     fn move_cursor_lane(&mut self, delta: i64) {
-        let Some(CursorGroup {
-            group: group_index,
-            position: cursor_pos,
-            mut lanes,
-        }) = self.cursor_group_lanes(|lane| self.lane_shown(lane))
-        else {
+        let Some(outline) = self.cursor_group_lanes(|_| true) else {
             return;
         };
-        let cursor_level = lanes[cursor_pos].1;
-        let block_end = span_deeper(&lanes, cursor_pos + 1, cursor_level);
+        let Some(on_screen) = self.cursor_group_lanes(|lane| self.lane_shown(lane)) else {
+            return;
+        };
+        let level = on_screen.lanes[on_screen.position].1;
+        let mut order = outline.lanes;
+        let end = span_deeper(&order, outline.position + 1, order[outline.position].1);
+        let block: Vec<(usize, u8)> = order.drain(outline.position..end).collect();
+        let shown_in_block = block
+            .iter()
+            .filter(|&&(index, _)| self.lane_index_shown(index))
+            .count();
 
-        if delta > 0 {
-            if block_end >= lanes.len() {
+        let insert_at = if delta > 0 {
+            let below = on_screen.position + shown_in_block;
+            if below >= on_screen.lanes.len() {
                 return;
             }
-            let (next_index, next_level) = lanes[block_end];
-            let next_end = if next_level >= cursor_level {
-                span_deeper(&lanes, block_end + 1, cursor_level)
-            } else {
-                let next_lane = &self.payload.lanes[next_index];
-                let next_folded = block_end + 1 < lanes.len()
-                    && lanes[block_end + 1].1 > next_level
-                    && self.search.is_empty()
-                    && self.identity.is_collapsed(&next_lane.sid);
-                if next_folded {
-                    self.notice = Some(format!("unfold {} first", next_lane.target()));
-                    return;
-                }
-                if (next_level + 1).min(MAX_LEVEL) < cursor_level {
-                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
-                    return;
-                }
-                block_end + 1
-            };
-            lanes[cursor_pos..next_end].rotate_left(block_end - cursor_pos);
+            self.lane_to_follow(&on_screen.lanes, below, level)
+                .map(|lane| self.place_after(&order, lane, level))
         } else {
-            if cursor_pos == 0 {
+            if on_screen.position == 0 {
                 return;
             }
-            let prev_start = if lanes[cursor_pos - 1].1 >= cursor_level {
-                let mut start = cursor_pos - 1;
-                while start > 0 && lanes[start].1 > cursor_level {
-                    start -= 1;
-                }
-                start
-            } else {
-                let parent_pos = cursor_pos - 1;
-                let Some(visible_above) = (parent_pos > 0)
-                    .then(|| self.previous_visible_in_group(lanes[parent_pos].0))
-                    .flatten()
-                else {
-                    self.notice = Some("already at top; press H to make top level".to_owned());
-                    return;
-                };
-                if visible_above.hidden_children > 0 {
-                    let name = self.payload.lanes[visible_above.index].target();
-                    self.notice = Some(format!("unfold {name} first"));
-                    return;
-                }
-                if (lanes[parent_pos - 1].1 + 1).min(MAX_LEVEL) < cursor_level {
-                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
-                    return;
-                }
-                parent_pos
-            };
-            lanes[prev_start..block_end].rotate_right(block_end - cursor_pos);
+            self.lane_to_precede(&on_screen.lanes, on_screen.position, level)
+                .map(|lane| self.place_before(&order, lane, level))
+        };
+        match insert_at {
+            Ok(insert_at) => {
+                let block = shifted(&block, level);
+                self.store_levels(&block);
+                order.splice(insert_at..insert_at, block);
+                self.save_group_order(outline.group, &order);
+                self.identity_dirty = true;
+                self.ensure_cursor_row_visible();
+            }
+            Err(refusal) => self.notice = Some(refusal),
         }
+    }
 
-        self.save_group_order(group_index, &lanes);
-        self.identity_dirty = true;
-        self.ensure_cursor_row_visible();
+    /// The lane a block at `level` lands after when it moves down past `lanes[below]`.
+    fn lane_to_follow(
+        &self,
+        lanes: &[(usize, u8)],
+        below: usize,
+        level: u8,
+    ) -> Result<usize, String> {
+        let (next, next_level) = lanes[below];
+        let next_end = span_deeper(lanes, below + 1, level.min(next_level));
+        if next_level >= level {
+            return Ok(lanes[next_end - 1].0);
+        }
+        let next_lane = &self.payload.lanes[next];
+        let folded = next_end > below + 1
+            && self.search.is_empty()
+            && self.identity.is_collapsed(&next_lane.sid);
+        if folded {
+            return Err(format!("unfold {} first", next_lane.target()));
+        }
+        if next_level + 1 < level {
+            return Err("cannot move level 3 directly below level 1".to_owned());
+        }
+        Ok(next)
+    }
+
+    /// The lane a block at `level` lands before when it moves up from `position`.
+    fn lane_to_precede(
+        &self,
+        lanes: &[(usize, u8)],
+        position: usize,
+        level: u8,
+    ) -> Result<usize, String> {
+        let above = position - 1;
+        if lanes[above].1 >= level {
+            let start = lanes[..=above]
+                .iter()
+                .rposition(|&(_, lane_level)| lane_level <= level)
+                .unwrap_or(0);
+            return Ok(lanes[start].0);
+        }
+        let parent = lanes[above].0;
+        let Some(visible_above) = self.previous_visible_in_group(parent) else {
+            return Err("already at top; press H to make top level".to_owned());
+        };
+        if visible_above.hidden_children > 0 {
+            let name = self.payload.lanes[visible_above.index].target();
+            return Err(format!("unfold {name} first"));
+        }
+        if lanes[above - 1].1 + 1 < level {
+            return Err("cannot move level 3 directly below level 1".to_owned());
+        }
+        Ok(parent)
+    }
+
+    /// Where a block at `level` goes in `order` to follow `lane` and the hidden lanes under it.
+    fn place_after(&self, order: &[(usize, u8)], lane: usize, level: u8) -> usize {
+        let mut place = position_of(order, lane) + 1;
+        while order
+            .get(place)
+            .is_some_and(|&(index, deeper)| deeper > level && !self.lane_index_shown(index))
+        {
+            place += 1;
+        }
+        place
+    }
+
+    /// Where a block at `level` goes in `order` to precede `lane` and the hidden lanes it is
+    /// nested under.
+    fn place_before(&self, order: &[(usize, u8)], lane: usize, level: u8) -> usize {
+        let mut place = position_of(order, lane);
+        while place > 0 && order[place].1 > level && !self.lane_index_shown(order[place - 1].0) {
+            place -= 1;
+        }
+        place
+    }
+
+    fn lane_index_shown(&self, index: usize) -> bool {
+        self.lane_shown(&self.payload.lanes[index])
+    }
+
+    fn store_levels(&mut self, lanes: &[(usize, u8)]) {
+        for &(index, level) in lanes {
+            self.identity
+                .set_level(&self.payload.lanes[index].sid, level);
+        }
     }
 
     /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
@@ -1088,11 +1145,8 @@ impl App {
         };
         let unfiltered_level = lanes[cursor_pos].1;
         let block_end = span_deeper(&lanes, cursor_pos + 1, unfiltered_level);
-        let shifted = |level: u8| level + new_level - unfiltered_level;
-        if let Some(&(too_deep, _)) = lanes[cursor_pos..block_end]
-            .iter()
-            .find(|&&(_, level)| shifted(level) > MAX_LEVEL)
-        {
+        let block = shifted(&lanes[cursor_pos..block_end], new_level);
+        if let Some(&(too_deep, _)) = block.iter().find(|&&(_, level)| level > MAX_LEVEL) {
             self.notice = Some(format!(
                 "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
                 self.outline_name(too_deep)
@@ -1100,10 +1154,7 @@ impl App {
             return;
         }
 
-        for &(index, level) in &lanes[cursor_pos..block_end] {
-            self.identity
-                .set_level(&self.payload.lanes[index].sid, shifted(level));
-        }
+        self.store_levels(&block);
         // Moving up: drop the block below any remaining siblings of its old parent so it never
         // accidentally captures them. Under hidden sessions an indent can move up here too.
         let parent_block_end = span_deeper(&lanes, block_end, new_level);
@@ -1524,6 +1575,22 @@ fn span_deeper(lanes: &[(usize, u8)], from: usize, level: u8) -> usize {
         end += 1;
     }
     end
+}
+
+/// `block` with every level shifted alike, so that its first lane is at `level`.
+fn shifted(block: &[(usize, u8)], level: u8) -> Vec<(usize, u8)> {
+    let top = block[0].1;
+    block
+        .iter()
+        .map(|&(index, lane_level)| (index, lane_level + level - top))
+        .collect()
+}
+
+fn position_of(lanes: &[(usize, u8)], lane: usize) -> usize {
+    lanes
+        .iter()
+        .position(|&(index, _)| index == lane)
+        .expect("a lane on screen is in its group's outline")
 }
 
 pub fn first_line(text: &str) -> String {
@@ -2458,6 +2525,58 @@ mod tests {
         assert_eq!(
             visible_levels(&app),
             vec![(0, 1), (3, 2), (4, 2), (2, 1), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn jk_keeps_the_place_of_sessions_hidden_by_a_filter() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("old", "alpha", "lead", 30.0),
+            lane("last", "alpha", 40.0, 500.0),
+        ]);
+        world.lanes[3].live = false;
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+
+        let order_after = |app: &mut App, lane: usize, key: char| {
+            app.cursor = Some(Cursor::Lane(lane));
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            app.identity.group_order("alpha").unwrap().join(" ")
+        };
+        let moved_past_a_hidden_child = order_after(&mut app, 0, 'J');
+        assert_eq!(
+            moved_past_a_hidden_child,
+            "sid-lead sid-old sid-one sid-last"
+        );
+        let moved_with_its_hidden_child = order_after(&mut app, 2, 'J');
+        assert_eq!(
+            moved_with_its_hidden_child,
+            "sid-one sid-lead sid-old sid-last"
+        );
+        let moved_back = order_after(&mut app, 4, 'K');
+        assert_eq!(moved_back, "sid-one sid-last sid-lead sid-old");
+    }
+
+    #[test]
+    fn a_session_moved_out_from_under_its_spawner_keeps_its_level() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("worker", "alpha", "lead", 30.0),
+            lane("other", "alpha", 40.0, 500.0),
+            child_lane("helper", "alpha", "other", 50.0),
+        ]);
+        let mut app = app_with(world);
+        app.cursor = Some(Cursor::Lane(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        app.cursor = Some(Cursor::Lane(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 2), (4, 1), (5, 2), (3, 2), (1, 1)]
         );
     }
 
