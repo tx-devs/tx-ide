@@ -1,9 +1,8 @@
 //! What the remote refreshes leave behind in a view that stays open, with a stand-in for `tx`.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tx_client::remote::{
@@ -14,30 +13,6 @@ use tx_core::{
     CoreConfig, Directories, Plugin, PluginConfig, PluginError, Registry, RemoteHost, TxCore, Verb,
     VerbError, VerbIo,
 };
-
-/// Writes its arguments, without the ten that name the directories, to `<cache>/calls`. Then, for
-/// the host `watched`, a sync starts the watcher with the client's own code, and ends. A watcher
-/// of that host, and every program for the host `hanging`, runs until `<cache>/release` exists,
-/// for 20 s at most.
-const STAND_IN_TX: &str = r#"#!/bin/sh
-cache=$8
-shift 10
-echo "$*" >> "$cache/calls"
-case "$*" in
-_remote-sync*watched*)
-    WATCHED_DIRECTORY=$(dirname "$cache") "$TEST_PROGRAM" --ignored --exact start_the_watcher
-    echo "ended $*" >> "$cache/calls"
-    ;;
-*hanging* | *watched*)
-    tries=0
-    while [ ! -e "$cache/release" ] && [ $tries -lt 400 ]; do
-        sleep 0.05
-        tries=$((tries + 1))
-    done
-    echo "ended $*" >> "$cache/calls"
-    ;;
-esac
-"#;
 
 struct NamedVerb(&'static str);
 
@@ -71,16 +46,7 @@ impl Plugin for RemoteVerbs {
 }
 
 fn core_with_host(directory: &Path, host: &str) -> TxCore {
-    static STAND_IN: Once = Once::new();
-    STAND_IN.call_once(|| {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("stand-in-tx-{}", std::process::id()));
-        let test_program = std::env::current_exe().unwrap();
-        let script = STAND_IN_TX.replace("$TEST_PROGRAM", test_program.to_str().unwrap());
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        tx_core::sdk::set_tx_bin(path);
-    });
+    tx_core::sdk::set_tx_bin(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-tx"));
     let mut config = CoreConfig::new(Directories::under(directory));
     config
         .remotes
@@ -132,6 +98,11 @@ fn dead_children() -> usize {
         .filter_map(|line| line.trim().split_once(char::is_whitespace))
         .filter(|(ppid, state)| *ppid == parent && state.trim().starts_with('Z'))
         .count()
+}
+
+/// Whether the refresh that dated `stamp` has ended.
+fn is_unlocked(stamp: &Path) -> bool {
+    std::fs::File::open(stamp).unwrap().try_lock().is_ok()
 }
 
 fn set_age(stamp: &Path, modified: SystemTime) {
@@ -193,10 +164,7 @@ fn a_host_that_hangs_has_one_artifacts_refresh_at_a_time() {
     assert_eq!(count(directory, REMOTE_SYNC_VERB), 1);
 
     std::fs::write(directory.join("cache/release"), "").unwrap();
-    eventually("the first refresh ends", || {
-        count(directory, "ended _remote-sync") == 1
-    });
-    settle();
+    eventually("the first refresh ends", || is_unlocked(&stamp));
     set_age(&stamp, a_minute_ago());
     refresh();
     eventually("the next refresh runs", || {
@@ -219,20 +187,17 @@ fn a_watcher_outlives_the_sync_that_started_it_without_holding_the_next_one_back
     let temporary = tempfile::tempdir().unwrap();
     let directory = temporary.path();
     let core = core_with_host(directory, "watched");
+    let this_program = std::env::current_exe().unwrap();
+    std::os::unix::fs::symlink(this_program, directory.join("cache/test-program")).unwrap();
     let refresh = || remote::trigger_artifacts_refresh(&core, "watched", None);
+    let stamp = host_directory(&core, "watched").join(".artifacts-refresh");
     refresh();
-    eventually("the sync ends", || {
-        count(directory, "ended _remote-sync") == 1
-    });
     // One was started from here and one by the sync.
     eventually("both watchers run", || {
         count(directory, REMOTE_ARTIFACT_WATCH_VERB) == 2
     });
-    settle();
-    set_age(
-        &host_directory(&core, "watched").join(".artifacts-refresh"),
-        a_minute_ago(),
-    );
+    eventually("the sync ends", || is_unlocked(&stamp));
+    set_age(&stamp, a_minute_ago());
     refresh();
     eventually("the next sync runs", || {
         count(directory, REMOTE_SYNC_VERB) == 2
