@@ -684,9 +684,7 @@ impl App {
     }
 
     fn ensure_cursor_row_visible(&mut self) {
-        let Some(cursor) = self.cursor else { return };
-        let rows = self.rows();
-        let Some(row) = rows.iter().position(|row| row.cursor() == cursor) else {
+        let Some(row) = self.cursor_position(&self.rows()) else {
             return;
         };
         let height = usize::from(self.geometry.lanes.height.max(1));

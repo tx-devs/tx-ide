@@ -482,8 +482,7 @@ fn draw_rows(app: &App, rows: &[RowItem], buffer: &mut Buffer, layout: &LabelLay
         }
         match row {
             RowItem::Group { index, total } => {
-                let counts = (group_shown[*index], *total);
-                draw_group_header(app, buffer, *y, *index, counts, layout)
+                draw_group_header(app, buffer, *y, *index, *total, group_shown[*index], layout)
             }
             RowItem::Lane(lane_entry) => {
                 lane_row[lane_entry.index] = Some(*y);
@@ -665,7 +664,8 @@ fn draw_group_header(
     buffer: &mut Buffer,
     y: u16,
     index: usize,
-    (shown_count, total_count): (usize, usize),
+    total_count: usize,
+    shown_count: usize,
     layout: &LabelLayout,
 ) {
     let group = &app.payload.groups[index];
