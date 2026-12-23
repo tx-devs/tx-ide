@@ -21,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # Not HTTPServer: it asks DNS for this machine's name before it listens, which can take many seconds.
 class Server(TCPServer):
-    allow_reuse_address = True
+    allow_reuse_address = True  # lets you restart right after Ctrl-C
 
 
 def main():
