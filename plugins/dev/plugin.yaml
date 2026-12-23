@@ -13,4 +13,6 @@ verbs:
 resources:
   - harness/agents/developer.d/dev.md
   - harness/agents/one-shot-developer.md
+  - harness/agents/tx-assistant.d/issues.md
   - harness/skills/tx-dev/SKILL.md
+  - harness/skills/tx-issues/SKILL.md
