@@ -466,8 +466,9 @@ impl<'de> Deserialize<'de> for EngineKind {
 }
 
 /// One coding-agent engine. Seven required methods; no I/O in `configure`, `start`, `resume`,
-/// `on_hook` or the three input methods. `fork`, `prepare`, `archive` and `restore` may touch the
-/// filesystem. `Send + Sync` so a core can be shared across threads.
+/// `on_hook`, `receive_message` or `interrupt`. `fork`, `prepare`, `archive`, `restore` and
+/// `deliver_message` may touch the filesystem, `deliver_message` a socket too. `Send + Sync` so a
+/// core can be shared across threads.
 pub trait LlmEngine: Send + Sync {
     /// The kind this engine provides; stored in every record it launches, and the registry's
     /// key.
