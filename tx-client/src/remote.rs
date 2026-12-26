@@ -443,7 +443,11 @@ pub fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Reads `<cache>/remotes/<host>.json` if present and valid.
 pub fn read_host_cache(core: &TxCore, host: &str) -> Option<HostCache> {
-    let path = host_cache_path(&cache_directory(core), host);
+    read_host_cache_in(&cache_directory(core), host)
+}
+
+fn read_host_cache_in(directory: &Path, host: &str) -> Option<HostCache> {
+    let path = host_cache_path(directory, host);
     let bytes = std::fs::read(&path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1357,19 +1361,43 @@ pub fn open_remote_artifact_view(
     Ok(session)
 }
 
+/// The local proxy session of `<host>:<agent>` when it can be shown as it is. `None` when none is
+/// open, or when the last sync knows another agent under that name: `tx remote open` settles that.
+/// `cache_directory` is [`cache_directory`]'s.
+pub fn reusable_proxy(
+    ui: &Ui,
+    cache_directory: &Path,
+    host: &str,
+    agent: &str,
+) -> Option<String> {
+    let session = proxy_session_name(host, agent);
+    if !ui.has_session(&session) {
+        return None;
+    }
+    let Some(proxied_id) = ui.session_option(&session, REMOTE_AGENT_ID_OPTION) else {
+        return Some(session);
+    };
+    let mut named = read_host_cache_in(cache_directory, host)
+        .into_iter()
+        .flat_map(|cache| cache.agents)
+        .filter(|entry| entry.agent.name == agent)
+        .peekable();
+    (named.peek().is_none() || named.any(|entry| entry.agent.id.as_str() == proxied_id))
+        .then_some(session)
+}
+
 /// Ensures the local tmux proxy session for `<host>:<agent>` exists, returning its local tmux
-/// session name (`<agent>@<host>`). Zero subprocesses when the proxy is already open.
+/// session name (`<agent>@<host>`). No `tx` process is run for a [`reusable_proxy`].
 pub fn ensure_proxy(core: &TxCore, ui: &Ui, target: &str) -> Result<String, String> {
     let (host, agent) = parse_target(target)?;
-    let session = proxy_session_name(host, agent);
-    if ui.has_session(&session) {
+    if let Some(session) = reusable_proxy(ui, &cache_directory(core), host, agent) {
         return Ok(session);
     }
     if core.verb(REMOTE_VERB).is_none() {
         return Err("remote plugin is not active".to_owned());
     }
     run_remote_verb(core, &["open", target, "--detach"])?;
-    Ok(session)
+    Ok(proxy_session_name(host, agent))
 }
 
 /// Ensures the local proxy exists using only a `tx` command prefix (for callers like `graph`'s
@@ -1378,11 +1406,11 @@ pub fn ensure_proxy_via(
     ui: &Ui,
     tx_program: &Path,
     tx_arguments: &[String],
+    cache_directory: &Path,
     target: &str,
 ) -> Result<String, String> {
     let (host, agent) = parse_target(target)?;
-    let session = proxy_session_name(host, agent);
-    if ui.has_session(&session) {
+    if let Some(session) = reusable_proxy(ui, cache_directory, host, agent) {
         return Ok(session);
     }
     let output = Command::new(tx_program)
@@ -1395,7 +1423,7 @@ pub fn ensure_proxy_via(
     if !output.status.success() {
         return Err(stderr_summary(&output.stderr, "tx remote open failed"));
     }
-    Ok(session)
+    Ok(proxy_session_name(host, agent))
 }
 
 /// Delivers an operator message to `<host>:<agent>` through `tx remote send`.
@@ -1549,6 +1577,49 @@ mod tests {
             .remotes
             .insert(host.to_owned(), tx_core::RemoteHost::new("example.host"));
         TxCore::open(config).unwrap()
+    }
+
+    #[test]
+    fn an_open_proxy_is_not_reused_once_its_name_is_another_agents() {
+        // Directly under /tmp: the socket path has to fit in `sun_path`.
+        let temporary = tempfile::Builder::new()
+            .prefix("txep")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let core = test_core(&temporary, "vps");
+        std::fs::create_dir_all(&core.config().directories.run).unwrap();
+        let configuration = core.config().tmux_conf_path();
+        std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+        std::fs::write(&configuration, "").unwrap();
+        let ui = Ui::from_core(&core);
+        if ui
+            .run(&["new-session", "-d", "-s", "worker@vps", "sleep", "60"])
+            .is_err()
+        {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        ui.set_session_option("worker@vps", REMOTE_AGENT_ID_OPTION, "a1")
+            .unwrap();
+        let synced = |id: &str, name: &str| {
+            let agent = sample_agent(id, name, &[]);
+            upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", agent).unwrap();
+        };
+        let reused = Ok("worker@vps".to_owned());
+
+        // Nothing synced yet, then the proxy's own agent under the name.
+        assert_eq!(ensure_proxy(&core, &ui, "vps:worker"), reused);
+        synced("a1", "worker");
+        assert_eq!(ensure_proxy(&core, &ui, "vps:worker"), reused);
+
+        synced("a1", "renamed");
+        synced("a2", "worker");
+        // Left to `tx remote open`, which this core has no plugin for.
+        assert_eq!(
+            ensure_proxy(&core, &ui, "vps:worker"),
+            Err("remote plugin is not active".to_owned())
+        );
+        ui.quiet(&["kill-server"]);
     }
 
     #[test]

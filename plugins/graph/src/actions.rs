@@ -5,7 +5,7 @@
 //! The commands drop `TX_SESSION_ID`: run from an agent's pane, `tx send` would otherwise speak
 //! as that agent. What the graph sends, the operator sends.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -21,6 +21,7 @@ pub const FORK_PROMPT: &str = "You are a fork of {source}. Introduce yourself.";
 pub struct Tx {
     program: PathBuf,
     arguments: Vec<String>,
+    remote_cache_directory: PathBuf,
 }
 
 impl Tx {
@@ -28,6 +29,7 @@ impl Tx {
         Self {
             program: tx_core::sdk::tx_bin(),
             arguments: core.config().cli_arguments().to_vec(),
+            remote_cache_directory: tx_client::remote::cache_directory(core),
         }
     }
 
@@ -37,6 +39,10 @@ impl Tx {
 
     pub fn arguments(&self) -> &[String] {
         &self.arguments
+    }
+
+    pub fn remote_cache_directory(&self) -> &Path {
+        &self.remote_cache_directory
     }
 
     pub fn command(&self, words: &[String]) -> Command {
