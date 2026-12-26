@@ -122,6 +122,11 @@ pub struct Agent {
     /// respawn.
     #[serde(default)]
     pub last_activity_at: Option<f64>,
+    /// When the agent ended; unlike `last_modified_at`, later writes to the record leave it.
+    /// Absent while the agent runs, and on a record that ended before this field existed and has
+    /// not been written since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<f64>,
     pub tags: Vec<String>,
     /// The environment it was created with (`tx create --env`), given to every launch of it on
     /// top of core's own and its definition's. Kept as written: a secret passed this way is
@@ -161,6 +166,8 @@ struct AgentWire {
     last_modified_at: f64,
     #[serde(default)]
     last_activity_at: Option<f64>,
+    #[serde(default)]
+    ended_at: Option<f64>,
     tags: Vec<String>,
     #[serde(default)]
     env: Vec<(String, String)>,
@@ -193,6 +200,7 @@ impl From<AgentWire> for Agent {
             created_at: wire.created_at,
             last_modified_at: wire.last_modified_at,
             last_activity_at: wire.last_activity_at,
+            ended_at: wire.ended_at,
             tags: wire.tags,
             env: wire.env,
             parent_id: wire.parent_id,
@@ -250,6 +258,9 @@ impl Agent {
         }
         if self.last_activity_at.is_some_and(|at| !at.is_finite()) {
             return Err(RecordError::NonFiniteTime("last_activity_at"));
+        }
+        if self.ended_at.is_some_and(|at| !at.is_finite()) {
+            return Err(RecordError::NonFiniteTime("ended_at"));
         }
         let mut text = serde_json::to_string_pretty(&RecordOut::new(self))?;
         text.push('\n');
@@ -354,6 +365,7 @@ mod tests {
             created_at: 1727000000.5,
             last_modified_at: 1727000000.5,
             last_activity_at: None,
+            ended_at: None,
             tags: vec!["a".into(), "b".into()],
             env: Vec::new(),
             parent_id: Some(sid("p")),
@@ -376,6 +388,7 @@ mod tests {
             created_at: 1.0,
             last_modified_at: 2.0,
             last_activity_at: None,
+            ended_at: Some(3.0),
             tags: vec![],
             env: Vec::new(),
             parent_id: None,
@@ -437,7 +450,7 @@ mod tests {
         assert_eq!(value["roles"], serde_json::json!(["COMMON", "dev"]));
         assert_eq!(value["state"], "working");
         assert_eq!(value["parent_id"], "p");
-        for gone in ["lifecycle", "launch", "ended_at", "cwd", "parent", "ext"] {
+        for gone in ["lifecycle", "launch", "cwd", "parent", "ext"] {
             assert!(value.get(gone).is_none(), "{gone}: {text}");
         }
         let keys: Vec<&str> = value
@@ -463,7 +476,9 @@ mod tests {
                 "parent_id",
             ]
         );
+        assert!(value.get("ended_at").is_none(), "running: {text}");
         let value: Value = serde_json::from_str(&ended().to_json().unwrap()).unwrap();
+        assert_eq!(value["ended_at"], 3.0);
         assert_eq!(value["engine"], "codex");
         assert_eq!(value["state"], "ended");
         assert_eq!(value["parent_id"], Value::Null);

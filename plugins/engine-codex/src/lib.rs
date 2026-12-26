@@ -1163,6 +1163,7 @@ mod tests {
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,
+            ended_at: None,
             tags: Vec::new(),
             env: Vec::new(),
             parent_id: None,
