@@ -48,12 +48,14 @@ use tx_core::engine::{
 };
 use tx_core::harness::{AUTHORIZATION_HEADER, McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
-    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, WaitingOn, WorkspaceAction,
-    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, Delivery, ENGINE_ARGS_OPTION, EngineError, EngineKind, IncomingMessage, Input, Key,
+    LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile,
+    WaitingOn, WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const CODEX_BIN: &str = "codex";
+/// What Codex's input line starts with.
+const INPUT_PROMPT: char = '›';
 pub const SKILLS_DIR: &str = ".agents/skills";
 pub const MODEL_FLAG: &str = "-m";
 /// The models the new-agent form offers, the one `codex` runs without `-m` first; the manifest
@@ -536,6 +538,10 @@ impl LlmEngine for CodexAdapter {
         let fork_data = with_forked_conversation(data, &forked);
         let args = vec![RESUME_SUBCOMMAND.to_owned(), forked.id];
         Ok(self.build_plan(request, args, Some(fork_data), prompt, overrides))
+    }
+
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        message.typed_when_free(INPUT_PROMPT)
     }
 
     /// Escape, as the status line says ("esc to interrupt"); Ctrl-C mid-turn opens a menu. The
@@ -1923,6 +1929,28 @@ done"#,
             error.to_string(),
             "engine codex: program \"/no/such/codex\" not found on PATH"
         );
+    }
+
+    #[test]
+    fn an_agents_message_waits_while_the_input_line_holds_a_draft() {
+        let session = session(LlmEngineState::Idle, serde_json::Value::Null);
+        let answer = |screen| {
+            adapter().deliver_message(&IncomingMessage {
+                session: &session,
+                id: "m1",
+                sender: tx_core::EnvelopeSender::Agent { name: "peer" },
+                text: "hi",
+                screen,
+            })
+        };
+        assert_eq!(
+            answer("\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"),
+            Delivery::Type(Input::line("<from-agent session=\"peer\">hi</from-agent>"))
+        );
+        assert!(matches!(
+            answer("\x1b[1m\x1b[39m›\x1b[0m half a draft"),
+            Delivery::Hold { .. }
+        ));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::clock::parse_iso;
+use crate::messages::as_typed;
 
 pub const EV_TEXT: usize = 130;
 pub const TOOL_DETAIL: usize = 160;
@@ -583,7 +584,8 @@ pub fn parse_entry(entry: &Value, out: &mut Vec<Row>) {
     } else if is_antigravity_entry(entry) {
         rows_from_antigravity(entry, out);
     } else {
-        rows_from_claude(entry, out);
+        let typed = as_typed(entry);
+        rows_from_claude(typed.as_ref().unwrap_or(entry), out);
     }
 }
 
@@ -599,6 +601,23 @@ mod tests {
         );
         assert_eq!(user_kind("  <system-reminder>…"), Kind::System);
         assert_eq!(user_kind("do the thing"), Kind::User);
+    }
+
+    #[test]
+    fn a_message_from_the_messaging_socket_is_a_peer_row() {
+        let entry = serde_json::json!({
+            "type": "attachment", "timestamp": "2026-01-02T03:04:05Z",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": "<cross-session-message from=\"tx:lead\">\nship it\n</cross-session-message>",
+                "origin": {"kind": "peer", "from": "tx:lead"},
+            },
+        });
+        let mut rows = Vec::new();
+        parse_entry(&entry, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Peer);
+        assert_eq!(rows[0].text, "[peer lead] ship it");
     }
 
     #[test]

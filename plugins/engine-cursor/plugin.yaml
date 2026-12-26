@@ -9,7 +9,7 @@ engine:
   bin: tx-engine-cursor
   args: [--tx-engine]
   hook: { bin: tx-engine-cursor, args: [--tx-hook] }
-  methods: [archive, restore, check]
+  methods: [archive, restore, receive_message, check]
   interrupt: { key: C-c, state: idle }
   reports_when_ready: true
   config_dir_env: CURSOR_CONFIG_DIR

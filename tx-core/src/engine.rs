@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::agent::Agent;
 use crate::error::CoreError;
 use crate::harness::McpServer;
+use crate::messaging::{EnvelopeSender, build_envelope};
 use crate::profile::{Profile, SkillProvider};
 use crate::state::{LlmEngineChange, LlmEngineHook, LlmEngineState};
 
+pub mod screen;
 pub mod wire;
 
 /// An adapter could not honor a request, or a workspace action could not be applied.
@@ -86,6 +88,72 @@ impl Input {
         Self::Text {
             text: text.into(),
             submit: true,
+        }
+    }
+}
+
+/// One message on its way to one of an engine's sessions, as core hands it to
+/// [`LlmEngine::deliver_message`]. A message that is held is handed over again, with the same
+/// `id` and a fresh `session` and `screen`.
+#[derive(Clone, Copy, Debug)]
+pub struct IncomingMessage<'a> {
+    /// The recipient's record: its state, what it waits on, and the engine's own data.
+    pub session: &'a Agent,
+    /// Names this message and no other.
+    pub id: &'a str,
+    pub sender: EnvelopeSender<'a>,
+    pub text: &'a str,
+    /// What the recipient's pane shows, with its colours as escape sequences.
+    pub screen: &'a str,
+}
+
+impl IncomingMessage<'_> {
+    /// The answer of an engine whose CLI takes messages through its input line alone, which
+    /// starts with `prompt`: type the default envelope, but hold an agent's message while the
+    /// line holds a draft or the session waits on the operator, since typing would submit the
+    /// one or answer the other. The operator's own message is typed at once.
+    pub fn typed_when_free(&self, prompt: char) -> Delivery {
+        if matches!(self.sender, EnvelopeSender::Agent { .. }) {
+            if self.session.needs_operator() {
+                return Delivery::hold("it is waiting for the operator's answer");
+            }
+            if screen::has_draft(self.screen, prompt) {
+                return Delivery::hold("the operator has a draft in its input line");
+            }
+        }
+        Delivery::Type(Input::line(build_envelope(&self.sender, self.text)))
+    }
+}
+
+/// What an engine did, or wants done, with an [`IncomingMessage`]. On the wire: an [`Input`],
+/// `{"hold": {"reason"}}`, `"delivered"`, `{"not_delivered": {"reason"}}` or
+/// `{"unknown": {"reason"}}`. Every reason completes "the message was not delivered: …".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// Not now: core asks again until the sender's time is up, then reports it not delivered.
+    Hold { reason: String },
+    /// The engine handed the message over itself, and saw it arrive.
+    Delivered,
+    /// It did not arrive, and waiting will not help.
+    NotDelivered { reason: String },
+    /// The engine handed the message over but cannot tell whether it arrived.
+    Unknown { reason: String },
+    /// Core types this into the pane now.
+    #[serde(untagged)]
+    Type(Input),
+}
+
+impl Delivery {
+    pub fn hold(reason: impl Into<String>) -> Self {
+        Self::Hold {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self::Unknown {
+            reason: reason.into(),
         }
     }
 }
@@ -398,8 +466,9 @@ impl<'de> Deserialize<'de> for EngineKind {
 }
 
 /// One coding-agent engine. Seven required methods; no I/O in `configure`, `start`, `resume`,
-/// `on_hook` or the three input methods. `fork`, `prepare`, `archive` and `restore` may touch the
-/// filesystem. `Send + Sync` so a core can be shared across threads.
+/// `on_hook`, `receive_message` or `interrupt`. `fork`, `prepare`, `archive`, `restore` and
+/// `deliver_message` may touch the filesystem, `deliver_message` a socket too. `Send + Sync` so a
+/// core can be shared across threads.
 pub trait LlmEngine: Send + Sync {
     /// The kind this engine provides; stored in every record it launches, and the registry's
     /// key.
@@ -443,8 +512,16 @@ pub trait LlmEngine: Send + Sync {
     /// and whether to submit it. `sender` is the operator (with where they typed, if known) or
     /// the sending agent's name. Pure; the default is the `<from-user>` /
     /// `<from-user session="…">` / `<from-agent session="…">` envelope, submitted.
-    fn receive_message(&self, sender: &crate::messaging::EnvelopeSender<'_>, text: &str) -> Input {
-        Input::line(crate::messaging::build_envelope(sender, text))
+    fn receive_message(&self, sender: &EnvelopeSender<'_>, text: &str) -> Input {
+        Input::line(build_envelope(sender, text))
+    }
+
+    /// Gets a message to one of this engine's sessions, or says how core should: an engine
+    /// whose CLI takes messages by another way than its input line delivers it here and reports
+    /// the outcome. May do I/O, and returns within seconds: core holds the session's lock
+    /// meanwhile. The default has core type what [`LlmEngine::receive_message`] says, at once.
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        Delivery::Type(self.receive_message(&message.sender, message.text))
     }
 
     /// What to type to abort the running turn, and the state the agent is in once it landed
@@ -1067,8 +1144,39 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_message_waits_for_a_free_input_line_and_the_operators_does_not() {
+        let free = record(Path::new("/tmp"));
+        let mut asking = free.clone();
+        asking.state = LlmEngineState::Waiting;
+        asking.waiting_on = Some(crate::WaitingOn::operator());
+        let answer = |session: &Agent, sender, screen| {
+            IncomingMessage {
+                session,
+                id: "m1",
+                sender,
+                text: "hi",
+                screen,
+            }
+            .typed_when_free('>')
+        };
+        let peer = EnvelopeSender::Agent { name: "a" };
+        let operator = EnvelopeSender::User { via: None };
+        let typed = |text: &str| Delivery::Type(Input::line(text));
+        let from_peer = typed("<from-agent session=\"a\">hi</from-agent>");
+        assert_eq!(answer(&free, peer, "> "), from_peer);
+        assert!(matches!(
+            answer(&free, peer, "> half a dra"),
+            Delivery::Hold { .. }
+        ));
+        assert!(matches!(answer(&asking, peer, "> "), Delivery::Hold { .. }));
+        assert_eq!(
+            answer(&asking, operator, "> half a dra"),
+            typed("<from-user>hi</from-user>")
+        );
+    }
+
+    #[test]
     fn input_defaults_are_the_envelope_submitted_and_no_stop_or_interrupt() {
-        use crate::messaging::EnvelopeSender;
         let engine = Stub(EngineKind::CLAUDE);
         let session = record(Path::new("/tmp"));
         assert_eq!(
@@ -1081,6 +1189,16 @@ mod tests {
         assert_eq!(
             engine.receive_message(&EnvelopeSender::Agent { name: "a" }, "hi"),
             Input::line("<from-agent session=\"a\">hi</from-agent>")
+        );
+        assert_eq!(
+            engine.deliver_message(&IncomingMessage {
+                session: &session,
+                id: "m1",
+                sender: EnvelopeSender::Agent { name: "a" },
+                text: "hi",
+                screen: "> a draft",
+            }),
+            Delivery::Type(Input::line("<from-agent session=\"a\">hi</from-agent>"))
         );
         assert_eq!(engine.interrupt(&session), None);
         assert_eq!(Key::Escape.tmux_name(), "Escape");

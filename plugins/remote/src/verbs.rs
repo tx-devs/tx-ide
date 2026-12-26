@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
 
 use serde_json::json;
@@ -21,6 +22,7 @@ use tx_client::views::{
     REMOTE_STATE_OPTION, REMOTE_TAG_OPTION, ViewKind, ViewRequest,
 };
 use tx_core::host::args::Global;
+use tx_core::sdk::DELIVERY_UNKNOWN;
 use tx_core::{Agent, LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::availability::{self, noted};
@@ -1094,7 +1096,19 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     let host = resolve_enabled_host(core, host_name)?;
     let forwarded =
         build_forwarded_send_arguments(agent, &parsed.origin, parsed.no_wait, parsed.rest);
-    forward_verb(core, io, host_name, &host, &forwarded)
+    match noted(core, host_name, ssh::run_tx(host_name, &host, &forwarded)) {
+        Ok(output) => Ok(relay(core, io, host_name, &output)),
+        // ssh ends the same way whether it never connected or lost the connection halfway.
+        Err(error @ ssh::SshError::Unreachable { .. }) => {
+            let _ = writeln!(
+                io.stderr,
+                "tx: {error}: the message may or may not have been delivered; find out before \
+                 sending it again"
+            );
+            Ok(i32::from(DELIVERY_UNKNOWN))
+        }
+        Err(error) => Err(VerbError::Failed(error.to_string())),
+    }
 }
 
 /// The host and agent of a verb whose only argument is `<host>:<agent>`; `None` once the usage
@@ -1156,12 +1170,17 @@ fn forward_verb(
 ) -> Result<i32, VerbError> {
     let output = noted(core, host_name, ssh::run_tx(host_name, host, arguments))
         .map_err(|error| VerbError::Failed(error.to_string()))?;
+    Ok(relay(core, io, host_name, &output))
+}
+
+/// Says what the host's tx said, and ends as it did.
+fn relay(core: &TxCore, io: &mut VerbIo<'_>, host_name: &str, output: &Output) -> i32 {
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
     if output.status.success() {
         ensure_artifact_watcher(core, host_name);
     }
-    Ok(output.status.code().unwrap_or(1))
+    output.status.code().unwrap_or(1)
 }
 
 fn mark_proxies_disconnected(core: &TxCore, host_name: &str) {

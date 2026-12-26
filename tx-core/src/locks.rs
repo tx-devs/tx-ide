@@ -1,15 +1,18 @@
 //! Advisory file locks under `<state>/locks/`: `create.lock` serializes name checks and
-//! `<id>.lock` serializes writes to (and keystrokes into) one session. `std::fs::File::lock`, no
+//! `<id>.lock` serializes writes to (and keystrokes into) one session. `<id>.queue/` is the line
+//! of the messages waiting for it. `std::fs::File::lock`, no
 //! extra dependency. Lock order is always `create.lock` before `<id>.lock`.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent::AgentId;
 
 pub const CREATE_LOCK: &str = "create.lock";
 const LOCK_SUFFIX: &str = ".lock";
+const QUEUE_SUFFIX: &str = ".queue";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locks {
@@ -45,6 +48,49 @@ impl Drop for LockGuard {
     }
 }
 
+/// A place in a line ([`Locks::queue`]): held until dropped, or until its process ends.
+#[derive(Debug)]
+pub struct Place {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Place {
+    /// Whether every earlier place has been given up. One whose process ended without giving
+    /// it up is cleared away.
+    pub fn is_first(&self) -> io::Result<bool> {
+        let line = self.path.parent().expect("a place is a file in its line");
+        for entry in std::fs::read_dir(line)? {
+            let path = entry?.path();
+            let hidden = path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+            if hidden || path >= self.path {
+                continue;
+            }
+            let earlier = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            match earlier.try_lock() {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl Locks {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -62,6 +108,24 @@ impl Locks {
     /// Serializes record writes and keystroke delivery for one session.
     pub fn agent(&self, id: &AgentId) -> io::Result<LockGuard> {
         self.acquire(&self.dir.join(format!("{id}{LOCK_SUFFIX}")))
+    }
+
+    /// A place at the end of the line of messages waiting for one session, `<id>.queue/`: one
+    /// locked file per message, named by when it came.
+    pub fn queue(&self, id: &AgentId) -> io::Result<Place> {
+        let line = self.dir.join(format!("{id}{QUEUE_SUFFIX}"));
+        std::fs::create_dir_all(&line)?;
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let name = format!("{:020}-{}", since_epoch.as_nanos(), uuid::Uuid::new_v4());
+        // Locked before it has its name: whoever sees the place finds it taken.
+        let unnamed = line.join(format!(".{name}"));
+        let file = File::create_new(&unnamed)?;
+        file.lock()?;
+        let path = line.join(name);
+        std::fs::rename(unnamed, &path)?;
+        Ok(Place { _file: file, path })
     }
 
     /// Open, lock, then confirm the path still names the locked inode; otherwise the file was
@@ -111,6 +175,31 @@ mod tests {
         let _session = locks.agent(&sid("abc")).unwrap();
         assert!(dir.path().join("locks/create.lock").is_file());
         assert!(dir.path().join("locks/abc.lock").is_file());
+    }
+
+    #[test]
+    fn a_line_is_served_in_the_order_it_formed() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = Locks::new(dir.path());
+        let first = locks.queue(&sid("abc")).unwrap();
+        let second = locks.queue(&sid("abc")).unwrap();
+        let elsewhere = locks.queue(&sid("other")).unwrap();
+        assert!(first.is_first().unwrap());
+        assert!(!second.is_first().unwrap());
+        assert!(elsewhere.is_first().unwrap());
+        drop(first);
+        assert!(second.is_first().unwrap());
+    }
+
+    #[test]
+    fn a_place_left_behind_by_a_process_that_ended_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = Locks::new(dir.path());
+        let left = dir.path().join("abc.queue/00000000000000000001-left");
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "").unwrap();
+        assert!(locks.queue(&sid("abc")).unwrap().is_first().unwrap());
+        assert!(!left.exists());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! `tx`: the thin CLI over the core. Exit 0 on success, 1 on a core error (`tx: <error>` on
-//! stderr), 2 on misuse (the usage line on stderr). `attach` replaces the process with tmux.
+//! stderr), 2 on misuse (the usage line on stderr), 3 when `send` cannot tell whether the message
+//! was delivered. `attach` replaces the process with tmux.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,6 +17,7 @@ use crate::host::user_config::ConfigError;
 use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
+use crate::sdk::DELIVERY_UNKNOWN;
 use crate::{
     Agent, AgentId, CoreError, CreateOptions, ForkOptions, ListFilter, LlmEngineState,
     PluginStatus, SendOptions, Sender, TxCore, WaitingOn, state_display,
@@ -56,7 +58,10 @@ pub fn tx() -> ExitCode {
         }
         Err(error) => {
             eprintln!("tx: {error}");
-            ExitCode::from(1)
+            ExitCode::from(match error {
+                Failure::Core(CoreError::DeliveryUnknown { .. }) => DELIVERY_UNKNOWN,
+                _ => 1,
+            })
         }
     }
 }
@@ -925,7 +930,10 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             }
             let mut options = SendOptions::from(sender);
             if no_wait {
-                options = options.shell_wait(None).start_wait(Duration::ZERO);
+                options = options
+                    .shell_wait(None)
+                    .start_wait(Duration::ZERO)
+                    .hold_wait(Duration::ZERO);
             }
             let receipt = core.send_message(&core.resolve(&target)?, &text, options)?;
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();

@@ -74,9 +74,9 @@ fn answer(engine: &dyn LlmEngine, request: &str) -> String {
             session,
             archive_directory,
         } => written(&Reply::from(engine.restore(&session.0, &archive_directory))),
-        Call::ReceiveMessage { sender, text } => written(&Reply::Ok(
-            engine.receive_message(&sender.envelope(), &text),
-        )),
+        Call::ReceiveMessage(message) => {
+            written(&Reply::Ok(engine.deliver_message(&message.incoming())))
+        }
         Call::Interrupt { session } => written(&Reply::Ok(
             engine.interrupt(&session.0).map(Interrupted::from),
         )),
@@ -206,7 +206,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
-    use crate::engine::wire::{Definitions, Launch, Record, Sender};
+    use crate::engine::wire::{Definitions, Launch, Message, Record, Sender};
     use crate::engine::{DefinitionsRequest, EngineCheck, EngineTools, Finding};
     use crate::{
         Agent, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
@@ -539,12 +539,15 @@ mod tests {
         );
         let input: Input = asked(
             &engine,
-            &Call::ReceiveMessage {
+            &Call::ReceiveMessage(Box::new(Message {
+                session: record("a", "idle"),
+                id: "m1".to_owned(),
                 sender: Sender::User {
                     via: Some("plan.md".to_owned()),
                 },
                 text: "hi".to_owned(),
-            },
+                screen: String::new(),
+            })),
         )
         .unwrap();
         assert_eq!(

@@ -182,6 +182,21 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn a_send_ends_as_it_did_on_the_host_and_unknown_when_the_connection_breaks() {
+    let host = Host::new();
+    let send = || host.run(&["remote", "send", "rbox:worker", "--", "hi"]);
+    host.replace_tx("echo 'tx: the message was not delivered: a draft' >&2; exit 1");
+    let held = send();
+    assert_eq!(held.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&held.stderr).contains("not delivered: a draft"));
+
+    std::fs::write(host.home().join("unreachable"), "").unwrap();
+    let broken = send();
+    assert_eq!(broken.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("may or may not have been delivered"));
+}
+
+#[test]
 fn every_command_says_that_tx_is_missing_on_the_host() {
     tx_tests::require_tmux!();
     let host = Host::new();

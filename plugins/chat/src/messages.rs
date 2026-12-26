@@ -5,6 +5,8 @@
 //! `<from-agent session="X">…</from-agent>` (peer; the legacy `<from-claude>` still parses),
 //! `<from-user session="X">…</from-user>` (the operator, typed in session X),
 //! `<tx-command-prompt …/> text` (prefix+/), the viewer composer template, or plain typed text.
+//! A peer's message may also reach Claude through its messaging socket: [`as_typed`] reads what
+//! that leaves in the transcript as the turn it stands for.
 //! [`parse_message`] is the pure per-turn classifier; the timeline reads the transcripts.
 //!
 //! The reference's regexes are hand-matched here (same anchoring, greediness and `\s` set).
@@ -128,6 +130,35 @@ pub struct Recipient<'a> {
     pub chat_id: &'a str,
 }
 
+/// The entry of a tx message that Claude took from its messaging socket, as the typed turn it
+/// stands for: `<from-agent session="X">…</from-agent>`. An idle session records such a message
+/// as a user turn, a busy one as a queued command. `None` for every other entry, and for a
+/// message of a Claude session tx does not run.
+pub fn as_typed(entry: &Value) -> Option<Value> {
+    let (origin, text) = match entry["type"].as_str()? {
+        "user" => (&entry["origin"], entry.pointer("/message/content")?),
+        "attachment" => (
+            &entry["attachment"]["origin"],
+            &entry["attachment"]["prompt"],
+        ),
+        _ => return None,
+    };
+    if origin["kind"] != "peer" {
+        return None;
+    }
+    let sender = origin["from"].as_str()?.strip_prefix("tx:")?;
+    let (_, wrapped) = text.as_str()?.split_once("<cross-session-message ")?;
+    let (_, body) = wrapped.split_once(">\n")?;
+    let (body, _) = body.rsplit_once("\n</cross-session-message>")?;
+    // Claude escapes the closing tag where the text itself holds it.
+    let body = body.replace("<\\/cross-session-message>", "</cross-session-message>");
+    let mut typed = entry.clone();
+    typed["type"] = "user".into();
+    typed["isMeta"] = false.into();
+    typed["message"] = json!({"role": "user", "content": build_envelope(sender, &body, TAG_AGENT)});
+    Some(typed)
+}
+
 /// Classify ONE transcript line, or `None` if it is not a message anyone sent. Pure.
 /// `sender_role(name)` resolves a peer sender's role (a send from a non-llm home is yours).
 pub fn parse_message(
@@ -135,7 +166,8 @@ pub fn parse_message(
     recipient: &Recipient<'_>,
     sender_role: &dyn Fn(&str) -> Option<SenderRole>,
 ) -> Option<Message> {
-    let obj = obj.as_object()?;
+    let typed = as_typed(obj);
+    let obj = typed.as_ref().unwrap_or(obj).as_object()?;
     if obj.get("type").and_then(Value::as_str) != Some("user") {
         return None;
     }
@@ -737,6 +769,37 @@ mod tests {
             let got = fromisoformat_timestamp(&input.replace('Z', "+00:00"));
             assert_eq!(got, expected, "{input}");
         }
+    }
+
+    /// As Claude Code 2.1.358 writes them, for an idle session and for a busy one.
+    #[test]
+    fn a_message_from_the_messaging_socket_reads_as_a_peers() {
+        let wrapped = "<cross-session-message from=\"tx:alice\" from-name=\"alice\" \
+                       message-id=\"m1\">\nSee <\\/cross-session-message>\nand <b>\n\
+                       </cross-session-message>";
+        let origin = json!({"kind": "peer", "from": "tx:alice", "msg_id": "m1"});
+        let idle = turn(
+            json!(format!(
+                "Another Claude session sent a message:\n{wrapped}\n\nThis came from another \
+                 Claude session."
+            )),
+            json!({"isMeta": true, "origin": origin}),
+        );
+        let busy = json!({
+            "type": "attachment", "isMeta": true, "userType": "external",
+            "timestamp": TS, "uuid": "u1",
+            "attachment": {"type": "queued_command", "prompt": wrapped, "origin": origin},
+        });
+        for entry in [&idle, &busy] {
+            let message = parse(entry, "bob", "claude").unwrap();
+            assert_eq!(message["sender"], "alice");
+            assert_eq!(message["via"], "send-message");
+            assert_eq!(message["body"], "See </cross-session-message>\nand <b>");
+            assert_eq!(message["ts"], 1767323045.123);
+        }
+        let mut foreign = idle;
+        foreign["origin"]["from"] = json!("uds:/tmp/cc-socks/1.sock");
+        assert_eq!(parse(&foreign, "bob", "claude"), None);
     }
 
     #[test]
