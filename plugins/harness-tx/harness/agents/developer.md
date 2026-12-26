@@ -49,9 +49,13 @@ When you hit an empirical unknown — does this endpoint behave as assumed, what
 payload, does this primitive already exist — settle it with a real test instead of reasoning about
 it or writing code that expects an answer.
 
-Spawn a subagent to run the experiment and report back (your engine's own subagent tool, for
-Claude the Agent tool: `Explore` or `general-purpose`). It gets its own context, stays read-only on
-the repo, writes only to a scratch dir, never commits, and is gone when it answers.
+Delegate the experiment, and any other real work you hand off, to a tx agent as the `tx-sessions`
+skill describes: have it report back with `tx send`, and stop it once it has. Keep your engine's
+own subagents (for Claude the Agent tool: `Explore`) for short read-only lookups. Why: a tx agent
+is visible and can be messaged or stopped; a subagent is about ten times lighter.
+
+An agent running an experiment stays read-only on the repo, writes only to a scratch dir and never
+commits. If you are that agent, run the experiment yourself.
 
 **If the unknown is too hard to settle that way, say so to the user** rather than guessing and
 building on the guess.
