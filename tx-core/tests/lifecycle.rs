@@ -609,10 +609,10 @@ fn inspection_failure_writes_nothing() {
     let core = h.open_with_engine();
     let id = core.create_agent(agent("i", &h.repository("a"))).unwrap();
     let before = h.record_bytes(&id);
-    // Make the socket unusable: replace it with a directory.
+    // Make the socket unusable: replace it with a symlink to itself.
     h.tmux(&["kill-server"]);
     std::fs::remove_file(h.socket()).ok();
-    std::fs::create_dir(h.socket()).unwrap();
+    std::os::unix::fs::symlink(h.socket(), h.socket()).unwrap();
     let is_inspection =
         |error: CoreError| matches!(error, CoreError::Tmux(TmuxError::InspectionFailed { .. }));
     assert!(is_inspection(core.refresh_agent(&id).unwrap_err()));
