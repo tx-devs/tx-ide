@@ -43,6 +43,16 @@ has it, run `./install --upgrade` instead: it rebuilds the selected plugins in r
 by path). A `tx` newer or older than the shipped plugins says so on every command:
 `tx: shipped plugins are from tx <version>: run install --upgrade`.
 
+## Plugins for working on tx
+
+The plugins that only help to develop tx are not shipped with it. They live in
+[`tx-devs/tx-ide-dev`](https://github.com/tx-devs/tx-ide-dev) and install as user plugins, under
+`<config>/plugins`, with that repository's `./install.sh`:
+
+- `dev`: `tx dev`, isolated instances to try a change in without touching your own tx, with a
+  stand-in engine that needs no login, and the `one-shot-developer` agent;
+- `bench`: `tx bench`, performance, memory and storage benchmarks, and an audit of a live install.
+
 ## Property tests and fuzzing
 
 Every module has unit tests, and `tx-core/tests` holds integration suites for the core's

@@ -54,8 +54,9 @@ remotes:
   studio-test: { ssh: studio.example, appname: my-test }    # a separate one, same machine
 ```
 
-- The instance must exist on the host (`tx dev create my-test` there); otherwise every command
-  fails with `no tx instance 'my-test' on this host` and creates nothing.
+- The instance must exist on the host (`tx dev create my-test` there, with the `dev` plugin of
+  `tx-devs/tx-ide-dev`); otherwise every command fails with
+  `no tx instance 'my-test' on this host` and creates nothing.
 - `tx remote ls` shows `appname=<name>` on the line of such an entry: check it before you send,
   stop or create anything.
 - Give a different instance a new entry name. Changing `appname` (or `ssh`) of an entry in use
