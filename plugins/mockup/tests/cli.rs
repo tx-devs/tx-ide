@@ -272,9 +272,12 @@ fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
     );
     // The viewer is the plugin's own verb, so the view runs the plugin's program, on this core
     // and these plugin roots.
+    // Linux names a running program with the bundle's `bin` link resolved, macOS as invoked.
     let command = viewer_command(&cli);
-    assert!(
-        command.contains(&format!("{} --config-dir ", program.display())),
+    let viewer = Path::new(command.split(' ').next().unwrap());
+    assert_eq!(
+        viewer.canonicalize().unwrap(),
+        program.canonicalize().unwrap(),
         "{command}"
     );
     assert!(
