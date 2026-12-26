@@ -35,6 +35,9 @@ impl Host {
         local.write_yaml(
             "remotes:\n  rbox: rbox.example\n  rbox-typo: { ssh: rbox.example, appname: os-258 }\n",
         );
+        // This stand-in turns into the host's shell, so a signal meant for ssh arrives there. The
+        // login shell is bash, which replaces itself with its last command, so the signal reaches
+        // the script. dash stays as the script's parent and would die without it.
         let path = local.shim_path(&[(
             "ssh",
             &format!(
@@ -45,7 +48,7 @@ echo "$socket" >> '{home}/sessions'
 [ -e '{home}/unreachable' ] && exit 255
 while [ "$1" != "--" ]; do shift; done
 shift 2
-exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/sh PATH='{home}/bin:/usr/bin:/bin' /bin/sh -c "$*""#,
+exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/bash PATH='{home}/bin:/usr/bin:/bin' /bin/sh -c "$*""#,
                 home = local.state().join("host").display()
             ),
         )]);
