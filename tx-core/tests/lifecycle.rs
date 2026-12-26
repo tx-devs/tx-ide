@@ -627,7 +627,7 @@ fn inspection_failure_writes_nothing() {
     assert_eq!(h.record_bytes(&id), before);
     assert_ne!(core.get_agent(&id).unwrap().state, LlmEngineState::Ended);
     assert_eq!(h.log_lines().len(), 1);
-    std::fs::remove_dir(h.socket()).unwrap();
+    std::fs::remove_file(h.socket()).unwrap();
 }
 
 #[test]
