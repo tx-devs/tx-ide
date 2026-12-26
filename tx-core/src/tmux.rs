@@ -151,7 +151,7 @@ pub(crate) fn is_no_server(stderr: &str) -> bool {
 
 /// The server quit while answering (`exit-empty` after the last session ended): it has no
 /// sessions, same as no server.
-pub(crate) fn server_quit(stderr: &str) -> bool {
+pub fn server_quit(stderr: &str) -> bool {
     stderr.trim_end() == "server exited unexpectedly"
 }
 

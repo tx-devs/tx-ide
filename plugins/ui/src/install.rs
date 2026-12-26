@@ -6,15 +6,18 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use tx_client::theme::{ColorDepth, Polarity, Theme};
-use tx_client::tmux::{Ui, UiError};
-use tx_client::views::{self, ViewKind, ViewRequest};
+use tx_client::tmux::{Ui, UiError, shell_quote};
+use tx_client::views::{self, ViewError, ViewKind, ViewRequest};
 use tx_core::core::{DEFAULT_TMUX_CONF, TMUX_CONF_HEADER};
 use tx_core::host::bundle::KEYS_INSTALLED;
 use tx_core::host::setup::ROLES_DIR;
 use tx_core::plugin::manifest::RESOURCE_KINDS;
 use tx_core::sdk::TX_BIN_ENV;
+use tx_core::tmux::{TmuxError, server_quit};
 use tx_core::updates::Outcome;
 use tx_core::{PluginError, TxCore, Updater, Verb, VerbError, VerbIo, keys, validate_name};
 
@@ -910,6 +913,39 @@ fn remove_floor(ui: &Ui, view: &str) -> Result<(), UiError> {
     Ok(())
 }
 
+/// How long starting home keeps finding a server that quits, before it takes the server as stuck.
+/// One that only ends, after its last session, is gone well within this.
+const SERVER_QUIT_WAIT: Duration = Duration::from_secs(2);
+const SERVER_QUIT_POLL: Duration = Duration::from_millis(50);
+
+/// [`views::open`], again for as long as the server it reaches is quitting.
+fn open_once_no_server_is_quitting(ui: &Ui, request: &ViewRequest<'_>) -> Result<(), VerbError> {
+    let deadline = Instant::now() + SERVER_QUIT_WAIT;
+    loop {
+        match views::open(ui, request) {
+            Ok(_) => return Ok(()),
+            Err(ViewError::Tmux(TmuxError::Failed { stderr, .. })) if server_quit(&stderr) => {
+                if Instant::now() >= deadline {
+                    return Err(VerbError::Failed(stuck_server_message(ui.socket())));
+                }
+                sleep(SERVER_QUIT_POLL);
+            }
+            Err(error) => return Err(VerbError::Failed(error.to_string())),
+        }
+    }
+}
+
+/// What a user can do about a server that stays in its shutdown: only the processes that hold its
+/// socket, so no other server is touched.
+fn stuck_server_message(socket: &Path) -> String {
+    let socket = socket.to_string_lossy();
+    format!(
+        "an old tmux server is stuck shutting down: tmux keeps answering \"server exited \
+         unexpectedly\" on {socket}\nKill it, then try again:\n  kill -9 $(lsof -t {})",
+        shell_quote(&socket)
+    )
+}
+
 /// Creates the home view `view` on the core's server unless it is already there: a shell in a
 /// window named after it, with the status bar and the pane-border labels on. An agent's session
 /// or another kind of view of that name is refused; a plain session is an older install's home.
@@ -925,7 +961,7 @@ pub(crate) fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
         return Ok(());
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-    views::open(
+    open_once_no_server_is_quitting(
         ui,
         &ViewRequest {
             name: view,
@@ -937,8 +973,7 @@ pub(crate) fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
             parent_id: None,
             bound: None,
         },
-    )
-    .map_err(|e| VerbError::Failed(e.to_string()))?;
+    )?;
     let target = format!("={view}:");
     let steps: [&[&str]; 3] = [
         &["set-option", "-t", &target, "status", "on"],
@@ -1391,5 +1426,112 @@ mod tests {
         assert_eq!(tmux_env_socket(Some("")), None);
         assert_eq!(tmux_env_socket(Some(",1,0")), None);
         assert_eq!(tmux_env_socket(None), None);
+    }
+
+    /// A scratch server with `home` on it, and a control client that reads nothing: after
+    /// `kill-server` the server stays, refusing every connection, until that client is gone.
+    struct StuckServer {
+        directory: tempfile::TempDir,
+        ui: Ui,
+        client: std::process::Child,
+    }
+
+    impl StuckServer {
+        fn start() -> Self {
+            let directory = tempfile::Builder::new()
+                .prefix("tx stuck ")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let conf = directory.path().join("tmux.conf");
+            std::fs::write(&conf, "").unwrap();
+            let ui = Ui::new(
+                directory.path().join("tmux.sock"),
+                conf,
+                directory.path().join("nvim"),
+                directory.path().join("config/nvim/tx.lua"),
+            );
+            ui.run(&["new-session", "-d", "-s", "home", "sleep", "60"])
+                .unwrap();
+            let client = ui
+                .command(&["-C", "attach-session", "-t", "home"])
+                .env_remove("TMUX")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ui.run(&["list-clients"]).unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the client never attached");
+                sleep(Duration::from_millis(20));
+            }
+            // More notifications than the client's stdout pipe holds.
+            let renames = directory.path().join("renames.conf");
+            let lines: String = (0..6000)
+                .map(|n| format!("rename-window -t home: window-{n}\n"))
+                .collect();
+            std::fs::write(&renames, lines).unwrap();
+            ui.run(&["source-file", renames.to_str().unwrap()]).unwrap();
+            ui.run(&["kill-server"]).unwrap();
+            Self {
+                directory,
+                ui,
+                client,
+            }
+        }
+    }
+
+    impl Drop for StuckServer {
+        fn drop(&mut self) {
+            let _ = self.client.kill();
+            let _ = self.client.wait();
+            self.ui.quiet(&["kill-server"]);
+        }
+    }
+
+    #[test]
+    fn starting_home_says_that_an_old_server_is_stuck_and_how_to_end_it() {
+        tx_tests::require_tmux!();
+        let server = StuckServer::start();
+
+        let message = ensure_home(&server.ui, "home").unwrap_err().to_string();
+
+        assert!(message.contains("stuck shutting down"), "{message}");
+        let socket = server.directory.path().join("tmux.sock");
+        let recovery = message.lines().last().unwrap().trim();
+        assert_eq!(
+            recovery,
+            format!("kill -9 $(lsof -t '{}')", socket.display())
+        );
+        // Without lsof here, what the command would do can't be seen.
+        if std::process::Command::new("lsof")
+            .arg("-v")
+            .output()
+            .is_ok()
+        {
+            std::process::Command::new("sh")
+                .args(["-c", recovery])
+                .status()
+                .unwrap();
+            ensure_home(&server.ui, "home").unwrap();
+        }
+    }
+
+    /// tmux quits by itself after its last session, and a call can reach it while it does.
+    #[test]
+    fn starting_home_waits_for_a_server_that_is_still_quitting() {
+        tx_tests::require_tmux!();
+        let mut server = StuckServer::start();
+        let client = server.client.id();
+        let release = std::thread::spawn(move || {
+            sleep(Duration::from_millis(300));
+            // SAFETY: `kill` takes no pointers; the client is not reaped before the drop.
+            unsafe { libc::kill(client as libc::pid_t, libc::SIGKILL) };
+        });
+
+        let started = ensure_home(&server.ui, "home");
+
+        release.join().unwrap();
+        server.client.wait().unwrap();
+        started.unwrap();
     }
 }

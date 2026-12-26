@@ -1428,17 +1428,39 @@ pub fn spawn_tmux_control(
     host: &RemoteHost,
     location: &RemoteLocation,
 ) -> Result<Child, SshError> {
-    let tmux_command = format!(
-        "exec tmux -S {} -C attach-session -f no-output -t {}",
-        shell_quote(&location.socket),
-        shell_quote(&location.session_target),
-    );
-    remote_session(host_name, host, &tmux_command)?
+    let script = build_control_script(location);
+    remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(SshError::Spawn)
+}
+
+/// The script that runs the control client of `location`'s session on the host, as long as the
+/// client runs. tmux lets a control client go only once it has taken its output, and holds its own
+/// shutdown until then: a client whose connection is gone would stay for good. The script's stdin
+/// ends with the connection, and only SIGKILL ends such a client. The input is passed on by shell
+/// builtins, so that killing the process that reads it leaves nothing behind.
+fn build_control_script(location: &RemoteLocation) -> String {
+    format!(
+        r#"directory=$(mktemp -d "${{TMPDIR:-/tmp}}/tx-control.XXXXXX") && mkfifo "$directory/input" || exit
+exec 3<&0
+tmux -S {} -C attach-session -f no-output -t {} <"$directory/input" 3<&- &
+client=$!
+exec 4>"$directory/input"
+rm -rf "$directory"
+# Without stderr, so that only the client keeps the session open.
+{{ while IFS= read -r line; do printf '%s\n' "$line"; done; kill -KILL "$client"; }} <&3 >&4 2>/dev/null 3<&- 4>&- &
+input=$!
+exec 3<&- 4>&-
+wait "$client"
+code=$?  # not `status`, which zsh keeps for itself
+kill -KILL "$input" 2>/dev/null
+exit "$code""#,
+        shell_quote(&location.socket),
+        shell_quote(&location.session_target),
+    )
 }
 
 #[cfg(test)]
@@ -1946,6 +1968,203 @@ mod tests {
                     "{shell:?} after {ending}: {running:?} {files:?}"
                 );
             }
+        }
+    }
+
+    /// A scratch tmux server with the session `w`, and the temporary directory of its clients.
+    struct HostServer {
+        directory: tempfile::TempDir,
+    }
+
+    impl HostServer {
+        fn start() -> Self {
+            let server = Self {
+                // The socket's path has to reach the client as it is.
+                directory: tempfile::Builder::new()
+                    .prefix("tx 'control' $HOME ")
+                    .tempdir_in("/tmp")
+                    .unwrap(),
+            };
+            std::fs::create_dir(server.directory.path().join("tmp")).unwrap();
+            server.tmux_checked(&["new-session", "-d", "-s", "w", "sleep", "60"]);
+            server
+        }
+
+        fn socket(&self) -> String {
+            self.directory.path().join("s.sock").display().to_string()
+        }
+
+        fn tmux(&self, arguments: &[&str]) -> Output {
+            Command::new("tmux")
+                .args(["-S", &self.socket(), "-f", "/dev/null"])
+                .args(arguments)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        }
+
+        fn tmux_checked(&self, arguments: &[&str]) -> String {
+            let output = self.tmux(arguments);
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        /// The control script for `session`, run as a host runs it.
+        fn run_control_script(&self, shell: &[&str], session: &str) -> Child {
+            let location = RemoteLocation {
+                socket: self.socket(),
+                session_target: session.to_owned(),
+                pane_target: "%0".to_owned(),
+            };
+            use std::os::unix::process::CommandExt;
+            Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", &build_control_script(&location)])
+                .process_group(0)
+                .env("TMPDIR", self.directory.path().join("tmp"))
+                .env_remove("TMUX")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        /// More notifications than a control client's stdout pipe holds.
+        fn fill_unread_output(&self) {
+            let renames = self.directory.path().join("renames.conf");
+            let lines: String = (0..6000)
+                .map(|n| format!("rename-window -t w: window-{n}\n"))
+                .collect();
+            std::fs::write(&renames, lines).unwrap();
+            self.tmux_checked(&["source-file", renames.to_str().unwrap()]);
+        }
+
+        fn temporary_files(&self) -> usize {
+            std::fs::read_dir(self.directory.path().join("tmp"))
+                .unwrap()
+                .count()
+        }
+    }
+
+    impl Drop for HostServer {
+        fn drop(&mut self) {
+            self.tmux(&["kill-server"]);
+        }
+    }
+
+    fn ends(process: &mut Child) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = process.kill();
+                let _ = process.wait();
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn installed_shells() -> impl Iterator<Item = &'static [&'static str]> {
+        let shells: [&'static [&'static str]; 4] = [&["sh"], &["bash"], &["dash"], &["zsh", "-f"]];
+        shells.into_iter().filter(|shell| {
+            Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", ":"])
+                .status()
+                .is_ok()
+        })
+    }
+
+    #[test]
+    fn control_client_ends_with_its_connection_however_much_it_has_not_read() {
+        tx_tests::require_tmux!();
+        for shell in installed_shells() {
+            let server = HostServer::start();
+            let mut client = server.run_control_script(shell, "w");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while server.tmux_checked(&["list-clients"]).is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{shell:?}: never attached"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            server.fill_unread_output();
+
+            // A lost connection: the host's sshd closes both pipes.
+            drop(client.stdin.take());
+            drop(client.stdout.take());
+
+            assert!(ends(&mut client), "{shell:?}: the script stayed");
+            assert!(leaves_nothing(&client), "{shell:?}: the client stayed");
+            server.tmux_checked(&["kill-server"]);
+            server.tmux_checked(&["new-session", "-d", "-s", "w", "sleep", "60"]);
+            assert_eq!(server.temporary_files(), 0, "{shell:?}");
+        }
+    }
+
+    /// Whether nothing of the script of `process` runs any more, the client included.
+    fn leaves_nothing(process: &Child) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let group = process.id().to_string();
+        while Command::new("pgrep")
+            .args(["-g", &group])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// The proxy waits for the client's output, so all of the script must end with the client while
+    /// the connection is still open.
+    #[test]
+    fn control_script_ends_with_its_client() {
+        tx_tests::require_tmux!();
+        for shell in installed_shells() {
+            let server = HostServer::start();
+            let mut script = server.run_control_script(shell, "w");
+            let mut input = script.stdin.take().unwrap();
+            let mut output = io::BufReader::new(script.stdout.take().unwrap());
+            let (sender, lines) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                while output.read_line(&mut line).unwrap() > 0 {
+                    let _ = sender.send(std::mem::take(&mut line));
+                }
+            });
+            let next_line = || lines.recv_timeout(std::time::Duration::from_secs(5));
+
+            writeln!(input, "display-message -p 'typed \\ #{{session_name}}'").unwrap();
+            while next_line().expect("no reply") != "typed \\ w\n" {}
+            server.tmux_checked(&["kill-session", "-t", "w"]);
+
+            while next_line().is_ok() {}
+            assert!(ends(&mut script), "{shell:?}: the script stayed");
+            assert!(leaves_nothing(&script), "{shell:?}: something stayed");
+            assert_eq!(server.temporary_files(), 0, "{shell:?}");
+        }
+    }
+
+    #[test]
+    fn control_script_of_a_missing_session_fails() {
+        tx_tests::require_tmux!();
+        for shell in installed_shells() {
+            let server = HostServer::start();
+            let mut script = server.run_control_script(shell, "gone");
+
+            assert!(ends(&mut script), "{shell:?}: the script stayed");
+            assert!(!script.wait().unwrap().success(), "{shell:?}");
+            assert!(leaves_nothing(&script), "{shell:?}: something stayed");
+            assert_eq!(server.temporary_files(), 0, "{shell:?}");
         }
     }
 }

@@ -14,6 +14,8 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views;
@@ -28,6 +30,9 @@ const ASSISTANT_VERB: &str = "assistant";
 const ASSISTANT_NEW: &str = "new";
 /// Under the plugin's data directory: the output of a `_nuke-run` that had no terminal.
 const LOG_FILE: &str = "last.log";
+/// How long a killed server may take to exit by itself.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NukePlugin;
@@ -173,6 +178,39 @@ impl Verb for NukeRun {
     }
 }
 
+/// Kills the server and waits until it is gone; whether there was one. After `kill-server` tmux
+/// stays until its clients have read their output, refusing every new connection: a client that
+/// never reads would keep the next server from starting.
+fn kill_server(ui: &Ui) -> bool {
+    let pid = ui
+        .display_message("#{pid}", None)
+        .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok());
+    if !ui.quiet(&["kill-server"]).0 {
+        return false;
+    }
+    if let Some(pid) = pid
+        && !exits(pid)
+    {
+        // SAFETY: `kill` takes no pointers.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        exits(pid);
+    }
+    true
+}
+
+/// Whether the process is gone within [`EXIT_WAIT`].
+fn exits(pid: libc::pid_t) -> bool {
+    let deadline = Instant::now() + EXIT_WAIT;
+    // SAFETY: `kill` takes no pointers; signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(POLL);
+    }
+    true
+}
+
 /// Stops every agent, kills the server, creates a new tx-assistant, then (with `attach`) execs
 /// `tx ui attach`, which starts home on the fresh server. An agent or an assistant that fails is
 /// reported and never stops the rest.
@@ -189,7 +227,7 @@ fn nuke(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, attach: bool) -> Result<i32
             }
         }
     }
-    if ui.quiet(&["kill-server"]).0 {
+    if kill_server(ui) {
         let _ = writeln!(io.stdout, "killed the tmux server");
     }
     if let Some(assistant) = core.verb(ASSISTANT_VERB) {
@@ -210,4 +248,58 @@ fn nuke(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, attach: bool) -> Result<i32
         .env_remove("TMUX")
         .exec();
     Err(failed(format!("could not run tx ui attach: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_that_reads_nothing_does_not_keep_the_server() {
+        let directory = tempfile::Builder::new()
+            .prefix("txnuke")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        let home = ["new-session", "-d", "-s", "home", "sleep", "60"];
+        if ui.run(&home).is_err() {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        let mut client = ui
+            .command(&["-C", "attach-session", "-t", "home"])
+            .env_remove("TMUX")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.run(&["list-clients"]).unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the client never attached");
+            sleep(POLL);
+        }
+        // More notifications than the client's stdout pipe holds.
+        let renames = directory.path().join("renames.conf");
+        let lines: String = (0..6000)
+            .map(|n| format!("rename-window -t home: window-{n}\n"))
+            .collect();
+        std::fs::write(&renames, lines).unwrap();
+        ui.run(&["source-file", renames.to_str().unwrap()]).unwrap();
+
+        let killed = kill_server(&ui);
+        let restarted = ui.run(&home);
+
+        let _ = client.kill();
+        let _ = client.wait();
+        ui.quiet(&["kill-server"]);
+        assert!(killed);
+        restarted.unwrap();
+    }
 }
