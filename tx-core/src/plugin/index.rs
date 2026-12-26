@@ -853,6 +853,19 @@ mod tests {
         assert!(sandbox.load().cached);
     }
 
+    /// Writes `text` over `file` and dates it after what was there. Linux dates a write only to the
+    /// clock tick, so two quick ones of one size can leave the same stamp.
+    fn rewrite(file: &Path, text: &str) {
+        let before = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(before + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
     #[test]
     fn the_shipped_stamp_is_one_more_input_when_the_shipped_root_is_a_root() {
         let sandbox = Sandbox::new();
@@ -874,7 +887,7 @@ mod tests {
         assert_eq!(again.shipped, Some(ShippedStamp::By("0.1.0".to_owned())));
 
         // Laid out again by another tx: the same size.
-        std::fs::write(&stamp, r#"{"tx_version": "0.2.0", "api": 1}"#).unwrap();
+        rewrite(&stamp, r#"{"tx_version": "0.2.0", "api": 1}"#);
         assert_eq!(load().shipped, Some(ShippedStamp::By("0.2.0".to_owned())));
 
         std::fs::write(&stamp, "not json").unwrap();
@@ -975,7 +988,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(description(&sandbox.load()), "one");
-        std::fs::write(&source, "api: 1\nid: linked\ndescription: two\n").unwrap();
+        rewrite(&source, "api: 1\nid: linked\ndescription: two\n");
         assert_eq!(description(&sandbox.load()), "two");
     }
 

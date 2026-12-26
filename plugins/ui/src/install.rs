@@ -1438,8 +1438,15 @@ mod tests {
 
     impl StuckServer {
         fn start() -> Self {
+            // The space shows that the recovery command quotes the path. Linux's lsof can't find
+            // a socket by a path with a space, so there the command would end nothing.
+            let prefix = if cfg!(target_os = "linux") {
+                "tx-stuck-"
+            } else {
+                "tx stuck "
+            };
             let directory = tempfile::Builder::new()
-                .prefix("tx stuck ")
+                .prefix(prefix)
                 .tempdir_in("/tmp")
                 .unwrap();
             let conf = directory.path().join("tmux.conf");

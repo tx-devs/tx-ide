@@ -19,9 +19,18 @@ env:
 
 jobs:
   test:
-    name: test
-    # tx targets macOS only for now.
-    runs-on: macos-latest
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: test
+            runner: macos-latest
+          - check: test-linux
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    # A test that hangs would otherwise run for GitHub's six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -29,7 +38,15 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # Tests that need a tool skip themselves when it is missing; install every one they check.
-      # zsh, git, python3 and jq come with the runner image.
+      # git, python3 and jq come with both runner images, zsh only with the macOS one.
+      # Ubuntu's own tmux and Neovim are too old, so Linux takes them from Homebrew too,
+      # which the runner image has but leaves off PATH.
+      - name: Install zsh and put Homebrew on PATH
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes zsh
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
       - name: Install tmux, fzf, Neovim
         run: brew install tmux fzf neovim
       - name: Tool versions

@@ -20,8 +20,9 @@ while IFS= read -r line; do
   esac
 done"#;
 
-/// `codex app-server` as the QA machine's stand-in has it: refused.
-const REFUSING_CODEX: &str = r#"[ "$1" = app-server ] && exit 1
+/// `codex app-server` as the QA machine's stand-in has it: refused. It takes the request first,
+/// so that tx always gets to send it and then misses the answer.
+const REFUSING_CODEX: &str = r#"[ "$1" = app-server ] && { read -r request; exit 1; }
 exec sleep 600"#;
 
 /// An agent definition of the operator's that lists a bundled skill and a tool Claude does not

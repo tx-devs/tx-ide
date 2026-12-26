@@ -284,17 +284,22 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
-    fn write_executable(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).unwrap();
+    /// Another process writes the file that gets executed: Linux refuses to run one that a process
+    /// forked by another test still holds open for writing.
+    pub(crate) fn write_executable(path: &Path, body: &str) {
+        let source = path.with_extension("source");
+        std::fs::write(&source, body).unwrap();
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&source, path])
+            .status()
+            .unwrap();
+        assert!(installed.success());
     }
 
     #[test]
@@ -425,7 +430,9 @@ mod tests {
         trigger_with(&config, None, Path::new("/nonexistent")).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < deadline {
+        while std::fs::read_to_string(&marker).unwrap_or_default().is_empty()
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(
@@ -451,7 +458,9 @@ mod tests {
         cancel_with(&config, None, Path::new("/nonexistent"));
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < deadline {
+        while std::fs::read_to_string(&marker).unwrap_or_default().is_empty()
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "--cancel");

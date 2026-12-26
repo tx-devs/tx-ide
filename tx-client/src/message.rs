@@ -1020,16 +1020,13 @@ mod tests {
 
     /// Dictates into a drawer with a stand-in `handy`, plays `play`, and returns `handy`'s calls.
     fn handy_calls_after(count: usize, play: impl FnOnce(&mut MessageBox)) -> Vec<String> {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join("calls");
         let handy = directory.path().join("handy");
-        std::fs::write(
+        crate::voice::tests::write_executable(
             &handy,
-            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&handy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display()),
+        );
         let voice = VoiceConfig::Command(vec![handy.display().to_string(), "--toggle".to_owned()]);
         let mut message_box = MessageBox::open("worker", MessageMode::Voice, &voice).unwrap();
         play(&mut message_box);

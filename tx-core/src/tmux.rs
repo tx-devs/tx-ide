@@ -964,12 +964,14 @@ mod tests {
     #[test]
     fn unusable_socket_is_an_inspection_failure() {
         let server = server!();
-        let dir = server.dir.path().join("sock-dir");
-        std::fs::create_dir(&dir).unwrap();
-        let tmux = Tmux::new("tmux", &dir, server.tmux.conf());
+        // A symlink to itself: unlike a directory, which Linux reports as no server, it fails the
+        // same way everywhere.
+        let socket = server.dir.path().join("sock-loop");
+        std::os::unix::fs::symlink(&socket, &socket).unwrap();
+        let tmux = Tmux::new("tmux", &socket, server.tmux.conf());
         let error = tmux.list_live().unwrap_err();
         assert!(
-            matches!(&error, TmuxError::InspectionFailed { stderr } if stderr.contains("non-socket")),
+            matches!(&error, TmuxError::InspectionFailed { stderr } if stderr.contains("symbolic links")),
             "{error:?}"
         );
         let error = tmux.is_live(&sid("x")).unwrap_err();
