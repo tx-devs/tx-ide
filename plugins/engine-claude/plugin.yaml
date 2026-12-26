@@ -13,6 +13,7 @@ settings:
     autoMemoryEnabled: false       # an agent starts from its definition, not from Claude's memory
     disableArtifact: true          # deliverables are tx artifacts (`tx artifact`), not Claude's own
     disableWorkflows: true         # agents are orchestrated through tx
+    crossSessionInbound: accept    # `tx send` from an agent reaches Claude without its input line
     includeGitInstructions: false  # the agent definitions carry their own git rules
     skipAutoPermissionPrompt: true # no dialog at the start of an unattended launch
 engine:
@@ -21,7 +22,7 @@ engine:
   bin: tx-engine-claude
   args: [--tx-engine]
   hook: { bin: tx-engine-claude, args: [--tx-hook] }
-  methods: [prepare, archive, restore, warnings, check, tools]
+  methods: [prepare, archive, restore, receive_message, warnings, check, tools]
   interrupt: { key: Escape, state: idle }
   reports_when_ready: true
   notes: ["claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers"]

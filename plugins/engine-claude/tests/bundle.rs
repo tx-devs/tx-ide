@@ -39,6 +39,7 @@ fn the_manifest_says_what_the_adapter_answers() {
             EngineMethod::Prepare,
             EngineMethod::Archive,
             EngineMethod::Restore,
+            EngineMethod::ReceiveMessage,
             EngineMethod::Warnings,
             EngineMethod::Check,
             EngineMethod::Tools

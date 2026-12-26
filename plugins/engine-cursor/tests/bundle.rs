@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use tx_core::plugin::EngineMethod;
-use tx_core::{Agent, Input, LlmEngine};
+use tx_core::{Agent, Delivery, EnvelopeSender, IncomingMessage, Input, LlmEngine};
 use tx_engine_cursor::{CursorAdapter, CursorPlugin};
 
 #[test]
@@ -38,6 +38,7 @@ fn the_manifest_says_what_the_adapter_answers() {
         [
             EngineMethod::Archive,
             EngineMethod::Restore,
+            EngineMethod::ReceiveMessage,
             EngineMethod::Check
         ]
     );
@@ -46,4 +47,22 @@ fn the_manifest_says_what_the_adapter_answers() {
         adapter.interrupt(&session),
         Some((Input::Key(fixed.key), fixed.state))
     );
+    // An agent's message waits while the input line holds a draft.
+    let answer = |screen| {
+        adapter.deliver_message(&IncomingMessage {
+            session: &session,
+            id: "m1",
+            sender: EnvelopeSender::Agent { name: "peer" },
+            text: "hi",
+            screen,
+        })
+    };
+    assert_eq!(
+        answer("\x1b[2m→ \x1b[0;7mA\x1b[0;2mdd a follow-up\x1b[0m"),
+        Delivery::Type(Input::line("<from-agent session=\"peer\">hi</from-agent>"))
+    );
+    assert!(matches!(
+        answer("→ half a draft\x1b[7m \x1b[0m"),
+        Delivery::Hold { .. }
+    ));
 }

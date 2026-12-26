@@ -37,7 +37,7 @@ engine:
   bin: tx-engine-neywa
   args: [--tx-engine]
   hook: { bin: tx-engine-neywa, args: [--tx-hook] }
-  methods: [prepare, archive, restore, tools, check, models]
+  methods: [prepare, archive, restore, receive_message, tools, check, models]
   interrupt: { key: Escape, state: idle }
   reports_when_ready: true
   notes:
