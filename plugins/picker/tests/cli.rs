@@ -164,6 +164,123 @@ fn shift_m_dictates_a_message_to_the_highlighted_agent() {
     shows("=inner:", "<from-user>ship it</from-user>");
 }
 
+/// A picker in its own tmux session, driven by keys and by `paste-buffer -p`, which brackets the
+/// text as a terminal brackets a paste.
+struct PickerSession<'a> {
+    cli: &'a Cli,
+    name: &'static str,
+}
+
+impl<'a> PickerSession<'a> {
+    fn start(cli: &'a Cli, name: &'static str) -> Self {
+        let pick = format!("{} {} pick", tx_tests::tx_bin().display(), cli.arguments());
+        let started = cli.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-x",
+            "160",
+            "-y",
+            "30",
+            &pick,
+        ]);
+        assert!(started.status.success());
+        let picker = Self { cli, name };
+        picker.shows("NORMAL");
+        picker.shows("inner");
+        picker
+    }
+
+    fn screen(&self) -> String {
+        self.cli
+            .tmux_out(&["capture-pane", "-p", "-t", &format!("={}:", self.name)])
+    }
+
+    fn shows(&self, text: &str) {
+        let shown = self.cli.wait_for(10, || self.screen().contains(text));
+        assert!(shown, "the picker never showed {text:?}: {}", self.screen());
+    }
+
+    fn press(&self, key: &str) {
+        self.cli
+            .tmux(&["send-keys", "-t", &format!("={}:", self.name), key]);
+    }
+
+    fn paste(&self, text: &str) {
+        self.cli.tmux(&["set-buffer", text]);
+        self.cli
+            .tmux(&["paste-buffer", "-p", "-t", &format!("={}:", self.name)]);
+    }
+}
+
+fn runs(cli: &Cli, session: &str) -> bool {
+    cli.tmux(&["has-session", "-t", &format!("={session}")])
+        .status
+        .success()
+}
+
+#[test]
+fn pasted_text_kills_nothing() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    cli.create_fake("inner");
+
+    let picker = PickerSession::start(&cli, "OneLine");
+    picker.paste("hey buddy");
+    // `/` shows on screen once fzf has read the paste.
+    picker.press("/");
+    picker.shows("SEARCH");
+    assert!(runs(&cli, "inner"), "the paste stopped the agent");
+
+    let picker = PickerSession::start(&cli, "Lines");
+    picker.paste("hey buddy\nready today, buddy\ndy\n");
+    // The first newline is Enter, which closes the picker.
+    assert!(cli.wait_for(10, || !picker.screen().contains("NORMAL")));
+    assert!(runs(&cli, "inner"), "the lines stopped the agent");
+}
+
+#[test]
+fn only_ctrl_y_confirms_a_kill() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    cli.create_fake("inner");
+    let picker = PickerSession::start(&cli, "Picker");
+
+    picker.press("d");
+    picker.shows("Kill \"inner\"? [ctrl-y/N]");
+    picker.paste("y");
+    picker.press("y");
+    picker.press("n");
+    picker.press("C-y");
+    picker.press("/");
+    picker.shows("SEARCH");
+    assert!(
+        runs(&cli, "inner"),
+        "`y`, or ctrl-y after `n`, stopped the agent"
+    );
+
+    picker.press("Escape");
+    picker.shows("NORMAL");
+    picker.press("d");
+    picker.shows("Kill \"inner\"?");
+    picker.press("C-y");
+    assert!(
+        cli.wait_for(10, || !runs(&cli, "inner")),
+        "ctrl-y did not kill"
+    );
+}
+
 #[test]
 fn pick_with_explicit_client_and_pane_nests_over_existing_remote_proxy() {
     tx_tests::require_tmux!();

@@ -124,7 +124,7 @@ fn tty_columns() -> Option<i64> {
 }
 
 /// Which binds of other plugins' verbs the picker offers: `t` and ctrl-t need `_edit-tag`, `d`
-/// and `y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`; without them those keys are
+/// and `ctrl-y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`; without them those keys are
 /// ignored. `message_hint` is how the footer names the message keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binds {
@@ -207,7 +207,7 @@ pub fn fzf_args_with_hosts(
          printf '%s' '{header_cols}'"
     );
     let arm_cmd = format!(
-        "printf '{signal_ansi}{BOLD} {needs_you}  Kill \"%s\"? [y/N]{RESET}\\n' {{1}}; {chips}; \
+        "printf '{signal_ansi}{BOLD} {needs_you}  Kill \"%s\"? [ctrl-y/N]{RESET}\\n' {{1}}; {chips}; \
          printf '%s' '{header_cols}'"
     );
     let unbind_normal = toggle_normal_keys("unbind");
@@ -300,12 +300,13 @@ pub fn fzf_args_with_hosts(
         args.push(format!(
             "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({arm_cmd})"
         ));
-        // `y` stays bound in normal mode (an unbound key would type), so it checks the arm.
+        // fzf runs the binds for pasted text too, so what confirms is a control character, which
+        // text does not hold.
         args.push(format!(
-            "--bind=y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus_cmd})"
+            "--bind=ctrl-y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus_cmd})"
         ));
     } else {
-        args.push("--bind=d:ignore,y:ignore".to_owned());
+        args.push("--bind=d:ignore,ctrl-y:ignore".to_owned());
     }
     args.extend([
         format!("--bind=n:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
@@ -1209,7 +1210,7 @@ mod tests {
             "printf '{accent_ansi}\x1b[1m%s\x1b[0m {fg_ansi}\x1b[1m%s\x1b[0m\\n' {{1}} {{2}}; {chips}; printf '%s' '{HEADER}'"
         );
         let arm = format!(
-            "printf '{signal_ansi}\x1b[1m {needs_you}  Kill \"%s\"? [y/N]\x1b[0m\\n' {{1}}; {chips}; printf '%s' '{HEADER}'"
+            "printf '{signal_ansi}\x1b[1m {needs_you}  Kill \"%s\"? [ctrl-y/N]\x1b[0m\\n' {{1}}; {chips}; printf '%s' '{HEADER}'"
         );
         let unbind = toggle_normal_keys("unbind");
         let search = format!(
@@ -1267,7 +1268,7 @@ mod tests {
                 "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({arm})"
             ),
             format!(
-                "--bind=y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus})"
+                "--bind=ctrl-y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus})"
             ),
             format!("--bind=n:transform-header({focus})+execute-silent(: >\"$TX_ARM_FILE\")"),
             "--bind=j:down,k:up,g:first,G:last,q:abort".into(),
@@ -1315,15 +1316,15 @@ mod tests {
         assert_eq!(bind_of(&actual, "t"), Some("ignore"));
         assert!(!actual.iter().any(|arg| arg.contains("_edit-tag")));
         assert_eq!(actual.len(), args(ALL).len() - 1);
-        for key in ["d", "y", "n", "ctrl-r"] {
+        for key in ["d", "ctrl-y", "n", "ctrl-r"] {
             assert!(bind_of(&actual, key).is_some(), "{key}");
         }
     }
 
     #[test]
-    fn fzf_args_without_kill_ignores_d_and_y() {
+    fn fzf_args_without_kill_ignores_d_and_ctrl_y() {
         let actual = args(Binds { kill: false, ..ALL });
-        assert!(actual.contains(&"--bind=d:ignore,y:ignore".to_owned()));
+        assert!(actual.contains(&"--bind=d:ignore,ctrl-y:ignore".to_owned()));
         assert!(!actual.iter().any(|arg| arg.contains("/s kill ")));
         assert_eq!(actual.len(), args(ALL).len() - 1);
         for key in ["ctrl-t", "t", "n", "ctrl-r"] {
