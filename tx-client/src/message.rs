@@ -598,13 +598,15 @@ pub fn resolve_via(core: &TxCore) -> Option<String> {
 }
 
 /// Deliver `text` to `target` as the operator (`<from-user>`), ignoring any `$TX_SESSION_ID`.
+/// For a screen, which must not freeze: an agent still in its first start fails at once.
 pub fn send_as_operator(
     core: &TxCore,
     target: &AgentId,
     text: &str,
     via: Option<String>,
 ) -> Result<DeliveryReceipt, CoreError> {
-    core.send_message(target, text, SendOptions::from(Sender::User { via }))
+    let options = SendOptions::from(Sender::User { via }).start_wait(Duration::ZERO);
+    core.send_message(target, text, options)
 }
 
 struct RawOverlayGuard;

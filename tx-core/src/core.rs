@@ -297,13 +297,20 @@ impl Default for Sender {
 /// Default time a peer-agent `tx send` waits for a recipient's running shell command to finish
 /// before delivering anyway.
 pub const DEFAULT_SHELL_WAIT: Duration = Duration::from_secs(120);
-const SHELL_WAIT_POLL: Duration = Duration::from_millis(200);
+/// Default time `tx send` waits for a newly created or forked recipient to take input before
+/// failing.
+pub const DEFAULT_START_WAIT: Duration = Duration::from_secs(30);
+const SEND_WAIT_POLL: Duration = Duration::from_millis(200);
 
-/// The default sender is the user, with nothing saying where from, delivered immediately.
+/// The default sender is the user, with nothing saying where from, and nothing is waited for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendOptions {
     pub sender: Sender,
+    /// Maximum duration to wait for a recipient that is in its first start
+    /// ([`Agent::is_first_start`]) before failing with [`CoreError::StillStarting`]; zero fails
+    /// at once. `From<Sender>` gives `DEFAULT_START_WAIT`.
+    pub start_wait: Duration,
     /// Maximum duration to wait for a running shell command on the recipient to finish before
     /// delivering. `None` delivers immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
     /// peer-agent sends (`Sender::Agent`, `Sender::RemoteAgent`) and `None` for operator sends.
@@ -313,6 +320,11 @@ pub struct SendOptions {
 impl SendOptions {
     pub fn from_agent(id: AgentId) -> Self {
         Self::from(Sender::Agent { id })
+    }
+
+    pub fn start_wait(mut self, wait: Duration) -> Self {
+        self.start_wait = wait;
+        self
     }
 
     pub fn shell_wait(mut self, wait: Option<Duration>) -> Self {
@@ -327,7 +339,11 @@ impl From<Sender> for SendOptions {
             Sender::User { .. } => None,
             Sender::Agent { .. } | Sender::RemoteAgent { .. } => Some(DEFAULT_SHELL_WAIT),
         };
-        Self { sender, shell_wait }
+        Self {
+            sender,
+            start_wait: DEFAULT_START_WAIT,
+            shell_wait,
+        }
     }
 }
 
@@ -1584,6 +1600,7 @@ impl TxCore {
             EnvelopeSender::User { via: Some(via) } => format!("from user via {via}"),
             EnvelopeSender::Agent { name } => format!("from {name}"),
         };
+        self.wait_for_first_start(to, opts.start_wait)?;
         if let Some(wait_limit) = opts.shell_wait {
             let deadline = Instant::now() + wait_limit;
             loop {
@@ -1598,7 +1615,7 @@ impl TxCore {
                 if remaining.is_zero() {
                     break;
                 }
-                std::thread::sleep(SHELL_WAIT_POLL.min(remaining));
+                std::thread::sleep(SEND_WAIT_POLL.min(remaining));
             }
         }
         let (receipt, sent) = {
@@ -1623,6 +1640,28 @@ impl TxCore {
         };
         self.emit(vec![sent]);
         Ok(receipt)
+    }
+
+    /// Returns once the recipient is past its first start. Polls without the agent's lock, which
+    /// the engine's hook needs to move the state.
+    fn wait_for_first_start(&self, id: &AgentId, limit: Duration) -> Result<(), CoreError> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let recipient = self.get_agent(id)?;
+            if recipient.state == LlmEngineState::Ended {
+                return Err(CoreError::NotRunning(id.clone()));
+            }
+            if !recipient.is_first_start() {
+                return Ok(());
+            }
+            // A program that died while starting fires no hook to say so.
+            self.live_or_not_running(id)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CoreError::StillStarting(id.clone()));
+            }
+            std::thread::sleep(SEND_WAIT_POLL.min(remaining));
+        }
     }
 }
 

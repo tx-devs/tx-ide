@@ -286,6 +286,8 @@ fn the_engines_program_is_started_only_by_the_commands_that_need_it() {
         "one program for every call of the create"
     );
     let id = cli.show("a")["id"].as_str().unwrap().to_owned();
+    // The first hook, after which the agent takes messages.
+    assert!(cli.hook("Stop", &id).status.success());
     for nothing in [
         &["ls"][..],
         &["show", "a"],

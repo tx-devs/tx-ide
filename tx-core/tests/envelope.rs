@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, agent, cwd_of, typed, wait_for};
+use common::{Harness, agent, cwd_of, report_ready, typed, wait_for};
 use tx_core::{
     CreateOptions, EngineError, EngineKind, EnvelopeSender, Input, LaunchOptions, LaunchPlan,
     LaunchRequest, LlmEngine, SendOptions, Sender,
@@ -16,7 +16,7 @@ struct Shout;
 
 impl LlmEngine for Shout {
     fn on_hook(&self, _: &tx_core::Agent, _: &tx_core::LlmEngineHook) -> tx_core::LlmEngineChange {
-        tx_core::LlmEngineChange::NONE
+        tx_core::LlmEngineChange::idle()
     }
 
     /// Codex: the harness's stub holds Claude.
@@ -91,6 +91,9 @@ fn the_recipients_engine_frames_the_message() {
         assert!(wait_for(Duration::from_secs(5), || dir
             .join("env.txt")
             .exists()));
+    }
+    for id in [&shouter, &plain, &stub] {
+        report_ready(&core, id);
     }
     core.send_message(&shouter, "hello", SendOptions::default())
         .unwrap();

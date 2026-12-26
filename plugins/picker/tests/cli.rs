@@ -117,7 +117,10 @@ fn shift_m_dictates_a_message_to_the_highlighted_agent() {
         "plugins:\n  ui: {{ settings: {{ voice: [sh, -c, 'echo toggle >> {}'] }} }}\n",
         toggles.display()
     ));
-    cli.create_fake("inner");
+    let id = cli.create_fake("inner");
+    // The engine's first hook, after which the agent takes messages.
+    let reported = cli.txi(&["hook", "Stop"], &[("TX_SESSION_ID", &id)], "");
+    assert!(reported.status.success());
     let pick = format!("{} {} pick", tx_tests::tx_bin().display(), cli.arguments());
     let started = cli.tmux(&[
         "new-session",

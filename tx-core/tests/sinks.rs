@@ -169,7 +169,12 @@ fn a_sink_gets_only_the_event_types_it_lists() {
     require_python3!();
     let cli = with_the_stand_in();
     cli.log_events("[message-sent]", "", SINK);
-    assert!(cli.create_fake("a").status.success());
+    let created = cli.create_fake("a");
+    assert!(created.status.success());
+    // The engine's first hook, after which the agent takes messages.
+    let id = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+    let reported = cli.txi(&["hook", "Stop"], &[("TX_SESSION_ID", &id)], "");
+    assert!(reported.status.success());
     cli.ok(&["rename", "a", "a1"]);
     cli.ok(&["tag", "a1", "x"]);
     cli.ok(&["send", "a1", "--", "one more line"]);

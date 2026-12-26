@@ -6,7 +6,7 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{Harness, agent, cwd_of, typed, wait_for};
+use common::{Harness, agent, cwd_of, report_ready, typed, wait_for};
 use tx_core::{CoreConfig, Directories, ListFilter, SendOptions, TxCore};
 
 #[test]
@@ -49,6 +49,9 @@ fn swarm_outlives_its_core_and_targets_reach_the_right_pane() {
             assert!(wait_for(Duration::from_secs(5), || dir
                 .join("env.txt")
                 .exists()));
+        }
+        for id in [&alice, &bob, &tool] {
+            report_ready(&core, id);
         }
         core.send_message(&bob, "ping", SendOptions::from_agent(alice.clone()))
             .unwrap();

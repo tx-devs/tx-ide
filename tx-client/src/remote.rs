@@ -1426,13 +1426,14 @@ pub fn ensure_proxy_via(
     Ok(proxy_session_name(host, agent))
 }
 
-/// Delivers an operator message to `<host>:<agent>` through `tx remote send`.
+/// Delivers an operator message to `<host>:<agent>` through `tx remote send`. For a screen,
+/// which must not freeze: `--no-wait`.
 pub fn send_message(core: &TxCore, target: &str, text: &str) -> Result<(), String> {
     let _ = parse_target(target)?;
     if core.verb(REMOTE_VERB).is_none() {
         return Err("remote plugin is not active".to_owned());
     }
-    run_remote_verb(core, &["send", target, "--", text]).map(drop)
+    run_remote_verb(core, &["send", "--no-wait", target, "--", text]).map(drop)
 }
 
 /// The `<host>:<agent>` target of the agent behind the local proxy `session`; `None` when it is

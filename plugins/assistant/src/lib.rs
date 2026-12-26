@@ -22,7 +22,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tx_client::tmux::Ui;
@@ -55,10 +55,8 @@ pub const FAILURE_FILE: &str = "warm.failed";
 const WARM_LOCK_FILE: &str = "warm.lock";
 /// The paste buffer prefix+/ fills on the core's server; `ask --from-buffer` reads and deletes it.
 pub const INPUT_BUFFER: &str = "tx-assistant-input";
-/// How long `ask` waits for a freshly started assistant to leave `starting`, so the line is typed
-/// into a running engine rather than a loading one.
+/// How long `ask` waits for a freshly started assistant to take input before it fails.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
-const START_POLL: Duration = Duration::from_millis(250);
 
 /// `plugins.assistant.settings`: the model and effort the assistant is launched with.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -277,8 +275,7 @@ fn start_new(core: &TxCore, settings: &Settings) -> Result<AgentId, CoreError> {
 /// in `pane`: via that pane's session, behind its focus envelope; else via the key that asks
 /// (`prefix+/`, [`tx_core::keys::label`]): a line with no firing pane to name (`ask TEXT…`, or a
 /// pane gone before it was read). A new
-/// assistant is given `START_TIMEOUT` to report a state past `starting`; the line goes out either
-/// way, since the engine queues input typed while it works.
+/// assistant is given [`START_TIMEOUT`] to take input.
 pub fn ask(
     core: &TxCore,
     settings: &Settings,
@@ -294,11 +291,7 @@ pub fn ask(
         ),
     };
     let id = warm(core, settings)?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    while core.get_agent(&id)?.state == LlmEngineState::Starting && Instant::now() < deadline {
-        std::thread::sleep(START_POLL);
-    }
-    let options = SendOptions::from(Sender::User { via: Some(via) });
+    let options = SendOptions::from(Sender::User { via: Some(via) }).start_wait(START_TIMEOUT);
     core.send_message(&id, &text, options)?;
     Ok(id)
 }

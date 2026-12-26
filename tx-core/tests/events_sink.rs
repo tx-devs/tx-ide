@@ -6,7 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Harness, agent, cwd_of, wait_for};
+use common::{Harness, agent, cwd_of, report_ready, wait_for};
 use tx_core::{AgentId, Event, EventSink, EventType, LlmEngineState, SendOptions, TxCore};
 
 #[derive(Default)]
@@ -37,6 +37,7 @@ fn every_mutation_reaches_the_sink_in_order_with_its_session() {
     assert!(wait_for(Duration::from_secs(5), || cwd
         .join("env.txt")
         .exists()));
+    report_ready(&core, &a);
     core.rename_agent(&a, "alice2").unwrap();
     core.set_agent_tags(&a, vec!["t".into()]).unwrap();
     core.send_message(&a, "hi", SendOptions::from_agent(b.clone()))
@@ -51,6 +52,7 @@ fn every_mutation_reaches_the_sink_in_order_with_its_session() {
         [
             EventType::Created,
             EventType::Created,
+            EventType::StateChanged,
             EventType::Renamed,
             EventType::Tagged,
             EventType::MessageSent,
@@ -60,14 +62,14 @@ fn every_mutation_reaches_the_sink_in_order_with_its_session() {
     );
     assert_eq!(events[0].id, a);
     assert_eq!(events[0].name, "alice");
-    assert_eq!(events[2].name, "alice2");
-    assert_eq!(events[4].actor, Some(b.clone()));
+    assert_eq!(events[3].name, "alice2");
+    assert_eq!(events[5].actor, Some(b.clone()));
     assert_eq!(
-        events[4].id, a,
+        events[5].id, a,
         "message-sent is attributed to the recipient"
     );
-    assert_eq!(events[5].id, b);
-    assert_eq!(events[6].id, a);
+    assert_eq!(events[6].id, b);
+    assert_eq!(events[7].id, a);
     assert!(
         events
             .iter()
