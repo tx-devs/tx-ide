@@ -165,6 +165,10 @@ impl Ui {
         )
     }
 
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// The server's socket, as text for a shell command.
     pub(crate) fn socket_text(&self) -> String {
         self.socket.to_string_lossy().into_owned()
