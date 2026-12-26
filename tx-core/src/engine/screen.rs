@@ -104,7 +104,7 @@ mod tests {
         let faint = " \x1b[48;2;18;18;18m \x1b[2m→ \x1b[0;7m\x1b[48;2;18;18;18mA\
                      \x1b[0;2m\x1b[48;2;18;18;18mdd a follow-up\x1b[0m";
         assert!(!has_draft(faint, '→'));
-        let bold_prompt = "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m";
+        let bold_prompt = "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk for anything\x1b[0m";
         assert!(!has_draft(bold_prompt, '›'));
     }
 
