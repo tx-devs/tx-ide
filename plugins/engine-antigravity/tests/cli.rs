@@ -27,29 +27,27 @@ fn launched_file(cli: &Cli, identifier: &str) -> PathBuf {
     cli.dir.path().join("launched").join(identifier)
 }
 
-/// Builds a `PATH` containing a shim for `agy` plus `tmux` and `git`, with `sqlite3` excluded.
+/// Builds a `PATH` containing a shim for `agy` and every other program but `sqlite3`: a directory
+/// that holds it is replaced by one that links to all it holds except that.
 fn path_without_sqlite3(cli: &Cli, agy_script: &str) -> String {
     let shimmed = cli.shim_path(&[("agy", agy_script)]);
-    let mut kept: Vec<PathBuf> = std::env::split_paths(&shimmed)
-        .filter(|directory| !directory.join("sqlite3").exists())
-        .collect();
-    let tools = cli.dir.path().join("tools-without-sqlite3");
-    std::fs::create_dir_all(&tools).unwrap();
-    for needed in ["tmux", "git", "sh"] {
-        if kept.iter().any(|directory| directory.join(needed).exists()) {
-            continue;
-        }
-        if let Some(found) = std::env::split_paths(&shimmed)
-            .map(|directory| directory.join(needed))
-            .find(|candidate| candidate.exists())
-        {
-            let link = tools.join(needed);
-            if !link.exists() {
-                std::os::unix::fs::symlink(found, &link).unwrap();
+    let kept = std::env::split_paths(&shimmed)
+        .enumerate()
+        .map(|(index, directory)| {
+            if !directory.join("sqlite3").exists() {
+                return directory;
             }
-        }
-    }
-    kept.insert(1, tools);
+            let mirror = cli.dir.path().join(format!("without-sqlite3-{index}"));
+            std::fs::create_dir(&mirror).unwrap();
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != "sqlite3" {
+                    std::os::unix::fs::symlink(entry.path(), mirror.join(entry.file_name()))
+                        .unwrap();
+                }
+            }
+            mirror
+        });
     let joined = std::env::join_paths(kept).unwrap().into_string().unwrap();
     assert!(
         !std::env::split_paths(&joined).any(|directory| directory.join("sqlite3").exists()),
