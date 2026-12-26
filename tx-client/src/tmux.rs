@@ -1128,18 +1128,7 @@ mod tests {
 
     #[test]
     fn attach_into_protects_remote_proxy_and_self_nesting() {
-        let directory = tempfile::Builder::new()
-            .prefix("txai")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let conf = directory.path().join("tmux.conf");
-        std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(
-            directory.path().join("tmux.sock"),
-            conf,
-            directory.path().join("nvim"),
-            directory.path().join("config/nvim/tx.lua"),
-        );
+        let (_directory, ui) = scratch_ui();
         if ui
             .run(&["new-session", "-d", "-s", "worker@vps", "sleep", "60"])
             .is_err()
@@ -1200,6 +1189,23 @@ mod tests {
             "-E",
             "cmd"
         ]));
+    }
+
+    /// A `Ui` on a tmux server of its own, which lives under the returned directory.
+    fn scratch_ui() -> (tempfile::TempDir, Ui) {
+        let directory = tempfile::Builder::new()
+            .prefix("txui")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        (directory, ui)
     }
 
     fn ui() -> Ui {
@@ -1348,18 +1354,7 @@ mod tests {
 
     #[test]
     fn run_shell_background_runs_the_command_verbatim() {
-        let dir = tempfile::Builder::new()
-            .prefix("txui")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let conf = dir.path().join("tmux.conf");
-        std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(
-            dir.path().join("tmux.sock"),
-            conf,
-            dir.path().join("nvim"),
-            dir.path().join("config/nvim/tx.lua"),
-        );
+        let (dir, ui) = scratch_ui();
         if ui.run(&["new-session", "-d", "-s", "t"]).is_err() {
             eprintln!("tmux not available; skipping");
             return;
