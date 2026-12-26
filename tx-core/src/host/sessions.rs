@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use crate::tmux::{Tmux, TmuxError, exact, is_no_server, server_quit};
+use crate::tmux::{Tmux, TmuxError, exact, is_no_server, no_session_left, server_quit};
 use crate::{AgentId, CoreError, TxCore};
 
 pub use crate::tmux::VIEW_OPTION;
@@ -420,7 +420,9 @@ pub fn location(
         "#{session_id}\t#{pane_id}".into(),
     ]) {
         Ok(output) => output,
-        Err(TmuxError::Failed { stderr, .. }) if is_no_server(&stderr) || server_quit(&stderr) => {
+        Err(TmuxError::Failed { stderr, .. })
+            if is_no_server(&stderr) || server_quit(&stderr) || no_session_left(&stderr) =>
+        {
             return Ok(None);
         }
         Err(error) => return Err(error.into()),
@@ -582,6 +584,30 @@ pub fn parse_sessions(listing: &str) -> Vec<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session can end between the listing and `list-panes`; a server holding no other one
+    /// then answers `no current target` until it quits.
+    #[test]
+    fn the_last_session_ending_under_location_leaves_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *list-sessions*) printf 'view\\t1\\teditor\\t\\t\\t\\t0\\t/\\n' ;;\n\
+             *) echo 'no current target' >&2; exit 1 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tmux = Tmux::new(&fake, dir.path().join("s"), dir.path().join("c"));
+        let server = Server::new(tmux, dir.path().into(), dir.path().join("tx.lua"));
+        assert!(get(&server, "view").unwrap().is_some());
+        assert!(location(&server, "view").unwrap().is_none());
+    }
+
     #[test]
     fn nvim_views_get_the_runtime_after_their_own_arguments() {
         let arguments = ["/a/plan.md".to_owned()];

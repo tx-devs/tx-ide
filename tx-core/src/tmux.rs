@@ -155,6 +155,12 @@ pub fn server_quit(stderr: &str) -> bool {
     stderr.trim_end() == "server exited unexpectedly"
 }
 
+/// The server holds no session at all and has not quit yet. tmux picks a "current" session
+/// before it reads `-t`, and only fails to when there is none, so the target is gone too.
+pub(crate) fn no_session_left(stderr: &str) -> bool {
+    stderr.trim_end() == "no current target"
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tmux {
     binary: OsString,
@@ -319,12 +325,17 @@ impl Tmux {
     }
 
     /// `Ok(false)` when there is no such session (already gone); any other failure is an error.
+    /// A server that quits while answering counts as gone: it destroys its sessions before it
+    /// stops serving, also when it is then stuck shutting down.
     pub fn kill_session(&self, target: &str) -> Result<bool, TmuxError> {
         let args: [OsString; 3] = ["kill-session".into(), "-t".into(), target.into()];
         match self.run(&args) {
             Ok(_) => Ok(true),
             Err(TmuxError::Failed { stderr, .. })
-                if stderr.starts_with("can't find session") || is_no_server(&stderr) =>
+                if stderr.starts_with("can't find session")
+                    || is_no_server(&stderr)
+                    || server_quit(&stderr)
+                    || no_session_left(&stderr) =>
             {
                 Ok(false)
             }
@@ -622,21 +633,30 @@ mod tests {
         assert_eq!(exact_for_pane_target("3"), "=3:");
     }
 
+    /// A stand-in for tmux that fails every call with `message`.
+    fn tmux_failing_with(directory: &Path, message: &str) -> Tmux {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = directory.join("tmux");
+        std::fs::write(&fake, format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Tmux::new(&fake, directory.join("s"), directory.join("c"))
+    }
+
     /// `exit-empty` races the next client: killing the last session can leave a `list-sessions`
     /// connected to a server that quits before answering. No server, so no live sessions.
     #[test]
     fn list_live_reads_a_server_that_quits_while_answering_as_empty() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("tmux");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho 'server exited unexpectedly' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tmux = Tmux::new(&fake, dir.path().join("s"), dir.path().join("c"));
+        let tmux = tmux_failing_with(dir.path(), "server exited unexpectedly");
         assert_eq!(tmux.list_live().unwrap(), LiveTable::default());
+    }
+
+    /// A server quitting, or stuck shutting down, has no session left to kill.
+    #[test]
+    fn killing_on_a_server_that_quits_while_answering_finds_it_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = tmux_failing_with(dir.path(), "server exited unexpectedly");
+        assert!(!tmux.kill_session("=view").unwrap());
     }
 
     #[test]
@@ -889,6 +909,17 @@ mod tests {
             matches!(&error, TmuxError::Failed { stderr, .. } if stderr.contains("duplicate session")),
             "{error:?}"
         );
+    }
+
+    /// With `exit-empty` off the server stays, holding no session, for as long as the test needs:
+    /// the state that otherwise lasts only until it quits.
+    #[test]
+    fn killing_on_a_server_with_no_session_left_finds_it_gone() {
+        let server = server!();
+        std::fs::write(server.tmux.conf(), "set -s exit-empty off\n").unwrap();
+        server.tmux.run(&["start-server".into()]).unwrap();
+        assert!(!server.tmux.kill_session("=view").unwrap());
+        assert!(!server.tmux.kill_session("$0").unwrap());
     }
 
     #[test]
