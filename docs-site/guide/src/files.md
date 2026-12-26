@@ -287,7 +287,8 @@ remotes:
 
 With `appname`, everything tx runs on the host for that entry uses that instance, whatever `TX_*`
 variables the login shell there exports. An instance the host does not have is refused, not
-created: make it there first, with `tx dev create my-test`. Two entries may name the same machine;
+created: make it there first, with `tx dev create my-test` (the `dev` plugin, see
+[Developing](developing.md#plugins-for-working-on-tx)). Two entries may name the same machine;
 what tx caches, watches and opens is kept per entry. Use a new entry name for another instance: a
 proxy or watcher that already runs keeps the `ssh` and `appname` it started with.
 
