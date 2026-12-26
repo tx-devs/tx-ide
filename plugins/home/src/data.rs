@@ -68,9 +68,6 @@ pub fn key_hint(plugin: &str, text: &str, table: Option<&serde_json::Value>) -> 
     })
 }
 
-/// The session format [`views::parse_views`] reads: a copy of the one `views::list` asks with,
-/// so the listing can share its tmux call with [`SEEN_FORMAT`].
-const VIEWS_FORMAT: &str = "#{session_name}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
 /// How many clients a pane's session has, and whether its window is the active one.
 const SEEN_FORMAT: &str = "#{session_attached} #{window_active}";
 
@@ -88,7 +85,7 @@ pub fn seen(ui: &Ui, pane: &str) -> bool {
 
 /// The views, and whether a client can see `pane`, from one tmux call.
 fn views_and_seen(ui: &Ui, pane: Option<&str>) -> (Vec<View>, bool) {
-    let listing: &[&str] = &["list-sessions", "-F", VIEWS_FORMAT];
+    let listing: &[&str] = &["list-sessions", "-F", views::LIST_FORMAT];
     match pane {
         Some(pane) => {
             let (_, sections) =
@@ -481,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn the_batched_listing_is_the_view_listing() {
+    fn the_views_and_the_pane_are_asked_together() {
         if std::process::Command::new("tmux")
             .arg("-V")
             .output()
@@ -501,14 +498,7 @@ mod tests {
         );
         ui.run(&["new-session", "-d", "-s", "view", "sleep", "60"])
             .unwrap();
-        for (option, value) in [
-            ("@tx-view", "1"),
-            ("@tx-view-kind", "shell"),
-            ("@tx-view-parent", "parent"),
-            ("@tx-view-bound", "bound"),
-            ("@tx-view-tags", "tag"),
-            ("@tx-view-created", "1"),
-        ] {
+        for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", "shell")] {
             ui.set_session_option("view", option, value).unwrap();
         }
         let pane = ui.display_message("#{pane_id}", Some("=view:")).unwrap();

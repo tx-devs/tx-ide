@@ -9,8 +9,10 @@
 //! reply at once; while a spinner shows or a focused backdrop animates, frames also come at its
 //! rate, never more often however many events arrive. Unfocused, the backdrop's clock stops.
 //! While no client can see the pane the loop is parked: it draws nothing, the backdrop's clock
-//! stops and nothing is gathered; every [`REFRESH`] the worker only looks for a client. A look
-//! that finds one, or any event but a lost focus, wakes it and asks for a fresh context.
+//! stops and nothing is gathered; every [`REFRESH`] the worker only looks for a client, and the
+//! loop sleeps in between. A look that finds one, or any event but a lost focus, wakes it and
+//! asks for a fresh context. A home that starts unseen still draws until a frame has shown its
+//! first context, so an attach never finds a blank pane.
 //! Raw mode and the alternate screen are restored on every exit path. Keys pass [`accept`]
 //! first: no chords, and a home opened by an attach starts with a [`GRACE`] period.
 
@@ -37,7 +39,7 @@ use crate::ui::{self, FPS};
 pub const REFRESH: Duration = Duration::from_secs(1);
 /// How long the first frame waits for the first context.
 pub const FIRST_DATA: Duration = Duration::from_millis(60);
-/// How often a parked loop takes up events and replies: what a waking look adds to its delay.
+/// How often a parked loop takes up the reply it waits for: what a waking look adds to its delay.
 const PARKED_TICK: Duration = Duration::from_millis(50);
 
 pub struct Options {
@@ -266,6 +268,16 @@ impl Data<'_> {
         }
     }
 
+    /// How long a parked loop may sleep: until the next look is due, or a short tick while a
+    /// reply is still to come. An event ends the sleep either way.
+    fn parked_wait(&self) -> Duration {
+        if self.outstanding > 0 {
+            PARKED_TICK
+        } else {
+            REFRESH.saturating_sub(self.refreshed.elapsed())
+        }
+    }
+
     /// Asks for the detail an unfolded row lacks, and for fresh data once [`REFRESH`] passed;
     /// parked, only for a look then.
     fn request(&mut self, home: &Home) -> io::Result<()> {
@@ -331,6 +343,8 @@ fn event_loop(
     }
     let mut focused = true;
     let mut changed = true;
+    // Whether a frame has shown a context.
+    let mut painted = false;
     let mut last_frame = started;
     let mut scratch = ratatui::buffer::Buffer::default();
     loop {
@@ -350,7 +364,8 @@ fn event_loop(
             _ => Duration::from_millis(1000 / FPS),
         };
         let periodic = !data.parked && (animating || spinning(home));
-        if !data.parked && (changed || (periodic && last_frame.elapsed() >= interval)) {
+        if (changed && (!data.parked || !painted)) || (periodic && last_frame.elapsed() >= interval)
+        {
             last_frame = Instant::now();
             terminal.draw(|f| {
                 ui::draw_frame_with_scratch(
@@ -365,9 +380,10 @@ fn event_loop(
                 );
             })?;
             changed = false;
+            painted = !home.is_loading();
         }
         let mut wait = if data.parked {
-            PARKED_TICK
+            data.parked_wait()
         } else if periodic {
             (last_frame + interval).saturating_duration_since(Instant::now())
         } else {
@@ -582,9 +598,11 @@ mod tests {
         assert!(asked.try_recv().is_err(), "no lookups while parked");
         data.request(&home).unwrap();
         assert!(asked.try_recv().is_err(), "the look is not due yet");
+        assert!(data.parked_wait() > PARKED_TICK, "asleep until then");
         due(&mut data);
         data.request(&home).unwrap();
         assert!(matches!(asked.try_recv(), Ok(Request::Look)));
+        assert_eq!(data.parked_wait(), PARKED_TICK);
         data.apply(&mut home, look(false)).unwrap();
         assert!(data.parked);
 

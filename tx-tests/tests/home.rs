@@ -829,6 +829,41 @@ fn an_unseen_home_parks_until_a_client_attaches() {
     );
 }
 
+/// The floor is respawned before its client attaches: the home draws what it found all the same,
+/// also when its first context is too late for the first frame.
+#[test]
+fn a_home_that_starts_unseen_draws_its_first_context() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(&cli, PLAIN_HOME);
+    cli.create("a");
+    hand_made_home(&cli, "sh");
+    let pane = home_pane(&cli);
+    let slow_tmux = cli.shim_path(&[(
+        "tmux",
+        &format!(
+            "sleep 0.1; PATH='{}' exec tmux \"$@\"",
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    )]);
+    let tui = format!(
+        "env PATH='{slow_tmux}' {} {} _home-tui '{pane}'",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&["respawn-pane", "-k", "-t", &pane, &tui])
+            .status
+            .success()
+    );
+    let drawn = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    assert!(
+        cli.wait_for(10, || drawn().lines().any(|line| line.contains(" a "))),
+        "{}",
+        drawn()
+    );
+}
+
 /// The first paint's budget is 100 ms on a quiet machine; 500 ms keeps the suite green under load.
 #[test]
 fn the_tui_paints_within_100ms() {

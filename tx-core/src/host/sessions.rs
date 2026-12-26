@@ -27,7 +27,8 @@ const NVIM_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Keep Unix domain socket paths below macOS's 104-byte `sun_path` limit.
 const MAX_SOCKET_PATH_BYTES: usize = 96;
 
-const LIST_FORMAT: &str = "#{session_name}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
+/// What [`list`] asks `list-sessions` for: one line per session, as [`parse_sessions`] reads it.
+pub const LIST_FORMAT: &str = "#{session_name}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
