@@ -8,13 +8,13 @@ mod common;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Harness, agent, cwd_of, report_ready, typed, wait_for};
 use tx_core::{
     AgentId, CoreError, CreateOptions, Delivery, EngineError, EngineKind, EnvelopeSender,
     IncomingMessage, Input, LaunchOptions, LaunchPlan, LaunchRequest, LlmEngine, SendOptions,
-    Sender, TxCore,
+    Sender, TxCore, WaitingOn,
 };
 
 /// Frames a message its own way, and answers for the first ones what its script says.
@@ -47,8 +47,13 @@ impl Shout {
 }
 
 impl LlmEngine for Shout {
+    /// Any hook says that a shell command runs.
     fn on_hook(&self, _: &tx_core::Agent, _: &tx_core::LlmEngineHook) -> tx_core::LlmEngineChange {
-        tx_core::LlmEngineChange::NONE
+        tx_core::LlmEngineChange::waiting(Some(WaitingOn {
+            operator: false,
+            shells: 1,
+            subagents: 0,
+        }))
     }
 
     /// Codex: the harness's stub holds Claude.
@@ -348,4 +353,26 @@ fn the_sender_is_told_what_the_engine_says_and_nothing_is_tried_twice() {
     assert_eq!(engine.seen().len(), 2);
     assert_eq!(typed(&cwd), "");
     assert_eq!(messages_logged(&h), 0);
+}
+
+#[test]
+fn only_a_message_to_type_waits_for_the_recipients_shell_command() {
+    require_tmux!();
+    let h = Harness::new();
+    let mut core = h.open_with_engine();
+    let engine = Shout::answering([Delivery::Delivered]);
+    let (id, cwd) = shouter(&h, &mut core, &engine);
+    report_ready(&core, &id);
+    assert!(core.get_agent(&id).unwrap().has_running_shell());
+
+    let limit = Duration::from_secs(1);
+    let took = |text| {
+        let sent_at = Instant::now();
+        core.send_message(&id, text, from_peer().shell_wait(Some(limit)))
+            .unwrap();
+        sent_at.elapsed()
+    };
+    assert!(took("itself") < limit);
+    assert!(took("typed") >= limit);
+    assert!(wait_for(Duration::from_secs(5), || typed(&cwd) == "[peer] TYPED\n"));
 }

@@ -295,7 +295,7 @@ impl Default for Sender {
 }
 
 /// Default time a peer-agent `tx send` waits for a recipient's running shell command to finish
-/// before delivering anyway.
+/// before typing the message anyway.
 pub const DEFAULT_SHELL_WAIT: Duration = Duration::from_secs(120);
 /// Default time `tx send` waits for a newly created or forked recipient to take input before
 /// failing.
@@ -317,7 +317,8 @@ pub struct SendOptions {
     /// `DEFAULT_START_WAIT`.
     pub start_wait: Duration,
     /// Maximum duration to wait for a running shell command on the recipient to finish before
-    /// delivering. `None` delivers immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
+    /// typing the message; an engine that delivers by itself does not wait for one. `None` types
+    /// it immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
     /// peer-agent sends (`Sender::Agent`, `Sender::RemoteAgent`) and `None` for operator sends.
     pub shell_wait: Option<Duration>,
     /// Maximum duration to wait while the recipient's engine holds the message
@@ -330,7 +331,11 @@ pub struct SendOptions {
 /// What came of handing a message to the recipient's engine once.
 enum Attempt {
     Delivered(DeliveryReceipt),
-    Held { reason: String },
+    /// Core is to type it, once the recipient's shell command has finished.
+    ShellRunning,
+    Held {
+        reason: String,
+    },
 }
 
 impl SendOptions {
@@ -1626,25 +1631,27 @@ impl TxCore {
                 std::thread::sleep(SEND_WAIT_POLL);
             }
         }
-        if let Some(limit) = opts.shell_wait {
-            self.wait_for_shell(to, limit)?;
-        }
         let recipient = self.get_agent(to)?;
         let message_id = uuid::Uuid::new_v4().to_string();
-        let deadline = Instant::now() + opts.hold_wait;
+        let shell_deadline = opts.shell_wait.map(|limit| Instant::now() + limit);
+        let mut hold_deadline = None;
         let receipt = loop {
-            let reason = match self.attempt_delivery(to, &message_id, envelope_sender, text)? {
+            let waits_for_shell = shell_deadline.is_some_and(|deadline| Instant::now() < deadline);
+            match self.attempt_delivery(to, &message_id, envelope_sender, text, waits_for_shell)? {
                 Attempt::Delivered(receipt) => break receipt,
-                Attempt::Held { reason } => reason,
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(CoreError::NotDelivered {
-                    recipient: to.clone(),
-                    reason,
-                });
+                Attempt::ShellRunning => {}
+                Attempt::Held { reason } => {
+                    let deadline =
+                        *hold_deadline.get_or_insert_with(|| Instant::now() + opts.hold_wait);
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::NotDelivered {
+                            recipient: to.clone(),
+                            reason,
+                        });
+                    }
+                }
             }
-            std::thread::sleep(SEND_WAIT_POLL.min(remaining));
+            std::thread::sleep(SEND_WAIT_POLL);
         };
         self.emit(vec![event(
             EventType::MessageSent,
@@ -1657,13 +1664,15 @@ impl TxCore {
 
     /// Hands the message to the recipient's engine and does what it answers, under the
     /// recipient's lock. An agent whose engine this core does not know is typed the default
-    /// envelope.
+    /// envelope. With `waits_for_shell`, nothing is typed while the recipient runs a shell
+    /// command; an engine that delivers by itself does not wait for one.
     fn attempt_delivery(
         &self,
         to: &AgentId,
         message_id: &str,
         sender: EnvelopeSender<'_>,
         text: &str,
+        waits_for_shell: bool,
     ) -> Result<Attempt, CoreError> {
         let _session = self.locks.agent(to).map_err(CoreError::Lock)?;
         let recipient = self.get_agent(to)?;
@@ -1682,6 +1691,9 @@ impl TxCore {
             None => Delivery::Type(Input::line(build_envelope(&sender, text))),
         };
         match delivery {
+            Delivery::Type(_) if waits_for_shell && recipient.has_running_shell() => {
+                return Ok(Attempt::ShellRunning);
+            }
             Delivery::Type(input) => deliver(&self.tmux, &pane, &input, DELIVERY_PAUSE)?,
             Delivery::Delivered => {}
             Delivery::Hold { reason } => return Ok(Attempt::Held { reason }),
@@ -1703,22 +1715,6 @@ impl TxCore {
             pane,
             submitted_at: now(),
         }))
-    }
-
-    /// Returns once the recipient runs no shell command, or after `limit`.
-    fn wait_for_shell(&self, id: &AgentId, limit: Duration) -> Result<(), CoreError> {
-        let deadline = Instant::now() + limit;
-        loop {
-            let recipient = self.get_agent(id)?;
-            if recipient.state == LlmEngineState::Ended {
-                return Err(CoreError::NotRunning(id.clone()));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !recipient.has_running_shell() || remaining.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(SEND_WAIT_POLL.min(remaining));
-        }
     }
 
     /// Returns once the recipient can be typed to: at once, unless it is in its first start and
