@@ -1428,17 +1428,21 @@ pub fn spawn_tmux_control(
     host: &RemoteHost,
     location: &RemoteLocation,
 ) -> Result<Child, SshError> {
-    let tmux_command = format!(
-        "exec tmux -S {} -C attach-session -f no-output -t {}",
-        shell_quote(&location.socket),
-        shell_quote(&location.session_target),
-    );
-    remote_session(host_name, host, &tmux_command)?
+    remote_session(host_name, host, &build_control_script(location))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(SshError::Spawn)
+}
+
+/// What the host runs to be the control client of `location`'s session.
+fn build_control_script(location: &RemoteLocation) -> String {
+    format!(
+        "exec tmux -S {} -C attach-session -f no-output -t {}",
+        shell_quote(&location.socket),
+        shell_quote(&location.session_target),
+    )
 }
 
 #[cfg(test)]
