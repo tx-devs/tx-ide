@@ -67,8 +67,14 @@ verbs:
                                                                     TARGET still `starting` is waited for up to
                                                                     30s, if its engine says when it takes input;
                                                                     then the send fails, nothing delivered.
-                                                                    --no-wait waits for neither: such a TARGET
-                                                                    fails at once;
+                                                                    A peer's message is held up to 90s while the
+                                                                    operator has a draft, a question or a prompt
+                                                                    open there, unless TARGET's engine has another
+                                                                    way in; then the send fails, nothing delivered.
+                                                                    --no-wait waits for none of these: where the
+                                                                    message cannot go in now, it fails at once.
+                                                                    Exits 0 once delivered, 1 when it was not, 3
+                                                                    when it cannot be told;
                                                                     a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session

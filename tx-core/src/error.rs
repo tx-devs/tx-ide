@@ -36,6 +36,15 @@ pub enum CoreError {
          reported that it takes input"
     )]
     StillStarting(AgentId),
+    /// The engine refused the message, or held it until the sender's time was up.
+    #[error("the message to session {recipient} was not delivered: {reason}")]
+    NotDelivered { recipient: AgentId, reason: String },
+    /// The engine handed the message over and cannot tell whether it arrived.
+    #[error(
+        "the message to session {recipient} may or may not have been delivered: {reason}; find \
+         out before sending it again"
+    )]
+    DeliveryUnknown { recipient: AgentId, reason: String },
     #[error("session {0} is still running; stop it before a respawn")]
     StillRunning(AgentId),
     #[error("worktree {} is gone; a respawn never recreates one", .0.display())]
