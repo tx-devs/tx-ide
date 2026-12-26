@@ -421,6 +421,7 @@ pub fn perform_after(
                     tmux,
                     std::path::Path::new(&tx.program()),
                     tx.arguments(),
+                    tx.remote_cache_directory(),
                     name,
                 )?
             } else {

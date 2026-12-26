@@ -17,11 +17,11 @@ use tx_client::remote::{
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_client::views::{
-    self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION,
-    REMOTE_TAG_OPTION, ViewKind, ViewRequest,
+    self, BOUND_OPTION, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION,
+    REMOTE_STATE_OPTION, REMOTE_TAG_OPTION, ViewKind, ViewRequest,
 };
 use tx_core::host::args::Global;
-use tx_core::{LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{Agent, LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::availability::{self, noted};
 use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync, watch_stop};
@@ -803,43 +803,7 @@ fn open_remote_agent(
 
     let ui = Ui::from_core(core);
     let session = proxy_session_name(host_name, agent);
-    if !ui.has_session(&session) {
-        // Validate the remote agent is live before creating a local proxy session.
-        let record = noted(core, host_name, ssh::show_agent(host_name, &host, agent))
-            .map_err(|error| VerbError::Failed(error.to_string()))?;
-        if record.state == LlmEngineState::Ended {
-            return Err(VerbError::Failed(format!("{target_token} is not running")));
-        }
-        let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
-        let remote_tag = host.effective_tag(host_name);
-        let working_directory = core.config().directories.data.clone();
-        views::open(
-            &ui,
-            &ViewRequest {
-                name: &session,
-                kind: ViewKind::Remote,
-                program: &argv[0],
-                arguments: &argv[1..],
-                working_directory: &working_directory,
-                tags: &record.tags,
-                parent_id: None,
-                bound: Some(&format!("{host_name}:{agent}")),
-            },
-        )
-        .map_err(|error| VerbError::Failed(error.to_string()))?;
-
-        let display_name = format!("{host_name}:{agent}");
-        for (option, value) in [
-            (REMOTE_HOST_OPTION, host_name),
-            (REMOTE_AGENT_OPTION, agent),
-            (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
-            (REMOTE_TAG_OPTION, remote_tag.as_str()),
-            ("@tx-name", display_name.as_str()),
-        ] {
-            ui.set_session_option(&session, option, value)
-                .map_err(|error| VerbError::Failed(error.to_string()))?;
-        }
-    }
+    open_proxy(core, io, &ui, host_name, &host, agent)?;
 
     if !detach && ui.inside() {
         let pane = std::env::var("TMUX_PANE").ok();
@@ -861,6 +825,137 @@ fn open_remote_agent(
 
     let _ = writeln!(io.stdout, "{session}");
     Ok(0)
+}
+
+/// Makes `<agent>@<host>` the proxy of the agent that has the name `agent` on its host now. Another
+/// agent's proxy under that session name is moved, never reused.
+fn open_proxy(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    ui: &Ui,
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+) -> Result<(), VerbError> {
+    let session = proxy_session_name(host_name, agent);
+    let record = match noted(core, host_name, ssh::show_agent(host_name, host, agent)) {
+        Ok(record) => record,
+        // An open proxy still has the scrollback to read while its host can't be asked.
+        Err(error @ (ssh::SshError::Unreachable { .. } | ssh::SshError::Unavailable { .. }))
+            if ui.has_session(&session) =>
+        {
+            let _ = writeln!(
+                io.stderr,
+                "tx remote open: could not check who is named {agent} now, opening the proxy that is there: {error}"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(VerbError::Failed(error.to_string())),
+    };
+
+    // Step aside to an id first: two agents may have swapped names.
+    let displaced_id = ui
+        .session_option(&session, REMOTE_AGENT_ID_OPTION)
+        .filter(|agent_id| agent_id != record.id.as_str());
+    if let Some(agent_id) = &displaced_id {
+        rename_proxy(ui, &session, host_name, agent_id)?;
+    }
+    let renamed_proxy = proxy::find(ui, record.id.as_str()).filter(|_| record.name == agent);
+    let opened = if ui.has_session(&session) {
+        Ok(())
+    } else if let Some(renamed_proxy) = renamed_proxy {
+        rename_proxy(ui, &renamed_proxy, host_name, agent)
+    } else {
+        create_proxy(core, ui, host_name, host, agent, &record)
+    };
+    if let Some(agent_id) = displaced_id {
+        settle_displaced_proxy(core, ui, host_name, host, &agent_id)?;
+    }
+    opened
+}
+
+fn create_proxy(
+    core: &TxCore,
+    ui: &Ui,
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+    record: &Agent,
+) -> Result<(), VerbError> {
+    if record.state == LlmEngineState::Ended {
+        return Err(VerbError::Failed(format!("{host_name}:{agent} is not running")));
+    }
+    let session = proxy_session_name(host_name, agent);
+    let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
+    let remote_tag = host.effective_tag(host_name);
+    let working_directory = core.config().directories.data.clone();
+    views::open(
+        ui,
+        &ViewRequest {
+            name: &session,
+            kind: ViewKind::Remote,
+            program: &argv[0],
+            arguments: &argv[1..],
+            working_directory: &working_directory,
+            tags: &record.tags,
+            parent_id: None,
+            bound: None,
+        },
+    )
+    .map_err(|error| VerbError::Failed(error.to_string()))?;
+
+    for (option, value) in [
+        (REMOTE_HOST_OPTION, host_name),
+        (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
+        (REMOTE_TAG_OPTION, remote_tag.as_str()),
+    ] {
+        ui.set_session_option(&session, option, value)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+    }
+    name_proxy(ui, host_name, agent)
+}
+
+/// Writes on the proxy `<agent>@<host>` everything that names its agent.
+fn name_proxy(ui: &Ui, host_name: &str, agent: &str) -> Result<(), VerbError> {
+    let session = proxy_session_name(host_name, agent);
+    let target = format!("{host_name}:{agent}");
+    for (option, value) in [
+        (REMOTE_AGENT_OPTION, agent),
+        (BOUND_OPTION, target.as_str()),
+        ("@tx-name", target.as_str()),
+    ] {
+        ui.set_session_option(&session, option, value)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn rename_proxy(ui: &Ui, session: &str, host_name: &str, agent: &str) -> Result<(), VerbError> {
+    views::rename(ui, session, &proxy_session_name(host_name, agent))
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
+    name_proxy(ui, host_name, agent)
+}
+
+/// Gives a proxy that stepped aside the name its agent has now, or lets it close once nobody
+/// is attached if that agent ended.
+fn settle_displaced_proxy(
+    core: &TxCore,
+    ui: &Ui,
+    host_name: &str,
+    host: &RemoteHost,
+    agent_id: &str,
+) -> Result<(), VerbError> {
+    // A host that can't tell leaves the proxy under the id, where it still works.
+    let Ok(record) = noted(core, host_name, ssh::show_agent(host_name, host, agent_id)) else {
+        return Ok(());
+    };
+    if record.state == LlmEngineState::Ended {
+        proxy::close_when_unattached(ui, &BTreeSet::from([agent_id]));
+    } else if !ui.has_session(&proxy_session_name(host_name, &record.name)) {
+        let session = proxy_session_name(host_name, agent_id);
+        rename_proxy(ui, &session, host_name, &record.name)?;
+    }
+    Ok(())
 }
 
 fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

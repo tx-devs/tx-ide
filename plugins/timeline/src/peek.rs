@@ -510,6 +510,7 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
 
     let worker_queue = Arc::clone(&queue);
     let worker_ui = ui.clone();
+    let remote_cache_directory = tx_client::remote::cache_directory(core);
     let worker_handle = thread::spawn(move || {
         let mut worker = PeekWorker {
             ui: worker_ui,
@@ -519,6 +520,8 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
             owns_peek_session,
             tx_program,
             tx_arguments,
+            remote_cache_directory,
+            opened_proxy: None,
             channel_label,
             published_target: None,
             has_shown_once: false,
@@ -577,6 +580,9 @@ struct PeekWorker {
     owns_peek_session: bool,
     tx_program: PathBuf,
     tx_arguments: Vec<String>,
+    remote_cache_directory: PathBuf,
+    /// The proxy session that was just opened: shown even if the sync is behind on its agent.
+    opened_proxy: Option<String>,
     channel_label: String,
     published_target: Option<String>,
     has_shown_once: bool,
@@ -666,7 +672,8 @@ impl PeekWorker {
     fn poll_pending_proxy(&mut self) -> Option<PendingSelection> {
         let pending = self.pending_proxy.as_ref()?;
         match pending.receiver.try_recv() {
-            Ok(Ok(_session)) => {
+            Ok(Ok(session)) => {
+                self.opened_proxy = Some(session);
                 let completed = self.pending_proxy.take().expect("pending proxy");
                 self.remote_error = None;
                 Some(PendingSelection {
@@ -742,7 +749,16 @@ impl PeekWorker {
 
         if let Some((host, agent)) = tx_client::remote::split_target(&entry.name) {
             let proxy_session = tx_client::remote::proxy_session_name(host, agent);
-            if self.ui.has_session(&proxy_session) {
+            let just_opened = self.opened_proxy.take().as_ref() == Some(&proxy_session);
+            if just_opened
+                || tx_client::remote::reusable_proxy(
+                    &self.ui,
+                    &self.remote_cache_directory,
+                    host,
+                    agent,
+                )
+                .is_some()
+            {
                 if !self.queue.is_superseded(generation) {
                     self.show_live_session(&proxy_session, generation);
                 }
@@ -954,12 +970,14 @@ impl PeekWorker {
         let worker_ui = self.ui.clone();
         let tx_program = self.tx_program.clone();
         let tx_arguments = self.tx_arguments.clone();
+        let cache_directory = self.remote_cache_directory.clone();
         let target_owned = entry.name.clone();
         thread::spawn(move || {
             let result = tx_client::remote::ensure_proxy_via(
                 &worker_ui,
                 &tx_program,
                 &tx_arguments,
+                &cache_directory,
                 &target_owned,
             );
             let _ = sender.send(result);
