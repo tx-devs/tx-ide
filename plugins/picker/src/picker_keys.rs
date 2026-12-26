@@ -8,8 +8,8 @@ pub const NORMAL_PROMPT: &str = "  › ";
 pub const SEARCH_PROMPT: &str = "  / ";
 
 const ACTION_KEYS: [&str; 20] = [
-    "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "y", "n", "a", "p", "f",
-    "m", "M", "A",
+    "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "ctrl-y", "n", "a", "p",
+    "f", "m", "M", "A",
 ];
 
 /// Every printable key but the action keys, and space: bound to `ignore` in normal mode.
@@ -39,7 +39,7 @@ pub fn toggle_normal_keys(action: &str) -> String {
 pub fn normal_footer(message_hint: &str) -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · {message_hint} · A artifacts · / search · d kill · t tags · q"
+        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · {message_hint} · A artifacts · / search · d ^y kill · t tags"
     )
 }
 
@@ -89,16 +89,19 @@ mod tests {
         for digit in '0'..='9' {
             assert!(ignored.contains(&digit.to_string()), "{digit}");
         }
-        for key in ["j", "/", "a", "p", "f", "m", "M", "A", "d", "y"] {
+        for key in ["j", "/", "a", "p", "f", "m", "M", "A", "d"] {
             assert!(!ignored.contains(&key.to_owned()), "{key}");
         }
         assert!(ignored.contains(&"space".to_owned()));
+        assert!(ignored.contains(&"y".to_owned()));
     }
 
     #[test]
     fn toggling_puts_parens_in_brackets() {
         let unbind = toggle_normal_keys("unbind");
-        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,M,A,"));
+        assert!(
+            unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,ctrl-y,n,a,p,f,m,M,A,")
+        );
         assert!(unbind.ends_with("+unbind[(,)]"));
     }
 }
