@@ -193,15 +193,26 @@ fn write_all_stdout(bytes: &[u8]) -> io::Result<()> {
     stdout.flush()
 }
 
-fn set_local_state(core: &TxCore, session: &str, state: &str) {
+/// The name this proxy's session has now: `tx remote open` renames a proxy when another agent
+/// needs its name.
+fn current_session(ui: &Ui, opened_as: &str) -> String {
+    std::env::var("TMUX_PANE")
+        .ok()
+        .and_then(|pane| ui.display_message("#{session_name}", Some(&pane)))
+        .unwrap_or_else(|| opened_as.to_owned())
+}
+
+fn set_local_state(core: &TxCore, opened_as: &str, state: &str) {
     let ui = Ui::from_core(core);
-    if ui.has_session(session) {
-        let _ = ui.set_session_option(session, REMOTE_STATE_OPTION, state);
+    let session = current_session(&ui, opened_as);
+    if ui.has_session(&session) {
+        let _ = ui.set_session_option(&session, REMOTE_STATE_OPTION, state);
     }
 }
 
-fn local_state(core: &TxCore, session: &str) -> Option<String> {
-    Ui::from_core(core).session_option(session, REMOTE_STATE_OPTION)
+fn local_state(core: &TxCore, opened_as: &str) -> Option<String> {
+    let ui = Ui::from_core(core);
+    ui.session_option(&current_session(&ui, opened_as), REMOTE_STATE_OPTION)
 }
 
 /// Every open proxy session with the id of its remote agent.
@@ -213,6 +224,13 @@ fn open_proxies(ui: &Ui) -> Vec<(String, String)> {
         .filter_map(|line| line.split_once('\t'))
         .map(|(session, agent_id)| (session.to_owned(), agent_id.to_owned()))
         .collect()
+}
+
+/// The open proxy session of the remote agent `agent_id`.
+pub fn find(ui: &Ui, agent_id: &str) -> Option<String> {
+    open_proxies(ui)
+        .into_iter()
+        .find_map(|(session, proxied_id)| (proxied_id == agent_id).then_some(session))
 }
 
 /// Closes the proxies of the remote agent `agent_id`, attached or not.
@@ -600,7 +618,8 @@ fn stream_child(
     for chunk in buffered_output.drain(..) {
         write_all_stdout(&chunk).map_err(|error| format!("stdout: {error}"))?;
     }
-    keep_when_unattached(&Ui::from_core(core), local_session);
+    let ui = Ui::from_core(core);
+    keep_when_unattached(&ui, &current_session(&ui, local_session));
     set_local_state(core, local_session, "connected");
     tx_client::remote::ensure_artifact_watcher(core, host_name);
     if let Some(agent) = agent_name

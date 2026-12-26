@@ -15,7 +15,8 @@ pub const KIND_OPTION: &str = "@tx-view-kind";
 /// RPC socket passed to `nvim --listen` by [`open`], used by [`close`] to send `:qa!`.
 pub const NVIM_SOCKET_OPTION: &str = "@tx-nvim-socket";
 const PARENT_OPTION: &str = "@tx-view-parent";
-const BOUND_OPTION: &str = "@tx-view-bound";
+/// What a session stands for: an artifact id, or `<host>:<agent>` on a remote proxy.
+pub const BOUND_OPTION: &str = "@tx-view-bound";
 const TAGS_OPTION: &str = "@tx-view-tags";
 const CREATED_OPTION: &str = "@tx-view-created";
 /// What core sets on an agent's session.

@@ -5,8 +5,8 @@ use tx_core::TxCore;
 use tx_core::host::sessions::{self, program_arguments, tmux_directory};
 
 pub use tx_core::host::sessions::{
-    CORE_ID_OPTION, InvalidSessionKind as InvalidViewKind, KIND_OPTION, NVIM_SOCKET_OPTION,
-    Session as View, SessionError as ViewError, SessionKind as ViewKind,
+    BOUND_OPTION, CORE_ID_OPTION, InvalidSessionKind as InvalidViewKind, KIND_OPTION,
+    NVIM_SOCKET_OPTION, Session as View, SessionError as ViewError, SessionKind as ViewKind,
     SessionRequest as ViewRequest, VIEW_OPTION, default_shell, is_nvim,
     parse_sessions as parse_views, run_nvim_quietly,
 };

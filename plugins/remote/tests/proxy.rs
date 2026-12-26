@@ -70,9 +70,13 @@ SHELL=/bin/sh exec /bin/sh -c "$*""#,
     }
 
     fn option(&self, option: &str) -> String {
+        self.option_of(PROXY, option)
+    }
+
+    fn option_of(&self, session: &str, option: &str) -> String {
         let shown = self
             .local
-            .tmux(&["show-options", "-vqt", &format!("={PROXY}:"), option]);
+            .tmux(&["show-options", "-vqt", &format!("={session}:"), option]);
         String::from_utf8_lossy(&shown.stdout).trim().to_owned()
     }
 
@@ -91,19 +95,28 @@ SHELL=/bin/sh exec /bin/sh -c "$*""#,
     }
 
     fn wait_for_state(&self, state: &str) {
+        self.wait_for_state_of(PROXY, state);
+    }
+
+    fn wait_for_state_of(&self, session: &str, state: &str) {
+        let current = || self.option_of(session, "@tx-remote-state");
         assert!(
-            self.local.wait_for(5, || self.state() == state),
-            "expected {state:?}, the proxy is {:?}: {}",
-            self.state(),
+            self.local.wait_for(5, || current() == state),
+            "expected {state:?}, {session} is {:?}: {}",
+            current(),
             self.local
-                .tmux_out(&["capture-pane", "-p", "-t", &format!("={PROXY}:")])
+                .tmux_out(&["capture-pane", "-p", "-t", &format!("={session}:")])
                 .trim()
         );
     }
 
     fn is_open(&self) -> bool {
+        self.has_session(PROXY)
+    }
+
+    fn has_session(&self, session: &str) -> bool {
         self.local
-            .tmux(&["has-session", "-t", &format!("={PROXY}")])
+            .tmux(&["has-session", "-t", &format!("={session}")])
             .status
             .success()
     }
@@ -213,6 +226,122 @@ fn proxy_of_a_renamed_agent_reconnects() {
     proxied.wait_for_state("ended");
     proxied.press_r();
     proxied.wait_for_state("connected");
+}
+
+#[test]
+fn a_name_taken_after_a_rename_opens_the_new_agent_and_the_renamed_one_keeps_its_proxy() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let renamed_id = proxied.option("@tx-remote-agent-id");
+    proxied.remote.ok(&["rename", "worker", "renamed"]);
+    let new_id = proxied.remote.create_fake("worker").trim().to_owned();
+
+    let opened = proxied.tx_remote(&["open", "rbox:worker", "--detach"]);
+    assert!(opened.status.success(), "{opened:?}");
+
+    assert_eq!(proxied.option("@tx-remote-agent-id"), new_id);
+    proxied.wait_for_state("connected");
+    assert_eq!(
+        proxied.option_of("renamed@rbox", "@tx-remote-agent-id"),
+        renamed_id
+    );
+    for option in ["@tx-name", "@tx-view-bound"] {
+        assert_eq!(proxied.option_of("renamed@rbox", option), "rbox:renamed");
+    }
+    // The renamed agent's proxy now reports on its own session, not on the one with its old name.
+    proxied
+        .remote
+        .tmux_out(&["detach-client", "-s", "=renamed"]);
+    proxied.wait_for_state_of("renamed@rbox", "ended");
+    assert_eq!(proxied.state(), "connected");
+}
+
+#[test]
+fn a_name_taken_after_an_agent_ended_opens_the_new_agent_and_leaves_the_viewer_its_proxy() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let ended_id = proxied.option("@tx-remote-agent-id");
+    let viewer = proxied.view();
+    proxied.end_agent_under_viewer();
+    let new_id = proxied.remote.create_fake("worker").trim().to_owned();
+
+    let opened = proxied.tx_remote(&["open", "rbox:worker", "--detach"]);
+    assert!(opened.status.success(), "{opened:?}");
+
+    assert_eq!(proxied.option("@tx-remote-agent-id"), new_id);
+    proxied.wait_for_state("connected");
+    let ended_proxy = format!("{ended_id}@rbox");
+    assert!(proxied.has_session(&ended_proxy));
+    viewer.leave();
+    assert!(
+        proxied
+            .local
+            .wait_for(5, || !proxied.has_session(&ended_proxy))
+    );
+    assert!(proxied.is_open());
+}
+
+#[test]
+fn a_renamed_agents_proxy_follows_it_when_opened_by_the_new_name() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let id = proxied.option("@tx-remote-agent-id");
+    proxied.remote.ok(&["rename", "worker", "renamed"]);
+
+    let old_name = proxied.tx_remote(&["open", "rbox:worker", "--detach"]);
+    assert!(!old_name.status.success(), "{old_name:?}");
+    let new_name = proxied.tx_remote(&["open", "rbox:renamed", "--detach"]);
+    assert!(new_name.status.success(), "{new_name:?}");
+
+    assert!(!proxied.is_open());
+    assert_eq!(proxied.option_of("renamed@rbox", "@tx-remote-agent-id"), id);
+}
+
+#[test]
+fn an_open_proxy_is_still_shown_when_its_host_cant_be_asked() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let programs = proxied.remote.state().join("programs");
+    std::fs::rename(programs.join("remote-tx"), programs.join("reinstalling")).unwrap();
+
+    let opened = proxied.tx_remote(&["open", "rbox:worker", "--detach"]);
+
+    assert!(opened.status.success(), "{opened:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&opened.stdout),
+        format!("{PROXY}\n")
+    );
+    assert!(
+        String::from_utf8_lossy(&opened.stderr).contains("could not check"),
+        "{opened:?}"
+    );
+}
+
+#[test]
+fn agents_that_swapped_names_swap_their_proxies() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    let first_id = proxied.option("@tx-remote-agent-id");
+    let second_id = proxied.remote.create_fake("other").trim().to_owned();
+    let opened = proxied.tx_remote(&["open", "rbox:other", "--detach"]);
+    assert!(opened.status.success(), "{opened:?}");
+    for (from, to) in [("worker", "spare"), ("other", "worker"), ("spare", "other")] {
+        proxied.remote.ok(&["rename", from, to]);
+    }
+
+    let opened = proxied.tx_remote(&["open", "rbox:worker", "--detach"]);
+    assert!(opened.status.success(), "{opened:?}");
+
+    for (name, id) in [("worker", second_id), ("other", first_id)] {
+        let session = format!("{name}@rbox");
+        assert_eq!(proxied.option_of(&session, "@tx-remote-agent-id"), id);
+        assert_eq!(proxied.option_of(&session, "@tx-remote-agent"), name);
+    }
 }
 
 #[test]
