@@ -74,7 +74,8 @@ impl LlmEngine for Aider {
     fn resume(&self, r: &LaunchRequest<'_>) -> Result<LaunchPlan, EngineError> { self.start(r, "") }
     fn fork(&self, r: &LaunchRequest<'_>, _: &Agent, prompt: &str) -> Result<LaunchPlan, EngineError> { self.start(r, prompt) }
     // Optional: `stop` / `interrupt` (default `None`: core kills / cannot interrupt) and
-    // `receive_message` (default: the `<from-…>` envelope, submitted).
+    // `receive_message` (default: the `<from-…>` envelope, submitted), and `deliver_message` for
+    // an engine that delivers a message itself or has core hold it (default: type it at once).
 }
 
 core.register_engine(Box::new(Aider))?;
