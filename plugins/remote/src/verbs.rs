@@ -804,41 +804,7 @@ fn open_remote_agent(
     let ui = Ui::from_core(core);
     let session = proxy_session_name(host_name, agent);
     if !ui.has_session(&session) {
-        // Validate the remote agent is live before creating a local proxy session.
-        let record = noted(core, host_name, ssh::show_agent(host_name, &host, agent))
-            .map_err(|error| VerbError::Failed(error.to_string()))?;
-        if record.state == LlmEngineState::Ended {
-            return Err(VerbError::Failed(format!("{target_token} is not running")));
-        }
-        let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
-        let remote_tag = host.effective_tag(host_name);
-        let working_directory = core.config().directories.data.clone();
-        views::open(
-            &ui,
-            &ViewRequest {
-                name: &session,
-                kind: ViewKind::Remote,
-                program: &argv[0],
-                arguments: &argv[1..],
-                working_directory: &working_directory,
-                tags: &record.tags,
-                parent_id: None,
-                bound: Some(&format!("{host_name}:{agent}")),
-            },
-        )
-        .map_err(|error| VerbError::Failed(error.to_string()))?;
-
-        let display_name = format!("{host_name}:{agent}");
-        for (option, value) in [
-            (REMOTE_HOST_OPTION, host_name),
-            (REMOTE_AGENT_OPTION, agent),
-            (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
-            (REMOTE_TAG_OPTION, remote_tag.as_str()),
-            ("@tx-name", display_name.as_str()),
-        ] {
-            ui.set_session_option(&session, option, value)
-                .map_err(|error| VerbError::Failed(error.to_string()))?;
-        }
+        create_proxy(core, &ui, host_name, &host, agent)?;
     }
 
     if !detach && ui.inside() {
@@ -861,6 +827,53 @@ fn open_remote_agent(
 
     let _ = writeln!(io.stdout, "{session}");
     Ok(0)
+}
+
+/// Opens the local proxy session of the agent named `agent` on `host_name`.
+fn create_proxy(
+    core: &TxCore,
+    ui: &Ui,
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+) -> Result<(), VerbError> {
+    // Validate the remote agent is live before creating a local proxy session.
+    let record = noted(core, host_name, ssh::show_agent(host_name, host, agent))
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
+    if record.state == LlmEngineState::Ended {
+        return Err(VerbError::Failed(format!("{host_name}:{agent} is not running")));
+    }
+    let session = proxy_session_name(host_name, agent);
+    let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
+    let remote_tag = host.effective_tag(host_name);
+    let working_directory = core.config().directories.data.clone();
+    views::open(
+        ui,
+        &ViewRequest {
+            name: &session,
+            kind: ViewKind::Remote,
+            program: &argv[0],
+            arguments: &argv[1..],
+            working_directory: &working_directory,
+            tags: &record.tags,
+            parent_id: None,
+            bound: Some(&format!("{host_name}:{agent}")),
+        },
+    )
+    .map_err(|error| VerbError::Failed(error.to_string()))?;
+
+    let display_name = format!("{host_name}:{agent}");
+    for (option, value) in [
+        (REMOTE_HOST_OPTION, host_name),
+        (REMOTE_AGENT_OPTION, agent),
+        (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
+        (REMOTE_TAG_OPTION, remote_tag.as_str()),
+        ("@tx-name", display_name.as_str()),
+    ] {
+        ui.set_session_option(&session, option, value)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
