@@ -622,20 +622,21 @@ mod tests {
         assert_eq!(exact_for_pane_target("3"), "=3:");
     }
 
+    /// A stand-in for tmux that fails every call with `message`.
+    fn tmux_failing_with(directory: &Path, message: &str) -> Tmux {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = directory.join("tmux");
+        std::fs::write(&fake, format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Tmux::new(&fake, directory.join("s"), directory.join("c"))
+    }
+
     /// `exit-empty` races the next client: killing the last session can leave a `list-sessions`
     /// connected to a server that quits before answering. No server, so no live sessions.
     #[test]
     fn list_live_reads_a_server_that_quits_while_answering_as_empty() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("tmux");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho 'server exited unexpectedly' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tmux = Tmux::new(&fake, dir.path().join("s"), dir.path().join("c"));
+        let tmux = tmux_failing_with(dir.path(), "server exited unexpectedly");
         assert_eq!(tmux.list_live().unwrap(), LiveTable::default());
     }
 
