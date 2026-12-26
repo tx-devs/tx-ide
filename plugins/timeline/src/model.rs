@@ -918,10 +918,13 @@ pub fn is_alive(session: &Agent) -> bool {
     session.state != LlmEngineState::Ended
 }
 
-/// The latest sign of life: the record's last write (creation, a state change, the end, a
-/// rename or a tag).
+/// The latest sign of life: the end of an ended record, else the record's last write. A record
+/// that ended before `ended_at` existed and has not been written since has only the latter.
 pub fn activity_at(session: &Agent) -> f64 {
-    session.last_modified_at
+    session
+        .ended_at
+        .filter(|_| !is_alive(session))
+        .unwrap_or(session.last_modified_at)
 }
 
 /// The agent's state as its engine adapter last reported it.
@@ -1722,6 +1725,56 @@ mod tests {
         assert_eq!(local.edges.len(), 1);
         assert_eq!(local.edges[0].from, Some(0));
         assert_eq!(local.edges[0].to, 1);
+    }
+
+    #[test]
+    fn a_write_after_the_end_does_not_move_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_790_000_000.0;
+        let ended = now - 6.0 * 3600.0;
+        // Each was tagged a minute ago, six hours after `ended`.
+        let record = |name: &str, state: &str, ended_at: Option<f64>| {
+            Agent::from_json(
+                &json!({
+                    "version": 2,
+                    "id": name,
+                    "name": name,
+                    "engine": "claude",
+                    "working_directory": "/tmp",
+                    "roles": [],
+                    "state": state,
+                    "created_at": ended - 3600.0,
+                    "last_modified_at": now - 60.0,
+                    "ended_at": ended_at,
+                    "tags": ["moved"],
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let records = [
+            record("stamped", "ended", Some(ended)),
+            record("unstamped", "ended", None),
+        ];
+
+        let mut builder = Builder::new(dir.path().join("timeline"));
+        let built = builder.build(&records, &Transcripts::new(), 14.0, now);
+
+        let kill = |name: &str| {
+            built
+                .lanes
+                .iter()
+                .find(|lane| lane.name == name)
+                .and_then(|lane| lane.kill)
+                .unwrap()
+        };
+        assert_eq!(kill("stamped"), round2(built.minutes(ended)));
+        assert_eq!(kill("unstamped"), round2(built.minutes(now - 60.0)));
+        // A running record's `ended_at` is left over from an earlier run.
+        assert_eq!(
+            activity_at(&record("running", "idle", Some(ended))),
+            now - 60.0
+        );
     }
 
     #[test]

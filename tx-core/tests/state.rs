@@ -2,9 +2,11 @@
 
 mod common;
 
-use common::{Harness, STUB_ID, agent};
+use common::{Harness, STUB_ID, STUB_KIND, agent};
 use serde_json::json;
-use tx_core::{EventType, LlmEngineHook, LlmEngineState, WaitingOn};
+use tx_core::{
+    AgentId, CreateOptions, EventType, LaunchOptions, LlmEngineHook, LlmEngineState, WaitingOn,
+};
 
 fn hook(name: &str, payload: serde_json::Value, at: f64) -> LlmEngineHook {
     LlmEngineHook {
@@ -241,4 +243,98 @@ fn every_write_stamps_last_modified_at() {
     pause();
     let stopped = core.stop_agent(&id).unwrap();
     assert!(stopped.last_modified_at > changed.last_modified_at, "stop");
+}
+
+/// Rewrites the record as one that ended before `ended_at`, last written at `last_modified_at`.
+fn without_ended_at(h: &Harness, id: &AgentId, last_modified_at: f64) {
+    let mut record: serde_json::Value = serde_json::from_slice(&h.record_bytes(id)).unwrap();
+    record.as_object_mut().unwrap().remove("ended_at");
+    record["last_modified_at"] = json!(last_modified_at);
+    let path = h.data_dir().join(format!("agents/{id}/agent.json"));
+    std::fs::write(path, record.to_string()).unwrap();
+}
+
+#[test]
+fn a_write_after_the_end_keeps_ended_at() {
+    require_tmux!();
+    let h = Harness::new();
+    let core = h.open_with_engine();
+    let id = core.create_agent(agent("a", &h.repository("a"))).unwrap();
+    let ended_at = core.stop_agent(&id).unwrap().ended_at;
+    assert!(ended_at.is_some());
+
+    let tag = || drop(core.set_agent_tags(&id, vec!["t".into()]).unwrap());
+    let rename = || {
+        let name = core.get_agent(&id).unwrap().name + "x";
+        core.rename_agent(&id, &name).unwrap();
+    };
+    let update_ext = || {
+        core.update_ext(&id, "edit", |value| {
+            *value = json!({ "group": value["group"].as_str().unwrap_or("").to_owned() + "g" });
+        })
+        .unwrap();
+    };
+    let writes: [(&str, &dyn Fn()); 3] =
+        [("tag", &tag), ("rename", &rename), ("update_ext", &update_ext)];
+
+    for (label, write) in writes {
+        write();
+        assert_eq!(core.get_agent(&id).unwrap().ended_at, ended_at, "{label}");
+    }
+    // A record from before `ended_at` keeps the time it showed until its first later write.
+    for (label, write) in writes {
+        without_ended_at(&h, &id, 1000.0);
+        write();
+        let written = core.get_agent(&id).unwrap();
+        assert_eq!(written.ended_at, Some(1000.0), "old record, {label}");
+        assert!(written.last_modified_at > 1000.0, "old record, {label}");
+    }
+}
+
+#[test]
+fn every_way_to_end_stamps_ended_at_and_a_respawn_clears_it() {
+    require_tmux!();
+    let h = Harness::new();
+    let core = h.open_with_engine();
+    let before = tx_core::events::now();
+    let stamped = |id: &AgentId, way: &str| {
+        let ended_at = core.get_agent(id).unwrap().ended_at;
+        assert!(
+            ended_at.is_some_and(|at| at >= before),
+            "{way}: {ended_at:?}"
+        );
+    };
+    // `data`: the record names its conversation, which a respawn needs.
+    let options = CreateOptions::new(
+        "stopped",
+        h.repository("stopped"),
+        LaunchOptions::agent(STUB_KIND)
+            .initial_prompt("start")
+            .option("model", "data"),
+    );
+    let stopped = core.create_agent(options).unwrap();
+    assert_eq!(core.get_agent(&stopped).unwrap().ended_at, None);
+    core.stop_agent(&stopped).unwrap();
+    stamped(&stopped, "stop");
+
+    // Respawned: running again, and the next end replaces the earlier one.
+    without_ended_at(&h, &stopped, 1000.0);
+    core.set_agent_tags(&stopped, vec!["t".into()]).unwrap();
+    assert_eq!(core.respawn_agent(&stopped).unwrap().ended_at, None);
+    core.stop_agent(&stopped).unwrap();
+    stamped(&stopped, "stop after a respawn");
+
+    // As Claude's `SessionEnd` does.
+    let hooked = core
+        .create_agent(agent("hooked", &h.repository("hooked")))
+        .unwrap();
+    core.hook(&hooked, hook("ended", json!({}), 1.0)).unwrap();
+    stamped(&hooked, "hook");
+
+    let vanished = core
+        .create_agent(agent("vanished", &h.repository("vanished")))
+        .unwrap();
+    h.tmux_ok(&["kill-session", "-t", "=vanished"]);
+    core.refresh_agent(&vanished).unwrap();
+    stamped(&vanished, "refresh");
 }

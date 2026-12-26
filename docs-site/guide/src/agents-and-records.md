@@ -9,10 +9,14 @@ Every agent has one file, `<data>/agents/<id>/agent.json`, and it is the truth. 
 [`Agent`](../internal/tx_core/agent/struct.Agent.html) holds the `id` (a uuid), the `name` (the
 tmux session name), the `engine` (`claude` or `codex`), the `roles`, the `working_directory` (its
 worktree), the `state`, timestamps (`last_modified_at` on every write, `last_activity_at` only
-when the state moves or the agent is respawned), `tags`, `env` (what `tx create --env` gave it, kept for every later launch:
+when the state moves or the agent is respawned, `ended_at` when the agent ends), `tags`, `env` (what `tx create --env` gave it, kept for every later launch:
 a respawn has it and a fork copies it; the values are stored as written, so a secret passed this
 way is in the record), `parent_id` (ancestry only), and
 `ext`: plugin- and engine-owned data that core never reads.
+
+`ended_at` stays put through later writes to an ended record (tags, a rename, `ext`), and a
+respawn removes it. A record that ended before the field existed has none until its next write,
+which keeps the `last_modified_at` it had.
 
 tmux holds only the link: the session option `@tx-id` is the record id. Session and pane ids are
 looked up through it on every call and never stored, so a rename in tmux breaks nothing. Writes
@@ -68,7 +72,7 @@ built-in `tx` verb:
 
 - **gc** (`tx gc [--older-than 1d] [--dry-run]`): deletes the build output named in
   `worktree.build_outputs` (default `[target]`) in the worktrees of agents ended longer ago than
-  the threshold, and prints the size freed per worktree and in total. The end time is the
+  the threshold, and prints the size freed per worktree and in total. `gc` counts from the
   record's `last_modified_at`, which is never earlier than the end. A worktree a running agent
   uses, or one outside `<data>/worktrees`, is skipped. A configured path that is a symlink or
   lies under one (never followed), or under which git tracks a file, is left alone with a

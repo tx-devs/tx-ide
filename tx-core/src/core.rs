@@ -499,10 +499,11 @@ fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<(
     Ok(())
 }
 
-/// The process is gone, whatever the adapter last said: the state becomes `Ended`. No
-/// `StateChanged`: `Exited` / `Stopped` already say so, and the save stamps when.
+/// The process is gone, whatever the adapter last said: the state becomes `Ended`, as of now. No
+/// `StateChanged`: `Exited` / `Stopped` already say so.
 fn mark_ended(session: &mut Agent) {
     session.state = LlmEngineState::Ended;
+    session.ended_at = Some(now());
     session.waiting_on = None;
 }
 
@@ -528,6 +529,10 @@ fn move_state(
     session.state = to;
     session.waiting_on = waiting_on;
     session.last_activity_at = Some(now());
+    // An engine's hook can end the agent too.
+    if to == LlmEngineState::Ended {
+        session.ended_at = session.last_activity_at;
+    }
     Some(event(EventType::StateChanged, session, None, detail))
 }
 
@@ -888,6 +893,7 @@ impl TxCore {
             created_at,
             last_modified_at: created_at,
             last_activity_at: None,
+            ended_at: None,
             tags: opts.tags,
             env: opts.env,
             parent_id: opts.parent,
@@ -1138,8 +1144,16 @@ impl TxCore {
         })
     }
 
-    /// Every record write goes through here: stamps `last_modified_at`, then saves.
+    /// Every record write goes through here: settles `ended_at`, stamps `last_modified_at`, then
+    /// saves.
     fn save(&self, session: &mut Agent) -> Result<(), StoreError> {
+        if session.state == LlmEngineState::Ended {
+            // A record that ended before `ended_at` existed: its last write is the closest to
+            // the end there is, so keep it before this write replaces it.
+            session.ended_at.get_or_insert(session.last_modified_at);
+        } else {
+            session.ended_at = None;
+        }
         session.last_modified_at = now();
         self.store.save(session)
     }
@@ -1862,6 +1876,7 @@ mod tests {
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,
+            ended_at: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             env: Vec::new(),
             parent_id: parent.map(|p| p.parse().unwrap()),

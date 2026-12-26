@@ -334,6 +334,7 @@ mod tests {
             created_at,
             last_modified_at: created_at,
             last_activity_at: None,
+            ended_at: None,
             tags: vec![],
             env: Vec::new(),
             parent_id: None,

@@ -111,6 +111,7 @@ fn arb_session_with(
                 created_at,
                 last_modified_at: created_at,
                 last_activity_at,
+                ended_at: None,
                 tags,
                 env: Vec::new(),
                 parent_id,
@@ -150,7 +151,7 @@ fn session_value(session: &Agent) -> Map<String, Value> {
     }
 }
 
-const TOP_KEYS: [&str; 13] = [
+const TOP_KEYS: [&str; 14] = [
     "version",
     "id",
     "name",
@@ -161,6 +162,7 @@ const TOP_KEYS: [&str; 13] = [
     "created_at",
     "last_modified_at",
     "last_activity_at",
+    "ended_at",
     "tags",
     "parent_id",
     "ext",
@@ -213,7 +215,7 @@ proptest! {
         prop_assert_eq!(value.get("version"), Some(&json!(RECORD_VERSION)));
         prop_assert_eq!(value.get("state"), Some(&json!(session.state.as_str())));
         prop_assert_eq!(value.get("engine"), Some(&json!(session.engine.as_str())));
-        for gone in ["lifecycle", "launch", "ended_at", "cwd", "parent"] {
+        for gone in ["lifecycle", "launch", "cwd", "parent"] {
             prop_assert!(value.get(gone).is_none(), "{gone}");
         }
         prop_assert_eq!(session.to_json().unwrap(), session.to_json().unwrap());
@@ -275,6 +277,7 @@ fn sample() -> Agent {
         created_at: 1.0,
         last_modified_at: 1.0,
         last_activity_at: Some(2.0),
+        ended_at: None,
         tags: vec![],
         env: Vec::new(),
         parent_id: None,
@@ -581,6 +584,7 @@ fn from_json_requires_all_mandatory_fields() {
             // A missing Option field reads as None, same as an explicit null.
             "parent_id" => assert_eq!(result.unwrap().parent_id, None),
             "last_activity_at" => assert_eq!(result.unwrap().last_activity_at, None),
+            "ended_at" => assert_eq!(result.unwrap().ended_at, None),
             "ext" => assert!(result.unwrap().ext.is_empty()),
             _ => assert!(
                 matches!(result, Err(RecordError::Json(_))),
