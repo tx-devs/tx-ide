@@ -80,6 +80,10 @@ fn send_from_view_attributes_the_view_name() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cwd = cwd_of(&cli, "ag-1");
+    // The engine's first hook, after which the agent takes messages.
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let reported = cli.txi(&["hook", "Stop"], &[("TX_SESSION_ID", &id)], "");
+    assert!(reported.status.success());
 
     cli.ok(&[
         "process", "open", "notes", "--kind", "shell", "--", "sleep", "600",

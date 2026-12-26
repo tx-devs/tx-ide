@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use crate::cli::args::{self, HarnessKind, Invocation, Verb};
 use crate::cli::config_view;
@@ -924,7 +925,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             }
             let mut options = SendOptions::from(sender);
             if no_wait {
-                options = options.shell_wait(None);
+                options = options.shell_wait(None).start_wait(Duration::ZERO);
             }
             let receipt = core.send_message(&core.resolve(&target)?, &text, options)?;
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();

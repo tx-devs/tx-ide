@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, STUB_ID, STUB_KIND, agent, cwd_of, typed, wait_for};
+use common::{Harness, STUB_ID, STUB_KIND, agent, cwd_of, report_ready, typed, wait_for};
 use tx_core::{
     AgentId, CoreError, LaunchOptions, ListFilter, LlmEngineState, RefreshResult, SendOptions,
     Sender, TmuxError,
@@ -508,6 +508,7 @@ fn messages_arrive_whole_with_the_right_envelope() {
     assert!(wait_for(Duration::from_secs(5), || cwd_a
         .join("env.txt")
         .exists()));
+    report_ready(&core, &a);
     let receipt = core
         .send_message(&a, "hello; -n <x>", SendOptions::default())
         .unwrap();
@@ -586,6 +587,7 @@ fn a_session_renamed_behind_cores_back_is_still_reachable() {
         .exists()));
     h.tmux_ok(&["rename-session", "-t", "=orig", "sneaky"]);
     assert!(core.get_execution_location(&id).is_ok());
+    report_ready(&core, &id);
     core.send_message(&id, "still here", SendOptions::default())
         .unwrap();
     assert!(wait_for(Duration::from_secs(5), || typed(&cwd)
@@ -714,4 +716,53 @@ fn peer_send_waits_for_running_shell_and_preserves_multiline_payload() {
     assert!(wait_for(Duration::from_secs(5), || typed(&cwd)
         .contains("line one\nline two")));
     assert!(typed(&cwd).contains("<from-agent session=\"sender\">line one\nline two</from-agent>"));
+}
+
+#[test]
+fn a_send_to_a_starting_agent_waits_for_its_engine_to_report() {
+    require_tmux!();
+    let h = Harness::new();
+    let core = h.open_with_engine();
+    let repo = h.repository("a");
+    let sender = core.create_agent(agent("sender", &repo)).unwrap();
+    let recipient = core.create_agent(agent("recipient", &repo)).unwrap();
+    let cwd = cwd_of(&core, &recipient);
+
+    let hook_core = h.open_with_engine();
+    let started_recipient = recipient.clone();
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        report_ready(&hook_core, &started_recipient);
+    });
+
+    let send_start = std::time::Instant::now();
+    core.send_message(&recipient, "early", SendOptions::from_agent(sender))
+        .unwrap();
+    let elapsed = send_start.elapsed();
+    starter.join().unwrap();
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "send should wait for the engine's first report, elapsed={elapsed:?}"
+    );
+    assert!(wait_for(Duration::from_secs(5), || typed(&cwd).contains("early")));
+}
+
+#[test]
+fn a_send_that_cannot_wait_for_a_starting_agent_fails_and_types_nothing() {
+    require_tmux!();
+    let h = Harness::new();
+    let core = h.open_with_engine();
+    let id = core.create_agent(agent("a", &h.repository("a"))).unwrap();
+    let cwd = cwd_of(&core, &id);
+
+    let error = core
+        .send_message(&id, "lost", SendOptions::default())
+        .expect_err("a message the engine cannot take yet must not report success");
+    assert!(error.to_string().contains("not delivered"), "{error}");
+
+    report_ready(&core, &id);
+    core.send_message(&id, "kept", SendOptions::default())
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(5), || typed(&cwd).contains("kept")));
+    assert!(!typed(&cwd).contains("lost"));
 }

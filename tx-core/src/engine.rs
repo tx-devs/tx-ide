@@ -464,6 +464,13 @@ pub trait LlmEngine: Send + Sync {
     /// `LlmEngineChange::NONE` says so.
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange;
 
+    /// Whether this engine reports once it takes input after a start: a hook moves the agent
+    /// out of `Starting` then, and a message sent before waits for it. The default says no, and
+    /// messages are typed at once, since an engine that wires no hooks never reports.
+    fn reports_when_ready(&self) -> bool {
+        false
+    }
+
     /// Bring `archive_directory` up to date with this session's conversation: the transcript
     /// (append-by-offset, [`crate::mirror::mirror_file`]) and its sidecars (copy-if-absent,
     /// [`crate::mirror::mirror_tree`]), keyed by conversation so every past conversation of the

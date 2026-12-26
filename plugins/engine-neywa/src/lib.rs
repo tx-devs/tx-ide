@@ -578,6 +578,10 @@ impl LlmEngine for NeywaAdapter {
         EXT_KEY
     }
 
+    fn reports_when_ready(&self) -> bool {
+        true
+    }
+
     /// The Claude engine's options plus `base_url` and `thinking`. Resolves `default_model`,
     /// `models` aliases, and per-model `endpoints` from plugin settings.
     fn configure(&self, session: &Agent, options: &Value) -> Result<Value, EngineError> {

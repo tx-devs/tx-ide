@@ -31,6 +31,11 @@ pub enum CoreError {
     NotADirectory(PathBuf),
     #[error("session {0} is not running")]
     NotRunning(AgentId),
+    #[error(
+        "session {0} is still starting, so the message was not delivered: its engine has not \
+         reported that it takes input"
+    )]
+    StillStarting(AgentId),
     #[error("session {0} is still running; stop it before a respawn")]
     StillRunning(AgentId),
     #[error("worktree {} is gone; a respawn never recreates one", .0.display())]

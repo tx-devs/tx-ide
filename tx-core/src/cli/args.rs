@@ -63,7 +63,12 @@ verbs:
                                                                     view this runs in, else as you from NAME
                                                                     (or as a remote peer agent with --from-agent);
                                                                     peer sends wait for a running shell command
-                                                                    on TARGET to finish unless --no-wait is given;
+                                                                    on TARGET to finish. A just created or forked
+                                                                    TARGET still `starting` is waited for up to
+                                                                    30s, if its engine says when it takes input;
+                                                                    then the send fails, nothing delivered.
+                                                                    --no-wait waits for neither: such a TARGET
+                                                                    fails at once;
                                                                     a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session
@@ -235,7 +240,7 @@ pub enum Verb {
         via: Option<String>,
         /// Peer agent name forwarded across hosts (`--from-agent NAME`).
         from_agent: Option<String>,
-        /// Deliver immediately without waiting for a running shell command on the recipient.
+        /// Wait neither for a running shell command on the recipient nor for its first start.
         no_wait: bool,
     },
     Where {

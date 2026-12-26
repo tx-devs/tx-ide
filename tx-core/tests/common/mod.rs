@@ -210,6 +210,19 @@ pub fn git_worktrees(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The engine's first hook, after which the agent takes messages.
+pub fn report_ready(core: &TxCore, id: &AgentId) {
+    core.hook(
+        id,
+        tx_core::LlmEngineHook {
+            name: "idle".into(),
+            payload: serde_json::json!({}),
+            at: 1.0,
+        },
+    )
+    .unwrap();
+}
+
 /// Where a session runs: its record's `cwd`, the agent's worktree.
 pub fn cwd_of(core: &TxCore, id: &AgentId) -> PathBuf {
     core.get_agent(id).unwrap().working_directory
@@ -260,6 +273,10 @@ impl LlmEngine for ShellStub {
                 .and_then(|value| serde_json::from_value(value.clone()).ok()),
             engine_data: None,
         }
+    }
+
+    fn reports_when_ready(&self) -> bool {
+        true
     }
 
     fn kind(&self) -> EngineKind {

@@ -333,6 +333,7 @@ pub struct ProcessEngine {
     args: Vec<String>,
     methods: Vec<EngineMethod>,
     interrupt: Option<ManifestInterrupt>,
+    reports_when_ready: bool,
     /// What the engine adds to every agent: the manifest's `notes`, answered without the
     /// program.
     notes: Vec<String>,
@@ -363,6 +364,7 @@ impl ProcessEngine {
             args: engine.args.clone(),
             methods: engine.methods.clone(),
             interrupt: engine.interrupt.clone(),
+            reports_when_ready: engine.reports_when_ready,
             notes: engine.notes.clone(),
             models: engine.models.clone(),
             efforts: engine.efforts.clone(),
@@ -613,6 +615,10 @@ impl LlmEngine for ProcessEngine {
         }
     }
 
+    fn reports_when_ready(&self) -> bool {
+        self.reports_when_ready
+    }
+
     fn notes(&self) -> Vec<String> {
         self.notes.clone()
     }
@@ -855,6 +861,7 @@ done"#;
                 hook: None,
                 methods: methods.to_vec(),
                 interrupt: None,
+                reports_when_ready: false,
                 notes: Vec::new(),
                 models: Vec::new(),
                 efforts: Vec::new(),

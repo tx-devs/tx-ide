@@ -1061,6 +1061,10 @@ impl LlmEngine for AntigravityAdapter {
         EXT_KEY
     }
 
+    fn reports_when_ready(&self) -> bool {
+        true
+    }
+
     fn configure(&self, session: &Agent, options: &Value) -> Result<Value, EngineError> {
         if !options.is_object() {
             return Err(EngineError::Refused(format!(

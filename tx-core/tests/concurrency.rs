@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use common::{Harness, ShellStub, agent, cwd_of, typed, wait_for};
+use common::{Harness, ShellStub, agent, cwd_of, report_ready, typed, wait_for};
 use tx_core::{CoreConfig, CoreError, Directories, ListFilter, SendOptions, TxCore};
 
 const CHILD_ENV: &str = "TX_CORE_TEST_CHILD";
@@ -165,6 +165,7 @@ fn parallel_senders_never_interleave_inside_one_recipient() {
     assert!(wait_for(Duration::from_secs(5), || cwd
         .join("env.txt")
         .exists()));
+    report_ready(&core, &id);
     let senders = 6;
     let per_sender = 8;
     let barrier = Arc::new(Barrier::new(senders));

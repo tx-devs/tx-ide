@@ -161,6 +161,7 @@ engine:                      # at most one
   hook: { bin: tx-engine-claude, args: [--tx-hook] }   # optional: its own hook entry
   methods: [prepare, archive, restore]   # the optional methods it implements
   interrupt: { key: Escape, state: idle }               # optional: a fixed answer to `interrupt`
+  reports_when_ready: true   # optional: it reports once it takes input after a start (see Hooks)
   notes: ["claude adds to every agent's tools: Skill, ToolSearch"]
   models: [fable, opus, sonnet, haiku]    # optional: what prefix+n offers, the CLI's default first
   efforts: [low, medium, high, xhigh, max]   # optional: none means the engine has no effort
@@ -572,6 +573,12 @@ with the event's name appended, and gets the payload on standard input.
 
 Either way a hook must never fail the agent: one that is not tx's (no `$TX_SESSION_ID`, an
 agent tx does not know) exits 0, and a failure exits 1, never 2.
+
+What is typed into a CLI that is still starting is lost. An engine that reports once it takes
+input after a start (a hook for which `on_hook` moves the agent out of `starting`) says so with
+`engine.reports_when_ready: true`. `tx send` to an agent just created or forked then waits for
+that report, and fails without typing anything if it does not come. Without the key, the default,
+messages are typed at once: right for an engine that wires no hooks, which never reports.
 
 ### What starts the program
 
