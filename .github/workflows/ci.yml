@@ -29,6 +29,8 @@ jobs:
           - check: test-linux
             runner: ubuntu-latest
     runs-on: ${{ matrix.runner }}
+    # A test that hangs would otherwise run for GitHub's six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
