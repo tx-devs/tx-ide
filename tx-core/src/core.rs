@@ -308,8 +308,9 @@ const SEND_WAIT_POLL: Duration = Duration::from_millis(200);
 pub struct SendOptions {
     pub sender: Sender,
     /// Maximum duration to wait for a recipient that is in its first start
-    /// ([`Agent::is_first_start`]) before failing with [`CoreError::StillStarting`]; zero fails
-    /// at once. `From<Sender>` gives `DEFAULT_START_WAIT`.
+    /// ([`Agent::is_first_start`]) and whose engine [`LlmEngine::reports_when_ready`], before
+    /// failing with [`CoreError::StillStarting`]; zero fails at once. `From<Sender>` gives
+    /// `DEFAULT_START_WAIT`.
     pub start_wait: Duration,
     /// Maximum duration to wait for a running shell command on the recipient to finish before
     /// delivering. `None` delivers immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
@@ -1642,8 +1643,9 @@ impl TxCore {
         Ok(receipt)
     }
 
-    /// Returns once the recipient is past its first start. Polls without the agent's lock, which
-    /// the engine's hook needs to move the state.
+    /// Returns once the recipient can be typed to: at once, unless it is in its first start and
+    /// its engine reports when it takes input. Polls without the agent's lock, which the
+    /// engine's hook needs to move the state.
     fn wait_for_first_start(&self, id: &AgentId, limit: Duration) -> Result<(), CoreError> {
         let deadline = Instant::now() + limit;
         loop {
@@ -1651,7 +1653,12 @@ impl TxCore {
             if recipient.state == LlmEngineState::Ended {
                 return Err(CoreError::NotRunning(id.clone()));
             }
-            if !recipient.is_first_start() {
+            let held = recipient.is_first_start()
+                && self
+                    .engines
+                    .get(recipient.engine)
+                    .is_some_and(|engine| engine.reports_when_ready());
+            if !held {
                 return Ok(());
             }
             // A program that died while starting fires no hook to say so.

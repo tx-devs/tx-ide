@@ -275,6 +275,10 @@ impl LlmEngine for ShellStub {
         }
     }
 
+    fn reports_when_ready(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> EngineKind {
         STUB_KIND
     }

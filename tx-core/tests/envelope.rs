@@ -16,7 +16,7 @@ struct Shout;
 
 impl LlmEngine for Shout {
     fn on_hook(&self, _: &tx_core::Agent, _: &tx_core::LlmEngineHook) -> tx_core::LlmEngineChange {
-        tx_core::LlmEngineChange::idle()
+        tx_core::LlmEngineChange::NONE
     }
 
     /// Codex: the harness's stub holds Claude.
@@ -92,7 +92,8 @@ fn the_recipients_engine_frames_the_message() {
             .join("env.txt")
             .exists()));
     }
-    for id in [&shouter, &plain, &stub] {
+    // `Shout` wires no hooks: only the stub's agents report.
+    for id in [&plain, &stub] {
         report_ready(&core, id);
     }
     core.send_message(&shouter, "hello", SendOptions::default())
@@ -149,4 +150,27 @@ fn the_recipients_engine_frames_the_message() {
         "{}",
         typed(&cwd)
     );
+}
+
+#[test]
+fn an_engine_that_wires_no_hooks_gets_its_message_at_once() {
+    require_tmux!();
+    let h = Harness::new();
+    let mut core = h.open_with_engine();
+    core.register_engine(Box::new(Shout)).unwrap();
+    let id = core
+        .create_agent(CreateOptions::new(
+            "shouter",
+            h.repository("s"),
+            LaunchOptions::agent(EngineKind::CODEX).initial_prompt("go"),
+        ))
+        .unwrap();
+    let cwd = cwd_of(&core, &id);
+    assert!(wait_for(Duration::from_secs(5), || cwd
+        .join("env.txt")
+        .exists()));
+
+    core.send_message(&id, "hello", SendOptions::default())
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(5), || typed(&cwd) == "[USER] HELLO\n"));
 }

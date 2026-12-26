@@ -139,6 +139,9 @@ pub struct ManifestEngine {
     pub methods: Vec<EngineMethod>,
     /// A fixed answer to `interrupt`, instead of the method.
     pub interrupt: Option<ManifestInterrupt>,
+    /// The engine reports once it takes input after a start
+    /// ([`LlmEngine::reports_when_ready`](crate::LlmEngine::reports_when_ready)).
+    pub reports_when_ready: bool,
     /// Printed by `tx harness ls` and `tx harness check`.
     pub notes: Vec<String>,
     /// The models the new-agent form offers, the one the CLI runs without `--model` first.
@@ -167,6 +170,8 @@ struct EngineKeys {
     #[serde(default)]
     interrupt: Option<ManifestInterrupt>,
     #[serde(default)]
+    reports_when_ready: bool,
+    #[serde(default)]
     notes: Vec<String>,
     #[serde(default)]
     models: Vec<String>,
@@ -186,6 +191,7 @@ impl From<EngineKeys> for ManifestEngine {
             hook: keys.hook,
             methods: keys.methods,
             interrupt: keys.interrupt,
+            reports_when_ready: keys.reports_when_ready,
             notes: keys.notes,
             models: keys.models,
             efforts: keys.efforts,
@@ -581,6 +587,7 @@ engine:
   hook: { bin: tx-engine-claude, args: [--tx-hook] }
   methods: [prepare, archive, restore, receive_message]
   interrupt: { key: Escape, state: idle }
+  reports_when_ready: true
   notes: [\"claude adds to every agent's tools: Skill, ToolSearch\"]
   models: [fable, opus]
   efforts: [low, high]
@@ -657,6 +664,7 @@ resources:
                 state: Some(LlmEngineState::Idle),
             })
         );
+        assert!(engine.reports_when_ready);
         assert_eq!(engine.notes.len(), 1);
         assert_eq!(engine.models, ["fable", "opus"]);
         assert_eq!(engine.efforts, ["low", "high"]);
@@ -709,6 +717,7 @@ resources:
         assert!(engine.models.is_empty() && engine.efforts.is_empty());
         assert_eq!(engine.hook, None);
         assert_eq!(engine.interrupt, None);
+        assert!(!engine.reports_when_ready);
     }
 
     #[test]

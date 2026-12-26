@@ -39,6 +39,7 @@ engine:
   hook: { bin: tx-engine-neywa, args: [--tx-hook] }
   methods: [prepare, archive, restore, tools, check, models]
   interrupt: { key: Escape, state: idle }
+  reports_when_ready: true
   notes:
     - "neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`): address in plugins.engine-neywa.settings.base_url or --option base_url=URL"
     - "neywa sets APC-safe env vars (CLAUDE_CODE_ATTRIBUTION_HEADER=0, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, --exclude-dynamic-system-prompt-sections) and bounds max_output_tokens"

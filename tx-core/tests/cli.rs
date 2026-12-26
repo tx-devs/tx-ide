@@ -363,9 +363,6 @@ fn agent_session_round_trip() {
         "{where_}"
     );
 
-    // The engine's first hook, after which the agent takes messages.
-    let reported = cli.txi(&["hook", "Stop"], &[("TX_SESSION_ID", &id)], "");
-    assert!(reported.status.success());
     cli.ok(&["send", "ag-2", "hello", "there;"]);
     cli.ok(&["send", "ag-2", "--", "--flag"]);
     // Inside tx's server, `send` carries the caller's id; elsewhere it does not.
@@ -570,32 +567,24 @@ fn an_agent_reaches_its_own_core_through_the_session_environment() {
         cli.dir.path().join("run/tmux.sock").canonicalize().unwrap()
     );
     // From inside the session: no flags, only the exported environment.
-    let inside = |program: &str, arguments: &[&str]| {
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .env("TX_TMUX_SOCKET", &socket)
-            .env("TMUX", format!("{socket},0,0"))
-            .env("TX_SESSION_ID", &id)
-            .env_remove("HOME")
-            .current_dir("/");
-        // The hook needs the engine's plugin, as a real session is told where it is.
-        command.env("TX_PLUGIN_PATH", cli.plugin_path());
-        for key in [
-            "TX_CONFIG_DIR",
-            "TX_DATA_DIR",
-            "TX_STATE_DIR",
-            "TX_CACHE_DIR",
-            "TX_RUN_DIR",
-        ] {
-            command.env(key, get(key).unwrap());
-        }
-        command.output().unwrap()
-    };
-    // The engine's first hook, after which the agent takes messages.
-    let reported = inside(env!("CARGO_BIN_EXE_txi"), &["hook", "Stop"]);
-    assert!(reported.status.success());
-    let inner = inside(env!("CARGO_BIN_EXE_tx"), &["send", "me", "hello self"]);
+    let mut inner = Command::new(env!("CARGO_BIN_EXE_tx"));
+    inner
+        .args(["send", "me", "hello self"])
+        .env("TX_TMUX_SOCKET", &socket)
+        .env("TMUX", format!("{socket},0,0"))
+        .env("TX_SESSION_ID", &id)
+        .env_remove("HOME")
+        .current_dir("/");
+    for key in [
+        "TX_CONFIG_DIR",
+        "TX_DATA_DIR",
+        "TX_STATE_DIR",
+        "TX_CACHE_DIR",
+        "TX_RUN_DIR",
+    ] {
+        inner.env(key, get(key).unwrap());
+    }
+    let inner = inner.output().unwrap();
     let typed = wait_for(&cwd.join("input.txt"), Duration::from_secs(5));
     let _ = Command::new("tmux")
         .arg("-S")

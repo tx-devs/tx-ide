@@ -491,6 +491,10 @@ impl LlmEngine for ClaudeAdapter {
         EXT_KEY
     }
 
+    fn reports_when_ready(&self) -> bool {
+        true
+    }
+
     /// Marks the worktree trusted in Claude's config file, so the session does not stop on the
     /// folder-trust dialog. A config file that does not exist yet is left to Claude.
     fn prepare(&self, session: &Agent) -> Result<(), EngineError> {

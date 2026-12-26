@@ -65,7 +65,8 @@ verbs:
                                                                     peer sends wait for a running shell command
                                                                     on TARGET to finish. A just created or forked
                                                                     TARGET still `starting` is waited for up to
-                                                                    30s; then the send fails, nothing delivered.
+                                                                    30s, if its engine says when it takes input;
+                                                                    then the send fails, nothing delivered.
                                                                     --no-wait waits for neither: such a TARGET
                                                                     fails at once;
                                                                     a `<host>:<agent>` TARGET routes through `remote`

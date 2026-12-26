@@ -309,9 +309,8 @@ impl Agent {
             && self.waiting_on.is_some_and(WaitingOn::needs_operator)
     }
 
-    /// True from create or fork until the engine's first report: its program does not read input
-    /// yet, and what is typed into the pane is lost. A respawned agent is not covered, since not
-    /// every engine reports again before its first prompt.
+    /// True from create or fork until a hook first moves the agent's state. A respawned agent is
+    /// not covered, since not every engine reports again before its first prompt.
     pub fn is_first_start(&self) -> bool {
         self.state == LlmEngineState::Starting && self.last_activity_at.is_none()
     }
