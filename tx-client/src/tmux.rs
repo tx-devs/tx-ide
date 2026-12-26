@@ -98,7 +98,7 @@ pub struct Ui {
     nvim_user_file: PathBuf,
 }
 
-/// An exact session target for pane-typed `-t` (`show-options`, `set-option`).
+/// An exact session target for pane-typed `-t` (`show-options`, `set-option`, `display-message`).
 fn exact_session_pane(name: &str) -> String {
     format!("={name}:")
 }
@@ -377,7 +377,7 @@ impl Ui {
             "display-message",
             "-p",
             "-t",
-            &format!("={session}"),
+            &exact_session_pane(session),
             "#{session_attached}",
         ]);
         ok && output.trim().parse::<u64>().unwrap_or(0) > 0
@@ -1128,18 +1128,7 @@ mod tests {
 
     #[test]
     fn attach_into_protects_remote_proxy_and_self_nesting() {
-        let directory = tempfile::Builder::new()
-            .prefix("txai")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let conf = directory.path().join("tmux.conf");
-        std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(
-            directory.path().join("tmux.sock"),
-            conf,
-            directory.path().join("nvim"),
-            directory.path().join("config/nvim/tx.lua"),
-        );
+        let (_directory, ui) = scratch_ui();
         if ui
             .run(&["new-session", "-d", "-s", "worker@vps", "sleep", "60"])
             .is_err()
@@ -1167,6 +1156,36 @@ mod tests {
             "{remote_error}"
         );
         assert!(self_error.contains("its own pane"), "{self_error}");
+    }
+
+    #[test]
+    fn a_session_is_attached_while_a_client_is_on_it() {
+        let (_directory, ui) = scratch_ui();
+        if ui
+            .run(&["new-session", "-d", "-s", "watched", "sleep", "60"])
+            .is_err()
+        {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        let before = ui.session_attached("watched");
+        // A terminal client, as a view's pane or a popup is.
+        let attach = ui.nest_attach_only_command("=watched");
+        ui.run(&["new-session", "-d", "-s", "screen", &attach])
+            .unwrap();
+        let listed = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            ui.attached_sessions().contains("watched")
+        });
+        let while_attached = ui.session_attached("watched");
+        // The target is exact: the start of a name is not that session.
+        let prefix = ui.session_attached("watch");
+        ui.quiet(&["kill-server"]);
+
+        assert!(listed, "the client never attached");
+        assert!(!before);
+        assert!(while_attached);
+        assert!(!prefix);
     }
 
     #[test]
@@ -1200,6 +1219,23 @@ mod tests {
             "-E",
             "cmd"
         ]));
+    }
+
+    /// A `Ui` on a tmux server of its own, which lives under the returned directory.
+    fn scratch_ui() -> (tempfile::TempDir, Ui) {
+        let directory = tempfile::Builder::new()
+            .prefix("txui")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        (directory, ui)
     }
 
     fn ui() -> Ui {
@@ -1348,18 +1384,7 @@ mod tests {
 
     #[test]
     fn run_shell_background_runs_the_command_verbatim() {
-        let dir = tempfile::Builder::new()
-            .prefix("txui")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let conf = dir.path().join("tmux.conf");
-        std::fs::write(&conf, "").unwrap();
-        let ui = Ui::new(
-            dir.path().join("tmux.sock"),
-            conf,
-            dir.path().join("nvim"),
-            dir.path().join("config/nvim/tx.lua"),
-        );
+        let (dir, ui) = scratch_ui();
         if ui.run(&["new-session", "-d", "-s", "t"]).is_err() {
             eprintln!("tmux not available; skipping");
             return;
