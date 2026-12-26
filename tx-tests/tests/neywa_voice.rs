@@ -108,6 +108,11 @@ fn client_frame(reader: &mut impl Read) -> Option<(u8, Vec<u8>)> {
             reader.read_exact(&mut extended).ok()?;
             usize::from(u16::from_be_bytes(extended))
         }
+        127 => {
+            let mut extended = [0u8; 8];
+            reader.read_exact(&mut extended).ok()?;
+            usize::try_from(u64::from_be_bytes(extended)).ok()?
+        }
         short => usize::from(short),
     };
     let mut mask = [0u8; 4];
@@ -585,13 +590,14 @@ fn a_live_recorder_out_of_pace_is_opened_again_and_what_it_garbled_is_not_sent()
         "plugins:\n  engine-neywa:\n    settings:\n      base_url: \"{base_url}\"\n      live_speech_model: org/streaming\n"
     ));
     // A recorder that hands on many times the bytes its sample rate makes, the first `$GARBLED`
-    // times it is started; after that, one that keeps pace.
+    // times it is started; after that, one that keeps pace. One piece of it alone is too much
+    // for a pace window, so that a loaded machine does not slow it down into pace.
     let opened = cli.dir.path().join("opened");
     let recorder = format!(
         "opened=$(cat '{0}' 2>/dev/null || echo 0)\n\
          echo $((opened + 1)) > '{0}'\n\
          if [ \"$opened\" -lt \"$GARBLED\" ]; then\n\
-         while :; do head -c 20000 /dev/zero; sleep 0.05; done\n\
+         while :; do head -c 100000 /dev/zero || exit; done\n\
          fi\n\
          {LIVE_RECORDER}",
         opened.display()
