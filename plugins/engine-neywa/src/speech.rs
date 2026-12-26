@@ -211,7 +211,10 @@ struct Recording {
 /// killed leaves the file behind, and no lock.
 fn under_way(run: &Path) -> Option<Recording> {
     let bytes = std::fs::read(run.join(STATE_FILE)).ok()?;
-    if claim(run).ok()?.is_some() {
+    if let Some(lock) = claim(run).ok()? {
+        // Only looked at. Closing is not enough: a program being started just now has a copy
+        // of the file, and with it the lock, until it runs.
+        let _ = lock.unlock();
         return None;
     }
     serde_json::from_slice(&bytes).ok()
@@ -906,6 +909,8 @@ pub fn try_out(adapter: &NeywaAdapter, core: &TxCore) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -978,6 +983,29 @@ mod tests {
         }
         assert!(!end(run.path(), Ending::Cancel));
         assert!(!run.path().join(STOP_FILE).exists());
+    }
+
+    #[test]
+    fn a_look_at_who_records_keeps_no_lock_while_programs_start() {
+        let run = tempfile::tempdir().unwrap();
+        note(run.path(), &recording(std::process::id())).unwrap();
+        let done = AtomicBool::new(false);
+        let held = thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    Command::new("true").status().unwrap();
+                }
+            });
+            let held = (0..2_000)
+                .filter(|_| {
+                    under_way(run.path());
+                    under_way(run.path()).is_some()
+                })
+                .count();
+            done.store(true, Ordering::Relaxed);
+            held
+        });
+        assert_eq!(held, 0);
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn two_screens() -> Cli {
     assert!(cli.wait_for(10, || {
         !client_on(&cli, "left").is_empty() && !client_on(&cli, "right").is_empty()
     }));
-    for (agent, view) in [("agent-left", "left"), ("agent-right", "right")] {
+    for ((terminal, view), agent) in SCREENS.into_iter().zip(["agent-left", "agent-right"]) {
         cli.create(agent);
         let pane = cli.tmux_out(&[
             "display-message",
@@ -103,7 +103,13 @@ fn two_screens() -> Cli {
             "#{pane_id}",
         ]);
         cli.ok(&["_attach-into", &client_on(&cli, view), agent, &pane]);
-        assert!(cli.wait_for(10, || !client_on(&cli, agent).is_empty()));
+        // The home pane's header names the agent only once tmux's `#()` job has answered, well
+        // after the attach under load: a screen read earlier changes on its own.
+        assert!(
+            cli.wait_for(30, || screen(&cli, terminal).contains(agent)),
+            "{terminal} never showed {agent}:\n{}",
+            screen(&cli, terminal)
+        );
     }
     settle();
     cli
