@@ -486,6 +486,32 @@ pub fn upsert_host_cache_agent(
     write_host_cache(&directory, &cache)
 }
 
+/// Marks a cached remote agent as ended in `<cache>/remotes/<host>.json` when present so picker
+/// reloads and timeline refreshes reflect an explicit stop without waiting for the next sync.
+pub fn mark_cached_agent_ended(
+    core: &TxCore,
+    host_name: &str,
+    agent_id: &AgentId,
+    ended_at: f64,
+) -> io::Result<()> {
+    let Some(mut cache) = read_host_cache(core, host_name) else {
+        return Ok(());
+    };
+    let Some(entry) = cache
+        .agents
+        .iter_mut()
+        .find(|candidate| candidate.agent.id == *agent_id)
+    else {
+        return Ok(());
+    };
+    entry.agent.state = tx_core::LlmEngineState::Ended;
+    entry.agent.ended_at = Some(ended_at);
+    entry.agent.last_modified_at = ended_at;
+    entry.agent.waiting_on = None;
+    cache.fetched_at = tx_core::events::now();
+    write_host_cache(&cache_directory(core), &cache)
+}
+
 /// Reads `<cache>/remotes/<host>/artifacts-state.json` if present and valid.
 pub fn read_artifacts_mirror_state(core: &TxCore, host: &str) -> Option<RemoteArtifactsMirrorState> {
     let path = remote_artifacts_state_path(core, host);
