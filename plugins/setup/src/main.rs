@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::args::{Global, parse_global};
 use tx_core::host::bundle::Selection;
+use tx_core::program::on_path;
 
 use presets::{Bundles, FULL, PRESETS_DIR, Presets};
 
@@ -154,7 +155,7 @@ fn ask(bundles: &Bundles, presets: &Presets) -> Result<Option<Choice>, Failure> 
         .iter()
         .filter_map(|(name, preset)| Some((name.clone(), preset.resolve(bundles).ok()?)))
         .collect();
-    let mut wizard = wizard::Wizard::new(bundles, &resolved, FULL, wizard::on_path);
+    let mut wizard = wizard::Wizard::new(bundles, &resolved, FULL, on_path);
     if !wizard::run(&mut wizard).map_err(failed)? {
         return Ok(None);
     }
