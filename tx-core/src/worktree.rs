@@ -37,6 +37,8 @@ pub enum WorktreeError {
 #[derive(Clone, Debug)]
 pub struct WorktreeManager {
     root: PathBuf,
+    /// What a new worktree starts with a copy of, relative to the checkout.
+    copy: Vec<PathBuf>,
 }
 
 struct RepositoryContext {
@@ -47,7 +49,16 @@ struct RepositoryContext {
 
 impl WorktreeManager {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            copy: Vec::new(),
+        }
+    }
+
+    /// The directories (plain relative paths) a new worktree starts with a copy of.
+    pub fn copying(mut self, directories: Vec<PathBuf>) -> Self {
+        self.copy = directories;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -88,7 +99,7 @@ impl WorktreeManager {
             ],
         )?;
         #[cfg(target_os = "macos")]
-        clone_build_output(starting_directory, &worktree_directory);
+        copy_directories(&self.copy, starting_directory, &worktree_directory);
         Ok(worktree_directory)
     }
 
@@ -200,31 +211,48 @@ pub fn repository_key(main_checkout: &Path, common_directory: &Path) -> String {
     format!("{}-{}", repository_slug(main_checkout), &digest[..8])
 }
 
-/// Copies cargo's `target` from the checkout into the new worktree, so that the first build there
-/// reuses the compiled dependencies. APFS shares the blocks until a build rewrites them. The
-/// worktree's sources are newer than the copy, so cargo compiles the workspace's own crates again.
+/// Copies `directories` from the checkout into the new worktree, so that its first build finds
+/// what the checkout already built or fetched. APFS shares the blocks until one side writes. For
+/// cargo the worktree's sources are newer than the copy, so it compiles the workspace's own crates
+/// again.
 ///
-/// It only ever saves time: where it cannot be done (no checkout, no `target`, another
-/// filesystem) the worktree builds from nothing.
+/// Only a directory that git ignores is copied: another one would show up as the agent's own
+/// change. A link is not followed, so nothing outside the checkout is copied and nothing outside
+/// the worktree is written.
+///
+/// It only ever saves time: where it cannot be done (no checkout, no such directory, another
+/// filesystem) the worktree starts without.
 #[cfg(target_os = "macos")]
-fn clone_build_output(starting_directory: &Path, worktree: &Path) {
+fn copy_directories(directories: &[PathBuf], starting_directory: &Path, worktree: &Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let ignored = ["check-ignore", "--quiet", "target/"].map(OsStr::new);
     let toplevel = ["rev-parse", "--show-toplevel"].map(OsStr::new);
-    if git(worktree, ignored).is_err() {
-        return;
-    }
     let Ok(checkout) = git(starting_directory, toplevel) else {
         return;
     };
-    let [source, destination] = [Path::new(checkout.trim()), worktree].map(|root| {
-        CString::new(root.join("target").as_os_str().as_bytes())
-            .expect("git reports no path with a NUL")
-    });
-    // SAFETY: both are NUL-terminated paths that outlive the call.
-    unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) };
+    let roots = [Path::new(checkout.trim()), worktree].map(resolve_path);
+    for directory in directories {
+        let [source, destination] = roots.each_ref().map(|root| root.join(directory));
+        let through_a_link = [&source, &destination]
+            .into_iter()
+            .any(|path| resolve_path(path) != *path);
+        // With the slash git answers for a directory, which the worktree does not have yet.
+        let as_directory = directory.join("");
+        let ignored = [
+            OsStr::new("check-ignore"),
+            OsStr::new("--quiet"),
+            as_directory.as_os_str(),
+        ];
+        if through_a_link || !source.is_dir() || git(worktree, ignored).is_err() {
+            continue;
+        }
+        let [source, destination] = [source, destination].map(|path| {
+            CString::new(path.as_os_str().as_bytes()).expect("no path on disk holds a NUL")
+        });
+        // SAFETY: both are NUL-terminated paths that outlive the call.
+        unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) };
+    }
 }
 
 /// Filesystem-safe repository label: `re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-._")`, or
@@ -498,51 +526,90 @@ pub(crate) mod tests {
         assert_eq!(manager.repository_worktrees(&repo).unwrap(), vec![repo]);
     }
 
+    /// A repository whose git ignores what `ignored` says, with a file in each of `directories`.
     #[cfg(target_os = "macos")]
-    fn built_repo(parent: &Path, ignored: &str) -> PathBuf {
+    fn built_repo(parent: &Path, ignored: &str, directories: &[&str]) -> PathBuf {
         let repo = git_repo(parent, "r");
         fs::write(repo.join(".git/info/exclude"), ignored).unwrap();
-        fs::create_dir_all(repo.join("target/debug")).unwrap();
-        fs::write(repo.join("target/debug/built"), "artifact").unwrap();
+        for directory in directories {
+            fs::create_dir_all(repo.join(directory)).unwrap();
+            fs::write(repo.join(directory).join("built"), "artifact").unwrap();
+        }
         repo
+    }
+
+    /// A new worktree of `repo` that is to start with a copy of `directories`.
+    #[cfg(target_os = "macos")]
+    fn worktree_copying(repo: &Path, directories: &[&str]) -> PathBuf {
+        WorktreeManager::new(repo.with_file_name("wt"))
+            .copying(directories.iter().map(PathBuf::from).collect())
+            .create(repo, "w")
+            .unwrap()
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_new_worktree_starts_with_a_copy_of_the_checkouts_build_output() {
+    fn a_new_worktree_starts_with_a_copy_of_the_listed_directories() {
         let dir = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(dir.path()).unwrap();
-        let repo = built_repo(&base, "/target/\n");
-        let manager = WorktreeManager::new(base.join("wt"));
+        let directories = ["target", "node_modules", "dist"];
+        let repo = built_repo(&base, "/target/\nnode_modules/\ndist/\n", &directories);
 
-        let built = manager
-            .create(&repo, "w")
-            .unwrap()
-            .join("target/debug/built");
+        let worktree = worktree_copying(&repo, &["target", "node_modules", "absent"]);
 
-        assert_eq!(fs::read_to_string(&built).unwrap(), "artifact");
-        fs::write(&built, "rebuilt").unwrap();
+        for copied in ["target/built", "node_modules/built"] {
+            assert_eq!(
+                fs::read_to_string(worktree.join(copied)).unwrap(),
+                "artifact"
+            );
+        }
+        assert!(!worktree.join("dist").exists(), "not listed");
+        fs::write(worktree.join("target/built"), "rebuilt").unwrap();
         assert_eq!(
-            fs::read_to_string(repo.join("target/debug/built")).unwrap(),
+            fs::read_to_string(repo.join("target/built")).unwrap(),
             "artifact",
             "the checkout keeps its own"
         );
     }
 
-    /// A `target` that git does not ignore is somebody's work: copied, it would show up as the
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_empty_list_copies_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "/target/\n", &["target"]);
+        assert!(!worktree_copying(&repo, &[]).join("target").exists());
+    }
+
+    /// A directory that git does not ignore is somebody's work: copied, it would show up as the
     /// agent's own change.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_target_git_does_not_ignore_is_not_copied() {
+    fn a_directory_git_does_not_ignore_is_not_copied() {
         let dir = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(dir.path()).unwrap();
-        let repo = built_repo(&base, "");
+        let repo = built_repo(&base, "", &["target"]);
+        assert!(!worktree_copying(&repo, &["target"]).join("target").exists());
+    }
 
-        let worktree = WorktreeManager::new(base.join("wt"))
-            .create(&repo, "w")
-            .unwrap();
+    /// A link leads out of the checkout, whether it is the listed directory or on the way to it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_copied_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "target\nweb\n", &[]);
+        let outside = base.join("outside");
+        fs::create_dir_all(outside.join("dist")).unwrap();
+        fs::write(outside.join("dist/secret"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("target")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("web")).unwrap();
 
-        assert!(!worktree.join("target").exists());
+        let worktree = worktree_copying(&repo, &["target", "web/dist", "web"]);
+
+        for name in ["target", "web"] {
+            assert!(worktree.join(name).symlink_metadata().is_err(), "{name}");
+        }
     }
 
     /// Nothing to copy from is no reason to fail: a bare repository has no checkout.
