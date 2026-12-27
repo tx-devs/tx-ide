@@ -40,9 +40,26 @@ one front end; every action an operator, a key binding or an agent takes goes th
 
 ## Install
 
-You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and
-at least one engine CLI (`claude` or `codex`). The installer warns about each program a plugin you
-selected needs and `PATH` does not have. Then:
+```sh
+curl -fsSL https://github.com/tx-devs/tx-ide/releases/latest/download/install.sh | sh
+tx ui attach                    # the IDE: lands on the home screen
+```
+
+This installs the latest release on a Mac with Apple silicon or on Linux, without Rust: `tx`,
+`txi` and `tx-harness` in `~/.local/bin`, and every shipped plugin. Run it again to upgrade. You
+also need tmux 3.8 or newer and git; for the IDE fzf and `nvim`, and at least one engine CLI
+(`claude` or `codex`).
+
+### From source, to change the code
+
+**Want to change tx's own code? Clone it and install from source.**
+[CONTRIBUTING.md](https://github.com/tx-devs/tx-ide/blob/main/CONTRIBUTING.md#installing-from-source)
+says how, and how to switch between the two installs without ending up with two `tx` on your
+`PATH`.
+
+You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and at least one
+engine CLI (`claude` or `codex`). The installer warns about each program a plugin you selected
+needs and `PATH` does not have. Then:
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide
