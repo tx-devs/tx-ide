@@ -1282,6 +1282,7 @@ impl App {
         }
 
         let order = self.order_after_level_change(&outline, &on_screen, &carried);
+        self.store_levels(&self.levels_from_spawners(&on_screen, &carried));
         self.store_levels(&carried);
         // A session spawned after the order was saved takes its place from the levels around it:
         // save it where it is, or the new levels would move it.
@@ -1323,6 +1324,26 @@ impl App {
             carried.extend(current_level.map(|level| (index, level)));
         }
         carried
+    }
+
+    /// The lanes on screen that take their level from a `carried` spawner without being nested
+    /// under the cursor lane, at the level they take now.
+    fn levels_from_spawners(
+        &self,
+        on_screen: &CursorGroup,
+        carried: &[(usize, u8)],
+    ) -> Vec<(usize, u8)> {
+        let spawner_on_screen = self.spawners(&indexes(&on_screen.lanes));
+        indexes(&on_screen.lanes)
+            .into_iter()
+            .filter(|index| {
+                let spawner = spawner_on_screen.get(index);
+                level_in(carried, *index).is_none()
+                    && spawner.is_some_and(|&spawner| level_in(carried, spawner).is_some())
+                    && self.stored_level(*index).is_none()
+            })
+            .map(|index| (index, self.desired_level(index, &spawner_on_screen)))
+            .collect()
     }
 
     /// The group's order, with the levels from before, once the `carried` lanes are at their new
@@ -3121,6 +3142,34 @@ mod tests {
             alpha_on_screen(&app),
             "one 1, p 1, p-kid 2, d 1, b 2, b-kid 3"
         );
+    }
+
+    #[test]
+    fn level_change_leaves_the_level_of_a_spawned_session_elsewhere() {
+        let mut world = payload();
+        world.lanes.extend([
+            child_lane("p", "alpha", "one", 20.0),
+            child_lane("b", "alpha", "one", 30.0),
+            child_lane("p-kid", "alpha", "p", 40.0),
+        ]);
+        let mut app = app_with(world);
+        let order = ["sid-one", "sid-p", "sid-b", "sid-p-kid"].map(String::from);
+        app.identity.set_group_order("alpha", order.to_vec());
+        assert_eq!(alpha_on_screen(&app), "one 1, p 2, b 2, p-kid 3");
+        press_on(&mut app, "p", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, b 2, p-kid 3, p 1");
+    }
+
+    #[test]
+    fn a_kept_level_is_not_the_lower_one_shown_below_a_hidden_session() {
+        let mut app = chain_app(&["a", "b", "c", "d"], &[]);
+        press_on(&mut app, "c", "J");
+        app.payload.lanes[2].live = false;
+        assert_eq!(alpha_on_screen(&app), "one 1, b 1, d 2, c 3");
+        press_on(&mut app, "c", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, b 1, d 2, c 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 1, b 2, d 3, c 2");
     }
 
     #[test]
