@@ -99,12 +99,15 @@ On macOS a new worktree starts with a copy of the directories in `worktree.copy`
 `[target]`, `[]` for none), taken from the checkout it is made from (for `tx fork`, the source
 agent's worktree). With `target`, the first build of a Rust repository reuses the compiled
 dependencies and compiles only the workspace's own crates; a JavaScript repository can add
-`node_modules`. A directory is copied only when git ignores it, and never through a link, so nothing
-from outside the checkout comes along. The copy shares its disk blocks with the original until one
+`node_modules`. A directory is copied only when git ignores the directory itself (`target/`, not
+only its contents, `target/*`). One that is a link, or lies behind one, is left out, so nothing from
+outside the checkout comes along. The copy shares its disk blocks with the original until one
 of them changes, so `df` shows what it really costs, while `du` and `tx gc` count it in full.
 
 Not every directory survives being copied to another path. Python's `.venv` holds absolute paths:
-its copy would go on using the checkout's environment. Leave such directories out.
+its copy would go on using the checkout's environment. Links inside a directory are copied as they
+are, so one with an absolute path into the checkout still leads there, and what an agent writes
+through it changes the checkout. Leave such directories out.
 
 Worktrees never share one target directory: cargo tells them apart only by timestamps, so a shared
 `CARGO_TARGET_DIR` can hand one worktree the binaries built from another's sources.

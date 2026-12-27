@@ -217,8 +217,9 @@ pub fn repository_key(main_checkout: &Path, common_directory: &Path) -> String {
 /// again.
 ///
 /// Only a directory that git ignores is copied: another one would show up as the agent's own
-/// change. A link is not followed, so nothing outside the checkout is copied and nothing outside
-/// the worktree is written.
+/// change. A listed directory that is a link, or lies behind one, is left out, so nothing outside
+/// the checkout is copied and nothing outside the worktree is written. Links inside a directory are
+/// copied as links.
 ///
 /// It only ever saves time: where it cannot be done (no checkout, no such directory, another
 /// filesystem) the worktree starts without.
@@ -231,22 +232,29 @@ fn copy_directories(directories: &[PathBuf], starting_directory: &Path, worktree
     let Ok(checkout) = git(starting_directory, toplevel) else {
         return;
     };
-    let roots = [Path::new(checkout.trim()), worktree].map(resolve_path);
+    // Only git's own newline: a name may end in white space.
+    let checkout = Path::new(checkout.strip_suffix('\n').unwrap_or(&checkout));
+    let roots = [checkout, worktree].map(resolve_path);
+    let ignores = |root: &Path, path: &Path| {
+        let words = ["check-ignore", "--quiet", "--"].map(OsStr::new);
+        git(root, words.into_iter().chain([path.as_os_str()])).is_ok()
+    };
     for directory in directories {
         let [source, destination] = roots.each_ref().map(|root| root.join(directory));
         let through_a_link = [&source, &destination]
             .into_iter()
             .any(|path| resolve_path(path) != *path);
-        // With the slash git answers for a directory, which the worktree does not have yet.
-        let as_directory = directory.join("");
-        let ignored = [
-            OsStr::new("check-ignore"),
-            OsStr::new("--quiet"),
-            as_directory.as_os_str(),
-        ];
-        if through_a_link || !source.is_dir() || git(worktree, ignored).is_err() {
+        if through_a_link || !source.is_dir() {
             continue;
         }
+        // Both are asked. The checkout has the directory, so git can tell whether it ignores the
+        // directory itself or only what is in it (`target/*`). The worktree lacks the edits to
+        // .gitignore that are not committed; the slash stands for the directory it lacks too.
+        if !ignores(checkout, directory) || !ignores(worktree, &directory.join("")) {
+            continue;
+        }
+        // `web/dist` without a `web`. Where this fails, so does the copy.
+        destination.parent().map(std::fs::create_dir_all);
         let [source, destination] = [source, destination].map(|path| {
             CString::new(path.as_os_str().as_bytes()).expect("no path on disk holds a NUL")
         });
@@ -590,6 +598,57 @@ pub(crate) mod tests {
         let base = fs::canonicalize(dir.path()).unwrap();
         let repo = built_repo(&base, "", &["target"]);
         assert!(!worktree_copying(&repo, &["target"]).join("target").exists());
+    }
+
+    /// Its files are for git to decide one by one, and some of them are not ignored.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_of_which_git_ignores_only_the_contents_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "target/*\n!target/built\n", &["target"]);
+        assert!(!worktree_copying(&repo, &["target"]).join("target").exists());
+    }
+
+    /// The checkout may ignore it only in an edit that is not committed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_the_worktree_does_not_ignore_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "", &["target"]);
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        assert!(!worktree_copying(&repo, &["target"]).join("target").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_nested_directory_brings_its_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "build/\n", &["build/cache", "build/other"]);
+        let worktree = worktree_copying(&repo, &["build/cache"]);
+        assert!(worktree.join("build/cache/built").exists());
+        assert!(!worktree.join("build/other").exists());
+    }
+
+    /// `r ` and `r` are two repositories.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_checkout_whose_name_ends_in_white_space_is_not_mistaken_for_another() {
+        for end in [" ", "\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let repo = base.join(format!("r{end}"));
+            fs::rename(built_repo(&base, "target/\n", &["target"]), &repo).unwrap();
+            let other = built_repo(&base, "target/\n", &["target"]);
+            fs::write(other.join("target/secret"), "").unwrap();
+
+            let worktree = worktree_copying(&repo, &["target"]);
+
+            assert!(worktree.join("target/built").exists(), "{end:?}");
+            assert!(!worktree.join("target/secret").exists(), "{end:?}");
+        }
     }
 
     /// A link leads out of the checkout, whether it is the listed directory or on the way to it.
