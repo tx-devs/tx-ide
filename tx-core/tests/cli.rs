@@ -25,9 +25,11 @@ fn wait_for(path: &Path, timeout: Duration) -> String {
 fn every_spelling_of_version_prints_the_version_and_the_commit() {
     let cli = Cli::new();
     let version = cli.ok(&["version"]);
-    assert!(
-        version.starts_with(concat!("tx ", env!("CARGO_PKG_VERSION"), " (commit ")),
-        "{version}"
+    // This test is built with the same environment as the tx it runs.
+    let commit = option_env!("TX_BUILD_COMMIT").unwrap_or("unknown");
+    assert_eq!(
+        version,
+        format!("tx {} (commit {commit})\n", env!("CARGO_PKG_VERSION"))
     );
     for spelling in ["--version", "-V"] {
         assert_eq!(cli.ok(&[spelling]), version);
