@@ -40,9 +40,9 @@ one front end; every action an operator, a key binding or an agent takes goes th
 
 ## Install
 
-You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and
-at least one engine CLI (`claude` or `codex`). The installer warns about each program a plugin you
-selected needs and `PATH` does not have. Then:
+You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and at least one
+engine CLI (`claude` or `codex`). The installer names each program that is missing and offers to
+install it; `tx setup --check` does the same at any later time. Then:
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide

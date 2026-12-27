@@ -143,6 +143,13 @@ are the ids under `plugins` in `.selection` (`{"preset": "full", "plugins": ["mo
 only reads it. The `install` script runs both for you, `tx setup` to choose and then this
 `tx update`: see [Install](index.md#install).
 
+**What is missing.** `tx setup --check` names each program that tx or an active plugin runs and
+`PATH` does not have, with the plugins that do not work without it, and a tmux older than 3.8. One
+installed engine is enough; with none it says that no agent can start. On a terminal it offers to
+install each (Homebrew, apt, dnf or pacman, whichever it finds; the engines from their makers) and
+runs nothing without a `y`; elsewhere it prints the commands. `install` ends its work with the
+same check.
+
 **Presets and the selection.** `tx setup --bundles DIR [--preset NAME | --plugins a,b,c |
 --upgrade] [--list]` chooses among the bundles of `DIR` that read (one that does not is named and
 left out) and is the only writer of `.selection`. A preset is a set of tiers and ids. Three
