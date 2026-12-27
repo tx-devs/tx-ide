@@ -57,9 +57,9 @@ also need tmux 3.8 or newer and git; for the IDE fzf and `nvim`, and at least on
 says how, and how to switch between the two installs without ending up with two `tx` on your
 `PATH`.
 
-You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and at least one
-engine CLI (`claude` or `codex`). The installer warns about each program a plugin you selected
-needs and `PATH` does not have. Then:
+You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and
+at least one engine CLI (`claude` or `codex`). The installer warns about each program a plugin you
+selected needs and `PATH` does not have. Then:
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide
