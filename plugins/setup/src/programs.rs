@@ -1,7 +1,7 @@
 //! `tx setup --check`: the programs the active plugins run and `PATH` does not have, what does
 //! not work without each, and the offer to install them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::process::Command;
 
@@ -47,7 +47,12 @@ impl Packager {
         .find_map(|(program, packager)| on_path(program).then_some(packager))
     }
 
-    fn install(self, program: &str) -> String {
+    /// The command that installs `program`; `None` where the package is known to be too old for
+    /// tx.
+    fn install(self, program: &str) -> Option<String> {
+        if matches!(self, Self::Apt | Self::Dnf) && matches!(program, "nvim" | "tmux") {
+            return None;
+        }
         let package = match (self, program) {
             (_, "nvim") => "neovim",
             (Self::Apt, "ssh") => "openssh-client",
@@ -57,12 +62,12 @@ impl Packager {
             (Self::Pacman, "python3") => "python",
             (_, program) => program,
         };
-        match self {
+        Some(match self {
             Self::Brew => format!("brew install {package}"),
             Self::Apt => format!("sudo apt-get install -y {package}"),
             Self::Dnf => format!("sudo dnf install -y {package}"),
             Self::Pacman => format!("sudo pacman -S --noconfirm {package}"),
-        }
+        })
     }
 }
 
@@ -72,6 +77,15 @@ fn engine_command(program: &str, packager: Option<Packager>) -> Option<String> {
         ("claude", _) => Some("curl -fsSL https://claude.ai/install.sh | bash".to_owned()),
         ("codex", Some(Packager::Brew)) => Some("brew install --cask codex".to_owned()),
         ("codex", _) => Some("npm install -g @openai/codex".to_owned()),
+        _ => None,
+    }
+}
+
+/// Where to read how to install a program whose packages can be too old.
+fn how(program: &str) -> Option<&'static str> {
+    match program {
+        "tmux" => Some(TMUX_HOW),
+        "nvim" => Some("https://github.com/neovim/neovim/blob/master/INSTALL.md"),
         _ => None,
     }
 }
@@ -99,12 +113,17 @@ pub fn findings(
         users
     };
 
+    // A command that starts with a program this machine lacks can only fail.
+    let runnable = |command: &String| command.split(' ').next().is_some_and(&on_path);
+
     let mut findings = Vec::new();
-    let mut engine_programs = BTreeMap::new();
+    let mut engine_programs = BTreeSet::new();
     let installed = |engine: &&Needs| engine.programs.iter().all(|program| on_path(program));
     if !engines.iter().any(installed) {
-        engine_programs = missing(&engines);
-        let names: Vec<&str> = engine_programs.keys().map(String::as_str).collect();
+        // An engine's CLI is the first program it names; the others are its helpers.
+        let clis = engines.iter().filter_map(|engine| engine.programs.first());
+        engine_programs = clis.filter(|program| !on_path(program)).collect();
+        let names: Vec<&str> = engine_programs.iter().map(|name| name.as_str()).collect();
         findings.push(Finding {
             text: match names[..] {
                 [] => "no engine plugin is active, so no agent can start".to_owned(),
@@ -116,17 +135,26 @@ pub fn findings(
             commands: names
                 .iter()
                 .filter_map(|program| engine_command(program, packager))
+                .filter(runnable)
                 .collect(),
         });
     }
     for (program, plugins) in missing(&others) {
-        if engine_programs.contains_key(&program) {
+        if engine_programs.contains(&program) {
             continue;
         }
         let command = engine_command(&program, packager)
-            .or_else(|| packager.map(|packager| packager.install(&program)));
+            .or_else(|| packager.and_then(|packager| packager.install(&program)))
+            .filter(runnable);
+        let how = match command {
+            None => how(&program).map_or(String::new(), |how| format!(". {how}")),
+            Some(_) => String::new(),
+        };
         findings.push(Finding {
-            text: format!("{program} is missing. Without it: {}", plugins.join(", ")),
+            text: format!(
+                "{program} is missing. Without it: {}{how}",
+                plugins.join(", ")
+            ),
             commands: command.into_iter().collect(),
         });
     }
@@ -209,13 +237,15 @@ mod tests {
             needs("assistant", &["claude"], false),
             needs("engine-claude", &["claude"], true),
             needs("engine-codex", &["codex"], true),
+            needs("engine-neywa", &["claude", "curl"], true),
             needs("spawn", &["nvim"], false),
         ]
     }
 
     /// The findings on a machine that has `programs`.
     fn found(programs: &[&str], tmux: &str, packager: Option<Packager>) -> Vec<Finding> {
-        let on_path = |program: &str| programs.contains(&program);
+        let tools = ["brew", "curl", "sudo"];
+        let on_path = |program: &str| programs.contains(&program) || tools.contains(&program);
         findings(&active(), on_path, Some(tmux), packager)
     }
 
@@ -265,6 +295,32 @@ mod tests {
                     "curl -fsSL https://claude.ai/install.sh | bash",
                     "brew install --cask codex"
                 ]
+            )]
+        );
+    }
+
+    #[test]
+    fn an_engines_helper_is_no_engine_and_no_command_needs_a_missing_program() {
+        let git_only = |program: &str| program == "git";
+        let findings = findings(&active(), git_only, None, None);
+        assert_eq!(
+            findings[0],
+            finding(
+                "no engine is installed, so no agent can start. One is enough: claude, codex",
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn a_package_that_is_too_old_is_not_offered() {
+        let programs = ["claude", "git"];
+        assert_eq!(
+            found(&programs, "tmux 3.8", Some(Packager::Apt)),
+            [finding(
+                "nvim is missing. Without it: artifacts, spawn. \
+                 https://github.com/neovim/neovim/blob/master/INSTALL.md",
+                &[]
             )]
         );
     }

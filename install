@@ -27,7 +27,7 @@
 #   5. tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins under
 #      <data>/shipped, the pending update steps, the published resources, each plugin's updater
 #   6. tx setup --check: names the programs that are missing, and on a terminal offers to install
-#      each. It installs none without a yes, and with --yes it only names them
+#      each. It installs none without a yes, and with --yes or --upgrade it only names them
 #   7. only with --link-dotfiles (or the checklist's last row): ~/.config/nvim, ~/.tmux.conf and
 #      <config>/tmux.conf become links to config/{nvim,tmux.conf,tx-ide/tmux.conf}; a real
 #      directory or file there is moved to <path>.bak.<stamp>
@@ -428,7 +428,7 @@ fi
 header "Missing programs"
 if ((DRY_RUN)); then
   would "the programs PATH does not have" "run: tx setup --check, which asks before it installs one"
-elif ((YES)); then
+elif ((YES || UPGRADE)); then
   "$TARGET/release/tx-setup" --check </dev/null | sed 's/^/  /' || true
 else
   "$TARGET/release/tx-setup" --check || true

@@ -124,12 +124,20 @@ fn stand_ins(home: &Path) {
 
 /// What a real run printed in a home [`stand_ins`] prepared; it must succeed.
 fn real_run(home: &Path) -> String {
+    typed_run(home, &["--yes"], "")
+}
+
+/// [`real_run`] with these flags, and `typed` waiting on its input.
+fn typed_run(home: &Path, flags: &[&str], typed: &str) -> String {
+    let input = home.join("typed");
+    std::fs::write(&input, typed).unwrap();
     let mut path = home.join("stand-ins").into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap());
     let output = Command::new("bash")
         .arg(script())
-        .arg("--yes")
+        .args(flags)
+        .stdin(std::fs::File::open(&input).unwrap())
         .env_clear()
         .env("PATH", path)
         .env("HOME", home)
@@ -351,10 +359,10 @@ fn a_list_of_plugins_is_named_as_given() {
     assert!(output.contains(" --plugins setup,not-a-bundle"), "{output}");
 }
 
-/// Step 6 is `tx setup --check`'s; `--yes` answers the installer's questions, not whether to
-/// install more programs.
+/// Step 6 is `tx setup --check`'s. `--yes` answers the installer's questions, not whether to
+/// install more programs, and an upgrade asks nothing.
 #[test]
-fn the_check_for_missing_programs_runs_and_yes_answers_none_of_its_questions() {
+fn the_check_for_missing_programs_asks_only_in_a_plain_run() {
     if !tools() {
         return;
     }
@@ -369,9 +377,12 @@ fn the_check_for_missing_programs_runs_and_yes_answers_none_of_its_questions() {
     )
     .unwrap();
 
-    let output = real_run(home.path());
-
-    assert!(output.contains("  asked:."), "{output}");
+    for flag in ["--yes", "--upgrade"] {
+        let output = typed_run(home.path(), &[flag], "typed\n");
+        assert!(output.contains("asked:."), "{flag}: {output}");
+    }
+    let output = typed_run(home.path(), &[], "typed\n");
+    assert!(output.contains("asked:typed."), "{output}");
 }
 
 /// The first run on a bare machine: each requirement that is missing is named with where to get

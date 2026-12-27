@@ -119,8 +119,8 @@ git clone https://github.com/tx-devs/tx-ide ~/tx-ide
 tx ui attach                 # enter the IDE (lands on the home)
 ```
 
-Additional programs depend on the plugins you choose — `install` warns about any program a selected
-plugin needs that is missing from `PATH`:
+Additional programs depend on the plugins you choose — `install` names each one that is
+missing from `PATH` and offers to install it, and `tx setup --check` does so at any later time:
 
 | program | needed by |
 |---|---|
