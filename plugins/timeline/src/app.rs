@@ -1283,7 +1283,10 @@ impl App {
 
         let order = self.order_after_level_change(&outline, &on_screen, &carried);
         self.store_levels(&carried);
-        if order != outline.lanes {
+        // A session spawned after the order was saved takes its place from the levels around it:
+        // save it where it is, or the new levels would move it.
+        let group_key = &self.payload.groups[outline.group].key;
+        if order != outline.lanes || self.identity.group_order(group_key).is_some() {
             self.save_group_order(outline.group, &order);
         }
         self.identity_dirty = true;
@@ -3062,6 +3065,69 @@ mod tests {
             alpha_on_screen(&app),
             "one 1, e 2, gone 3, g 3, gone-kid 1, last 1"
         );
+    }
+
+    /// `p` and `b` at level 1 in a saved order, then `d` spawned by `p`.
+    fn spawned_after_the_order_was_saved() -> App {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("p", "alpha", 20.0, 500.0),
+            lane("b", "alpha", 30.0, 500.0),
+        ]);
+        let mut app = app_with(world);
+        press_on(&mut app, "b", "KJ");
+        assert!(app.identity.group_order("alpha").is_some());
+        app.payload.lanes.push(child_lane("d", "alpha", "p", 40.0));
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 1");
+        app
+    }
+
+    #[test]
+    fn indent_keeps_the_place_of_a_newly_spawned_session() {
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 2");
+        press_on(&mut app, "b", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 1");
+
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "d", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 1, b 1");
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 1, b 2");
+    }
+
+    #[test]
+    fn indent_keeps_the_place_of_a_newly_spawned_session_that_is_hidden() {
+        let mut app = spawned_after_the_order_was_saved();
+        app.payload.lanes.last_mut().unwrap().live = false;
+        app.set_for_run("hide_ended", true.into());
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, b 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 2");
+    }
+
+    #[test]
+    fn a_session_spawned_after_a_level_change_lands_below_its_spawner() {
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "d", "H");
+        press_on(&mut app, "b", "L");
+        app.payload.lanes.extend([
+            child_lane("p-kid", "alpha", "p", 50.0),
+            child_lane("b-kid", "alpha", "b", 60.0),
+        ]);
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one 1, p 1, p-kid 2, d 1, b 2, b-kid 3"
+        );
+    }
+
+    #[test]
+    fn a_level_change_saves_no_order_for_a_group_without_one() {
+        let mut app = nested_app();
+        press_on(&mut app, "worker", "H");
+        assert_eq!(app.identity.group_order("alpha"), None);
     }
 
     #[test]
