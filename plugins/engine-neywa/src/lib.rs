@@ -40,8 +40,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tx_core::engine::{DefinitionsRequest, EngineCheck, EngineTools, Finding, ToolsRequest};
 use tx_core::{
-    Agent, EngineError, EngineKind, Input, LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange,
-    LlmEngineHook, LlmEngineState, engine_data,
+    Agent, Delivery, EngineError, EngineKind, IncomingMessage, Input, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, engine_data,
 };
 use tx_engine_claude::{ClaudeAdapter, EFFORT_KEY, MODEL_KEY, NO_CHROME_FLAG};
 
@@ -746,6 +746,13 @@ impl LlmEngine for NeywaAdapter {
             prompt,
         )?;
         Ok(self.local(request.session, plan))
+    }
+
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        self.claude.deliver_message(&IncomingMessage {
+            session: &self.as_claude(message.session),
+            ..*message
+        })
     }
 
     fn interrupt(&self, session: &Agent) -> Option<(Input, Option<LlmEngineState>)> {

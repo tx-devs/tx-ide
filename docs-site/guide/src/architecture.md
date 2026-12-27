@@ -246,8 +246,8 @@ and never per refresh tick, since the program is kept:
 - when an agent is found exited (by `tx ls`, `tx show`, `tx create` or a screen that refreshes),
   or a session that had already vanished is stopped, and its engine lists `archive`;
 - when a plugin respawns an agent in-process instead of running `tx respawn`;
-- on `tx interrupt` and `tx send`, for an engine whose manifest lists the `interrupt` or the
-  `receive_message` method. No shipped engine does.
+- on `tx interrupt`, for an engine whose manifest lists the `interrupt` method (no shipped engine
+  does), and on `tx send`, for one that lists `receive_message` (every shipped engine does).
 
 The shipped engines, `antigravity`, `claude`, `codex` and `cursor`, run this way, each with a hook entry of its own; so
 do an engine plugin of your own and the stand-in engine of the tests.

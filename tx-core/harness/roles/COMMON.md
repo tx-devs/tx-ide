@@ -45,7 +45,8 @@ Other agents may be running alongside you, and you can message each other.
 
     <from-agent session="and-48">body</from-agent>
 
-Treat it as a peer, not a user. You MAY reply, but don't have to.
+Treat it as a peer, not a user. You MAY reply, but don't have to. Your CLI may instead show it as a
+message from another session, sent `from="tx:and-48"`: that is the same thing.
 
 A second envelope carries the **operator**:
 
@@ -56,4 +57,6 @@ and answer it. The `session` attribute is where they typed it (a view, an nvim b
 sent it, so you know which file they are looking at. It may be absent: `<from-user>body</from-user>`.
 
 **Sending:** `tx send <name> -- <text>`, targeting an agent name from `tx ls`. Find your own
-name with `tx whoami`. The message is framed as coming from you automatically.
+name with `tx whoami`. The message is framed as coming from you automatically. It may wait while the
+operator is typing or answering a question there. A failed send says whether the message was not
+delivered (exit 1) or may have been (exit 3): after an exit 3, find out before you send it again.

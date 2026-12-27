@@ -20,13 +20,12 @@ use crate::agent::Agent;
 use crate::config::CoreConfig;
 use crate::core::TxCore;
 use crate::engine::wire::{
-    Call, Definitions, Interrupted, Launch, Record, Reply, Sender, ToolsReport,
+    Call, Definitions, Interrupted, Launch, Message, Record, Reply, ToolsReport,
 };
 use crate::engine::{
-    DefinitionsRequest, EngineCheck, EngineError, EngineKind, EngineTools, Finding, Input,
-    LaunchPlan, LaunchRequest, LlmEngine, ToolsRequest,
+    DefinitionsRequest, Delivery, EngineCheck, EngineError, EngineKind, EngineTools, Finding,
+    IncomingMessage, Input, LaunchPlan, LaunchRequest, LlmEngine, ToolsRequest,
 };
-use crate::messaging::{EnvelopeSender, build_envelope};
 use crate::state::{LlmEngineChange, LlmEngineHook, LlmEngineState};
 
 /// The role of a traced start: a verb of a plugin, run by `tx` or by a proxy.
@@ -323,9 +322,10 @@ impl Running {
 /// An exchange that breaks (the program cannot start, ends without answering, or says
 /// something that is not a response) is `EngineError::Refused("engine <kind>: <what
 /// happened>")`; the program is then discarded and the next call starts a new one. The
-/// methods that cannot fail (`on_hook`, `receive_message`, `interrupt`, `warnings`, `models`)
-/// fall back to the trait's default, `models` to the manifest's, and say why in one line on
-/// standard error.
+/// methods that cannot fail (`on_hook`, `interrupt`, `warnings`, `models`) fall back to the
+/// trait's default, `models` to the manifest's, and say why in one line on standard error.
+/// `deliver_message` does so only when the program was not started or refused; after a broken
+/// exchange its outcome is unknown.
 pub struct ProcessEngine {
     kind: EngineKind,
     ext_key: String,
@@ -397,22 +397,34 @@ impl ProcessEngine {
         })
     }
 
+    /// Starts the program, unless it runs.
+    fn start_program(&self) -> Result<(), EngineError> {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if running.is_none() {
+            *running = Some(self.spawn().map_err(|what| self.broke(&what))?);
+        }
+        Ok(())
+    }
+
     /// One call: the request written, the response read and taken apart.
     fn ask<T: DeserializeOwned>(&self, call: &Call) -> Result<T, EngineError> {
+        self.converse(call)?.into()
+    }
+
+    /// The request written and the response read; an error when the exchange broke.
+    fn converse<T: DeserializeOwned>(&self, call: &Call) -> Result<Reply<T>, EngineError> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.exchange(&mut running, call) {
-            Ok(reply) => reply.into(),
-            Err(what) => {
-                // The program is no longer in step with its caller: the next call starts anew.
-                if let Some(broken) = running.take() {
-                    broken.stop(Duration::ZERO);
-                }
-                Err(EngineError::Refused(format!(
-                    "engine {}: {what}",
-                    self.kind
-                )))
+        self.exchange(&mut running, call).map_err(|what| {
+            // The program is no longer in step with its caller: the next call starts anew.
+            if let Some(broken) = running.take() {
+                broken.stop(Duration::ZERO);
             }
-        }
+            self.broke(&what)
+        })
+    }
+
+    fn broke(&self, what: &str) -> EngineError {
+        EngineError::Refused(format!("engine {}: {what}", self.kind))
     }
 
     /// The exchange itself; what happened, when it broke.
@@ -532,19 +544,25 @@ impl LlmEngine for ProcessEngine {
         })
     }
 
-    fn receive_message(&self, sender: &EnvelopeSender<'_>, text: &str) -> Input {
-        let default = || Input::line(build_envelope(sender, text));
+    /// The program may have delivered the message before it broke, so only a program that was
+    /// never asked, or that refused, falls back to typing the default envelope.
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        let default = || Delivery::Type(self.receive_message(&message.sender, message.text));
         if !self.implements(EngineMethod::ReceiveMessage) {
             return default();
         }
-        self.ask(&Call::ReceiveMessage {
-            sender: Sender::from(sender),
-            text: text.to_owned(),
-        })
-        .unwrap_or_else(|error| {
+        if let Err(error) = self.start_program() {
             complain(&error);
-            default()
-        })
+            return default();
+        }
+        match self.converse(&Call::ReceiveMessage(Box::new(Message::from(message)))) {
+            Ok(Reply::Ok(delivery)) => delivery,
+            Ok(Reply::Error(failure)) => {
+                complain(&failure.into());
+                default()
+            }
+            Err(error) => Delivery::unknown(error.to_string()),
+        }
     }
 
     fn interrupt(&self, session: &Agent) -> Option<(Input, Option<LlmEngineState>)> {
@@ -609,10 +627,7 @@ impl LlmEngine for ProcessEngine {
     /// Starts the program, unless it runs. One that cannot start is the business of the call
     /// that then needs it.
     fn warm(&self) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if running.is_none() {
-            *running = self.spawn().ok();
-        }
+        let _ = self.start_program();
     }
 
     fn reports_when_ready(&self) -> bool {
@@ -742,6 +757,7 @@ mod tests {
     use super::*;
     use crate::config::Directories;
     use crate::engine::Key;
+    use crate::messaging::EnvelopeSender;
     use crate::plugin::PluginStatus;
     use crate::plugin::manifest::ManifestProgram;
     use crate::profile::Profile;
@@ -940,6 +956,22 @@ done"#;
         }
     }
 
+    const USER: EnvelopeSender<'static> = EnvelopeSender::User { via: None };
+
+    fn message<'a>(
+        session: &'a Agent,
+        sender: EnvelopeSender<'a>,
+        text: &'a str,
+    ) -> IncomingMessage<'a> {
+        IncomingMessage {
+            session,
+            id: "m1",
+            sender,
+            text,
+            screen: "> ",
+        }
+    }
+
     fn session() -> Agent {
         Agent::from_json(
             r#"{"version":2,"id":"a1","name":"worker","engine":"fake","working_directory":"/w","roles":[],"state":"working","created_at":1.0,"last_modified_at":1.0,"tags":[]}"#,
@@ -997,11 +1029,15 @@ done"#;
         engine.archive(&session, Path::new("/archive")).unwrap();
         assert!(engine.restore(&session, Path::new("/archive")).unwrap());
         assert_eq!(
-            engine.receive_message(&EnvelopeSender::Agent { name: "lead" }, "status?"),
-            Input::Text {
+            engine.deliver_message(&message(
+                &session,
+                EnvelopeSender::Agent { name: "lead" },
+                "status?"
+            )),
+            Delivery::Type(Input::Text {
                 text: "framed".to_owned(),
                 submit: false
-            }
+            })
         );
         assert_eq!(
             engine.interrupt(&session),
@@ -1039,7 +1075,13 @@ done"#;
         assert_eq!(calls[6]["params"]["archive_directory"], "/archive");
         assert_eq!(
             calls[8]["params"],
-            json!({"sender": {"agent": {"name": "lead"}}, "text": "status?"})
+            json!({
+                "session": calls[0]["params"]["session"],
+                "id": "m1",
+                "sender": {"agent": {"name": "lead"}},
+                "text": "status?",
+                "screen": "> "
+            })
         );
         assert_eq!(
             std::fs::read_to_string(fixture.trace()).unwrap(),
@@ -1063,8 +1105,8 @@ done"#;
         engine.archive(&session, Path::new("/archive")).unwrap();
         assert!(!engine.restore(&session, Path::new("/archive")).unwrap());
         assert_eq!(
-            engine.receive_message(&EnvelopeSender::User { via: None }, "hi"),
-            Input::line("<from-user>hi</from-user>")
+            engine.deliver_message(&message(&session, USER, "hi")),
+            Delivery::Type(Input::line("<from-user>hi</from-user>"))
         );
         assert_eq!(engine.interrupt(&session), None);
         // The conversation is the two reserved keys of the engine's data.
@@ -1234,10 +1276,33 @@ while IFS= read -r line; do echo '{"ok":{}}'; done"#,
         );
         let every = fixture.engine(&Fixture::section(&EVERY_METHOD));
         assert_eq!(
-            every.receive_message(&EnvelopeSender::User { via: None }, "hi"),
-            Input::line("<from-user>hi</from-user>")
+            every.deliver_message(&message(&session(), USER, "hi")),
+            Delivery::unknown("engine fake: the engine exited without answering receive_message"),
+            "it may have delivered the message first"
         );
         assert_eq!(every.interrupt(&session()), None);
+    }
+
+    #[test]
+    fn a_message_the_program_never_took_is_typed() {
+        let typed = Delivery::Type(Input::line("<from-user>hi</from-user>"));
+        let refusing = Fixture::new(
+            r#"while IFS= read -r line; do echo '{"error":{"kind":"refused","message":"what?"}}'; done"#,
+        );
+        let section = Fixture::section(&[EngineMethod::ReceiveMessage]);
+        assert_eq!(
+            refusing
+                .engine(&section)
+                .deliver_message(&message(&session(), USER, "hi")),
+            typed
+        );
+        let gone = Fixture::new("");
+        std::fs::remove_file(gone.plugin().join("bin/engine")).unwrap();
+        assert_eq!(
+            gone.engine(&section)
+                .deliver_message(&message(&session(), USER, "hi")),
+            typed
+        );
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use crate::agent::{Agent, AgentId, DefinitionChoice, validate_name};
 use crate::config::{AGENTS_DIR, CoreConfig};
 use crate::engine::{
-    Conversation, EngineError, EngineKind, EngineRegistry, Input, LaunchRequest, LlmEngine,
-    apply_workspace,
+    Conversation, Delivery, EngineError, EngineKind, EngineRegistry, IncomingMessage, Input,
+    LaunchRequest, LlmEngine, apply_workspace,
 };
 use crate::error::CoreError;
 use crate::events::{Event, EventLog, EventSink, EventType, now};
@@ -295,11 +295,15 @@ impl Default for Sender {
 }
 
 /// Default time a peer-agent `tx send` waits for a recipient's running shell command to finish
-/// before delivering anyway.
+/// before typing the message anyway.
 pub const DEFAULT_SHELL_WAIT: Duration = Duration::from_secs(120);
 /// Default time `tx send` waits for a newly created or forked recipient to take input before
 /// failing.
 pub const DEFAULT_START_WAIT: Duration = Duration::from_secs(30);
+/// Default time a peer-agent `tx send` waits while the recipient's engine holds the message,
+/// before failing: short enough that a sender hears the outcome within the two minutes its own
+/// shell command usually has.
+pub const DEFAULT_HOLD_WAIT: Duration = Duration::from_secs(90);
 const SEND_WAIT_POLL: Duration = Duration::from_millis(200);
 
 /// The default sender is the user, with nothing saying where from, and nothing is waited for.
@@ -313,9 +317,25 @@ pub struct SendOptions {
     /// `DEFAULT_START_WAIT`.
     pub start_wait: Duration,
     /// Maximum duration to wait for a running shell command on the recipient to finish before
-    /// delivering. `None` delivers immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
+    /// typing the message; an engine that delivers by itself does not wait for one. `None` types
+    /// it immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
     /// peer-agent sends (`Sender::Agent`, `Sender::RemoteAgent`) and `None` for operator sends.
     pub shell_wait: Option<Duration>,
+    /// Maximum duration to wait while the recipient's engine holds the message
+    /// ([`Delivery::Hold`]) before failing with [`CoreError::NotDelivered`]; zero fails at once.
+    /// A message that may wait goes after those already waiting for the recipient. Defaults to
+    /// `DEFAULT_HOLD_WAIT` for peer-agent sends and zero for operator sends.
+    pub hold_wait: Duration,
+}
+
+/// What came of handing a message to the recipient's engine once.
+enum Attempt {
+    Delivered(DeliveryReceipt),
+    /// Core is to type it, once the recipient's shell command has finished.
+    ShellRunning,
+    Held {
+        reason: String,
+    },
 }
 
 impl SendOptions {
@@ -332,18 +352,26 @@ impl SendOptions {
         self.shell_wait = wait;
         self
     }
+
+    pub fn hold_wait(mut self, wait: Duration) -> Self {
+        self.hold_wait = wait;
+        self
+    }
 }
 
 impl From<Sender> for SendOptions {
     fn from(sender: Sender) -> Self {
-        let shell_wait = match &sender {
-            Sender::User { .. } => None,
-            Sender::Agent { .. } | Sender::RemoteAgent { .. } => Some(DEFAULT_SHELL_WAIT),
+        let (shell_wait, hold_wait) = match &sender {
+            Sender::User { .. } => (None, Duration::ZERO),
+            Sender::Agent { .. } | Sender::RemoteAgent { .. } => {
+                (Some(DEFAULT_SHELL_WAIT), DEFAULT_HOLD_WAIT)
+            }
         };
         Self {
             sender,
             start_wait: DEFAULT_START_WAIT,
             shell_wait,
+            hold_wait,
         }
     }
 }
@@ -1490,15 +1518,6 @@ impl TxCore {
         })
     }
 
-    /// The recipient's engine says what to type for a message when it is registered here; an
-    /// agent whose engine this core does not know gets the default envelope, submitted.
-    fn input_for(&self, recipient: &Agent, sender: &EnvelopeSender<'_>, text: &str) -> Input {
-        match self.engines.get(recipient.engine) {
-            Some(adapter) => adapter.receive_message(sender, text),
-            None => Input::line(build_envelope(sender, text)),
-        }
-    }
-
     /// Aborts the agent's running turn with its engine's `interrupt` input, and applies the
     /// state the engine says the agent is in afterwards (an aborted turn fires no end-of-turn
     /// hook on Claude), with its `StateChanged`, as for a hook. `NotRunning` when the record or
@@ -1601,46 +1620,101 @@ impl TxCore {
             EnvelopeSender::User { via: Some(via) } => format!("from user via {via}"),
             EnvelopeSender::Agent { name } => format!("from {name}"),
         };
+        let place = (!opts.hold_wait.is_zero())
+            .then(|| self.locks.queue(to))
+            .transpose()
+            .map_err(CoreError::Lock)?;
         self.wait_for_first_start(to, opts.start_wait)?;
-        if let Some(wait_limit) = opts.shell_wait {
-            let deadline = Instant::now() + wait_limit;
-            loop {
-                let recipient = self.get_agent(to)?;
-                if recipient.state == LlmEngineState::Ended {
-                    return Err(CoreError::NotRunning(to.clone()));
-                }
-                if !recipient.has_running_shell() {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                std::thread::sleep(SEND_WAIT_POLL.min(remaining));
+        if let Some(place) = &place {
+            // Bounded: whoever is ahead gives up its place at the latest when its own time is up.
+            while !place.is_first().map_err(CoreError::Lock)? {
+                std::thread::sleep(SEND_WAIT_POLL);
             }
         }
-        let (receipt, sent) = {
-            let _session = self.locks.agent(to).map_err(CoreError::Lock)?;
-            let recipient = self.get_agent(to)?;
-            if recipient.state == LlmEngineState::Ended {
-                return Err(CoreError::NotRunning(to.clone()));
+        let recipient = self.get_agent(to)?;
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let shell_deadline = opts.shell_wait.map(|limit| Instant::now() + limit);
+        let mut hold_deadline = None;
+        let receipt = loop {
+            let waits_for_shell = shell_deadline.is_some_and(|deadline| Instant::now() < deadline);
+            match self.attempt_delivery(to, &message_id, envelope_sender, text, waits_for_shell)? {
+                Attempt::Delivered(receipt) => break receipt,
+                Attempt::ShellRunning => {}
+                Attempt::Held { reason } => {
+                    let deadline =
+                        *hold_deadline.get_or_insert_with(|| Instant::now() + opts.hold_wait);
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::NotDelivered {
+                            recipient: to.clone(),
+                            reason,
+                        });
+                    }
+                }
             }
-            let live = self.live_or_not_running(to)?;
-            let input = self.input_for(&recipient, &envelope_sender, text);
-            deliver(&self.tmux, &live.pane_target, &input, DELIVERY_PAUSE)?;
-            let submitted_at = now();
-            let sent = event(EventType::MessageSent, &recipient, from, detail);
-            (
-                DeliveryReceipt {
-                    recipient: to.clone(),
-                    pane: live.pane_target,
-                    submitted_at,
-                },
-                sent,
-            )
+            std::thread::sleep(SEND_WAIT_POLL);
         };
-        self.emit(vec![sent]);
+        self.emit(vec![event(
+            EventType::MessageSent,
+            &recipient,
+            from,
+            detail,
+        )]);
         Ok(receipt)
+    }
+
+    /// Hands the message to the recipient's engine and does what it answers, under the
+    /// recipient's lock. An agent whose engine this core does not know is typed the default
+    /// envelope. With `waits_for_shell`, nothing is typed while the recipient runs a shell
+    /// command; an engine that delivers by itself does not wait for one.
+    fn attempt_delivery(
+        &self,
+        to: &AgentId,
+        message_id: &str,
+        sender: EnvelopeSender<'_>,
+        text: &str,
+        waits_for_shell: bool,
+    ) -> Result<Attempt, CoreError> {
+        let _session = self.locks.agent(to).map_err(CoreError::Lock)?;
+        let recipient = self.get_agent(to)?;
+        if recipient.state == LlmEngineState::Ended {
+            return Err(CoreError::NotRunning(to.clone()));
+        }
+        let pane = self.live_or_not_running(to)?.pane_target;
+        let delivery = match self.engines.get(recipient.engine) {
+            Some(engine) => engine.deliver_message(&IncomingMessage {
+                session: &recipient,
+                id: message_id,
+                sender,
+                text,
+                screen: &self.tmux.screen(&pane)?,
+            }),
+            None => Delivery::Type(Input::line(build_envelope(&sender, text))),
+        };
+        match delivery {
+            Delivery::Type(_) if waits_for_shell && recipient.has_running_shell() => {
+                return Ok(Attempt::ShellRunning);
+            }
+            Delivery::Type(input) => deliver(&self.tmux, &pane, &input, DELIVERY_PAUSE)?,
+            Delivery::Delivered => {}
+            Delivery::Hold { reason } => return Ok(Attempt::Held { reason }),
+            Delivery::NotDelivered { reason } => {
+                return Err(CoreError::NotDelivered {
+                    recipient: to.clone(),
+                    reason,
+                });
+            }
+            Delivery::Unknown { reason } => {
+                return Err(CoreError::DeliveryUnknown {
+                    recipient: to.clone(),
+                    reason,
+                });
+            }
+        }
+        Ok(Attempt::Delivered(DeliveryReceipt {
+            recipient: to.clone(),
+            pane,
+            submitted_at: now(),
+        }))
     }
 
     /// Returns once the recipient can be typed to: at once, unless it is in its first start and

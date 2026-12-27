@@ -18,7 +18,7 @@
 //! | `prepare` | `session` | `null` |
 //! | `archive` | `session`, `archive_directory` | `null` |
 //! | `restore` | `session`, `archive_directory` | `true` or `false` |
-//! | `receive_message` | `sender`, `text` | an [`Input`] |
+//! | `receive_message` | `session`, `id`, `sender`, `text`, `screen` ([`Message`]) | a [`Delivery`](super::Delivery): an [`Input`], or what became of the message |
 //! | `interrupt` | `session` | `null`, or an [`Interrupted`] |
 //! | `warnings` | `agents`, `skills`, `cache` ([`Definitions`]) | a list of [`Finding`](super::Finding)s |
 //! | `check` | `agents`, `skills`, `cache` | an [`EngineCheck`](super::EngineCheck) |
@@ -36,7 +36,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{AgentSummary, DefinitionsRequest, EngineError, EngineTools, Input, LaunchRequest};
+use super::{
+    AgentSummary, DefinitionsRequest, EngineError, EngineTools, IncomingMessage, Input,
+    LaunchRequest,
+};
 use crate::agent::{Agent, RecordOut};
 use crate::harness::McpServer;
 use crate::messaging::EnvelopeSender;
@@ -78,10 +81,7 @@ pub enum Call {
         session: Record,
         archive_directory: PathBuf,
     },
-    ReceiveMessage {
-        sender: Sender,
-        text: String,
-    },
+    ReceiveMessage(Box<Message>),
     Interrupt {
         session: Record,
     },
@@ -106,7 +106,7 @@ impl Call {
             Call::Prepare { .. } => "prepare",
             Call::Archive { .. } => "archive",
             Call::Restore { .. } => "restore",
-            Call::ReceiveMessage { .. } => "receive_message",
+            Call::ReceiveMessage(_) => "receive_message",
             Call::Interrupt { .. } => "interrupt",
             Call::Warnings(_) => "warnings",
             Call::Check(_) => "check",
@@ -267,6 +267,41 @@ impl From<&EnvelopeSender<'_>> for Sender {
     }
 }
 
+/// An [`IncomingMessage`] that owns what it names, the params of `receive_message`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub session: Record,
+    pub id: String,
+    pub sender: Sender,
+    pub text: String,
+    pub screen: String,
+}
+
+impl Message {
+    /// The message, as an engine's `deliver_message` takes it.
+    pub fn incoming(&self) -> IncomingMessage<'_> {
+        IncomingMessage {
+            session: &self.session.0,
+            id: &self.id,
+            sender: self.sender.envelope(),
+            text: &self.text,
+            screen: &self.screen,
+        }
+    }
+}
+
+impl From<&IncomingMessage<'_>> for Message {
+    fn from(message: &IncomingMessage<'_>) -> Self {
+        Self {
+            session: Record(message.session.clone()),
+            id: message.id.to_owned(),
+            sender: Sender::from(&message.sender),
+            text: message.text.to_owned(),
+            screen: message.screen.to_owned(),
+        }
+    }
+}
+
 /// What an engine that can abort a turn answers to `interrupt`: what to type, and the state the
 /// agent is in once it landed (`null`: say nothing, a hook will).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,7 +438,7 @@ impl From<ToolsReport> for EngineTools {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{EngineCheck, Finding, Key, LaunchPlan, WorkspaceAction};
+    use crate::engine::{Delivery, EngineCheck, Finding, Key, LaunchPlan, WorkspaceAction};
     use crate::state::{LlmEngineChange, WaitingOn};
     use serde_json::json;
 
@@ -462,12 +497,15 @@ mod tests {
                 session: session(),
                 archive_directory: "/d/agents/a1/archive".into(),
             },
-            Call::ReceiveMessage {
+            Call::ReceiveMessage(Box::new(Message {
+                session: session(),
+                id: "m1".to_owned(),
                 sender: Sender::Agent {
                     name: "lead".to_owned(),
                 },
                 text: "status?".to_owned(),
-            },
+                screen: "> ".to_owned(),
+            })),
             Call::Interrupt { session: session() },
             Call::Warnings(definitions()),
             Call::Check(definitions()),
@@ -559,11 +597,16 @@ mod tests {
             )
         );
         assert_eq!(
-            written(&Call::ReceiveMessage {
+            written(&Call::ReceiveMessage(Box::new(Message {
+                session: session(),
+                id: "m1".to_owned(),
                 sender: Sender::User { via: None },
                 text: "hi".to_owned(),
-            }),
-            r#"{"method":"receive_message","params":{"sender":{"user":{"via":null}},"text":"hi"}}"#
+                screen: "> ".to_owned(),
+            }))),
+            format!(
+                r#"{{"method":"receive_message","params":{{"session":{SESSION},"id":"m1","sender":{{"user":{{"via":null}}}},"text":"hi","screen":"> "}}}}"#
+            )
         );
     }
 
@@ -612,6 +655,35 @@ mod tests {
             error.to_string().starts_with("unknown variant `reload`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_answer_to_a_message_is_an_input_as_ever_or_what_became_of_it() {
+        for (text, delivery) in [
+            (
+                r#"{"text":{"text":"hi","submit":true}}"#,
+                Delivery::Type(Input::line("hi")),
+            ),
+            (r#"{"key":"Enter"}"#, Delivery::Type(Input::Key(Key::Enter))),
+            (
+                r#"{"hold":{"reason":"a draft"}}"#,
+                Delivery::hold("a draft"),
+            ),
+            (r#""delivered""#, Delivery::Delivered),
+            (
+                r#"{"not_delivered":{"reason":"full"}}"#,
+                Delivery::NotDelivered {
+                    reason: "full".to_owned(),
+                },
+            ),
+            (
+                r#"{"unknown":{"reason":"no answer"}}"#,
+                Delivery::unknown("no answer"),
+            ),
+        ] {
+            assert_eq!(written(&delivery), text);
+            assert_eq!(serde_json::from_str::<Delivery>(text).unwrap(), delivery);
+        }
     }
 
     #[test]

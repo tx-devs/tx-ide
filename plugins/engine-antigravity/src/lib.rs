@@ -59,12 +59,14 @@ use tx_core::engine::{
 };
 use tx_core::harness::{McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
-    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, WorkspaceAction,
-    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, Delivery, ENGINE_ARGS_OPTION, EngineError, EngineKind, IncomingMessage, Input, Key,
+    LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState,
+    WaitingOn, WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const AGY_BIN: &str = "agy";
+/// What Agy's input line starts with.
+const INPUT_PROMPT: char = '>';
 /// The kind this engine provides.
 pub const KIND: EngineKind = EngineKind::ANTIGRAVITY;
 /// The `ext` key this engine owns.
@@ -1171,6 +1173,10 @@ impl LlmEngine for AntigravityAdapter {
         Ok(plan)
     }
 
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        message.typed_when_free(INPUT_PROMPT)
+    }
+
     /// Escape, as the status line says ("esc to cancel"); agy fires no hook for it and lands at
     /// an empty prompt.
     fn interrupt(&self, _: &Agent) -> Option<(Input, Option<LlmEngineState>)> {
@@ -1869,6 +1875,28 @@ mod tests {
             ext,
             other: serde_json::Map::new(),
         }
+    }
+
+    #[test]
+    fn an_agents_message_waits_while_the_input_line_holds_a_draft() {
+        let session = session(LlmEngineState::Idle, Value::Null);
+        let answer = |screen| {
+            adapter().deliver_message(&IncomingMessage {
+                session: &session,
+                id: "m1",
+                sender: tx_core::EnvelopeSender::Agent { name: "peer" },
+                text: "hi",
+                screen,
+            })
+        };
+        assert_eq!(
+            answer("\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits auto-approved\x1b[39m"),
+            Delivery::Type(Input::line("<from-agent session=\"peer\">hi</from-agent>"))
+        );
+        assert!(matches!(
+            answer("\x1b[94m>\x1b[39m half a draft"),
+            Delivery::Hold { .. }
+        ));
     }
 
     fn hook(name: &str, payload: Value) -> LlmEngineHook {

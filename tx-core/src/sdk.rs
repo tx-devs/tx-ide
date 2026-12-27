@@ -29,6 +29,10 @@ pub const RETIRE_ENV: &str = "TX_PLUGIN_RETIRE";
 /// to be respawned.
 pub const RESPAWN_LINE: &str = "tx-update: respawn-agents";
 
+/// The exit code of `tx send` and `tx remote send` when it cannot be told whether the message
+/// was delivered.
+pub const DELIVERY_UNKNOWN: u8 = 3;
+
 /// The entries of a plugin program that are not verbs.
 const PROBE: &str = "--tx-probe";
 const UPDATE: &str = "--tx-update";

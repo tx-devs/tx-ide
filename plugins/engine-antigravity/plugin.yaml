@@ -9,7 +9,7 @@ engine:
   bin: tx-engine-antigravity
   args: [--tx-engine]
   hook: { bin: tx-engine-antigravity, args: [--tx-hook] }
-  methods: [archive, restore, check]
+  methods: [archive, restore, receive_message, check]
   interrupt: { key: Escape, state: idle }
   reports_when_ready: true
   notes:

@@ -455,6 +455,18 @@ impl Tmux {
         .map(drop)
     }
 
+    /// What the pane shows now, its colours as escape sequences. A pane in copy mode is read as
+    /// if it were not.
+    pub fn screen(&self, pane: &str) -> Result<String, TmuxError> {
+        self.run(&[
+            "capture-pane".into(),
+            "-p".into(),
+            "-e".into(),
+            "-t".into(),
+            pane.into(),
+        ])
+    }
+
     /// The only liveness signal. No server (or one quitting) → an empty table; any other failure →
     /// `InspectionFailed`, never an empty table.
     pub fn list_live(&self) -> Result<LiveTable, TmuxError> {

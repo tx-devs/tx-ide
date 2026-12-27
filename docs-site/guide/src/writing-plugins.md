@@ -513,7 +513,7 @@ prints the message as the error of the command.
 | `prepare`* | `session` | `null` | before every launch |
 | `archive`* | `session`, `archive_directory` | `null` | after a hook, a stop, an exit |
 | `restore`* | `session`, `archive_directory` | `true` or `false` | respawn |
-| `receive_message`* | `sender`, `text` | an input | send |
+| `receive_message`* | `session`, `id`, `sender`, `text`, `screen` | a delivery | send |
 | `interrupt`* | `session` | `null`, or `{"input", "state"}` | interrupt |
 | `warnings`* | `agents`, `skills`, `cache` | findings | `tx harness check`, `tx create --agent` |
 | `check`* | `agents`, `skills`, `cache` | `{"always_present", "problems", "notes"}` | `tx harness check --engine` |
@@ -548,6 +548,9 @@ The shapes:
   changes nothing.
 - input: `{"text": {"text", "submit"}}` or `{"key": "Escape" | "Enter" | "C-c" | "C-d"}`.
 - `sender`: `{"user": {"via": string | null}}` or `{"agent": {"name"}}`.
+- delivery: an input, for tx to type now; or `{"hold": {"reason"}}`, `"delivered"`,
+  `{"not_delivered": {"reason"}}`, `{"unknown": {"reason"}}`. See
+  [Delivering a message](#delivering-a-message-receive_message).
 
 A reader ignores a key it does not know.
 
@@ -559,6 +562,38 @@ A program that cannot be started, that ends without answering, or whose answer i
 line, fails the command as `engine <kind>: <what happened>`; `tx create` then leaves no record,
 no worktree and no session. That program is discarded and a later call starts a new one.
 `on_hook` cannot fail: it then changes nothing and says why in one line on standard error.
+
+### Delivering a message: `receive_message`
+
+`tx send` asks the engine of the recipient how a message gets in. tx keeps what is the same for
+every engine: the message's `id`, who sent it, the order, how long it may wait, and what the sender
+is told. The engine answers one of:
+
+| answer | what tx does |
+|---|---|
+| an input | types it into the pane, now, or once a running shell command there has finished |
+| `{"hold": {"reason"}}` | asks again every 200 ms, with the same `id` and a fresh `session` and `screen`; after 90 s (`--no-wait`: at once) the send fails, not delivered |
+| `"delivered"` | nothing more: the engine handed the message over itself and saw it arrive |
+| `{"not_delivered": {"reason"}}` | the send fails, not delivered |
+| `{"unknown": {"reason"}}` | the send fails, and says that the message may have arrived |
+
+- `session` is the recipient's record. While the agent waits for the operator (a question, a
+  permission prompt), its `state` is `waiting` and `waiting_on.operator` is `true`.
+- `screen` is what the pane shows, with its colours as escape sequences: enough to see a draft in
+  the input line and tell it from a placeholder.
+- Hold only a message whose `sender` is an agent. The operator's own message is theirs to send.
+- An engine that delivers by itself answers within seconds (tx holds the agent's lock meanwhile)
+  and says `"delivered"` only for a message it saw arrive.
+- An engine that answers only inputs keeps working as it is, and so does one that does not list
+  the method: tx types the standard envelope at once. A program that ends without answering may
+  have delivered the message first, so tx then reports the outcome as unknown and types nothing.
+- A tx older than this contract sends `sender` and `text` alone, and understands only an input:
+  without an `id`, answer one.
+
+On the Rust SDK this is `LlmEngine::deliver_message`, which by default types what
+`receive_message` returns. For a CLI that can only be typed to,
+`message.typed_when_free('>')` is the whole method: it holds an agent's message while the operator
+is asked something or the input line that starts with `>` holds a draft.
 
 ### Hooks
 

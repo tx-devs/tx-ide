@@ -43,12 +43,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_core::engine::{AgentSummary, DefinitionsRequest, EngineCheck, Finding};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
-    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WorkspaceAction, engine_data,
-    hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, Delivery, ENGINE_ARGS_OPTION, EngineError, EngineKind, IncomingMessage, Input, Key,
+    LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState,
+    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const CURSOR_BIN: &str = "cursor-agent";
+/// What Cursor's input line starts with.
+const INPUT_PROMPT: char = '→';
 /// The `ext` key this engine owns.
 pub const EXT_KEY: &str = "cursor";
 pub const CONVERSATION_ID_KEY: &str = "conversation_id";
@@ -395,6 +397,10 @@ impl LlmEngine for CursorAdapter {
             "cursor cannot fork {}: cursor-agent has no fork",
             source.name
         )))
+    }
+
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        message.typed_when_free(INPUT_PROMPT)
     }
 
     /// Ctrl-C once, as the status line says ("ctrl+c to stop"); a second one would exit. The

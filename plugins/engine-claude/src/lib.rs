@@ -36,12 +36,17 @@
 //! `clear`); the data is rewritten only when they differ, so a `/clear` (a new conversation
 //! inside the same process) is what changes it. Other keys of the object survive.
 //!
+//! A message from another agent goes to the session's messaging socket ([`inbox`]), which
+//! `SessionStart` records as `messaging_socket`; without one, and for the operator's own
+//! messages, it is typed. An agent's message is not typed over a draft or an open prompt.
+//!
 //! `archive` keeps a copy of every conversation of a session under core's archive directory:
 //! `<archive>/<conversation id>.jsonl` (the transcript, by offset) and `<archive>/<conversation
 //! id>/` (Claude's sidecar directory of subagent transcripts and tool results, copy-if-absent).
 //! `restore` puts them back where Claude looks when the live transcript is gone (Claude deletes
 //! transcripts older than `cleanupPeriodDays`), so a `--resume` finds its conversation.
 
+pub mod inbox;
 pub mod probe;
 pub mod trust;
 
@@ -56,12 +61,15 @@ use tx_core::engine::{
     ToolsRequest,
 };
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
-    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, SkillProvider, WaitingOn,
-    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact, mirror_tree,
+    Agent, Delivery, ENGINE_ARGS_OPTION, EngineError, EngineKind, EnvelopeSender, IncomingMessage,
+    Input, Key, LaunchPlan, LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook,
+    LlmEngineState, Profile, SkillProvider, WaitingOn, WorkspaceAction, engine_data,
+    hook_shell_command, mirror_file, mirror_file_exact, mirror_tree,
 };
 
 pub const CLAUDE_BIN: &str = "claude";
+/// What Claude's input line starts with.
+const INPUT_PROMPT: char = '❯';
 /// The per-agent plugin carrying the granted skills, relative to the working directory.
 pub const PLUGIN_DIR: &str = ".claude/tx-plugin";
 pub const PLUGIN_MANIFEST: &str = ".claude/tx-plugin/.claude-plugin/plugin.json";
@@ -255,6 +263,9 @@ pub struct ClaudeAdapter {
     /// Claude's JSON config file, where `prepare` marks each worktree trusted; `None` trusts
     /// nothing (tests).
     pub trust_file: Option<PathBuf>,
+    /// The messaging socket of the session this process is a hook of ([`inbox`]); `None` when
+    /// it has none, or would ask the operator about each message.
+    pub messaging_socket: Option<PathBuf>,
 }
 
 /// Under Claude's home: one directory per claude.ai account, each holding its synced skills.
@@ -288,6 +299,7 @@ impl ClaudeAdapter {
             claude_home: claude_home.into(),
             claude_settings: serde_json::Map::new(),
             trust_file: None,
+            messaging_socket: None,
         }
     }
 
@@ -299,6 +311,47 @@ impl ClaudeAdapter {
     pub fn trust_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.trust_file = Some(file.into());
         self
+    }
+
+    pub fn messaging_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.messaging_socket = socket;
+        self
+    }
+
+    /// Whether the sessions launched now take another agent's message without asking.
+    fn accepts_messages(&self) -> bool {
+        self.claude_settings
+            .get(inbox::INBOUND_SETTING)
+            .is_some_and(|value| value == inbox::INBOUND_ACCEPT)
+    }
+
+    /// `current` with the socket of the session that just started, or without the one of the
+    /// process before it; `None` when that changes nothing.
+    fn with_messaging_socket(&self, current: &Value) -> Option<Value> {
+        let socket = self
+            .messaging_socket
+            .as_ref()
+            .map(|path| path.to_string_lossy());
+        let recorded = current.get(inbox::SOCKET_KEY).and_then(Value::as_str);
+        if recorded == socket.as_deref() {
+            return None;
+        }
+        let mut data = current.as_object().cloned().unwrap_or_default();
+        match socket {
+            Some(socket) => data.insert(inbox::SOCKET_KEY.to_owned(), socket.into()),
+            None => data.remove(inbox::SOCKET_KEY),
+        };
+        Some(Value::Object(data))
+    }
+
+    /// The socket another agent's message goes to. A session that is starting has none yet: the
+    /// recorded one is that of the process before it.
+    fn socket_of(&self, session: &Agent) -> Option<PathBuf> {
+        engine_data(self, session)
+            .get(inbox::SOCKET_KEY)
+            .and_then(Value::as_str)
+            .filter(|_| session.state != LlmEngineState::Starting)
+            .map(PathBuf::from)
     }
 
     /// The command line every launch shares after the `args` that name the conversation:
@@ -382,6 +435,10 @@ impl ClaudeAdapter {
         }
         let mut plan = LaunchPlan::new(option(COMMAND_KEY).unwrap_or(CLAUDE_BIN)).args(args);
         plan.engine_data = stored_data;
+        plan = plan.env(
+            inbox::ACCEPTS_VARIABLE,
+            if self.accepts_messages() { "1" } else { "0" },
+        );
         if plugin_skills {
             plan = plan.workspace(WorkspaceAction::Write {
                 path: PLUGIN_MANIFEST.into(),
@@ -587,6 +644,17 @@ impl LlmEngine for ClaudeAdapter {
         Some((Input::Key(Key::Escape), Some(LlmEngineState::Idle)))
     }
 
+    fn deliver_message(&self, message: &IncomingMessage<'_>) -> Delivery {
+        let delivered = match (message.sender, self.socket_of(message.session)) {
+            (EnvelopeSender::Agent { name }, Some(socket)) => {
+                let (transcript, _) = self.live_paths(message.session);
+                inbox::deliver(&socket, &transcript, message.id, name, message.text)
+            }
+            _ => None,
+        };
+        delivered.unwrap_or_else(|| message.typed_when_free(INPUT_PROMPT))
+    }
+
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
         let field = |key: &str| hook.payload.get(key).and_then(Value::as_str);
         let current = engine_data(self, session);
@@ -597,7 +665,10 @@ impl LlmEngine for ClaudeAdapter {
             "SessionStart" => {
                 let updated = clear_active_shells(current);
                 let base = updated.as_ref().unwrap_or(current);
-                let engine_data = conversation_started(base, &hook.payload).or(updated);
+                let started = conversation_started(base, &hook.payload).or(updated);
+                let engine_data = self
+                    .with_messaging_socket(started.as_ref().unwrap_or(current))
+                    .or(started);
                 LlmEngineChange {
                     engine_data,
                     ..LlmEngineChange::idle()
@@ -1197,7 +1268,8 @@ impl tx_core::Plugin for ClaudePlugin {
         r.engine(Box::new(
             ClaudeAdapter::new(claude_home_from_env())
                 .claude_settings(settings.claude_settings)
-                .trust_file(claude_config_file_from_env()),
+                .trust_file(claude_config_file_from_env())
+                .messaging_socket(inbox::socket_from_env()),
         ));
         Ok(())
     }
@@ -1649,7 +1721,10 @@ mod tests {
             .unwrap();
         assert_eq!(plan.program, "claude");
         assert_eq!(plan.args, with_tail(&["--session-id", &id]));
-        assert!(plan.env.is_empty());
+        assert_eq!(
+            plan.env,
+            [(inbox::ACCEPTS_VARIABLE.to_owned(), "0".to_owned())]
+        );
         assert!(plan.workspace.is_empty());
         let transcript = format!("/h/projects/{}/{id}.jsonl", munge(&cwd.to_string_lossy()));
         assert_eq!(
@@ -2155,10 +2230,88 @@ mod tests {
             adapter().interrupt(&session),
             Some((Input::Key(Key::Escape), Some(LlmEngineState::Idle)))
         );
+    }
+
+    #[test]
+    fn a_launch_says_whether_the_session_accepts_messages() {
+        let (dir, profile) = profile("", &[]);
+        let session = record(dir.path(), serde_json::Value::Null);
+        for (setting, said) in [("accept", "1"), ("hold", "0")] {
+            let mut settings = serde_json::Map::new();
+            settings.insert(inbox::INBOUND_SETTING.to_owned(), setting.into());
+            let plan = adapter()
+                .claude_settings(settings)
+                .resume(&LaunchRequest::new(&session, &profile))
+                .unwrap();
+            assert_eq!(
+                plan.env,
+                [(inbox::ACCEPTS_VARIABLE.to_owned(), said.to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn session_start_records_the_socket_of_the_process_that_started() {
+        let started = |adapter: ClaudeAdapter, data: serde_json::Value| {
+            let session = session(LlmEngineState::Starting, data);
+            adapter
+                .on_hook(&session, &hook("SessionStart", serde_json::json!({})))
+                .engine_data
+        };
+        let with = |socket: &str| adapter().messaging_socket(Some(socket.into()));
+        let data = serde_json::json!({"model": "opus", "messaging_socket": "/s/1.sock"});
+        assert_eq!(started(with("/s/1.sock"), data.clone()), None);
         assert_eq!(
-            adapter().receive_message(&tx_core::EnvelopeSender::Agent { name: "peer" }, "hi"),
-            Input::line("<from-agent session=\"peer\">hi</from-agent>")
+            started(with("/s/2.sock"), data.clone()),
+            Some(serde_json::json!({"model": "opus", "messaging_socket": "/s/2.sock"}))
         );
+        assert_eq!(
+            started(adapter(), data),
+            Some(serde_json::json!({"model": "opus"}))
+        );
+    }
+
+    #[test]
+    fn a_message_is_typed_where_the_socket_is_not_for_it() {
+        let listening = tempfile::tempdir().unwrap();
+        let socket = listening.path().join("c.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let data = serde_json::json!({"messaging_socket": socket});
+        let gone = serde_json::json!({"messaging_socket": "/nowhere/c.sock"});
+        let answer = |state, data: &serde_json::Value, sender, screen| {
+            adapter().deliver_message(&IncomingMessage {
+                session: &session(state, data.clone()),
+                id: "m1",
+                sender,
+                text: "hi",
+                screen,
+            })
+        };
+        let peer = EnvelopeSender::Agent { name: "peer" };
+        let from_peer = Delivery::Type(Input::line("<from-agent session=\"peer\">hi</from-agent>"));
+        assert_eq!(
+            answer(
+                LlmEngineState::Idle,
+                &data,
+                EnvelopeSender::User { via: None },
+                "❯ a draft"
+            ),
+            Delivery::Type(Input::line("<from-user>hi</from-user>")),
+            "the operator's own message must read as theirs"
+        );
+        assert_eq!(
+            answer(LlmEngineState::Starting, &data, peer, "❯\u{a0}"),
+            from_peer,
+            "the socket is that of the process before"
+        );
+        assert_eq!(
+            answer(LlmEngineState::Idle, &gone, peer, "❯\u{a0}"),
+            from_peer
+        );
+        assert!(matches!(
+            answer(LlmEngineState::Idle, &gone, peer, "❯\u{a0}a draft"),
+            Delivery::Hold { .. }
+        ));
     }
 
     #[test]
