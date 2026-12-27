@@ -25,10 +25,17 @@ target() {
   esac
 }
 
-# The tx of a source install: cargo's, or any other on PATH that is not the one installed here.
+# The directory a program lies in, without links.
+directory_of() { (cd "$(dirname "$1")" 2>/dev/null && pwd -P); }
+
+# The tx of a source install: cargo's, wherever cargo put it, or another one on PATH.
 source_install() {
+  if grep -qs '"tx-core ' "$HOME/.local/.crates.toml"; then
+    echo "$bin/tx"
+    return
+  fi
   for found in "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/tx" "$(command -v tx)"; do
-    if [ -e "$found" ] && [ "$found" != "$bin/tx" ]; then
+    if [ -e "$found" ] && [ "$(directory_of "$found")" != "$(directory_of "$bin/tx")" ]; then
       echo "$found"
       return
     fi
@@ -48,8 +55,13 @@ main() {
   if [ -n "$other" ]; then
     stop "$other is already there, from a source install.
 Upgrade that one in its checkout: git pull && ./install --upgrade
-Or replace it: stop your agents, run \`cargo uninstall tx-core tx-harness\`, and run this again.
+Or replace it: stop your agents, run
+\`cargo uninstall --root $(dirname "$(dirname "$other")") tx-core tx-harness\`, and run this again.
 Your config, records and worktrees stay either way."
+  fi
+  if [ -L "$bin/tx" ]; then
+    stop "$bin/tx is a link to $(readlink "$bin/tx"), the tx of an older install.
+Keep it under another name, then run this again: mv $bin/tx $bin/tx-old"
   fi
 
   archive="tx-ide-$target.tar.xz"
@@ -77,13 +89,10 @@ Your config, records and worktrees stay either way."
 
   echo
   echo "tx is installed in $bin."
-  case ":$PATH:" in
-    *":$bin:"*) ;;
-    *)
-      echo "It is not on your PATH yet. Add this line to your shell profile, then open a new terminal:"
-      echo "  export PATH=\"$bin:\$PATH\""
-      ;;
-  esac
+  if ! command -v tx >/dev/null; then
+    echo "It is not on your PATH yet. Add this line to your shell profile, then open a new terminal:"
+    echo "  export PATH=\"$bin:\$PATH\""
+  fi
   echo "Start with: tx ui attach"
   echo "To change tx's own code, clone it and install from source: $repository/blob/main/CONTRIBUTING.md"
 }

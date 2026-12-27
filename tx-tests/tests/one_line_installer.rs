@@ -220,10 +220,7 @@ fn a_source_install_is_left_alone() {
         printed.contains(&cargo_bin.join("tx").display().to_string()),
         "{printed}"
     );
-    assert!(
-        printed.contains("cargo uninstall tx-core tx-harness"),
-        "{printed}"
-    );
+    assert!(printed.contains("cargo uninstall --root"), "{printed}");
 
     std::fs::remove_file(cargo_bin.join("tx")).unwrap();
     let printed = machine.refuses(&format!("{}:{SYSTEM_PATH}", elsewhere.display()));
@@ -231,6 +228,63 @@ fn a_source_install_is_left_alone() {
         printed.contains(&elsewhere.join("tx").display().to_string()),
         "{printed}"
     );
+}
+
+/// `CARGO_INSTALL_ROOT=~/.local` puts cargo's tx exactly where this installer puts its own.
+#[test]
+fn a_source_install_in_the_same_directory_is_left_alone() {
+    let machine = Machine::new();
+    write_program(&machine.installed("tx"), "echo source");
+    let list = machine.home().join(".local/.crates.toml");
+    std::fs::write(
+        &list,
+        "[v1]\n\"tx-core 0.3.1 (path+file:///x)\" = [\"tx\"]\n",
+    )
+    .unwrap();
+    let outcome = machine.install_with_path(SYSTEM_PATH);
+    assert!(
+        !outcome.succeeded && outcome.printed.contains("cargo uninstall --root"),
+        "{}",
+        outcome.printed
+    );
+    assert_eq!(run(&mut Command::new(machine.installed("tx"))), "source\n");
+}
+
+/// The tx from before the Rust one: `~/.local/bin/tx` was a link into its checkout.
+#[test]
+fn the_link_of_the_old_install_is_left_alone() {
+    let machine = Machine::new();
+    let old = machine.home().join("checkout/bin/tx");
+    write_program(&old, "echo old");
+    std::fs::create_dir_all(machine.installed("tx").parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&old, machine.installed("tx")).unwrap();
+    let outcome = machine.install_with_path(SYSTEM_PATH);
+    assert!(
+        !outcome.succeeded && outcome.printed.contains("tx-old"),
+        "{}",
+        outcome.printed
+    );
+    assert!(machine.installed("tx").is_symlink());
+}
+
+#[test]
+fn its_own_tx_is_known_by_another_path_too() {
+    let machine = Machine::new();
+    machine.installs();
+    let linked = machine.directory.path().join("linked-home");
+    std::os::unix::fs::symlink(machine.home(), &linked).unwrap();
+    for bin in [
+        linked.join(".local/bin"),
+        machine.home().join(".local/bin/"),
+    ] {
+        let outcome = machine.install_with_path(&format!("{}:{SYSTEM_PATH}", bin.display()));
+        assert!(outcome.succeeded, "{}", outcome.printed);
+        assert!(
+            !outcome.printed.contains("export PATH"),
+            "{}",
+            outcome.printed
+        );
+    }
 }
 
 #[test]
