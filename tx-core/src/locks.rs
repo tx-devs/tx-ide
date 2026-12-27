@@ -1,6 +1,7 @@
 //! Advisory file locks under `<state>/locks/`: `create.lock` serializes name checks and
 //! `<id>.lock` serializes writes to (and keystrokes into) one session. `std::fs::File::lock`, no
-//! extra dependency. Lock order is always `create.lock` before `<id>.lock`.
+//! extra dependency. Lock order is always `create.lock` before `<id>.lock`. The archive lock, under
+//! an agent's archive directory, is a [`LockGuard`] too.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;

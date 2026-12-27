@@ -455,7 +455,7 @@ fn exited_before_registration(session: &Agent) -> Event {
 }
 
 /// Under an agent's archive directory: the lock one archive holds while it runs.
-pub const ARCHIVE_LOCK: &str = ".archive.lock";
+const ARCHIVE_LOCK: &str = ".archive.lock";
 
 /// The per-session archive lock, taken without waiting: `None` when another archive holds it.
 /// Creates the directory.
@@ -1701,10 +1701,13 @@ mod tests {
         forked.read_exact(&mut [0]).unwrap();
 
         drop(held);
-        let taken_again = archive_lock(dir.path()).unwrap();
+        let taken_again = archive_lock(dir.path());
         let_run.write_all(b"r").unwrap();
         assert!(starting.join().unwrap().success());
-        assert!(taken_again.is_some(), "the released lock still looks held");
+        assert!(
+            taken_again.unwrap().is_some(),
+            "the released lock still looks held"
+        );
     }
 
     #[test]
