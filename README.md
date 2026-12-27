@@ -256,7 +256,7 @@ re-bind keys.
 | `prefix+s` | switch views or local tx instances in a tree (`ui`) |
 | `prefix+S` | refresh pane labels, then `choose-tree` (`labels`) |
 | `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ui`) |
-| `C-u` / `C-d` | page an agent's scrollback (`ui`) |
+| `C-u` / `C-d` | scroll an agent's conversation (`ui`) |
 | `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ui`) |
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 
@@ -279,6 +279,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 | `tx rename TARGET NEW`, `tx tag TARGET [TAG]…` | rename an agent; replace its tags |
 | `tx gc [--older-than 1d] [--dry-run]` | remove configured build outputs from ended agents' worktrees |
 | `tx config [--defaults \| --path \| --minimize]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file; `--minimize`: drop from your file the values equal to tx's defaults, keeping a backup, and list the ones an older install wrote that differ from them |
+| `tx --version` | the version and the git commit it was built from |
 | `tx engines`, `tx plugins [--json]` | list enabled engines; list plugins and their status |
 | `tx harness ls`, `tx harness check [--engine E \| --plugins]` | inspect and validate agent definitions, skills, MCP servers and installed plugins |
 | `tx update [--bundles DIR --binaries DIR [--link]]` | install shipped plugins, run pending update steps, publish resources, reload server |
