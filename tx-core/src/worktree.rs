@@ -87,6 +87,8 @@ impl WorktreeManager {
                 OsStr::new("HEAD"),
             ],
         )?;
+        #[cfg(target_os = "macos")]
+        clone_build_output(starting_directory, &worktree_directory);
         Ok(worktree_directory)
     }
 
@@ -196,6 +198,33 @@ impl WorktreeManager {
 pub fn repository_key(main_checkout: &Path, common_directory: &Path) -> String {
     let digest = sha256_hex(common_directory.as_os_str().as_encoded_bytes());
     format!("{}-{}", repository_slug(main_checkout), &digest[..8])
+}
+
+/// Copies cargo's `target` from the checkout into the new worktree, so that the first build there
+/// reuses the compiled dependencies. APFS shares the blocks until a build rewrites them. The
+/// worktree's sources are newer than the copy, so cargo compiles the workspace's own crates again.
+///
+/// It only ever saves time: where it cannot be done (no checkout, no `target`, another
+/// filesystem) the worktree builds from nothing.
+#[cfg(target_os = "macos")]
+fn clone_build_output(starting_directory: &Path, worktree: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let ignored = ["check-ignore", "--quiet", "target/"].map(OsStr::new);
+    let toplevel = ["rev-parse", "--show-toplevel"].map(OsStr::new);
+    if git(worktree, ignored).is_err() {
+        return;
+    }
+    let Ok(checkout) = git(starting_directory, toplevel) else {
+        return;
+    };
+    let [source, destination] = [Path::new(checkout.trim()), worktree].map(|root| {
+        CString::new(root.join("target").as_os_str().as_bytes())
+            .expect("git reports no path with a NUL")
+    });
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) };
 }
 
 /// Filesystem-safe repository label: `re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-._")`, or
@@ -467,6 +496,76 @@ pub(crate) mod tests {
         manager.remove(&path).unwrap();
         assert!(!path.exists());
         assert_eq!(manager.repository_worktrees(&repo).unwrap(), vec![repo]);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn built_repo(parent: &Path, ignored: &str) -> PathBuf {
+        let repo = git_repo(parent, "r");
+        fs::write(repo.join(".git/info/exclude"), ignored).unwrap();
+        fs::create_dir_all(repo.join("target/debug")).unwrap();
+        fs::write(repo.join("target/debug/built"), "artifact").unwrap();
+        repo
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_worktree_starts_with_a_copy_of_the_checkouts_build_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "/target/\n");
+        let manager = WorktreeManager::new(base.join("wt"));
+
+        let built = manager
+            .create(&repo, "w")
+            .unwrap()
+            .join("target/debug/built");
+
+        assert_eq!(fs::read_to_string(&built).unwrap(), "artifact");
+        fs::write(&built, "rebuilt").unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join("target/debug/built")).unwrap(),
+            "artifact",
+            "the checkout keeps its own"
+        );
+    }
+
+    /// A `target` that git does not ignore is somebody's work: copied, it would show up as the
+    /// agent's own change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_target_git_does_not_ignore_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = built_repo(&base, "");
+
+        let worktree = WorktreeManager::new(base.join("wt"))
+            .create(&repo, "w")
+            .unwrap();
+
+        assert!(!worktree.join("target").exists());
+    }
+
+    /// Nothing to copy from is no reason to fail: a bare repository has no checkout.
+    #[test]
+    fn a_bare_repository_gets_a_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = git_repo(&base, "r");
+        let bare = base.join("bare.git");
+        git(
+            &base,
+            ["clone", "-q", "--bare"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain([repo.as_os_str(), bare.as_os_str()]),
+        )
+        .unwrap();
+
+        let worktree = WorktreeManager::new(base.join("wt"))
+            .create(&bare, "w")
+            .unwrap();
+
+        assert!(worktree.join("f").exists());
     }
 
     #[test]
