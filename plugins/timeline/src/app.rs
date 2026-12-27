@@ -1273,7 +1273,11 @@ impl App {
             return;
         };
         let carried = shifted(&self.carried_lanes(&outline, &on_screen), new_level);
-        if let Some(&(too_deep, _)) = carried.iter().find(|&&(_, level)| level > MAX_LEVEL) {
+        let (within_limit, past_limit): (Vec<_>, Vec<_>) =
+            carried.iter().partition(|&&(_, level)| level <= MAX_LEVEL);
+        if new_level > row.level
+            && let Some(&(too_deep, _)) = past_limit.first()
+        {
             self.notice = Some(format!(
                 "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
                 self.outline_name(too_deep)
@@ -1283,7 +1287,9 @@ impl App {
 
         let order = self.order_after_level_change(&outline, &on_screen, &carried);
         self.store_levels(&self.levels_from_spawners(&on_screen, &carried));
-        self.store_levels(&carried);
+        // One still past the limit after an outdent keeps following its spawner: a stored level
+        // would put it beside that spawner for good.
+        self.store_levels(&within_limit);
         // A session spawned after the order was saved takes its place from the levels around it:
         // save it where it is, or the new levels would move it.
         let group_key = &self.payload.groups[outline.group].key;
@@ -2973,6 +2979,50 @@ mod tests {
         let mut app = app_with(world);
         app.set_for_run("hide_ended", true.into());
         app
+    }
+
+    #[test]
+    fn outdent_is_not_refused_for_hidden_sessions_past_the_depth_limit() {
+        let mut app = spawned_app(&[
+            ("a", "one", true),
+            ("b", "a", true),
+            ("c", "b", false),
+            ("d", "c", false),
+        ]);
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 3");
+        press_on(&mut app, "b", "H");
+        assert_eq!(app.notice, None);
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 2, c 3, d 3");
+
+        app.set_for_run("hide_ended", true.into());
+        press_on(&mut app, "b", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 1, c 2, d 3");
+    }
+
+    #[test]
+    fn outdent_is_not_refused_for_sessions_past_the_depth_limit_hidden_by_a_search() {
+        let mut app = spawned_app(&[
+            ("a-hit", "one", true),
+            ("b-hit", "a-hit", true),
+            ("c", "b-hit", true),
+            ("d", "c", true),
+        ]);
+        app.identity.set_level("sid-a-hit", 2);
+        app.payload.lanes[0].name = "one-hit".into();
+        app.search = "hit".into();
+        assert_eq!(alpha_on_screen(&app), "one-hit 1, a-hit 2, b-hit 3");
+        press_on(&mut app, "b-hit", "HH");
+        assert_eq!(app.notice, None);
+        assert_eq!(alpha_on_screen(&app), "one-hit 1, a-hit 2, b-hit 1");
+        app.search.clear();
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one-hit 1, a-hit 2, b-hit 1, c 2, d 3"
+        );
     }
 
     #[test]
