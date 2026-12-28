@@ -124,12 +124,20 @@ fn stand_ins(home: &Path) {
 
 /// What a real run printed in a home [`stand_ins`] prepared; it must succeed.
 fn real_run(home: &Path) -> String {
+    typed_run(home, &["--yes"], "")
+}
+
+/// [`real_run`] with these flags, and `typed` waiting on its input.
+fn typed_run(home: &Path, flags: &[&str], typed: &str) -> String {
+    let input = home.join("typed");
+    std::fs::write(&input, typed).unwrap();
     let mut path = home.join("stand-ins").into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap());
     let output = Command::new("bash")
         .arg(script())
-        .arg("--yes")
+        .args(flags)
+        .stdin(std::fs::File::open(&input).unwrap())
         .env_clear()
         .env("PATH", path)
         .env("HOME", home)
@@ -351,59 +359,30 @@ fn a_list_of_plugins_is_named_as_given() {
     assert!(output.contains(" --plugins setup,not-a-bundle"), "{output}");
 }
 
-/// Step 6 reads the `needs` of the selected plugins' manifests, in both ways of writing a list,
-/// and names each program that `PATH` does not have with the plugin that needs it.
+/// Step 6 is `tx setup --check`'s. `--yes` answers the installer's questions, not whether to
+/// install more programs, and an upgrade asks nothing.
 #[test]
-fn the_programs_the_selected_plugins_need_are_looked_up() {
+fn the_check_for_missing_programs_asks_only_in_a_plain_run() {
     if !tools() {
         return;
     }
     let home = home();
-    // A checkout of its own: the script, and three bundles.
-    let checkout = home.path().join("checkout");
-    for (id, needs) in [
-        ("flow", "needs: [sh, tx-no-such-program-a]   # a comment\n"),
-        (
-            "block",
-            "needs:\n  - tx-no-such-program-b\n  - \"sh\"\nrequires: [flow]\n",
-        ),
-        ("other", "needs: [tx-no-such-program-c]\n"),
-    ] {
-        let bundle = checkout.join("plugins").join(id);
-        std::fs::create_dir_all(&bundle).unwrap();
-        std::fs::write(
-            bundle.join("plugin.yaml"),
-            format!("api: 1\nid: {id}\ndescription: The {id} plugin.\ntier: core\n{needs}"),
-        )
-        .unwrap();
+    stand_ins(home.path());
+    let setup = home.path().join("target/release/tx-setup");
+    let script = std::fs::read_to_string(&setup).unwrap();
+    let check = "[ \"$1\" = --check ] && { read -r answer; echo \"asked:$answer.\"; exit; }\n";
+    std::fs::write(
+        &setup,
+        script.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{check}"), 1),
+    )
+    .unwrap();
+
+    for flag in ["--yes", "--upgrade"] {
+        let output = typed_run(home.path(), &[flag], "typed\n");
+        assert!(output.contains("asked:."), "{flag}: {output}");
     }
-    let copy = checkout.join("install");
-    std::fs::copy(script(), &copy).unwrap();
-
-    let run = install_at(
-        &copy,
-        home.path(),
-        &["--dry-run", "--plugins", "flow,block"],
-    );
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    let output = run.stdout;
-    assert!(
-        reported(&output, "tx-no-such-program-a", "flow needs it"),
-        "{output}"
-    );
-    assert!(
-        reported(&output, "tx-no-such-program-b", "block needs it"),
-        "{output}"
-    );
-    // What is on PATH is not named, and neither is what an unselected plugin needs.
-    assert_eq!(output.matches("needs it").count(), 2, "{output}");
-
-    let run = install_at(&copy, home.path(), &["--dry-run", "--plugins", "other"]);
-    assert!(
-        reported(&run.stdout, "tx-no-such-program-c", "other needs it"),
-        "{}",
-        run.stdout
-    );
+    let output = typed_run(home.path(), &[], "typed\n");
+    assert!(output.contains("asked:typed."), "{output}");
 }
 
 /// The first run on a bare machine: each requirement that is missing is named with where to get

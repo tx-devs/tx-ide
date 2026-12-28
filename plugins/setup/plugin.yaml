@@ -5,5 +5,5 @@ tier: core
 
 verbs:
   - name: setup
-    usage: "setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]   choose the shipped plugins: a preset, a list, or the wizard"
+    usage: "setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]   choose the shipped plugins: a preset, a list, or the wizard; --check: what is missing on this machine"
     bin: tx-setup

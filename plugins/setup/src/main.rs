@@ -3,30 +3,36 @@
 //! `<data>/shipped/.selection` for `tx update` to lay out, and prints the result for the
 //! installer. It writes nothing under the config directory: `config.yaml` is the user's, and the
 //! defaults (the core's own, and the `settings` of each plugin's manifest) are read where they
-//! ship.
+//! ship. `--check` says which programs the installed plugins miss ([`programs`]).
 //!
 //! The program opens no core: it only resolves the directories, as every program of tx does.
 //! So `tx-setup …` run from a build and `tx setup …` are the same command line.
 
 mod presets;
+mod programs;
 mod wizard;
 
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::args::{Global, parse_global};
 use tx_core::host::bundle::Selection;
+use tx_core::host::setup::Installation;
+use tx_core::plugin::PluginStatus;
+use tx_core::program::on_path;
 
 use presets::{Bundles, FULL, PRESETS_DIR, Presets};
+use programs::{Needs, Packager};
 
 /// What every shipped program answers by exiting 0 at once: `tx update` runs it after
 /// installing a copy.
 const PROBE: &str = "--tx-probe";
 const USAGE: &str =
-    "usage: tx setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]";
+    "usage: tx setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]
+       tx setup --check";
 
 /// Where the selection comes from.
 #[derive(Debug, PartialEq, Eq)]
@@ -154,7 +160,7 @@ fn ask(bundles: &Bundles, presets: &Presets) -> Result<Option<Choice>, Failure> 
         .iter()
         .filter_map(|(name, preset)| Some((name.clone(), preset.resolve(bundles).ok()?)))
         .collect();
-    let mut wizard = wizard::Wizard::new(bundles, &resolved, FULL, wizard::on_path);
+    let mut wizard = wizard::Wizard::new(bundles, &resolved, FULL, on_path);
     if !wizard::run(&mut wizard).map_err(failed)? {
         return Ok(None);
     }
@@ -223,7 +229,78 @@ fn upgrade(
     Ok(Choice::of(None, kept))
 }
 
+/// What tx runs whatever the plugins are.
+fn core_needs() -> Needs {
+    Needs {
+        plugin: "tx itself".to_owned(),
+        programs: vec!["git".to_owned(), "tmux".to_owned()],
+        engine: false,
+    }
+}
+
+fn active_needs(installation: &Installation) -> Vec<Needs> {
+    let plugins = &installation.activation.plugins;
+    plugins
+        .iter()
+        .filter(|state| state.status == PluginStatus::Active)
+        .filter_map(|state| {
+            let manifest = installation.index.plugins[state.installed?]
+                .manifest
+                .as_ref()
+                .ok()?;
+            Some(Needs {
+                plugin: manifest.id.clone(),
+                programs: manifest.needs.clone(),
+                engine: manifest.engine.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// `--check`: prints what is missing, and on a terminal offers to install it.
+fn check(global: &Global) -> Result<ExitCode, Failure> {
+    let installation = Installation::read(global).map_err(failed)?;
+    let mut needs = vec![core_needs()];
+    needs.extend(active_needs(&installation));
+    let tmux = Command::new("tmux").arg("-V").output().ok();
+    let version = tmux.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    let findings = programs::findings(
+        &needs,
+        on_path,
+        version.as_deref(),
+        Packager::found(on_path),
+    );
+
+    let mut out = std::io::stdout();
+    if findings.is_empty() {
+        writeln!(out, "Nothing is missing.").map_err(failed)?;
+    }
+    let asks = std::io::stdin().is_terminal() && out.is_terminal();
+    for finding in &findings {
+        writeln!(out, "{}", finding.text).map_err(failed)?;
+        if asks {
+            programs::offer(
+                finding,
+                &mut std::io::stdin().lock(),
+                &mut out,
+                programs::run,
+            )
+            .map_err(failed)?;
+        } else {
+            for command in &finding.commands {
+                writeln!(out, "  {command}").map_err(failed)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
+    if let Ok((global, first)) = parse_global(arguments)
+        && arguments[first..] == ["--check"]
+    {
+        return check(&global);
+    }
     let arguments = parse(arguments)?;
     let config = tx_core::host::setup::core_config(&arguments.global).map_err(failed)?;
     let directories = &config.directories;

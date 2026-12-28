@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -247,17 +246,6 @@ impl<'a> Wizard<'a> {
     }
 }
 
-/// Whether `program` is an executable file in a directory of `PATH`.
-pub fn on_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| {
-        std::fs::metadata(directory.join(program))
-            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
-    })
-}
-
 /// Shows `wizard` on the terminal of stderr until a key accepts or leaves. Whether it was
 /// accepted.
 pub fn run(wizard: &mut Wizard<'_>) -> io::Result<bool> {
@@ -352,8 +340,6 @@ mod tests {
         let presets = resolved(&bundles);
         let wizard = Wizard::new(&bundles, &presets, "full", |_| true);
         assert!(!screen(&wizard).join("\n").contains("not found"));
-        assert!(on_path("sh"));
-        assert!(!on_path("tx-setup-no-such-program"));
     }
 
     #[test]

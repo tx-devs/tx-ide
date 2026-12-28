@@ -26,7 +26,8 @@
 #      Nothing else goes on PATH
 #   5. tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins under
 #      <data>/shipped, the pending update steps, the published resources, each plugin's updater
-#   6. the programs the selected plugins need and PATH does not have: a warning each
+#   6. tx setup --check: names the programs that are missing, and on a terminal offers to install
+#      each. It installs none without a yes, and with --yes or --upgrade it only names them
 #   7. only with --link-dotfiles (or the checklist's last row): ~/.config/nvim, ~/.tmux.conf and
 #      <config>/tmux.conf become links to config/{nvim,tmux.conf,tx-ide/tmux.conf}; a real
 #      directory or file there is moved to <path>.bak.<stamp>
@@ -186,27 +187,6 @@ tier_of() {
   local tier
   tier=$(sed -n '/^tier:/{s/^tier:[[:space:]]*\([a-z]*\).*$/\1/p;q;}' "$BUNDLES/$1/plugin.yaml")
   printf '%s' "${tier:-extra}"
-}
-
-# needs_of <id>: the programs of the manifest's `needs`, one per line. Both ways of writing a
-# list: `needs: [git, nvim]`, and one `- git` per line under `needs:`.
-needs_of() {
-  awk -v quote="'" '
-    /^needs:/ {
-      sub(/^needs:[ \t]*/, ""); sub(/[ \t]*#.*$/, "")
-      if ($0 != "") {
-        gsub("[][,\"" quote "]", " ")
-        count = split($0, programs, " ")
-        for (position = 1; position <= count; position++) print programs[position]
-        exit
-      }
-      block = 1; next
-    }
-    block && /^[ \t]*-[ \t]*/ {
-      sub(/^[ \t]*-[ \t]*/, ""); sub(/[ \t]*#.*$/, ""); gsub("[\"" quote "]", ""); print; next
-    }
-    block { exit }
-  ' "$BUNDLES/$1/plugin.yaml"
 }
 
 # of_tiers <tier>…: the bundles of those tiers.
@@ -444,21 +424,14 @@ fi
 # The last line `tx update` prints when running agents carry what it changed.
 [[ "${UPDATE_OUTPUT:-}" == *"respawn running agents to pick this up"* ]] && NEEDS_RESPAWN=1 || NEEDS_RESPAWN=0
 
-# === 6: what the plugins need ===
-header "What the plugins need"
-if ! ((SELECTION_KNOWN)); then
-  info "known once tx setup has resolved the preset"
+# === 6: the programs that are missing ===
+header "Missing programs"
+if ((DRY_RUN)); then
+  would "the programs PATH does not have" "run: tx setup --check, which asks before it installs one"
+elif ((YES || UPGRADE)); then
+  "$TARGET/release/tx-setup" --check </dev/null | sed 's/^/  /' || true
 else
-  missing=0
-  for id in $SELECTED; do
-    [[ -f "$BUNDLES/$id/plugin.yaml" ]] || continue
-    for program in $(needs_of "$id"); do
-      command -v "$program" >/dev/null 2>&1 && continue
-      warn "$program" "missing — $id needs it"
-      missing=1
-    done
-  done
-  ((missing)) || ok "the programs the selected plugins need" "found"
+  "$TARGET/release/tx-setup" --check || true
 fi
 
 # === 7: the operator's nvim and tmux config ===

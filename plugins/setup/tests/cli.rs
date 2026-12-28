@@ -1,6 +1,7 @@
 //! `tx-setup` as it is run, without a terminal: what it prints, what it records in
 //! `<data>/shipped/.selection`, and the `config.yaml` it never writes.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -466,7 +467,10 @@ fn an_upgrade_migrates_renamed_ide_preset_and_plugin_id_to_ui() {
     let run = sandbox.ok(&["--upgrade"]);
     let ids = ["engine", "home", "labels", "ui"];
     assert_eq!(run.stdout, plugin_lines(&ids));
-    assert_eq!(run.stderr, "tx setup: preset \"ide\" was renamed to \"ui\"\n");
+    assert_eq!(
+        run.stderr,
+        "tx setup: preset \"ide\" was renamed to \"ui\"\n"
+    );
     assert_eq!(sandbox.selection(), selected(Some("ui"), &ids));
 
     // A custom plugin list containing `ide` maps it to `ui` rather than dropping it.
@@ -483,4 +487,57 @@ fn an_upgrade_migrates_renamed_ide_preset_and_plugin_id_to_ui() {
     assert_eq!(run.stdout, plugin_lines(&["labels"]));
     assert_eq!(run.stderr, "");
     assert_eq!(sandbox.selection(), selected(Some("ide"), &["labels"]));
+}
+
+/// Without a terminal it asks nothing: it prints the commands and runs none.
+#[test]
+fn the_check_names_what_the_installed_plugins_miss() {
+    let sandbox = Sandbox::new();
+    for (id, needs) in [("notes", "nvim"), ("off", "tx-no-such-program")] {
+        let plugin = sandbox.path("data/shipped").join(id);
+        std::fs::create_dir_all(&plugin).unwrap();
+        let manifest =
+            format!("api: 1\nid: {id}\ndescription: The {id} plugin.\nneeds: [{needs}]\n");
+        std::fs::write(plugin.join("plugin.yaml"), manifest).unwrap();
+    }
+    std::fs::create_dir_all(sandbox.path("config")).unwrap();
+    std::fs::write(
+        sandbox.config_file(),
+        "plugins: { off: { enabled: false } }\n",
+    )
+    .unwrap();
+    let programs = sandbox.path("programs");
+    std::fs::create_dir(&programs).unwrap();
+    for (name, body) in [
+        ("git", ""),
+        ("tmux", "echo tmux 3.7b"),
+        ("brew", "touch \"$0-ran\""),
+    ] {
+        let program = programs.join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tx-setup"));
+    for kind in ["config", "data", "state", "cache", "run"] {
+        command.arg(format!("--{kind}-dir")).arg(sandbox.path(kind));
+    }
+    let output = command
+        .arg("--check")
+        .env_clear()
+        .env("PATH", &programs)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains("no agent can start"), "{printed}");
+    assert!(
+        printed.contains("nvim is missing. Without it: notes\n  brew install neovim\n"),
+        "{printed}"
+    );
+    assert!(printed.contains("tmux 3.7b is too old"), "{printed}");
+    assert!(!printed.contains("tx-no-such-program"), "{printed}");
+    assert!(!programs.join("brew-ran").exists());
 }
