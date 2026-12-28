@@ -638,8 +638,8 @@ pub fn assistant_sent_confirmation(selected_session: Option<&str>) -> String {
     }
 }
 
-/// Deliver `text` to `tx-assistant` via `tx assistant ask`, attaching `selected_session` as the
-/// `<tx-command-prompt session-name='...'/>` focus envelope when present.
+/// Deliver `text` to `tx-assistant` via `tx assistant ask`, carrying `selected_session` as
+/// `<from-user session="<selected>">` when present.
 pub fn ask_assistant(
     core: &TxCore,
     selected_session: Option<&str>,

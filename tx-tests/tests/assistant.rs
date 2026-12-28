@@ -231,10 +231,9 @@ fn ask_with_session_delivers_minimal_focus_envelope() {
         "--",
         "update this session",
     ]);
-    let expected =
-        "<from-user><tx-command-prompt session-name='worker-a'/> update this session</from-user>";
+    let expected = "<from-user session=\"worker-a\">update this session</from-user>";
     let delivered = cli.wait_for(10, || {
-        cli.tmux_out(&[
+        let pane = cli.tmux_out(&[
             "capture-pane",
             "-p",
             "-J",
@@ -242,8 +241,8 @@ fn ask_with_session_delivers_minimal_focus_envelope() {
             "-50",
             "-t",
             "=tx-assistant:",
-        ])
-        .contains(expected)
+        ]);
+        pane.contains(expected) && !pane.contains("<tx-command-prompt")
     });
     assert!(
         delivered,

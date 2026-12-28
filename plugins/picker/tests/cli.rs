@@ -819,8 +819,8 @@ fn at_messages_tx_assistant_with_selected_session_and_paste_protection() {
             "=tx-assistant:",
         ]);
         screen.contains(
-            "<from-user><tx-command-prompt session-name='inner'/> hey buddy fix /q @d in this session</from-user>",
-        )
+            "<from-user session=\"inner\">hey buddy fix /q @d in this session</from-user>",
+        ) && !screen.contains("<tx-command-prompt")
     });
     assert!(
         assistant_pane,

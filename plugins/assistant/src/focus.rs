@@ -39,12 +39,6 @@ pub fn focus(ui: &Ui, pane_id: &str) -> Option<Focus> {
     })
 }
 
-/// Minimal focus envelope naming the targeted session (used by `--session`, e.g. `@` in the
-/// timeline or picker).
-pub fn for_session(session_name: &str) -> String {
-    format_envelope(&[("session-name".to_owned(), session_name.to_owned())])
-}
-
 fn parse_focus_line(line: &str, pane_id: &str) -> Option<Vec<(String, String)>> {
     let fields: Vec<&str> = line.split('|').collect();
     let [session_name, window_index, pane_index, pane_path] = fields.as_slice() else {
@@ -106,18 +100,6 @@ mod tests {
         assert_eq!(
             format_envelope(&attributes),
             "<tx-command-prompt pane-path='/it&apos;s &lt;b&gt;&amp;x'/>"
-        );
-    }
-
-    #[test]
-    fn session_envelope_names_the_targeted_session() {
-        assert_eq!(
-            for_session("tailscale-topology-fix"),
-            "<tx-command-prompt session-name='tailscale-topology-fix'/>"
-        );
-        assert_eq!(
-            for_session("vps-wiktor:worker"),
-            "<tx-command-prompt session-name='vps-wiktor:worker'/>"
         );
     }
 }

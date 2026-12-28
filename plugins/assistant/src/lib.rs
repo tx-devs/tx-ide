@@ -271,12 +271,12 @@ fn start_new(core: &TxCore, settings: &Settings) -> Result<AgentId, CoreError> {
     core.create_agent(create_options(core, settings)?)
 }
 
-/// Which focus context `ask_with_focus` attaches as a `<tx-command-prompt .../>` envelope.
+/// Which focus context `ask_with_focus` attaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskFocus<'a> {
-    /// Firing tmux pane (`prefix+/`).
+    /// Firing tmux pane (`prefix+/`): `<from-user session="…"><tx-command-prompt …/> …</from-user>`.
     Pane(&'a str),
-    /// Explicitly selected session (`@` in the timeline or picker).
+    /// Targeted session (`@` in the timeline or picker): `<from-user session="SESSION">…</from-user>`.
     Session(&'a str),
 }
 
@@ -295,7 +295,8 @@ pub fn ask(
 }
 
 /// Delivers `text` to the running assistant (started when there is none) as the operator,
-/// optionally carrying a focus envelope from a firing pane or a targeted session.
+/// carrying either a firing pane's `<tx-command-prompt …/>` focus envelope or a targeted
+/// `<from-user session="…">` session name.
 pub fn ask_with_focus(
     core: &TxCore,
     settings: &Settings,
@@ -306,24 +307,22 @@ pub fn ask_with_focus(
     let (via, body) = match focus {
         Some(AskFocus::Pane(pane)) => match focus::focus(&ui, pane) {
             Some(resolved) => (
-                Some(resolved.session_name),
+                resolved.session_name,
                 format!("{} {text}", resolved.envelope),
             ),
             None => (
-                Some(tx_core::keys::label(core, PLUGIN_ID, "ask")),
+                tx_core::keys::label(core, PLUGIN_ID, "ask"),
                 text.to_owned(),
             ),
         },
-        Some(AskFocus::Session(session)) => {
-            (None, format!("{} {text}", focus::for_session(session)))
-        }
+        Some(AskFocus::Session(session)) => (session.to_owned(), text.to_owned()),
         None => (
-            Some(tx_core::keys::label(core, PLUGIN_ID, "ask")),
+            tx_core::keys::label(core, PLUGIN_ID, "ask"),
             text.to_owned(),
         ),
     };
     let id = warm(core, settings)?;
-    let options = SendOptions::from(Sender::User { via }).start_wait(START_TIMEOUT);
+    let options = SendOptions::from(Sender::User { via: Some(via) }).start_wait(START_TIMEOUT);
     core.send_message(&id, &body, options)?;
     Ok(id)
 }
@@ -443,7 +442,7 @@ impl Verb for Assistant {
          session unless it is running (a stopped one is respawned in place) and print its name; \
          new: a new one, the running one stopped first, and print its name; \
          deliver a line to it as the operator (from the tx-assistant-input paste buffer, \
-         or the words given): behind the focus envelope of PANE or SESSION, else via prefix+/"
+         or the words given): typed in PANE's session behind its focus envelope, or for SESSION, else via prefix+/"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

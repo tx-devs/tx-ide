@@ -251,8 +251,8 @@ fn at_messages_tx_assistant_with_selected_lane_and_paste_protection() {
             "=tx-assistant:",
         ]);
         pane.contains(
-            "<from-user><tx-command-prompt session-name='tailscale-fix'/> hey buddy check /q @j in this session</from-user>",
-        )
+            "<from-user session=\"tailscale-fix\">hey buddy check /q @j in this session</from-user>",
+        ) && !pane.contains("<tx-command-prompt")
     });
     assert!(
         delivered,
