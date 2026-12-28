@@ -441,6 +441,31 @@ fn a_missing_requirement_is_named_with_how_to_get_it() {
     assert!(!printed.contains("Plugins (tx setup"), "{printed}");
 }
 
+/// `~/.local/bin/tx` was the old install's too. With `txi` beside it, it is the one-line
+/// installer's, and a second tx next to it would compete for `PATH`.
+#[test]
+fn a_ready_made_install_is_left_alone() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    let bin = home.path().join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for program in ["tx", "txi", "tx-harness"] {
+        std::fs::write(bin.join(program), "").unwrap();
+    }
+
+    let run = install_at(&script(), home.path(), &["--dry-run"]);
+
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert!(
+        run.stdout.contains(&format!("rm {}/{{tx,txi,tx-harness}}", bin.display())),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("tx-old"), "{}", run.stdout);
+}
+
 /// `tx doctor` is the chat plugin's verb: the step runs only when chat is selected.
 #[test]
 fn the_doctor_runs_only_when_chat_is_selected() {

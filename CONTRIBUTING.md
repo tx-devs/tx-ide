@@ -16,6 +16,35 @@ Both `main` and `develop` are protected: changes land only through a pull reques
 are refused, and neither branch can be force-pushed or deleted. The `issue-link` check (below) is
 required before a PR can merge.
 
+## Installing from source
+
+To change tx's code, run the tx you build. You need [Rust](https://rustup.rs) 1.92 or later, tmux
+3.8 or later, git and jq.
+
+```sh
+git clone https://github.com/tx-devs/tx-ide ~/tx-ide
+~/tx-ide/install             # builds tx and the plugins you choose; a few minutes the first time
+~/tx-ide/install --upgrade   # after a git pull
+```
+
+**Coming from the ready-made install** (the one-line installer), remove its three programs first,
+so that there is only one `tx` on your `PATH`. Stop your agents before: they call that `tx`.
+
+```sh
+rm ~/.local/bin/{tx,txi,tx-harness}
+~/tx-ide/install
+```
+
+**Going back** to the ready-made install, stop your agents and remove cargo's:
+
+```sh
+cargo uninstall tx-core tx-harness
+curl -fsSL https://github.com/tx-devs/tx-ide/releases/latest/download/install.sh | sh
+```
+
+Your config, the agents' records and their worktrees stay either way. Each installer stops when it
+finds the other's `tx`.
+
 ## Making a change
 
 1. **Open an issue first**, or pick an existing one. Every PR is tied to an issue so the reason

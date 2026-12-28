@@ -261,6 +261,13 @@ for tool in cargo tmux jq; do
   fi
 done
 ((missing)) && exit 1
+# The one-line installer's tx. The old install put `tx` there too, but never `txi`.
+if [[ -f "$LOCAL_BIN/txi" && ! "$CARGO_BIN" -ef "$LOCAL_BIN" ]]; then
+  fail "$LOCAL_BIN/tx" "a ready-made tx is already there, and two on PATH would compete"
+  info "to switch to this checkout: stop your agents, run \`rm $LOCAL_BIN/{tx,txi,tx-harness}\`,"
+  info "and run install again. Your config, records and worktrees stay."
+  exit 1
+fi
 # The old install's `tx` must be renamed (the switch, below) before a cargo install into the
 # same directory would overwrite it.
 if [[ "$CARGO_BIN" -ef "$LOCAL_BIN" && -L "$LOCAL_BIN/tx" && "$(readlink "$LOCAL_BIN/tx")" == */bin/tx ]]; then
