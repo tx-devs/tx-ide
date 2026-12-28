@@ -76,8 +76,9 @@ target.
 
 Pressing `@` in the timeline or picker opens the same bottom message drawer (accepting both typing
 and bracketed dictation pastes without running text as key presses) and delivers via
-`tx assistant ask --session <selected> --via timeline|picker`, so "this session" resolves to the
-session that was highlighted when `@` was pressed.
+`tx assistant ask --session <selected>`, sending
+`<from-user><tx-command-prompt session-name='<selected>'/> …</from-user>` so "this session"
+resolves to the session that was highlighted when `@` was pressed.
 
 The assistant's conventions are deliberately narrow: one operation per line, no clarifying
 questions except for a missing target, the bare result as the reply, and never stopping `home`

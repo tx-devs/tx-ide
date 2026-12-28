@@ -697,7 +697,7 @@ impl Verb for Pick {
                 query = returned_query.to_owned();
                 start_in_search = searching || !query.is_empty();
                 focus_target = selected.map(str::to_owned);
-                status_banner = match compose_assistant(core, selected, "picker") {
+                status_banner = match compose_assistant(core, selected) {
                     Ok(Some(confirmation)) => Some(format!(
                         "{}{BOLD} {confirmation}{RESET}",
                         active().ansi_fg(Role::Working)

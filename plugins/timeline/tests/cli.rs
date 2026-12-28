@@ -250,11 +250,9 @@ fn at_messages_tx_assistant_with_selected_lane_and_paste_protection() {
             "-t",
             "=tx-assistant:",
         ]);
-        pane.contains("<from-user session=\"timeline\">")
-            && pane.contains("<tx-command-prompt session-name='tailscale-fix'")
-            && pane.contains(
-                "session-kind='process'/> hey buddy check /q @j in this session</from-user>",
-            )
+        pane.contains(
+            "<from-user><tx-command-prompt session-name='tailscale-fix'/> hey buddy check /q @j in this session</from-user>",
+        )
     });
     assert!(
         delivered,

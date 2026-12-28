@@ -219,8 +219,8 @@ fn classify(
             origin: String::new(),
         });
     }
-    if let Some((origin, body)) = match_envelope(text, &["from-user"]) {
-        // prefix+/ puts the focus envelope in front of the line.
+    if let Some((origin, body)) = match_user_envelope(text) {
+        // prefix+/ and `@` put the focus envelope in front of the line.
         let body = match_command_prompt(body).unwrap_or(body);
         return Some(you(Via::SendUserMessage, body, origin));
     }
@@ -244,6 +244,16 @@ fn classify(
         return None;
     }
     Some(you(Via::Typed, stripped, ""))
+}
+
+/// `<from-user>` (with or without `session="…"`) and its closing `</from-user>`.
+fn match_user_envelope(text: &str) -> Option<(&str, &str)> {
+    if let Some(matched) = match_envelope(text, &["from-user"]) {
+        return Some(matched);
+    }
+    let rest = text.strip_prefix("<from-user>")?;
+    let body = rest.trim_end_matches(py_isspace).strip_suffix("</from-user>")?;
+    Some(("", body))
 }
 
 /// `^<(T) session="([^"]*)">(.*)</(T)>\s*\Z` (DOTALL, greedy body) for any open/close tag of

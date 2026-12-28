@@ -5,13 +5,12 @@
 //! and whether the firing session is a view or a process.
 
 use tx_client::tmux::Ui;
-use tx_core::TxCore;
 
 /// What core sets on an agent's session.
 const AGENT_ID_OPTION: &str = "@tx-id";
 const FOCUS_FORMAT: &str = "#{session_name}|#{window_index}|#{pane_index}|#{pane_current_path}";
 
-/// The firing pane or selected session: its session's name and the envelope describing it.
+/// The firing pane: its session's name and the envelope describing it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Focus {
     pub session_name: String,
@@ -27,8 +26,12 @@ pub fn focus(ui: &Ui, pane_id: &str) -> Option<Focus> {
     if let Some(inner) = ui.inner_for_pane(pane_id) {
         attributes.push(("inner-session-name".to_owned(), inner));
     }
-    if let Some(kind) = session_kind(ui, &session_name, false) {
-        attributes.push(("session-kind".to_owned(), kind.to_owned()));
+    if ui.is_view(&session_name) {
+        attributes.push(("session-kind".to_owned(), "view".to_owned()));
+    } else if ui.is_managed_session(&session_name)
+        || ui.session_option(&session_name, AGENT_ID_OPTION).is_some()
+    {
+        attributes.push(("session-kind".to_owned(), "process".to_owned()));
     }
     Some(Focus {
         session_name,
@@ -36,62 +39,10 @@ pub fn focus(ui: &Ui, pane_id: &str) -> Option<Focus> {
     })
 }
 
-/// Focus envelope for an explicitly selected session (e.g. `@` in the timeline or picker).
-/// Always carries `session-name`, plus `pane-path` for local sessions when known and
-/// `session-kind` (`view` or `process`).
-pub fn for_session(core: &TxCore, ui: &Ui, session_name: &str) -> Focus {
-    let is_remote = tx_client::remote::split_target(session_name).is_some();
-    let agent = if is_remote {
-        None
-    } else {
-        core.resolve(session_name)
-            .ok()
-            .and_then(|id| core.get_agent(&id).ok())
-    };
-    let pane_path = if is_remote {
-        None
-    } else if let Some(agent) = &agent {
-        let path = agent.working_directory.display().to_string();
-        (!path.is_empty()).then_some(path)
-    } else if ui.has_session(session_name) {
-        ui.display_message("#{pane_current_path}", Some(&format!("={session_name}:")))
-            .filter(|path| !path.is_empty())
-    } else {
-        None
-    };
-    let kind = session_kind(ui, session_name, is_remote || agent.is_some());
-    Focus {
-        session_name: session_name.to_owned(),
-        envelope: format_session_envelope(session_name, pane_path.as_deref(), kind),
-    }
-}
-
-fn session_kind(ui: &Ui, session_name: &str, known_process: bool) -> Option<&'static str> {
-    if ui.is_view(session_name) {
-        Some("view")
-    } else if known_process
-        || ui.is_managed_session(session_name)
-        || ui.session_option(session_name, AGENT_ID_OPTION).is_some()
-    {
-        Some("process")
-    } else {
-        None
-    }
-}
-
-fn format_session_envelope(
-    session_name: &str,
-    pane_path: Option<&str>,
-    session_kind: Option<&str>,
-) -> String {
-    let mut attributes = vec![("session-name".to_owned(), session_name.to_owned())];
-    if let Some(path) = pane_path {
-        attributes.push(("pane-path".to_owned(), path.to_owned()));
-    }
-    if let Some(kind) = session_kind {
-        attributes.push(("session-kind".to_owned(), kind.to_owned()));
-    }
-    format_envelope(&attributes)
+/// Minimal focus envelope naming the targeted session (used by `--session`, e.g. `@` in the
+/// timeline or picker).
+pub fn for_session(session_name: &str) -> String {
+    format_envelope(&[("session-name".to_owned(), session_name.to_owned())])
 }
 
 fn parse_focus_line(line: &str, pane_id: &str) -> Option<Vec<(String, String)>> {
@@ -159,18 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn session_envelope_carries_selected_session_path_and_kind() {
+    fn session_envelope_names_the_targeted_session() {
         assert_eq!(
-            format_session_envelope("tailscale-topology-fix", Some("/repo/wt"), Some("process")),
-            "<tx-command-prompt session-name='tailscale-topology-fix' pane-path='/repo/wt' session-kind='process'/>"
+            for_session("tailscale-topology-fix"),
+            "<tx-command-prompt session-name='tailscale-topology-fix'/>"
         );
         assert_eq!(
-            format_session_envelope("vps-wiktor:worker", None, Some("process")),
-            "<tx-command-prompt session-name='vps-wiktor:worker' session-kind='process'/>"
-        );
-        assert_eq!(
-            format_session_envelope("work", None, Some("view")),
-            "<tx-command-prompt session-name='work' session-kind='view'/>"
+            for_session("vps-wiktor:worker"),
+            "<tx-command-prompt session-name='vps-wiktor:worker'/>"
         );
     }
 }

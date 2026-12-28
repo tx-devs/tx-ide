@@ -639,11 +639,10 @@ pub fn assistant_sent_confirmation(selected_session: Option<&str>) -> String {
 }
 
 /// Deliver `text` to `tx-assistant` via `tx assistant ask`, attaching `selected_session` as the
-/// `<tx-command-prompt .../>` focus envelope when present and `via` as `<from-user session="...">`.
+/// `<tx-command-prompt session-name='...'/>` focus envelope when present.
 pub fn ask_assistant(
     core: &TxCore,
     selected_session: Option<&str>,
-    via: &str,
     text: &str,
 ) -> Result<String, String> {
     if core.verb("assistant").is_none() {
@@ -657,7 +656,7 @@ pub fn ask_assistant(
         command.args(["--session", session]);
     }
     command
-        .args(["--via", via, "--", text])
+        .args(["--", text])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -836,7 +835,6 @@ pub fn compose(core: &TxCore, target: &str, mode: MessageMode) -> Result<Option<
 pub fn compose_assistant(
     core: &TxCore,
     selected_session: Option<&str>,
-    via: &str,
 ) -> Result<Option<String>, String> {
     if core.verb("assistant").is_none() {
         return Err("assistant plugin is not enabled".to_owned());
@@ -846,7 +844,7 @@ pub fn compose_assistant(
     else {
         return Ok(None);
     };
-    let confirmation = ask_assistant(core, selected_session, via, &text)?;
+    let confirmation = ask_assistant(core, selected_session, &text)?;
     let ui = Ui::from_core(core);
     if ui.inside()
         && let Ok(client) = ui.terminal_client()

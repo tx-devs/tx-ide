@@ -283,7 +283,7 @@ fn event_loop(
                 } => {
                     app.status = Some("→ tx-assistant: sending…".to_owned());
                     terminal.draw(|frame| ui::render(app, frame))?;
-                    match ask_assistant(core, selected_session.as_deref(), "timeline", &text) {
+                    match ask_assistant(core, selected_session.as_deref(), &text) {
                         Ok(confirmation) => app.status = Some(confirmation),
                         Err(error) => {
                             app.status = None;

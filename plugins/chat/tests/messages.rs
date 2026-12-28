@@ -88,6 +88,10 @@ fn classification_matches_python() {
             )),
         ),
         (
+            text("<from-user><tx-command-prompt session-name='worker'/> q?</from-user>"),
+            Some(expect("you", "send-user-message", "you", "q?", "u1", "")),
+        ),
+        (
             text("<tx-command-prompt focus=\"a/b\"/>\n  do it "),
             Some(expect("you", "prompt", "you", "do it", "u1", "")),
         ),

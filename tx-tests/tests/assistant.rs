@@ -195,7 +195,7 @@ fn warm_without_the_roles_installed_fails() {
 }
 
 #[test]
-fn ask_with_session_and_via_delivers_focus_envelope() {
+fn ask_with_session_delivers_minimal_focus_envelope() {
     tx_tests::require_tmux!();
     tx_tests::require_python3!();
     let cli = Cli::with_plugins_and_fake_engine(&["engine-claude", "assistant"]);
@@ -222,22 +222,17 @@ fn ask_with_session_and_via_delivers_focus_envelope() {
         "start",
     ]);
     cli.create_fake("worker-a");
-    let worker_cwd = cwd_of(&cli, "worker-a");
 
     cli.ok(&[
         "assistant",
         "ask",
         "--session",
         "worker-a",
-        "--via",
-        "timeline",
         "--",
         "update this session",
     ]);
-    let expected = format!(
-        "<from-user session=\"timeline\"><tx-command-prompt session-name='worker-a' pane-path='{}' session-kind='process'/> update this session</from-user>",
-        worker_cwd.display()
-    );
+    let expected =
+        "<from-user><tx-command-prompt session-name='worker-a'/> update this session</from-user>";
     let delivered = cli.wait_for(10, || {
         cli.tmux_out(&[
             "capture-pane",
@@ -248,7 +243,7 @@ fn ask_with_session_and_via_delivers_focus_envelope() {
             "-t",
             "=tx-assistant:",
         ])
-        .contains(&expected)
+        .contains(expected)
     });
     assert!(
         delivered,
