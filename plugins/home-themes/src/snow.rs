@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{
     Pointer, STEP, Steps, angle, draw_logo, fill, logo_size, pixel_of, quantised, value_noise,
@@ -318,7 +318,7 @@ impl Backdrop for Pines {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.advance(elapsed, area);
@@ -371,7 +371,7 @@ mod tests {
 
     fn paint(pines: &mut Pines, elapsed: Duration, area: Rect) {
         let (logo, _) = layout(area, pines.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         pines.paint(elapsed, area, logo, &blank, &mut Buffer::empty(area));
     }
 

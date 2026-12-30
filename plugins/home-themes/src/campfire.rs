@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{
     STEP, Steps, draw_logo, logo_size, noise_time, pixel_of, quantised, value_noise,
@@ -186,7 +186,7 @@ impl Backdrop for Campfire {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.advance(elapsed, area);
@@ -232,7 +232,7 @@ mod tests {
 
     fn paint(fire: &mut Campfire, elapsed: Duration, area: Rect) {
         let (logo, _) = layout(area, fire.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         fire.paint(elapsed, area, logo, &blank, &mut Buffer::empty(area));
     }
 

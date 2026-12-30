@@ -218,6 +218,10 @@ impl Verb for ProxyVerb {
         io.stderr.write_all(&output.stderr).map_err(written)?;
         Ok(exit_code(output.status))
     }
+
+    fn command(&self) -> Option<Command> {
+        Some(self.launcher.command(TRACE_VERB, &self.program, &self.args))
+    }
 }
 
 /// The installed plugins that are not hosted here join the core's plugin listing with the status

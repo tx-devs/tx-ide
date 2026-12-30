@@ -24,7 +24,7 @@ cp LICENSE "$staging/$name"
 cp "$binaries"/{tx,txi,tx-harness} "$staging/$name/bin"
 for crate in plugins/*/Cargo.toml; do
   plugin=$(dirname "$crate")
-  # Not every plugin has a program: home-themes is a library.
+  # Not every plugin has a program.
   if [[ -f "$plugin/plugin.yaml" ]] && grep -q '^\[\[bin\]\]' "$crate"; then
     cp "$binaries/tx-$(basename "$plugin")" "$staging/$name/bin"
   fi

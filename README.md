@@ -415,7 +415,8 @@ One Cargo workspace of 30 crates:
   `txi` binaries. Links no plugins; `tx` dispatches plugin verbs by `exec`ing each plugin's binary.
 - **`tx-client`**: the shared tmux, views, theme, fzf and nvim layer used by IDE plugins.
 - **`plugins/*`**: 27 standalone plugin bundles across `core`, `ui` and `extra` tiers (plus
-  `plugins/home-backdrop` shared by `home` and `home-themes`), each with a `plugin.yaml` manifest,
+  `plugins/home-backdrop`, the backdrop contract between `home` and the program of
+  `home-themes`), each with a `plugin.yaml` manifest,
   binary and resources.
 
 The architecture, plugin authoring guide and rustdoc structure graph live under `docs-site/` (see

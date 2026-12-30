@@ -8,6 +8,9 @@
 //! Every queued event is handled before a frame is drawn. A frame follows a key, a resize or a
 //! reply at once; while a spinner shows or a focused backdrop animates, frames also come at its
 //! rate, never more often however many events arrive. Unfocused, the backdrop's clock stops.
+//! The backdrop is another plugin's program, the one that offers [`backdrop::VERB`]: it starts
+//! with the loop, has until [`HANDSHAKE`] to answer, and once it fails home is plain until the
+//! TUI runs again.
 //! While no client can see the pane the loop is parked: it draws nothing, the backdrop's clock
 //! stops and nothing is gathered; every [`REFRESH`] the worker only looks for a client, and the
 //! loop sleeps in between. A look that finds one, or any event but a lost focus, wakes it and
@@ -34,7 +37,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, TxCore};
 
-use crate::backdrop::{self, Backdrop};
+use crate::backdrop::{self, Backdrop, Remote};
 use crate::data;
 use crate::detail::detail;
 use crate::model::{Action, AssistantState, Context, GRACE, Home, Outcome, accept};
@@ -47,6 +50,8 @@ pub const REFRESH: Duration = Duration::from_secs(1);
 pub const FIRST_DATA: Duration = Duration::from_millis(60);
 /// How often a parked loop takes up the reply it waits for: what a waking look adds to its delay.
 const PARKED_TICK: Duration = Duration::from_millis(50);
+/// How long the backdrop's program has, from its start, to say what it shows.
+const HANDSHAKE: Duration = Duration::from_millis(250);
 /// What stdout's writer holds: an ordinary frame, at most 8 KB, many times over. A whole repaint
 /// is larger and leaves in several writes, for less memory held.
 const FRAME_BYTES: usize = 64 * 1024;
@@ -98,12 +103,8 @@ pub fn run(core: &TxCore, home: &mut Home, options: &Options) -> io::Result<Opti
         // The popup is on a client's screen as long as it runs.
         let pane = std::env::var("TMUX_PANE").ok().filter(|_| !options.popup);
         scope.spawn(move || worker(core, pane.as_deref(), &worker_requests, &worker_replies));
-        let catalogue = backdrop::catalogue();
-        home.set_themed(catalogue.is_some());
-        let mut theme = catalogue.and_then(|catalogue| catalogue.start);
-        let mut backdrop = catalogue
-            .zip(theme)
-            .map(|(catalogue, index)| (catalogue.themes[index].1)());
+        let started = Instant::now();
+        let mut remote = provider(core, home);
         // For raw mode, the alternate screen and the panic hook; its terminal draws nothing.
         let area = ratatui::try_init()?.get_frame().area();
         let writer = BufWriter::with_capacity(FRAME_BYTES, io::stdout());
@@ -113,19 +114,16 @@ pub fn run(core: &TxCore, home: &mut Home, options: &Options) -> io::Result<Opti
                 viewport: Viewport::Fixed(area),
             },
         )?;
-        if backdrop.is_some() {
-            execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
-        }
         let result = event_loop(
             home,
             options,
             &mut terminal,
             &requests,
             &replies,
-            &mut theme,
-            &mut backdrop,
+            &mut remote,
+            started,
         );
-        if backdrop.is_some() {
+        if showing(&remote) {
             let _ = execute!(io::stdout(), DisableMouseCapture, DisableFocusChange);
         }
         ratatui::restore();
@@ -338,10 +336,9 @@ fn event_loop(
     terminal: &mut Screen,
     requests: &Sender<Request>,
     replies: &Receiver<Reply>,
-    theme: &mut Option<usize>,
-    backdrop: &mut Option<Box<dyn Backdrop>>,
+    remote: &mut Option<Remote>,
+    started: Instant,
 ) -> io::Result<Option<Action>> {
-    let started = Instant::now();
     let mut clock = Clock::new(started);
     let mut data = Data {
         requests,
@@ -361,6 +358,10 @@ fn event_loop(
             return Err(io::Error::other("the data worker stopped"));
         }
     }
+    if let Some(remote) = remote.as_mut() {
+        remote.handshake(started + HANDSHAKE);
+    }
+    settle(home, remote, false)?;
     // The terminal's size as last heard; the viewport follows it at the next frame.
     let mut size = terminal.get_frame().area().as_size();
     let mut focused = true;
@@ -381,11 +382,9 @@ fn event_loop(
         } else {
             clock.pause(Instant::now());
         }
-        let animating = clock.running() && backdrop.is_some();
-        let interval = match &backdrop {
-            Some(backdrop) if animating => {
-                Duration::from_millis(1000 / backdrop.frames_per_second())
-            }
+        let animating = clock.running() && showing(remote);
+        let interval = match remote {
+            Some(remote) if animating => Duration::from_millis(1000 / remote.frames_per_second()),
             _ => Duration::from_millis(1000 / FPS),
         };
         let periodic = !data.parked && (animating || spinning(home));
@@ -393,19 +392,21 @@ fn event_loop(
         {
             last_frame = Instant::now();
             follow_size(terminal, size)?;
+            let before = showing(remote);
             terminal.draw(|f| {
                 ui::draw_frame_with_scratch(
                     home,
-                    backdrop
-                        .as_deref_mut()
-                        .map(|backdrop| backdrop as &mut dyn Backdrop),
+                    remote
+                        .as_mut()
+                        .filter(|remote| remote.shown().is_some())
+                        .map(|remote| remote as &mut dyn Backdrop),
                     clock.elapsed(last_frame),
                     f.area(),
                     f.buffer_mut(),
                     &mut scratch,
                 );
             })?;
-            changed = false;
+            changed = settle(home, remote, before)?;
             painted = !home.is_loading();
         }
         let mut wait = if data.parked {
@@ -425,8 +426,8 @@ fn event_loop(
             let key = match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => key,
                 Event::Mouse(event) => {
-                    if let Some(backdrop) = backdrop.as_deref_mut() {
-                        backdrop.mouse(event);
+                    if let Some(remote) = remote.as_mut() {
+                        remote.mouse(event);
                     }
                     continue;
                 }
@@ -462,23 +463,12 @@ fn event_loop(
                 Outcome::Close => return Ok(None),
                 Outcome::Run(action) => return Ok(Some(action)),
                 Outcome::NextTheme => {
-                    let catalogue = backdrop::catalogue().expect("`b` needs a catalogue");
-                    let was_on = backdrop.is_some();
-                    *theme = backdrop::next(*theme, catalogue.themes.len());
-                    let chosen = theme.map(|index| &catalogue.themes[index]);
-                    *backdrop = chosen.map(|(_, constructor)| constructor());
-                    match modes_change(was_on, backdrop.is_some()) {
-                        Some(true) => {
-                            execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
-                        }
-                        Some(false) => {
-                            execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
-                        }
-                        None => {}
-                    }
-                    let name = chosen.map(|(name, _)| *name);
-                    (catalogue.remember)(name);
-                    home.notify(format!("theme: {}", name.unwrap_or("off")), Instant::now());
+                    let before = showing(remote);
+                    let next = remote.as_mut().expect("`b` needs a backdrop program");
+                    next.next();
+                    let name = next.shown().map_or("off", |shown| shown.name.as_str());
+                    home.notify(format!("theme: {name}"), Instant::now());
+                    settle(home, remote, before)?;
                     focused = true;
                     clock = Clock::new(Instant::now());
                 }
@@ -495,6 +485,44 @@ fn follow_size(terminal: &mut Screen, size: Size) -> io::Result<()> {
         terminal.resize(area)?;
     }
     Ok(())
+}
+
+/// The program of the plugin that offers [`backdrop::VERB`], started; `None` when no active
+/// plugin offers it, or with a notice when it cannot start.
+fn provider(core: &TxCore, home: &mut Home) -> Option<Remote> {
+    let command = core.verb(backdrop::VERB)?.command()?;
+    match Remote::start(command) {
+        Ok(remote) => Some(remote),
+        Err(reason) => {
+            home.notify(format!("backdrop off: {reason}"), Instant::now());
+            None
+        }
+    }
+}
+
+/// Whether a theme shows: mouse capture and focus reports are on exactly then.
+fn showing(remote: &Option<Remote>) -> bool {
+    remote
+        .as_ref()
+        .is_some_and(|remote| remote.shown().is_some())
+}
+
+/// After anything that can change the backdrop: a broken program is let go of with a notice,
+/// `b` is offered while there is one, and the terminal's modes follow whether a theme shows,
+/// `before` being whether one did. Whether the program was let go of: the screen is stale.
+fn settle(home: &mut Home, remote: &mut Option<Remote>, before: bool) -> io::Result<bool> {
+    let broken = remote.as_ref().and_then(Remote::broken).map(str::to_owned);
+    if let Some(reason) = &broken {
+        home.notify(format!("backdrop off: {reason}"), Instant::now());
+        *remote = None;
+    }
+    home.set_themed(remote.is_some());
+    match modes_change(before, showing(remote)) {
+        Some(true) => execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?,
+        Some(false) => execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?,
+        None => {}
+    }
+    Ok(broken.is_some())
 }
 
 /// What to do with mouse capture and focus reporting when the backdrop goes from `before` to

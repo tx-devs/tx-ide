@@ -4,8 +4,8 @@ This page follows `tx ui attach` to the first screen, the home. As of this branc
 plugin (crate `tx-home`) replaces the earlier start menu (`menu`, now a retired id).
 
 The plugin ships as a bundle (`plugins/home/plugin.yaml`) and runs as the program `tx-home`:
-`tx _home-tui …` becomes that program, so it is what the floor's pane runs. The same program
-hosts the `home-themes` plugin (see [The backdrop](#the-backdrop-home-themes)). Every command line the home builds (the
+`tx _home-tui …` becomes that program, so it is what the floor's pane runs. Its animated
+backdrop is another plugin's program (see [The backdrop](#the-backdrop-home-themes)). Every command line the home builds (the
 floor's hook, its popups, the pane's next program, the other plugins' verbs it runs) starts with
 `tx`, never with `tx-home`.
 
@@ -128,17 +128,34 @@ from disk, and the one verb it runs for a list runs again only when something ch
 ## The backdrop: `home-themes`
 
 The animated background and logo are not the home's own: they are the `home-themes` plugin
-(`koi`, `stars`, `fireflies`, `rain`, `garden`, `abyss`, `snow`, `campfire`, `life`). It has no
-program of its own. `tx-home` hosts it: the program registers the themes only when
-`home-themes` is installed and enabled, with that plugin's own settings, and the themes then
-install their catalogue into the home in-process (the API is the package `tx-home-backdrop`,
-re-exported as `tx_home::backdrop`).
+(`koi`, `stars`, `fireflies`, `rain`, `garden`, `abyss`, `snow`, `campfire`, `life`), which runs
+as its own program, `tx-home-themes`. The home does not know that plugin. It looks for the
+internal verb `_home-backdrop` among the active plugins and, when one offers it, starts that
+verb's program each time the TUI starts (`Verb::command` in `tx-core`: the plugin's program with
+its environment and settings, standard input and output piped). The two then talk over the
+pipe. The contract is the package `tx-home-backdrop`, re-exported as `tx_home::backdrop`: the
+`Backdrop` trait a theme implements, `serve` for the provider, `Remote` for the home, and the
+messages in `wire`. A plugin built in another repository can provide the backdrop the same way.
+
+Per frame the home sends the time, the area, the logo's box and a mask of the cells its text
+covers (one bit per cell); the provider paints and sends the cells back. The text stays the
+home's, drawn on top as before. `b` asks the provider for the next theme, and the provider
+remembers the choice itself. Mouse events are forwarded and not answered.
+
+The provider never holds the home up. Two threads work its pipes, so a provider that stops
+reading or answering cannot block the loop. It has 250 ms from its start to say what it shows,
+and each frame waits at most 20 ms for its cells; a frame that waited that long is drawn plain.
+Three late frames in a row, an answer that cannot be read, another protocol version, or a
+provider that ends make it **broken**: its program is killed, the footer says
+`backdrop off: <why>`, and the home stays plain with no `b` until the TUI next runs, when it
+tries again. While the home is parked or unfocused it sends nothing, and the provider waits in
+`read`, so idle costs nothing.
 
 The home starts with the theme last chosen, kept in `<data>/plugins/home-themes/theme`, else
 with `plugins.home-themes.settings.theme` (default `koi`). `b` cycles through the themes and
 then off. With `home-themes` disabled or not installed the home is plain and `b` does nothing.
-The themes reach the home only inside the program that runs it, so both plugins must be
-installed.
+Installed as a user plugin under `<config>/plugins/home-themes/` (its `plugin.yaml` and
+`bin/tx-home-themes`), it works the same as the shipped copy.
 
 ## The assistant in the header
 

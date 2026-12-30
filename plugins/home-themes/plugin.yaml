@@ -4,3 +4,9 @@ description: Animated themes for the tx-ide home backdrop, chosen by settings.th
 tier: ui
 requires: [home]
 settings: { theme: koi }
+
+verbs:
+  - name: _home-backdrop
+    usage: "_home-backdrop   serve the home's backdrop themes on standard input and output (internal)"
+    bin: tx-home-themes
+    args: [_home-backdrop]

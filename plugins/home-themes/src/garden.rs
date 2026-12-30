@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{STEP, Steps, between, draw_logo, fill, logo_size, pixel_of};
 
@@ -215,7 +215,7 @@ impl Backdrop for Garden {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.advance(elapsed, area);
@@ -282,7 +282,7 @@ mod tests {
 
     fn paint(garden: &mut Garden, elapsed: Duration, area: Rect) {
         let (logo, _) = layout(area, garden.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         garden.paint(elapsed, area, logo, &blank, &mut Buffer::empty(area));
     }
 
@@ -337,7 +337,7 @@ mod tests {
                 Duration::from_millis(frame * 100),
                 AREA,
                 None,
-                &Buffer::empty(AREA),
+                &Mask::empty(AREA),
                 &mut buffer,
             );
             total += previous.diff(&buffer).len();

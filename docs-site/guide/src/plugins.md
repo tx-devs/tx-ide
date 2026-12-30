@@ -9,7 +9,7 @@ internal helpers used by keys, hooks and popups.
 |---|---|---|---|
 | Workspace | `ui` | ui | `tx-ui` |
 |  | `home` | ui | `tx-home` |
-|  | `home-themes` | ui | Hosted by `tx-home` |
+|  | `home-themes` | ui | `tx-home-themes` |
 |  | `layouts` | ui | `tx-layouts` |
 |  | `labels` | core | `tx-labels` |
 | Navigation | `picker` | ui | `tx-picker` |
@@ -533,14 +533,15 @@ prints the readings. prefix+U opens it in a popup. Tier `ui` (it requires `ui`);
 **`home`**: `home` opens the session manager in a popup; prefix+m is its key, and it is the floor
 of the `home` view. See [Startup and the home](home.md).
 Tier `ui` (it requires `ui` and needs `git`); it ships as a bundle (`plugins/home/plugin.yaml`)
-and runs as the program `tx-home`, which also hosts `home-themes`.
+and runs as the program `tx-home`. Its backdrop comes from whichever active plugin offers the
+internal verb `_home-backdrop`.
 
 **`home-themes`**: the animated backdrops of the home, chosen by `settings.theme` (default
 `koi`); `b` in the home cycles them, and the choice is kept in `<data>/plugins/home-themes/theme`.
-Tier `ui` (it requires `home`). Its bundle is a manifest alone
-(`plugins/home-themes/plugin.yaml`): it has no program of its own. The home's program `tx-home`
-hosts it and registers it when it is installed and enabled; without it the home is plain. No
-verb, no key.
+Tier `ui` (it requires `home`). It ships as a bundle (`plugins/home-themes/plugin.yaml`) and runs as
+the program `tx-home-themes`. Its one verb, `_home-backdrop` (internal), serves the themes to the
+home over standard input and output (see [The backdrop](home.md#the-backdrop-home-themes)).
+Without it the home is plain. No key.
 
 **`layouts`** (tier `ui`; program `tx-layouts`):
 `layout ls | open NAME | save NAME | path NAME | check NAME` opens a saved pane layout, one YAML file per
