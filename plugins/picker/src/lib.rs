@@ -360,6 +360,8 @@ struct Listing {
     hidden: Vec<&'static str>,
     available_hosts: Vec<String>,
     hidden_hosts: Vec<String>,
+    /// The remote hosts whose cache could not be read, as one line.
+    remote_problem: Option<String>,
 }
 
 impl Listing {
@@ -367,7 +369,9 @@ impl Listing {
         let (records, _) = core.refresh_all_records()?;
         let mut tmux = snapshot_without_orphans(core, ui, &records)?;
         tx_client::remote::trigger_refresh(core);
-        let remote_entries = tx_client::remote::cached_agents(core);
+        let remote = tx_client::remote::read_agents(core);
+        let remote_problem = tx_client::remote::problems_line(&remote.problems);
+        let remote_entries = remote.agents;
         let mut available_hosts = configured_hosts(core);
         if !remote_entries.is_empty() {
             let mut host_set: BTreeSet<String> = available_hosts
@@ -411,7 +415,18 @@ impl Listing {
             hidden,
             available_hosts,
             hidden_hosts,
+            remote_problem,
         })
+    }
+
+    /// The header's chips line, followed by the remote hosts whose cache could not be read.
+    fn chips_header(&self) -> String {
+        let chips = chips_line_with_hosts(&self.hidden, &self.available_hosts, &self.hidden_hosts);
+        let Some(problem) = &self.remote_problem else {
+            return chips;
+        };
+        let failed = active().ansi_fg(Role::Failed);
+        format!("{chips}  {failed}{problem}{RESET}")
     }
 
     fn entries(&self) -> impl Iterator<Item = PickerEntry<'_>> {
@@ -519,6 +534,10 @@ impl Verb for List {
         let namew = namew_from(std::env::var("NAMEW").ok().as_deref());
         let ui = Ui::from_core(core);
         let listing = Listing::gather(core, &ui)?;
+        // The header rereads it after each reload, so a remote problem shows up and goes away.
+        if let Ok(chips_file) = std::env::var("TX_CHIPS_FILE") {
+            let _ = std::fs::write(chips_file, format!("{}\n", listing.chips_header()));
+        }
         let hostw =
             hostw_from(std::env::var("HOSTW").ok().as_deref()).unwrap_or_else(|| listing.hostw());
         let text = listing.feed(namew, hostw);
@@ -620,13 +639,7 @@ impl Verb for Pick {
             let hidden = &listing.hidden;
             let available_hosts = &listing.available_hosts;
             let hidden_hosts = &listing.hidden_hosts;
-            let _ = std::fs::write(
-                &chips_file,
-                format!(
-                    "{}\n",
-                    chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
-                ),
-            );
+            let _ = std::fs::write(&chips_file, format!("{}\n", listing.chips_header()));
             // A question or notice left open when fzf closed is not shown again.
             let _ = std::fs::write(&arm_file, "");
             let _ = std::fs::write(&kill_notice_file, "");

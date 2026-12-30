@@ -105,6 +105,8 @@ pub struct Context {
     /// The modification time of `<config>/layouts` when `layouts` was listed, `None` without
     /// the directory: the next context lists again only when it differs.
     pub layouts_modified: Option<SystemTime>,
+    /// The remote hosts whose cache could not be read, as one line.
+    pub remote_problem: Option<String>,
 }
 
 /// One line of the main list.
@@ -523,6 +525,15 @@ impl Home {
             ""
         };
         format!("{hint}{close}{theme}{layouts}")
+    }
+
+    /// The remote hosts whose cache could not be read, when the footer shows the keys: the footer
+    /// says it first. A confirmation, an input or a notice has the footer to itself.
+    pub fn remote_problem_shown(&self) -> Option<&str> {
+        if self.confirm.is_some() || self.input.is_some() || self.notice.is_some() {
+            return None;
+        }
+        self.context.remote_problem.as_deref()
     }
 
     /// The layout list's footer: the new-layout input, with why Enter refused it, while it is
@@ -1091,6 +1102,7 @@ pub(crate) mod tests {
             home_directory: PathBuf::from("/home/operator"),
             layouts: None,
             layouts_modified: None,
+            remote_problem: None,
         }
     }
 

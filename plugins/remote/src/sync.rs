@@ -12,13 +12,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use tx_client::remote::{
-    CachedRemoteAgent, HostCache, RemoteArtifactsMirrorState, artifacts_sync_lock_path,
-    cache_directory, copy_mirrored_revision_to_current, ensure_artifact_watcher,
-    host_timeline_cache_path, is_artifact_watcher_running, read_artifacts_mirror_state,
-    read_host_cache, remove_host_cache, remove_mirrored_artifact, scan_mirrored_artifacts_manifest,
-    stop_artifact_watcher, upsert_host_cache_agent, was_just_unavailable, watch_connected_path,
-    write_artifacts_mirror_state, write_host_cache, write_host_timeline_cache,
-    write_mirrored_current, write_mirrored_record, write_mirrored_revision,
+    CACHE_FORMAT, CachedRemoteAgent, HostCache, RemoteArtifactsMirrorState,
+    artifacts_sync_lock_path, cache_directory, copy_mirrored_revision_to_current,
+    ensure_artifact_watcher, host_timeline_cache_path, is_artifact_watcher_running,
+    read_artifacts_mirror_state, read_host_cache, remove_host_cache, remove_mirrored_artifact,
+    scan_mirrored_artifacts_manifest, stop_artifact_watcher, upsert_host_cache_agent,
+    was_just_unavailable, watch_connected_path, write_artifacts_mirror_state, write_host_cache,
+    write_host_timeline_cache, write_mirrored_current, write_mirrored_record,
+    write_mirrored_revision,
 };
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
@@ -120,6 +121,7 @@ pub fn refresh_host_agents(
         .as_ref()
         .is_none_or(|existing| existing.agents != agents);
     let cache = HostCache {
+        format: CACHE_FORMAT,
         host: host_name.to_owned(),
         ssh: host.ssh.clone(),
         fetched_at: tx_core::events::now(),
@@ -201,7 +203,14 @@ pub fn apply_sync_event(
                 );
             } else {
                 let remote_tag = host.effective_tag(host_name);
-                let _ = upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent);
+                if let Err(error) =
+                    upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent)
+                    && error.kind() == io::ErrorKind::InvalidData
+                {
+                    // A cache this tx can't read is rewritten whole from the host, never replaced
+                    // by this one agent.
+                    let _ = refresh_host_agents(core, &cache_directory(core), host_name, host);
+                }
             }
             if name_changed {
                 state.synced_at = tx_core::events::now();

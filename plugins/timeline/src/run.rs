@@ -76,7 +76,8 @@ pub fn local_payload(
 pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io::Result<Payload> {
     let mut built = local_payload(core, builder, days, now)?;
     tx_client::remote::trigger_refresh(core);
-    let cached = tx_client::remote::cached_agents(core);
+    let remote = tx_client::remote::read_agents(core);
+    let cached = remote.agents;
     let waiting_targets: std::collections::HashSet<String> = cached
         .iter()
         .filter(|entry| entry.agent.needs_operator())
@@ -96,7 +97,10 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
         .filter(|entry| !entry.agent.tags.is_empty())
         .map(|entry| (entry.target.clone(), entry.agent.tags.clone()))
         .collect();
-    for (host_name, _remote_tag, raw) in tx_client::remote::cached_timelines(core) {
+    let timelines = tx_client::remote::cached_timelines(core);
+    let problems: Vec<_> = remote.problems.into_iter().chain(timelines.problems).collect();
+    built.remote_problem = tx_client::remote::problems_line(&problems);
+    for (host_name, _remote_tag, raw) in timelines.timelines {
         built.merge_remote_json(
             &host_name,
             &raw,

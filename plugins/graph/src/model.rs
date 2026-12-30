@@ -194,15 +194,14 @@ impl Graph {
     }
 }
 
-pub fn load_agents(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
+/// The local records and the cached remote agents, and the remote hosts whose cache could not be
+/// read, as one line.
+pub fn load_agents(core: &TxCore) -> Result<(Vec<Agent>, Option<String>), CoreError> {
     let mut agents = core.list_agents_full(&ListFilter::new())?;
     tx_client::remote::trigger_refresh(core);
-    agents.extend(
-        tx_client::remote::cached_agents(core)
-            .into_iter()
-            .map(|entry| entry.to_display_agent()),
-    );
-    Ok(agents)
+    let remote = tx_client::remote::read_agents(core);
+    agents.extend(remote.agents.iter().map(|entry| entry.to_display_agent()));
+    Ok((agents, tx_client::remote::problems_line(&remote.problems)))
 }
 
 /// The agent's context use, from its current transcript; `None` when nothing is known.

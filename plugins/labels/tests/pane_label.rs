@@ -1,7 +1,7 @@
 //! `_pane-label` against a real tmux server: the exact text of every kind of label, and how
 //! many tmux processes one label costs.
 
-use tx_client::remote::{CachedRemoteAgent, HostCache};
+use tx_client::remote::{CACHE_FORMAT, CachedRemoteAgent, HostCache};
 use tx_core::Agent;
 use tx_tests::{Cli, pane_id_of};
 
@@ -273,6 +273,7 @@ fn a_connected_proxy_shows_the_cached_remote_agent() {
     }))
     .unwrap();
     let cache = HostCache {
+        format: CACHE_FORMAT,
         host: "rbox".to_owned(),
         ssh: "rbox.example".to_owned(),
         fetched_at: 1.0,

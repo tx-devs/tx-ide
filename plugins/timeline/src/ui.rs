@@ -12,6 +12,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use tx_client::theme::{Polarity, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 use unicode_width::UnicodeWidthStr;
@@ -1057,18 +1058,18 @@ fn draw_footer(app: &App, buffer: &mut Buffer, rect: Rect) {
         status_style,
     );
     if rect.height > 1 {
-        let hint_style = if app.searching {
-            theme.style(Role::Signal)
+        // A remote host whose cache can't be read is said before the hints, until it can be; the
+        // search line, while the operator types it, has the row to itself.
+        let mut spans = Vec::new();
+        if app.searching {
+            spans.push(Span::styled(app.hint_line(), theme.style(Role::Signal)));
         } else {
-            theme.style(Role::Muted)
-        };
-        buffer.set_stringn(
-            rect.x,
-            rect.y + 1,
-            app.hint_line(),
-            usize::from(rect.width),
-            hint_style,
-        );
+            if let Some(problem) = &app.payload.remote_problem {
+                spans.push(Span::styled(format!("{problem}  "), theme.style(Role::Failed)));
+            }
+            spans.push(Span::styled(app.hint_line(), theme.style(Role::Muted)));
+        }
+        buffer.set_line(rect.x, rect.y + 1, &Line::from(spans), rect.width);
     }
 }
 
@@ -1183,6 +1184,7 @@ mod tests {
                 make_lane("codex-qa", "codex", false, vec![(10.0, 20.0)], Vec::new()),
             ],
             edges: Vec::new(),
+            remote_problem: None,
         };
 
         let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
@@ -1411,6 +1413,7 @@ mod tests {
                 ),
             ],
             edges: Vec::new(),
+            remote_problem: None,
         };
 
         let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
@@ -1470,6 +1473,39 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_problem_comes_before_the_hints_but_not_the_search_line() {
+        use crate::model::Payload;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use tx_client::settings::Values;
+
+        let problem = "remote studio: agents cache format 2 is newer than this tx reads (1)";
+        let payload = Payload {
+            epoch: 0.0,
+            t1: 30.0,
+            days: Vec::new(),
+            groups: Vec::new(),
+            lanes: Vec::new(),
+            edges: Vec::new(),
+            remote_problem: Some(problem.to_owned()),
+        };
+        let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
+        let mut terminal = Terminal::new(TestBackend::new(130, 8)).unwrap();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let browsing = buffer_text(terminal.backend().buffer());
+        // The hints follow, cut off at the window's width.
+        let hints: String = app.hint_line().chars().take(20).collect();
+        assert!(browsing.contains(&format!("{problem}  {hints}")), "{browsing}");
+
+        app.searching = true;
+        app.search = "work".to_owned();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let searching = buffer_text(terminal.backend().buffer());
+        assert!(searching.contains("search: work"), "{searching}");
+        assert!(!searching.contains(problem), "{searching}");
+    }
+
+    #[test]
     fn renders_level_indentation_without_top_level_toggle_icon_and_per_session_hl_fold() {
         use crate::model::{Day, Group, Lane, Payload};
         use ratatui::Terminal;
@@ -1525,6 +1561,7 @@ mod tests {
                 make_lane("canary", "ops", Some("sid-deploy-lead")),
             ],
             edges: Vec::new(),
+            remote_problem: None,
         };
 
         let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
