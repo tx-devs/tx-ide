@@ -64,8 +64,8 @@ fn installed_server(cli: &Cli, yaml: &str) {
     );
 }
 
-/// The program of the `home` bundle, which hosts `home-themes` too. It is what the floor's pane
-/// runs: `tx` becomes the program of the plugin whose verb it was given.
+/// The program of the `home` bundle. It is what the floor's pane runs: `tx` becomes the program
+/// of the plugin whose verb it was given.
 const PROGRAM: &str = "tx-home";
 
 /// The one row of plugin `id` in `tx plugins --json`.
@@ -110,7 +110,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
             "engine": null,
         })
     );
-    // No verb, no program, no resource: the home's program hosts it.
+    // Its own program, which the home starts through the internal verb.
     assert_eq!(
         row(&cli, "home-themes"),
         serde_json::json!({
@@ -118,7 +118,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
             "directory": tx_tests::shipped().join("home-themes"),
             "description": "Animated themes for the tx-ide home backdrop, chosen by settings.theme.",
             "tier": "ui", "requires": ["home"], "needs": [],
-            "verbs": [], "engine": null,
+            "verbs": ["_home-backdrop"], "engine": null,
         })
     );
     let help = cli.ok(&["help"]);

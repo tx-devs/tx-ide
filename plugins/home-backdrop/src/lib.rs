@@ -1,28 +1,44 @@
-//! The extension point a themes plugin uses to paint an animated background and logo under the
-//! home TUI. Home draws its text on top of whatever the backdrop painted.
+//! The backdrop of the home: what a themes plugin implements to paint an animated background
+//! and logo under the home TUI, and how the two talk. Home draws its text on top of whatever the
+//! backdrop painted.
+//!
+//! The provider is another plugin's program, never linked into home: it offers the verb
+//! [`VERB`] and calls [`serve`] with its [`Catalogue`]; home starts that verb's program and
+//! talks to it through a [`Remote`], which is itself a [`Backdrop`]. The messages and their
+//! bytes are in [`wire`].
 
-use std::sync::OnceLock;
+pub mod host;
+pub mod serve;
+pub mod wire;
+
 use std::time::Duration;
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::MouseEvent;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use tx_client::palette::palette;
+
+pub use host::Remote;
+pub use serve::serve;
+
+/// The internal verb a backdrop provider offers: its program serves [`serve`] on standard input
+/// and output. Home looks for this name, never for a plugin.
+pub const VERB: &str = "_home-backdrop";
 
 pub trait Backdrop {
     fn frames_per_second(&self) -> u64;
     /// (width, height) of this theme's logo in cells.
     fn logo_size(&self) -> (u16, u16);
     /// `elapsed`: time since the backdrop was built, less the time the pane spent unfocused.
-    /// `logo`: the box home reserved, if any. `text`: what home will draw over `area`; its
-    /// [`is_text`] cells take home's text on top.
+    /// `logo`: the box home reserved, if any. `text`: the cells home will draw over `area`;
+    /// they take home's text on top.
     fn paint(
         &mut self,
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     );
     fn mouse(&mut self, event: MouseEvent);
@@ -31,8 +47,9 @@ pub trait Backdrop {
 pub type Constructor = fn() -> Box<dyn Backdrop>;
 pub type Theme = (&'static str, Constructor);
 /// Called with the chosen theme's name, `None` for off.
-pub type Remember = Box<dyn Fn(Option<&str>) + Send + Sync>;
+pub type Remember = Box<dyn Fn(Option<&str>)>;
 
+/// What a provider serves: its themes, the one to start with and how to keep a choice.
 pub struct Catalogue {
     pub themes: &'static [Theme],
     /// The theme home starts with; `None` is off.
@@ -40,15 +57,58 @@ pub struct Catalogue {
     pub remember: Remember,
 }
 
-static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
-
-/// The first install wins: one `tx` process runs `register` twice (`preview_verbs`, then `open`).
-pub fn install(catalogue: Catalogue) {
-    let _ = CATALOGUE.set(catalogue);
+/// Which cells of an area home draws text in: one bit per cell, row by row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mask {
+    area: Rect,
+    bits: Vec<u8>,
 }
 
-pub fn catalogue() -> Option<&'static Catalogue> {
-    CATALOGUE.get()
+impl Mask {
+    /// No text anywhere in `area`.
+    pub fn empty(area: Rect) -> Self {
+        Self {
+            area,
+            bits: vec![0; (usize::from(area.width) * usize::from(area.height)).div_ceil(8)],
+        }
+    }
+
+    /// The [`is_text`] cells of `text`.
+    pub fn of(text: &Buffer) -> Self {
+        let mut mask = Self::empty(text.area);
+        for (index, cell) in text.content.iter().enumerate() {
+            if is_text(cell) {
+                mask.bits[index / 8] |= 1 << (index % 8);
+            }
+        }
+        mask
+    }
+
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    /// Whether home draws text at `position`; nothing outside the area is text.
+    pub fn covers(&self, position: impl Into<Position>) -> bool {
+        let position = position.into();
+        if !self.area.contains(position) {
+            return false;
+        }
+        let index = usize::from(position.y - self.area.y) * usize::from(self.area.width)
+            + usize::from(position.x - self.area.x);
+        self.bits[index / 8] & (1 << (index % 8)) != 0
+    }
+
+    /// The bits as sent: [`Mask::from_bits`] takes them back.
+    pub fn bits(&self) -> &[u8] {
+        &self.bits
+    }
+
+    /// `None` unless `bits` has exactly one bit per cell of `area`, rounded up to a byte.
+    pub fn from_bits(area: Rect, bits: Vec<u8>) -> Option<Self> {
+        let expected = (usize::from(area.width) * usize::from(area.height)).div_ceil(8);
+        (bits.len() == expected).then_some(Self { area, bits })
+    }
 }
 
 /// The next position after `current`: 0, 1, …, len-1, then `None` (off), then 0.
@@ -181,7 +241,7 @@ impl Pixels {
     pub fn render(
         &self,
         area: Rect,
-        text: &Buffer,
+        text: &Mask,
         background: Color,
         text_ceiling: Color,
         buffer: &mut Buffer,
@@ -192,7 +252,7 @@ impl Pixels {
                 let top = self.get(i32::from(column), i32::from(row) * 2, background);
                 let bottom = self.get(i32::from(column), i32::from(row) * 2 + 1, background);
                 let cell = &mut buffer[(x, y)];
-                if is_text(&text[(x, y)]) {
+                if text.covers((x, y)) {
                     cell.set_char(' ')
                         .set_bg(palette(no_brighter_than(mean(top, bottom), text_ceiling)));
                 } else if top == bottom {
@@ -254,26 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_install_wins() {
-        fn a() -> Box<dyn Backdrop> {
-            unreachable!()
-        }
-        fn b() -> Box<dyn Backdrop> {
-            unreachable!()
-        }
-        static FIRST: [Theme; 1] = [("a", a)];
-        static SECOND: [Theme; 1] = [("b", b)];
-        let catalogue = |themes| Catalogue {
-            themes,
-            start: Some(0),
-            remember: Box::new(|_| {}),
-        };
-        install(catalogue(&FIRST));
-        install(catalogue(&SECOND));
-        assert_eq!(super::catalogue().unwrap().themes[0].0, "a");
-    }
-
-    #[test]
     fn next_cycles_through_every_theme_then_off() {
         let mut position = None;
         let mut sequence = Vec::new();
@@ -289,7 +329,7 @@ mod tests {
     #[test]
     fn pixels_outside_text_are_half_blocks() {
         let (pixels, area, mut buffer) = two_pixels();
-        pixels.render(area, &Buffer::empty(area), BACKGROUND, CEILING, &mut buffer);
+        pixels.render(area, &Mask::empty(area), BACKGROUND, CEILING, &mut buffer);
         let cell = &buffer[(0, 0)];
         assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", RED, BLUE));
         let even = &buffer[(1, 0)];
@@ -302,7 +342,7 @@ mod tests {
         let mut text = Buffer::empty(area);
         text[(0, 0)].set_char('a');
         text[(1, 0)].set_char('b');
-        pixels.render(area, &text, BACKGROUND, CEILING, &mut buffer);
+        pixels.render(area, &Mask::of(&text), BACKGROUND, CEILING, &mut buffer);
         let bright = &buffer[(0, 0)];
         assert_eq!(bright.symbol(), " ");
         assert_eq!(
@@ -312,6 +352,24 @@ mod tests {
         );
         assert!(luminance(bright.bg) <= luminance(CEILING) + 1.0);
         assert_eq!(buffer[(1, 0)].bg, BACKGROUND, "darker water stays as it is");
+    }
+
+    #[test]
+    fn a_mask_holds_the_text_cells_and_nothing_outside() {
+        let area = Rect::new(2, 1, 3, 3);
+        let mut text = Buffer::empty(area);
+        text[(3, 2)].set_char('a');
+        text[(4, 3)].set_bg(Color::Red);
+        let mask = Mask::of(&text);
+        let covered: Vec<_> = area
+            .positions()
+            .filter(|position| mask.covers(*position))
+            .collect();
+        assert_eq!(covered, [Position::new(3, 2), Position::new(4, 3)]);
+        assert!(!mask.covers((0, 0)) && !mask.covers((5, 1)));
+        assert_eq!(mask.bits().len(), 2);
+        assert_eq!(Mask::from_bits(area, mask.bits().to_vec()), Some(mask));
+        assert_eq!(Mask::from_bits(area, vec![0]), None);
     }
 
     #[test]
@@ -329,7 +387,7 @@ mod tests {
         pixels.set(99, 99, RED);
         let mut empty = Pixels::new(0, 0);
         empty.set(0, 0, RED);
-        let nothing = Buffer::empty(Rect::default());
+        let nothing = Mask::empty(Rect::default());
         empty.render(
             Rect::default(),
             &nothing,
@@ -339,6 +397,6 @@ mod tests {
         );
         let area = Rect::new(0, 0, 3, 2);
         let mut buffer = Buffer::empty(area);
-        pixels.render(area, &Buffer::empty(area), BACKGROUND, CEILING, &mut buffer);
+        pixels.render(area, &Mask::empty(area), BACKGROUND, CEILING, &mut buffer);
     }
 }

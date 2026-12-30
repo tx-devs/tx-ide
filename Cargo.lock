@@ -2076,7 +2076,6 @@ dependencies = [
  "tx-client",
  "tx-core",
  "tx-home-backdrop",
- "tx-home-themes",
 ]
 
 [[package]]

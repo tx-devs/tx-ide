@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use tx_client::palette::palette;
-use tx_home_backdrop::{dim, is_text};
+use tx_home_backdrop::{Mask, dim};
 
 /// Pixels per second a ripple's ring grows.
 const RIPPLE_SPEED: f32 = 9.0;
@@ -30,13 +30,13 @@ pub struct Pellet {
 }
 
 /// The cell over pixel `point`, unless it is outside `area` or one of home's text cells.
-fn surface_cell(area: Rect, text: &Buffer, point: (f32, f32)) -> Option<(u16, u16)> {
+fn surface_cell(area: Rect, text: &Mask, point: (f32, f32)) -> Option<(u16, u16)> {
     let (x, y) = (point.0.floor(), (point.1 / 2.0).floor());
     if x < 0.0 || y < 0.0 || x >= f32::from(area.width) || y >= f32::from(area.height) {
         return None;
     }
     let cell = (area.x + x as u16, area.y + y as u16);
-    (!is_text(&text[cell])).then_some(cell)
+    (!text.covers(cell)).then_some(cell)
 }
 
 /// The glyph along a ring's tangent at `angle` around its centre (y grows downwards).
@@ -61,7 +61,7 @@ impl Ripple {
         ((now - self.born) as f32) < self.lifetime()
     }
 
-    pub fn draw(&self, now: f64, area: Rect, text: &Buffer, buffer: &mut Buffer) {
+    pub fn draw(&self, now: f64, area: Rect, text: &Mask, buffer: &mut Buffer) {
         let age = (now - self.born) as f32;
         let radius = RIPPLE_SPEED * age;
         let brightness = (0.4 + 0.6 * self.strength) * (1.0 - age / self.lifetime());
@@ -87,7 +87,7 @@ impl Pellet {
     }
 
     /// Darkens as it sinks.
-    pub fn draw(&self, now: f64, area: Rect, text: &Buffer, buffer: &mut Buffer) {
+    pub fn draw(&self, now: f64, area: Rect, text: &Mask, buffer: &mut Buffer) {
         if let Some(cell) = surface_cell(area, text, self.position) {
             let sunk = (now - self.born) as f32 / PELLET_LIFETIME;
             buffer[cell]

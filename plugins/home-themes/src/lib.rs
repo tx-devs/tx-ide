@@ -1,12 +1,14 @@
-//! tx-core plugin `home-themes`: installs the backdrop themes into the home TUI. It starts with
-//! the theme last chosen with `t` (kept in the plugin's data directory), else `settings.theme`
-//! (default: the first of `THEMES`).
+//! tx-core plugin `home-themes`: the backdrop themes of the home TUI. Its program serves them to
+//! the home through the verb [`tx_home_backdrop::VERB`]; the home starts it and never names this
+//! plugin. It starts with the theme last chosen with `b` (kept in the plugin's data directory),
+//! else `settings.theme` (default: the first of `THEMES`).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tx_core::{Plugin, PluginError, Registry};
-use tx_home_backdrop::{Catalogue, Constructor, install};
+use tx_core::{Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
+use tx_home_backdrop::{Catalogue, Constructor, serve};
 
 pub mod abyss;
 pub mod campfire;
@@ -93,12 +95,38 @@ impl Plugin for HomeThemesPlugin {
                     reason,
                 }
             })?;
-        install(Catalogue {
-            themes: THEMES,
-            start,
-            remember: Box::new(move |choice| save(&file, choice)),
-        });
+        r.verb(Arc::new(Serve { start, file }));
         Ok(())
+    }
+}
+
+/// The verb the home starts: the themes served on standard input and output until the home
+/// closes them.
+struct Serve {
+    start: Option<usize>,
+    /// Where a choice is remembered.
+    file: PathBuf,
+}
+
+impl Verb for Serve {
+    fn name(&self) -> &str {
+        tx_home_backdrop::VERB
+    }
+
+    fn usage(&self) -> &str {
+        "_home-backdrop   serve the home's backdrop themes on standard input and output (internal)"
+    }
+
+    fn run(&self, _: &TxCore, io: &mut VerbIo<'_>, _: &[String]) -> Result<i32, VerbError> {
+        let file = self.file.clone();
+        let catalogue = Catalogue {
+            themes: THEMES,
+            start: self.start,
+            remember: Box::new(move |choice| save(&file, choice)),
+        };
+        serve(catalogue, io.stdin, io.stdout)
+            .map_err(|error| VerbError::Failed(format!("backdrop: {error}")))?;
+        Ok(0)
     }
 }
 

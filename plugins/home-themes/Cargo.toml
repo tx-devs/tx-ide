@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "tx-core plugin: animated themes for the tx-ide home backdrop, chosen by settings.theme."
 
+# The plugin as its own program: the home starts its `_home-backdrop` verb.
+[[bin]]
+name = "tx-home-themes"
+path = "src/main.rs"
+
 [dependencies]
 tx-core.workspace = true
 tx-client.workspace = true

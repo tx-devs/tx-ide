@@ -231,7 +231,7 @@ pub mod tests {
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
-    use tx_home_backdrop::{Backdrop, is_text, layout};
+    use tx_home_backdrop::{Backdrop, Mask, is_text, layout};
 
     use super::*;
 
@@ -323,7 +323,7 @@ pub mod tests {
                     Duration::from_secs(3),
                     area,
                     logo,
-                    &Buffer::empty(area),
+                    &Mask::empty(area),
                     &mut buffer,
                 );
             }
@@ -352,7 +352,7 @@ pub mod tests {
                 Duration::from_secs(second as u64),
                 area,
                 logo,
-                &text,
+                &Mask::of(&text),
                 &mut buffer,
             );
         }
@@ -378,7 +378,7 @@ pub mod tests {
                 Duration::from_millis(frame * 1000 / fps),
                 area,
                 logo,
-                &text,
+                &Mask::of(&text),
                 &mut buffer,
             );
             frame += 1;
@@ -474,7 +474,7 @@ pub mod tests {
                 Duration::from_millis(frame * 1000 / fps),
                 area,
                 logo,
-                &text,
+                &Mask::of(&text),
                 &mut buffer,
             );
             for position in area
@@ -502,7 +502,7 @@ pub mod tests {
         for area in [Rect::new(0, 0, 250, 70), Rect::new(0, 0, 80, 24)] {
             let (logo, content) = layout(area, backdrop.logo_size());
             let text = home_like_text(area, content);
-            let blank = Buffer::empty(area);
+            let blank = Mask::empty(area);
             let glyphs: Vec<_> = area
                 .positions()
                 .filter(|position| {
@@ -516,7 +516,7 @@ pub mod tests {
                 let elapsed = Duration::from_millis(frame * 1000 / fps);
                 frame += 1;
                 let (mut shown, mut scene) = (Buffer::empty(area), Buffer::empty(area));
-                backdrop.paint(elapsed, area, logo, &text, &mut shown);
+                backdrop.paint(elapsed, area, logo, &Mask::of(&text), &mut shown);
                 // The same instant again: no step is due, so only the text layer differs.
                 backdrop.paint(elapsed, area, logo, &blank, &mut scene);
                 for position in area
@@ -684,7 +684,7 @@ pub mod tests {
             _: Duration,
             area: Rect,
             _: Option<Rect>,
-            text: &Buffer,
+            text: &Mask,
             buffer: &mut Buffer,
         ) {
             self.frames += 1;
@@ -704,10 +704,7 @@ pub mod tests {
             };
             buffer.set_style(area, Style::new().bg(background));
             if matches!(self.cue, Cue::UnderBrightGround) {
-                for position in area
-                    .positions()
-                    .filter(|position| is_text(&text[*position]))
-                {
+                for position in area.positions().filter(|position| text.covers(*position)) {
                     buffer[position].set_bg(Color::Rgb(0, 0, 0));
                 }
             }

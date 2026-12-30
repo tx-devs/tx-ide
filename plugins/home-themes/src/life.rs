@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{Steps, draw_logo, logo_size, pixel_of};
 
@@ -179,7 +179,7 @@ impl Backdrop for Life {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.advance(elapsed, area);
@@ -288,14 +288,14 @@ mod tests {
     fn a_long_gap_is_clamped() {
         let mut life = Life::default();
         let area = Rect::new(0, 0, 80, 24);
-        let blank = Buffer::empty(area);
-        life.paint(Duration::ZERO, area, None, &blank, &mut blank.clone());
+        let blank = Mask::empty(area);
+        life.paint(Duration::ZERO, area, None, &blank, &mut Buffer::empty(area));
         life.paint(
             Duration::from_secs(3600),
             area,
             None,
             &blank,
-            &mut blank.clone(),
+            &mut Buffer::empty(area),
         );
         assert!(life.steps.taken <= (MAX_GAP / GENERATION).ceil() as usize);
     }

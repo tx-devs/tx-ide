@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{
     Pointer, STEP, Steps, between, distance, draw_logo, fill, glow, logo_size, pixel_of, quantised,
@@ -277,7 +277,7 @@ impl Backdrop for Window {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.advance(elapsed, area);
@@ -363,7 +363,7 @@ mod tests {
 
     fn paint(window: &mut Window, elapsed: Duration, area: Rect) {
         let (logo, _) = layout(area, window.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         window.paint(elapsed, area, logo, &blank, &mut Buffer::empty(area));
     }
 
@@ -440,11 +440,11 @@ mod tests {
         for tick in 1..=85 {
             let elapsed = Duration::from_millis(tick * 100);
             let mut shown = Buffer::empty(area);
-            window.paint(elapsed, area, None, &Buffer::empty(area), &mut shown);
+            window.paint(elapsed, area, None, &Mask::empty(area), &mut shown);
             if tick % 10 == 0 && tick <= 70 {
                 let wipes = std::mem::take(&mut window.wipes);
                 let mut plain = Buffer::empty(area);
-                window.paint(elapsed, area, None, &Buffer::empty(area), &mut plain);
+                window.paint(elapsed, area, None, &Mask::empty(area), &mut plain);
                 window.wipes = wipes;
                 tinted.push(shown[(10, 10)] != plain[(10, 10)]);
             }

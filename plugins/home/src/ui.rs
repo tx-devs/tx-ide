@@ -13,7 +13,7 @@ use tx_core::LlmEngineState;
 
 use tx_client::theme::{MARK, Role, active, titled};
 
-use crate::backdrop::{Backdrop, is_text, layout};
+use crate::backdrop::{Backdrop, Mask, is_text, layout};
 use crate::model::{AgentRow, AssistantState, Context, Detail, Home, Row, View};
 
 /// The loop's redraw rate without an animating backdrop, while a starting spinner shows.
@@ -110,7 +110,7 @@ pub fn draw_frame_with_scratch(
         }
         None => draw(home, content, text, logo.is_some()),
     }
-    backdrop.paint(elapsed, area, logo, text, buffer);
+    backdrop.paint(elapsed, area, logo, &Mask::of(text), buffer);
     for position in area.positions() {
         let drawn = &text[position];
         if is_text(drawn) {
@@ -896,7 +896,7 @@ mod tests {
             _elapsed: Duration,
             area: Rect,
             logo: Option<Rect>,
-            _text: &Buffer,
+            _text: &Mask,
             buffer: &mut Buffer,
         ) {
             for y in area.top()..area.bottom() {

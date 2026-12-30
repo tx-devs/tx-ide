@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use tx_client::palette::palette;
-use tx_home_backdrop::{Backdrop, Pixels};
+use tx_home_backdrop::{Backdrop, Mask, Pixels};
 
 use crate::common::{Pointer, STEP, Steps, angle, distance, draw_logo, logo_size, pixel_of};
 use fish::{Attractions, Fish};
@@ -204,7 +204,7 @@ impl Backdrop for Pond {
         elapsed: Duration,
         area: Rect,
         logo: Option<Rect>,
-        text: &Buffer,
+        text: &Mask,
         buffer: &mut Buffer,
     ) {
         self.swim(elapsed, area);
@@ -294,7 +294,7 @@ mod tests {
         let mut pond = seeded();
         let area = Rect::new(0, 0, 80, 24);
         let (logo, _) = layout(area, pond.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         pond.paint(Duration::ZERO, area, logo, &blank, &mut Buffer::empty(area));
         (pond, area)
     }
@@ -302,7 +302,7 @@ mod tests {
     /// Paints every 50 ms of `seconds`.
     fn run(pond: &mut Pond, area: Rect, seconds: u64) {
         let (logo, _) = layout(area, pond.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         let mut buffer = Buffer::empty(area);
         for tick in 1..=seconds * 20 {
             pond.paint(
@@ -381,7 +381,7 @@ mod tests {
         let head = pond.fish[0].head();
         let pointer = ((head.0 + 40.0) / 2.0, (head.1 + 24.0) / 2.0);
         let (logo, _) = layout(area, pond.logo_size());
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         let mut farthest: f32 = 0.0;
         for tick in 1..=200 {
             pond.pointer.moved(pointer, pond.clock);
@@ -465,7 +465,7 @@ mod tests {
             born: 0.0,
         });
         let mut buffer = Buffer::empty(area);
-        pond.paint(Duration::ZERO, area, logo, &text, &mut buffer);
+        pond.paint(Duration::ZERO, area, logo, &Mask::of(&text), &mut buffer);
         let glyphs_on = |row: u16| {
             (content.left()..content.right())
                 .filter(|&column| {
@@ -552,7 +552,7 @@ mod tests {
     fn a_long_gap_is_clamped() {
         let mut pond = Pond::default();
         let area = Rect::new(0, 0, 80, 24);
-        let blank = Buffer::empty(area);
+        let blank = Mask::empty(area);
         let mut buffer = Buffer::empty(area);
         pond.paint(Duration::ZERO, area, None, &blank, &mut buffer);
         pond.paint(Duration::from_secs(3600), area, None, &blank, &mut buffer);
