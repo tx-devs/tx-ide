@@ -31,6 +31,10 @@ verbs:
     bin: tx-remote
     args: [_remote-artifact-watch]
 
+update:
+  bin: tx-remote
+  args: [--tx-update]
+
 resources:
   - harness/roles/COMMON.d/remote.md
   - harness/skills/tx-remote/SKILL.md
