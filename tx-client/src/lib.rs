@@ -5,6 +5,7 @@
 //! `ui attach` and `ui view`, is the package `tx-ui` (`plugins/ui`).
 
 mod background;
+pub mod artifact_source;
 pub mod browser;
 pub mod editor;
 pub mod message;
