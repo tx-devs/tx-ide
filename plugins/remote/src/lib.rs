@@ -8,6 +8,7 @@ pub mod control;
 pub mod proxy;
 pub mod ssh;
 pub mod sync;
+pub mod update;
 pub mod verbs;
 mod watch_stop;
 
@@ -33,6 +34,7 @@ impl Plugin for RemotePlugin {
         registry.verb(Arc::new(verbs::RemoteArtifactFetchVerb));
         registry.verb(Arc::new(verbs::RemoteArtifactOpenVerb));
         registry.verb(Arc::new(verbs::RemoteArtifactWatchVerb));
+        registry.updater(Arc::new(update::RemoteUpdater));
         Ok(())
     }
 }

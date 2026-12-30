@@ -290,7 +290,10 @@ variables the login shell there exports. An instance the host does not have is r
 created: make it there first, with `tx dev create my-test` (the `dev` plugin, see
 [Developing](developing.md#plugins-for-working-on-tx)). Two entries may name the same machine;
 what tx caches, watches and opens is kept per entry. Use a new entry name for another instance: a
-proxy or watcher that already runs keeps the `ssh` and `appname` it started with.
+proxy or watcher that already runs keeps the `ssh` and `appname` it started with. `tx update` (which
+`./install --upgrade` runs) stops every watcher, so the next refresh starts one from the new build;
+with the `remote` plugin disabled or uninstalled it stops them for good. An open proxy keeps the
+binary it started with.
 
 When ssh reaches a host but tx can't run there, because it isn't installed or the instance doesn't
 exist, `tx remote ls` ends that line with `unavailable=<reason>`. The background then leaves the host
