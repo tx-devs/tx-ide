@@ -93,26 +93,21 @@ impl Remote {
 
     /// Takes the provider's hello and its first theme, by `deadline`; else it is broken.
     pub fn handshake(&mut self, deadline: Instant) {
-        let hello = self.wait(deadline, |answer| matches!(answer, Answer::Hello { .. }));
+        let late = "it did not answer in time";
+        let hello = self.wait(deadline, |answer| match answer {
+            Answer::Hello { version } => Some(version),
+            _ => None,
+        });
         match hello {
-            Ok(Answer::Hello { version }) if version == VERSION => {}
-            Ok(Answer::Hello { version }) => {
+            Ok(VERSION) => {}
+            Ok(version) => {
                 return self.break_off(format!("it speaks version {version}, home {VERSION}"));
             }
-            Ok(_) => unreachable!("only a hello is waited for"),
-            Err(missed) => return self.miss_handshake(missed),
+            Err(missed) => return self.give_up(missed, late),
         }
-        match self.wait(deadline, |answer| matches!(answer, Answer::Theme(_))) {
-            Ok(Answer::Theme(shown)) => self.shown = shown,
-            Ok(_) => unreachable!("only a theme is waited for"),
-            Err(missed) => self.miss_handshake(missed),
-        }
-    }
-
-    fn miss_handshake(&mut self, missed: Missed) {
-        match missed {
-            Missed::Late => self.break_off("it did not answer in time".to_owned()),
-            Missed::Broken(reason) => self.break_off(reason),
+        match self.wait(deadline, theme) {
+            Ok(shown) => self.shown = shown,
+            Err(missed) => self.give_up(missed, late),
         }
     }
 
@@ -132,12 +127,9 @@ impl Remote {
             return;
         }
         self.request(&Request::Next);
-        let deadline = Instant::now() + SWITCH_WAIT;
-        match self.wait(deadline, |answer| matches!(answer, Answer::Theme(_))) {
-            Ok(Answer::Theme(shown)) => self.shown = shown,
-            Ok(_) => unreachable!("only a theme is waited for"),
-            Err(Missed::Late) => self.break_off(format!("no theme in {SWITCH_WAIT:?}")),
-            Err(Missed::Broken(reason)) => self.break_off(reason),
+        match self.wait(Instant::now() + SWITCH_WAIT, theme) {
+            Ok(shown) => self.shown = shown,
+            Err(missed) => self.give_up(missed, &format!("no theme in {SWITCH_WAIT:?}")),
         }
     }
 
@@ -146,13 +138,17 @@ impl Remote {
         let _ = self.requests.send(request.encode());
     }
 
-    /// The first answer `wanted` picks by `deadline`; the others are stale and dropped.
-    fn wait(&self, deadline: Instant, wanted: impl Fn(&Answer) -> bool) -> Result<Answer, Missed> {
+    /// What `pick` takes from the first answer it takes anything from, by `deadline`; the
+    /// answers before it are stale and dropped.
+    fn wait<T>(&self, deadline: Instant, pick: impl Fn(Answer) -> Option<T>) -> Result<T, Missed> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.answers.recv_timeout(left) {
-                Ok(Ok(answer)) if wanted(&answer) => return Ok(answer),
-                Ok(Ok(_)) => {}
+                Ok(Ok(answer)) => {
+                    if let Some(picked) = pick(answer) {
+                        return Ok(picked);
+                    }
+                }
                 Ok(Err(reason)) => return Err(Missed::Broken(reason)),
                 Err(RecvTimeoutError::Timeout) => return Err(Missed::Late),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -162,18 +158,38 @@ impl Remote {
         }
     }
 
+    /// Breaks off over `missed`, `late` saying why when it came too late.
+    fn give_up(&mut self, missed: Missed, late: &str) {
+        match missed {
+            Missed::Late => self.break_off(late.to_owned()),
+            Missed::Broken(reason) => self.break_off(reason),
+        }
+    }
+
     fn break_off(&mut self, reason: String) {
         self.broken = Some(reason);
         self.shown = None;
+        self.stop();
+    }
+
+    /// Kills the program and reaps it.
+    fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+/// A theme answer's theme.
+fn theme(answer: Answer) -> Option<Option<Shown>> {
+    match answer {
+        Answer::Theme(shown) => Some(shown),
+        _ => None,
+    }
+}
+
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -208,24 +224,26 @@ impl Backdrop for Remote {
             logo,
             text: text.clone(),
         }));
-        let deadline = Instant::now() + FRAME_WAIT;
-        let frame = self.wait(deadline, |answer| {
-            matches!(answer, Answer::Frame { sequence: arrived, .. } if *arrived == sequence)
+        let frame = self.wait(Instant::now() + FRAME_WAIT, |answer| match answer {
+            Answer::Frame {
+                sequence: arrived,
+                cells,
+            } if arrived == sequence => Some(cells),
+            _ => None,
         });
         match frame {
-            Ok(Answer::Frame { cells, .. }) if cells.len() == area.area() as usize => {
+            Ok(cells) if cells.len() == area.area() as usize => {
                 self.misses = 0;
                 for (position, cell) in area.positions().zip(cells) {
                     buffer[position] = cell;
                 }
             }
-            Ok(Answer::Frame { cells, .. }) => self.break_off(format!(
+            Ok(cells) => self.break_off(format!(
                 "a frame of {} cells for {} by {}",
                 cells.len(),
                 area.width,
                 area.height
             )),
-            Ok(_) => unreachable!("only a frame is waited for"),
             Err(Missed::Late) => {
                 self.misses += 1;
                 if self.misses >= MISSES {

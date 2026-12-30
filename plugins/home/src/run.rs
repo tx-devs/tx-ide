@@ -491,9 +491,13 @@ fn follow_size(terminal: &mut Screen, size: Size) -> io::Result<()> {
 /// plugin offers it, or with a notice when it cannot start.
 fn provider(core: &TxCore, home: &mut Home) -> Option<Remote> {
     let command = core.verb(backdrop::VERB)?.command()?;
-    Remote::start(command)
-        .map_err(|reason| home.notify(format!("backdrop off: {reason}"), Instant::now()))
-        .ok()
+    match Remote::start(command) {
+        Ok(remote) => Some(remote),
+        Err(reason) => {
+            home.notify(format!("backdrop off: {reason}"), Instant::now());
+            None
+        }
+    }
 }
 
 /// Whether a theme shows: mouse capture and focus reports are on exactly then.

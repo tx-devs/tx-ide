@@ -15,7 +15,7 @@ pub fn serve(catalogue: Catalogue, input: &mut dyn Read, output: &mut dyn Write)
     let mut input = BufReader::new(input);
     let mut output = BufWriter::new(output);
     let mut current = catalogue.start;
-    let mut backdrop = current.map(|index| (catalogue.themes[index].1)());
+    let mut backdrop = build(&catalogue, current);
     let mut frame = Vec::new();
     while let Some(bytes) = wire::receive(&mut input)? {
         let request = Request::decode(&bytes)
@@ -43,7 +43,7 @@ pub fn serve(catalogue: Catalogue, input: &mut dyn Read, output: &mut dyn Write)
             }
             Request::Next => {
                 current = next(current, catalogue.themes.len());
-                backdrop = current.map(|index| (catalogue.themes[index].1)());
+                backdrop = build(&catalogue, current);
                 (catalogue.remember)(current.map(|index| catalogue.themes[index].0));
                 let shown = shown(&catalogue, current, backdrop.as_deref());
                 wire::send(&mut output, &Answer::Theme(shown).encode())?;
@@ -51,6 +51,10 @@ pub fn serve(catalogue: Catalogue, input: &mut dyn Read, output: &mut dyn Write)
         }
     }
     Ok(())
+}
+
+fn build(catalogue: &Catalogue, current: Option<usize>) -> Option<Box<dyn Backdrop>> {
+    current.map(|index| (catalogue.themes[index].1)())
 }
 
 fn shown(
