@@ -31,6 +31,7 @@ pub mod profile;
 /// Internal; no stability promise for plugin authors.
 #[doc(hidden)]
 pub mod program;
+pub mod remote;
 pub mod roles;
 pub mod sdk;
 pub mod state;

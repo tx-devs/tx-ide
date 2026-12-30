@@ -17,8 +17,8 @@ use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
 use crate::{
-    Agent, AgentId, CoreError, CreateOptions, ForkOptions, ListFilter, LlmEngineState,
-    PluginStatus, SendOptions, Sender, TxCore, WaitingOn, state_display,
+    AgentId, CoreError, CreateOptions, ForkOptions, ListFilter, LlmEngineState, PluginStatus,
+    SendOptions, Sender, TxCore, WaitingOn, state_display,
 };
 
 use crate::cli::plugins::warn_if_shipped_differ;
@@ -1101,16 +1101,6 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
     Ok(ExitCode::SUCCESS)
 }
 
-#[derive(serde::Deserialize)]
-struct RemoteHostCacheFile {
-    agents: Vec<RemoteHostCacheEntry>,
-}
-
-#[derive(serde::Deserialize)]
-struct RemoteHostCacheEntry {
-    agent: Agent,
-}
-
 struct CachedRemoteRow {
     id: String,
     name: String,
@@ -1122,50 +1112,30 @@ struct CachedRemoteRow {
     tags: Vec<String>,
 }
 
-/// Pure local-disk read of cached running agents from `<cache>/remotes/<host>.json` for all
-/// enabled remote hosts (when the `remote` plugin is active). Zero SSH, zero network I/O.
+/// The running agents of the enabled remote hosts, from the remote agents cache
+/// ([`crate::remote::cached_agents`]), optionally only those with `filter_tag` or on the host whose
+/// tag it is.
 fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRemoteRow> {
-    if core.verb("remote").is_none() {
-        return Vec::new();
-    }
-    let directory = core.config().directories.cache.join("remotes");
-    let mut rows = Vec::new();
-    for (host_name, host) in &core.config().remotes {
-        if !host.enabled {
-            continue;
-        }
-        let path = directory.join(format!("{host_name}.json"));
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(cache) = serde_json::from_slice::<RemoteHostCacheFile>(&bytes) else {
-            continue;
-        };
-        let effective_tag = host.effective_tag(host_name);
-        for entry in cache.agents {
-            let agent = entry.agent;
-            if agent.state == LlmEngineState::Ended {
-                continue;
-            }
-            let tags = agent.tags;
-            if let Some(required) = filter_tag
-                && required != effective_tag
-                && !tags.iter().any(|candidate| candidate == required)
-            {
-                continue;
-            }
-            let qualified = format!("{host_name}:{}", agent.name);
-            rows.push(CachedRemoteRow {
+    crate::remote::cached_agents(core)
+        .into_iter()
+        .filter(|entry| entry.agent.state != LlmEngineState::Ended)
+        .filter(|entry| {
+            filter_tag.is_none_or(|required| {
+                required == entry.remote_tag || entry.agent.tags.iter().any(|tag| tag == required)
+            })
+        })
+        .map(|entry| {
+            let qualified = format!("{}:{}", entry.host, entry.agent.name);
+            CachedRemoteRow {
                 id: format!("remote:{qualified}"),
                 name: qualified.clone(),
                 target: qualified,
-                host: host_name.clone(),
-                state: agent.state,
-                waiting_on: agent.waiting_on,
-                working_directory: agent.working_directory,
-                tags,
-            });
-        }
-    }
-    rows
+                host: entry.host,
+                state: entry.agent.state,
+                waiting_on: entry.agent.waiting_on,
+                working_directory: entry.agent.working_directory,
+                tags: entry.agent.tags,
+            }
+        })
+        .collect()
 }
