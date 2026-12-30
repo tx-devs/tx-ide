@@ -10,7 +10,7 @@ LAYOUT_ROWS = [
     ["cli", "host", "sdk", "testing", "plugin"],
     ["core"],
     ["config", "profile", "harness", "roles", "keys", "engine", "events"],
-    ["messaging", "tmux", "program", "store", "locks", "worktree", "mirror", "updates"],
+    ["messaging", "tmux", "program", "store", "locks", "worktree", "mirror", "updates", "remote"],
     ["agent", "state", "effort", "error"],
 ]
 MODULE_COLORS = {
@@ -19,7 +19,7 @@ MODULE_COLORS = {
     "tmux": "#ef6f6c", "program": "#e0af68", "events": "#e879b9", "messaging": "#f0c75e", "profile": "#9fb0c8",
     "engine": "#4fd1e8", "plugin": "#c29ffa", "error": "#d98b62",
     "roles": "#7fb7a4", "keys": "#89ddff", "worktree": "#a3c45a", "mirror": "#d7a1e0", "state": "#6fa0c0",
-    "harness": "#c9a96e", "effort": "#f59f9f", "updates": "#b0c46e",
+    "harness": "#c9a96e", "effort": "#f59f9f", "updates": "#b0c46e", "remote": "#e0a0c0",
 }
 MODULE_NAMES = [module for row in LAYOUT_ROWS for module in row]
 
