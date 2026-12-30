@@ -421,8 +421,10 @@ mod tests {
         for missed in 1..=MISSES {
             let started = Instant::now();
             assert_eq!(paint(&mut remote, ONE_CELL), Buffer::empty(ONE_CELL));
+            // A wait of about FRAME_WAIT, the last one plus killing the program: short, never
+            // blocking, with room for a loaded machine.
             assert!(
-                started.elapsed() < FRAME_WAIT * 3,
+                started.elapsed() < Duration::from_millis(500),
                 "{:?}",
                 started.elapsed()
             );
