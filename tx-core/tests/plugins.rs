@@ -450,6 +450,32 @@ fn a_proxy_verb_starts_the_plugins_program_and_hands_back_what_it_said() {
 }
 
 #[test]
+fn a_proxy_verb_gives_its_command_to_a_caller_that_talks_to_it() {
+    let h = Harness::new();
+    install(
+        &root_of(&h),
+        "echo",
+        &["echo"],
+        Some(r#"echo "args: $* id: $TX_PLUGIN_ID"; cat"#),
+    );
+    let core = external_core(&h, &BTreeMap::new(), ExecContext::default(), Vec::new());
+    let mut child = core
+        .verb("echo")
+        .and_then(|verb| verb.command())
+        .expect("a proxy verb has a command")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"over the pipe\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "args: echo id: echo\nover the pipe\n"
+    );
+}
+
+#[test]
 fn a_plugin_without_settings_gets_null_and_no_trace_is_written_unasked() {
     let h = Harness::new();
     install(&root_of(&h), "hello", &["hello"], Some(HELLO));

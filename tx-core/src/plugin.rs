@@ -153,6 +153,12 @@ pub trait Verb: Send + Sync {
     fn usage(&self) -> &str;
     /// Returns the exit code. Usage mistakes: write to `io.stderr`, return `Ok(2)`.
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError>;
+    /// The command that starts this verb as its plugin's own program, standard streams left to
+    /// the caller: for a plugin that talks to another plugin's verb while it runs instead of
+    /// waiting for its output. `None` for a verb linked into this process.
+    fn command(&self) -> Option<std::process::Command> {
+        None
+    }
 }
 
 /// A plugin's part of `tx update`: brings the files it owns up to this build (generated
