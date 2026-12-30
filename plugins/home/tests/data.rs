@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tx_client::remote::{
-    CACHE_FORMAT, CachedRemoteAgent, HostCache, cache_directory, write_host_cache,
+    CACHE_FORMAT, CachedRemoteAgent, HostCache, cache_directory, host_cache_path,
 };
 use tx_client::tmux::Ui;
 use tx_core::{
@@ -253,7 +253,10 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
                 agent,
             }],
         };
-        write_host_cache(&cache_directory(&core), &cache).unwrap();
+        // Where the remote plugin writes it.
+        let path = host_cache_path(&cache_directory(&core), entry);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
     }
 
     let gathered = context(
@@ -288,6 +291,75 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
             ),
         ]
     );
+}
+
+/// The proxy window of a remote agent that ended is listed as a view, as a local one is: neither
+/// the agent's row nor the view may hide it.
+#[test]
+fn the_proxy_of_an_ended_remote_agent_is_listed_as_a_view() {
+    if !tmux_available() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("tx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut config = CoreConfig::new(tx_core::Directories::under(dir.path().join("state")));
+    config
+        .remotes
+        .insert("studio".to_owned(), RemoteHost::new("studio.example"));
+    let mut core = TxCore::open(config).unwrap();
+    core.plug(
+        vec![Box::new(HomePlugin), Box::new(Remote)],
+        &PluginConfig::default(),
+    )
+    .unwrap();
+    let agent = Agent::from_json(
+        &serde_json::json!({
+            "version": 2, "id": "id-worker", "name": "worker", "engine": "claude",
+            "working_directory": "/remote/repo", "roles": [], "state": "ended",
+            "created_at": 100.0, "last_modified_at": 100.0, "tags": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cache = HostCache {
+        format: CACHE_FORMAT,
+        host: "studio".to_owned(),
+        ssh: "studio.example".to_owned(),
+        fetched_at: 100.0,
+        agents: vec![CachedRemoteAgent {
+            host: "studio".to_owned(),
+            target: "studio:worker".to_owned(),
+            remote_tag: "remote:studio".to_owned(),
+            agent,
+        }],
+    };
+    let path = host_cache_path(&cache_directory(&core), "studio");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let ui = Ui::from_core(&core);
+    std::fs::create_dir_all(&core.config().directories.run).unwrap();
+    let configuration = core.config().tmux_conf_path();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(&configuration, "").unwrap();
+    ui.run(&["new-session", "-d", "-s", "worker@studio", "sleep", "60"])
+        .unwrap();
+    for (option, value) in [
+        ("@tx-view", "1"),
+        ("@tx-view-kind", "remote"),
+        ("@tx-view-bound", "studio:worker"),
+    ] {
+        ui.set_session_option("worker@studio", option, value).unwrap();
+    }
+
+    let gathered = context(&core, &ui, &mut ProjectCache::new(), None, None)
+        .unwrap()
+        .0;
+    ui.quiet(&["kill-server"]);
+    assert!(gathered.agents.iter().all(|agent| agent.name != "studio:worker"));
+    let views: Vec<&str> = gathered.views.iter().map(|view| view.name.as_str()).collect();
+    assert_eq!(views, ["worker@studio"]);
 }
 
 fn tmux_available() -> bool {

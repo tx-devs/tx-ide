@@ -15,16 +15,19 @@ use tx_client::remote::{
     CACHE_FORMAT, CachedRemoteAgent, HostCache, RemoteArtifactsMirrorState,
     artifacts_sync_lock_path, cache_directory, copy_mirrored_revision_to_current,
     ensure_artifact_watcher, host_timeline_cache_path, is_artifact_watcher_running,
-    read_artifacts_mirror_state, read_host_cache, remove_host_cache, remove_mirrored_artifact,
-    scan_mirrored_artifacts_manifest, stop_artifact_watcher, upsert_host_cache_agent,
-    was_just_unavailable, watch_connected_path, write_artifacts_mirror_state, write_host_cache,
-    write_host_timeline_cache, write_mirrored_current, write_mirrored_record,
-    write_mirrored_revision,
+    read_artifacts_mirror_state, read_host_cache, remove_mirrored_artifact,
+    scan_mirrored_artifacts_manifest, stop_artifact_watcher, was_just_unavailable,
+    watch_connected_path, write_artifacts_mirror_state, write_mirrored_current,
+    write_mirrored_record, write_mirrored_revision,
 };
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
 
 use crate::availability::noted;
+use crate::cache_write::{
+    record_ended_agent, remove_host_cache, upsert_host_cache_agent, write_host_cache,
+    write_host_timeline_cache,
+};
 use crate::{proxy, ssh};
 
 const SYNC_LOCK_FILE: &str = ".sync.lock";
@@ -60,22 +63,6 @@ pub fn acquire_flock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
 
 pub fn is_watcher_connected(core: &TxCore, host: &str) -> bool {
     is_artifact_watcher_running(core, host) && watch_connected_path(core, host).is_file()
-}
-
-pub fn remove_cached_agent(core: &TxCore, host_name: &str, agent_id: &str) -> io::Result<bool> {
-    let Some(mut cache) = read_host_cache(core, host_name) else {
-        return Ok(false);
-    };
-    let before = cache.agents.len();
-    cache
-        .agents
-        .retain(|candidate| candidate.agent.id.as_str() != agent_id);
-    if cache.agents.len() == before {
-        return Ok(false);
-    }
-    cache.fetched_at = tx_core::events::now();
-    write_host_cache(&cache_directory(core), &cache)?;
-    Ok(true)
 }
 
 pub fn prune_cached_agents(
@@ -195,22 +182,22 @@ pub fn apply_sync_event(
                 .insert(agent.id.to_string(), agent.name.clone())
                 .as_deref()
                 != Some(agent.name.as_str());
-            if agent.state == LlmEngineState::Ended {
-                let _ = remove_cached_agent(core, host_name, agent.id.as_str());
-                proxy::close_when_unattached(
-                    &Ui::from_core(core),
-                    &BTreeSet::from([agent.id.as_str()]),
-                );
+            let ended = (agent.state == LlmEngineState::Ended).then(|| agent.id.to_string());
+            let written = if ended.is_some() {
+                record_ended_agent(core, host_name, *agent)
             } else {
                 let remote_tag = host.effective_tag(host_name);
-                if let Err(error) =
-                    upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent)
-                    && error.kind() == io::ErrorKind::InvalidData
-                {
-                    // A cache this tx can't read is rewritten whole from the host, never replaced
-                    // by this one agent.
-                    let _ = refresh_host_agents(core, &cache_directory(core), host_name, host);
-                }
+                upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent)
+            };
+            if let Err(error) = written
+                && error.kind() == io::ErrorKind::InvalidData
+            {
+                // A cache this tx can't read is rewritten whole from the host, never replaced by
+                // this one agent.
+                let _ = refresh_host_agents(core, &cache_directory(core), host_name, host);
+            }
+            if let Some(id) = ended {
+                proxy::close_when_unattached(&Ui::from_core(core), &BTreeSet::from([id.as_str()]));
             }
             if name_changed {
                 state.synced_at = tx_core::events::now();
@@ -421,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_and_prune_cached_agents_update_host_cache() {
+    fn prune_cached_agents_keeps_only_the_live_ones() {
         let temporary = tempfile::tempdir().unwrap();
         let core = test_core(&temporary, "vps");
         upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", sample_agent("a1", "w1"))
@@ -429,15 +416,87 @@ mod tests {
         upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", sample_agent("a2", "w2"))
             .unwrap();
 
-        assert!(remove_cached_agent(&core, "vps", "a1").unwrap());
-        assert!(!remove_cached_agent(&core, "vps", "a1").unwrap());
+        let live = BTreeSet::from(["a2".to_owned()]);
+        assert!(prune_cached_agents(&core, "vps", &live).unwrap());
+        assert!(!prune_cached_agents(&core, "vps", &live).unwrap());
         let remaining = read_host_cache(&core, "vps").unwrap();
         assert_eq!(remaining.agents.len(), 1);
         assert_eq!(remaining.agents[0].agent.id.as_str(), "a2");
+    }
 
-        let live = BTreeSet::from(["other".to_owned()]);
-        assert!(prune_cached_agents(&core, "vps", &live).unwrap());
-        assert!(read_host_cache(&core, "vps").unwrap().agents.is_empty());
+    /// #463: the screens end a remote agent when its ended record arrives, not at the next full
+    /// sync, so the cache keeps it as ended.
+    #[test]
+    fn an_ended_agent_stays_in_the_cache_as_ended() {
+        let temporary = tempfile::tempdir().unwrap();
+        let core = test_core(&temporary, "vps");
+        let host = RemoteHost::new("example.host");
+        upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", sample_agent("a1", "w1"))
+            .unwrap();
+        upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", sample_agent("a2", "w2"))
+            .unwrap();
+        let mut ended = sample_agent("a1", "w1");
+        ended.state = LlmEngineState::Ended;
+        ended.ended_at = Some(200.0);
+
+        let mut state = RemoteArtifactsMirrorState::default();
+        let event = ssh::ArtifactSyncEvent::AgentRecord(Box::new(ended));
+        assert!(apply_sync_event(&core, "vps", &host, &mut state, event));
+        let cache = read_host_cache(&core, "vps").unwrap();
+        assert_eq!(cache.agents.len(), 2);
+        let first = &cache.agents[0].agent;
+        assert_eq!((first.id.as_str(), first.state), ("a1", LlmEngineState::Ended));
+        assert_eq!(first.ended_at, Some(200.0));
+        assert_eq!(cache.agents[1].agent.state, LlmEngineState::Idle);
+    }
+
+    /// #372: a name an ended agent had finds the live agent that took it, whichever record arrives
+    /// first. Its proxy is not reused for the new agent, and the lookups by target (the pane label,
+    /// the timeline) find the live one.
+    #[test]
+    fn a_reused_name_finds_the_live_agent() {
+        let Some(server) = ProxyServer::start() else {
+            return;
+        };
+        let directory = cache_directory(&server.core);
+        let record = |agent: Agent| ssh::ArtifactSyncEvent::AgentRecord(Box::new(agent));
+        let ended = |id: &str, name: &str| {
+            let mut agent = sample_agent(id, name);
+            agent.state = LlmEngineState::Ended;
+            agent
+        };
+        let by_target = |target: &str| {
+            let cache = read_host_cache(&server.core, "vps").unwrap();
+            let found: Vec<_> = cache
+                .agents
+                .into_iter()
+                .filter(|entry| entry.target == target)
+                .map(|entry| (entry.agent.id.to_string(), entry.agent.state))
+                .collect();
+            found
+        };
+
+        // The old agent ends, then a new one takes its name. Its proxy is still attached, so it
+        // stays open.
+        server.open_proxy("worker@vps", "a1");
+        let mut client = server.attach("worker@vps");
+        server.apply(record(sample_agent("a1", "worker")));
+        server.apply(record(ended("a1", "worker")));
+        assert_eq!(by_target("vps:worker"), [("a1".to_owned(), LlmEngineState::Ended)]);
+        let reused = tx_client::remote::reusable_proxy(&server.ui, &directory, "vps", "worker");
+        assert_eq!(reused.as_deref(), Some("worker@vps"));
+        server.apply(record(sample_agent("a2", "worker")));
+        assert_eq!(by_target("vps:worker"), [("a2".to_owned(), LlmEngineState::Idle)]);
+        let reused = tx_client::remote::reusable_proxy(&server.ui, &directory, "vps", "worker");
+        assert_eq!(reused, None);
+        client.kill().unwrap();
+        client.wait().unwrap();
+
+        // The new agent's record comes before the old one's end.
+        server.apply(record(sample_agent("b1", "helper")));
+        server.apply(record(sample_agent("b2", "helper")));
+        server.apply(record(ended("b1", "helper")));
+        assert_eq!(by_target("vps:helper"), [("b2".to_owned(), LlmEngineState::Idle)]);
     }
 
     /// A scratch tmux server holding sessions that stand in for open proxies.
