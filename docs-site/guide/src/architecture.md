@@ -37,8 +37,10 @@ tx-core            the library every plugin depends on, and the tx and txi binar
   that hosts it, its manifest and the files it publishes. The engine adapters (`engine-claude`,
   `engine-codex`, `engine-cursor`, `engine-antigravity`) depend on `tx-core` alone. The IDE plugins also depend on
   `tx-client`, and a few reuse a sibling's library code: `home` and `timeline` use `tx-chat`'s
-  transcript readers, `tour` uses `tx-artifacts`' store. `home-themes` has no program of its own:
-  `tx-home` hosts it. `setup` is not built on the SDK: it is the installer's wizard.
+  transcript readers, `tour` uses `tx-artifacts`' store. `home` and `home-themes` share no code
+  but `tx-home-backdrop` (`plugins/home-backdrop`, a library, not a plugin): the home starts
+  the themes' program and the two talk over a pipe. `setup` is not built on the SDK: it is the
+  installer's wizard.
 - **`tx process`** belongs to core. `tx_core::host::sessions` shares session storage with the
   client so both commands recognize the same running programs and layouts.
 - **`tx-client`** is the code the key plugins share: the socket-bound tmux helper, the pane
@@ -179,6 +181,10 @@ plugin's data files. There are two ways to run a verb, for two needs:
   output, its error and its exit code. `tx ui attach` uses it to hand the home pane to the `home`
   plugin, the home to list layouts. `core.verb(name).is_some()` is the test for "is that feature
   installed and on".
+- **`Verb::command()`**, when the plugin wants to talk to another plugin's verb while it runs:
+  a proxy gives the command that starts the plugin's program, with its environment, and leaves
+  the standard streams to the caller (`None` for a verb linked into this process). The home
+  starts its backdrop this way (`_home-backdrop`).
 - **`$TX_BIN`**, when the plugin wants a command line: a key binding, a popup, a view, a hook.
   When the home screen stops an agent it runs `tx stop <id>`; when it opens the timeline it runs
   `tx _timeline-attach` in a popup. A plugin program is not `tx`, so it takes the path from

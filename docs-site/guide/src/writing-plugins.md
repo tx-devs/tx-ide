@@ -737,7 +737,8 @@ verbs:
   id laid over them.
 - The core such a program opens holds the hosted plugins in-process, a proxy for every other
   active plugin's verb and engine, and a sink for every other active plugin's `on-event`, so `core.verb("layout")` and `core.create_agent(…)` answer in
-  a plugin as they do in `tx`.
+  a plugin as they do in `tx`. A proxy verb's `command()` starts that plugin's program with the
+  standard streams left to the caller, for a verb that is talked to while it runs.
 - An engine written in Rust keeps its `LlmEngine`, registered by its plugin
   (`registry.engine(Box::new(…))`). Its manifest names the program twice, as the protocol server
   and as its own hook entry, so that a hook is one process with the engine in it:
