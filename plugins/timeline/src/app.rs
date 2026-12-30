@@ -2049,6 +2049,7 @@ mod tests {
                     kind: EdgeKind::Message,
                 },
             ],
+            remote_problem: None,
         }
     }
 

@@ -168,6 +168,8 @@ pub struct Payload {
     pub groups: Vec<Group>,
     pub lanes: Vec<Lane>,
     pub edges: Vec<Edge>,
+    /// The remote hosts whose cache could not be read, as one line for the footer.
+    pub remote_problem: Option<String>,
 }
 
 impl Payload {
@@ -1533,6 +1535,7 @@ impl Builder {
             groups,
             lanes,
             edges,
+            remote_problem: None,
         }
     }
 }
@@ -1583,6 +1586,7 @@ mod tests {
                 snippet: "go".into(),
                 kind: EdgeKind::Spawn,
             }],
+            remote_problem: None,
         };
         assert_eq!(
             payload.to_json()["edges"][0],
@@ -1644,6 +1648,7 @@ mod tests {
                 rows: Vec::new(),
             }],
             edges: Vec::new(),
+            remote_problem: None,
         };
 
         let remote = Payload {
@@ -1698,6 +1703,7 @@ mod tests {
                 snippet: "check this".into(),
                 kind: EdgeKind::Message,
             }],
+            remote_problem: None,
         };
 
         let extended = remote.to_remote_json();
@@ -1921,6 +1927,7 @@ mod tests {
             groups: Vec::new(),
             lanes: Vec::new(),
             edges: Vec::new(),
+            remote_problem: None,
         };
         let stale = json!({
             "epoch_ms": (epoch * 1000.0) as i64,

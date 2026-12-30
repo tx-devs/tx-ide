@@ -90,6 +90,8 @@ pub struct Source {
     pub agents: Vec<Agent>,
     pub messages: Vec<Message>,
     pub contexts: HashMap<AgentId, Context>,
+    /// The remote hosts whose cache could not be read, as one line for the footer.
+    pub remote_problem: Option<String>,
 }
 
 pub struct App {

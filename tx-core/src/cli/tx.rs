@@ -1113,10 +1113,15 @@ struct CachedRemoteRow {
 }
 
 /// The running agents of the enabled remote hosts, from the remote agents cache
-/// ([`crate::remote::cached_agents`]), optionally only those with `filter_tag` or on the host whose
-/// tag it is.
+/// ([`crate::remote::read_agents`]), optionally only those with `filter_tag` or on the host whose
+/// tag it is. A host whose cache can't be read is said on stderr.
 fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRemoteRow> {
-    crate::remote::cached_agents(core)
+    let remote = crate::remote::read_agents(core);
+    for problem in &remote.problems {
+        eprintln!("tx: {problem}");
+    }
+    remote
+        .agents
         .into_iter()
         .filter(|entry| entry.agent.state != LlmEngineState::Ended)
         .filter(|entry| {

@@ -5,7 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tx_client::remote::{CachedRemoteAgent, HostCache, cache_directory, write_host_cache};
+use tx_client::remote::{
+    CACHE_FORMAT, CachedRemoteAgent, HostCache, cache_directory, write_host_cache,
+};
 use tx_client::tmux::Ui;
 use tx_core::{
     Agent, AgentId, CoreConfig, LlmEngineState, Plugin, PluginConfig, PluginError, Registry,
@@ -240,6 +242,7 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
         )
         .unwrap();
         let cache = HostCache {
+            format: CACHE_FORMAT,
             host: entry.to_owned(),
             ssh: "studio.example".to_owned(),
             fetched_at: 100.0,

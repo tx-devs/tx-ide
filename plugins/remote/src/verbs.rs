@@ -547,6 +547,11 @@ fn list_hosts(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
         );
         return Ok(0);
     }
+    let problems: Vec<_> = tx_client::remote::read_agents(core)
+        .problems
+        .into_iter()
+        .chain(tx_client::remote::cached_timelines(core).problems)
+        .collect();
     for (host_name, host) in remotes {
         let enabled = if host.enabled { "enabled" } else { "disabled" };
         let connection = if ssh::is_connected(host_name, host) {
@@ -563,9 +568,14 @@ fn list_hosts(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
         let unavailable = std::fs::read_to_string(unavailable_path(core, host_name))
             .map(|reason| format!("\tunavailable={reason}"))
             .unwrap_or_default();
+        let cache: String = problems
+            .iter()
+            .filter(|problem| &problem.host == host_name)
+            .map(|problem| format!("\tcache={}", problem.reason))
+            .collect();
         let _ = writeln!(
             io.stdout,
-            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}{appname}{unavailable}",
+            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}{appname}{unavailable}{cache}",
             host.ssh
         );
     }

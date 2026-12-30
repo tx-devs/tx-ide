@@ -299,6 +299,16 @@ lost its connection keeps trying, every 30 s at most. Any `tx remote` command fo
 once. The agents last seen there stay in the lists, as they do for a host that
 can't be reached. The reason is kept in `remotes/<entry>/.unavailable` in the cache directory.
 
+What tx last saw of each entry is cached as `remotes/<entry>.json` (its agents) and
+`remotes/<entry>-timeline.json` in the cache directory, written by the remote plugin and read by
+`tx ls --all`, the picker, home, the graph, the timeline and the other screens. Both carry a
+`"format"` number (a file without one is format 1). A file this tx can't read, because it is
+damaged or of another format, is never shown as a host without agents: `tx ls --all` says so on
+stderr, `tx remote ls` ends the host's line with `cache=<reason>`, the picker puts it in its
+header, and home, the graph and the timeline say it in red at the start of the footer, before the
+keys (a search, an input, a question or a notice has the footer to itself), until a sync writes a
+file it can read.
+
 The ssh connection is shared by everything one local instance does with an entry, over a socket in
 `/tmp/tx-<uid>/`: `ssh-<entry>.sock`, or `ssh-<TX_APPNAME>@<entry>.sock` for an instance other than
 `tx-ide`, so that no instance closes the connection of another. A name too long for a socket path

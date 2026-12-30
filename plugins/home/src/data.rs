@@ -162,7 +162,9 @@ pub fn context(
         });
     }
     tx_client::remote::trigger_refresh(core);
-    let remote_entries = tx_client::remote::cached_agents(core);
+    let remote = tx_client::remote::read_agents(core);
+    let remote_problem = tx_client::remote::problems_line(&remote.problems);
+    let remote_entries = remote.agents;
     let remote_targets: std::collections::HashSet<String> = remote_entries
         .iter()
         .map(|entry| entry.target.clone())
@@ -261,6 +263,7 @@ pub fn context(
         home_directory: home_directory(std::env::var_os("HOME")),
         layouts,
         layouts_modified,
+        remote_problem,
     };
     Ok((context, seen))
 }

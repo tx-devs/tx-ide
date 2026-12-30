@@ -148,7 +148,14 @@ fn draw_main(home: &Home, area: Rect, buf: &mut Buffer, logo_above: bool) {
     if area.height < 2 {
         return;
     }
-    let footer = Line::styled(home.footer(), dim());
+    let keys = Span::styled(home.footer(), dim());
+    let footer = match home.remote_problem_shown() {
+        Some(problem) => Line::from(vec![
+            Span::styled(format!("{problem}  "), role(Role::Failed)),
+            keys,
+        ]),
+        None => Line::from(keys),
+    };
     put(buf, area, area.x, area.bottom() - 1, &footer, area.width);
 
     let body = usize::from(area.height - 2);
@@ -1135,6 +1142,24 @@ mod tests {
         let lines = text(&render(&home));
         let row = row_of(&lines, "kill");
         assert!(lines[row].contains("X  kill  stop"), "{}", lines[row]);
+    }
+
+    #[test]
+    fn a_remote_problem_comes_before_the_keys_and_a_notice_has_the_footer_to_itself() {
+        let problem = "remote studio: agents cache unreadable";
+        let mut home = Home::new(Context {
+            remote_problem: Some(problem.into()),
+            ..context()
+        });
+        let lines = text(&render(&home));
+        let footer = lines.last().unwrap();
+        assert!(footer.starts_with(&format!("{problem}  enter attach")), "{footer}");
+
+        home.notify("copied".into(), std::time::Instant::now());
+        let lines = text(&render(&home));
+        let footer = lines.last().unwrap();
+        assert!(footer.starts_with("copied"), "{footer}");
+        assert!(!footer.contains(problem), "{footer}");
     }
 
     #[test]

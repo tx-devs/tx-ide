@@ -87,7 +87,8 @@ impl<'a> Feed<'a> {
     }
 
     fn reload(&mut self, source: &mut Source, now: f64, window: f64) -> io::Result<()> {
-        source.agents = model::load_agents(self.core).map_err(io::Error::other)?;
+        (source.agents, source.remote_problem) =
+            model::load_agents(self.core).map_err(io::Error::other)?;
         let lively = |agent: &&Agent| {
             agent.state != LlmEngineState::Ended
                 || agent.last_activity_at.unwrap_or(agent.last_modified_at) >= now - window

@@ -296,12 +296,19 @@ fn footer_line(app: &App) -> Line<'static> {
         Mode::Help => Line::styled("  any key closes", dim()),
         Mode::Browse => {
             let group = app.group().unwrap_or("all");
-            Line::styled(
+            let keys = Span::styled(
                 format!(
                     "  ⏎ open · f focus · m message · F fork · A artifacts · x stop · g: {group} · ? keys"
                 ),
                 dim(),
-            )
+            );
+            // A remote host whose cache can't be read is said first, until it can be.
+            match &app.source.remote_problem {
+                Some(problem) => {
+                    Line::from(vec![Span::styled(format!("  {problem}"), role(Role::Failed)), keys])
+                }
+                None => Line::from(keys),
+            }
         }
     }
 }

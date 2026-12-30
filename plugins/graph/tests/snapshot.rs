@@ -22,6 +22,7 @@ fn app(filter: Filter) -> App {
             agents,
             messages,
             contexts,
+            remote_problem: None,
         },
         filter,
         now,
@@ -253,4 +254,21 @@ fn j_and_k_past_a_columns_end_stay_in_the_column() {
         assert_eq!(app.graph.nodes[app.selected].name, "you");
     }
     assert_eq!(app.scroll, 0);
+}
+
+#[test]
+fn a_remote_problem_comes_before_the_keys() {
+    let problem = "remote studio: agents cache unreadable";
+    let mut app = App::new(
+        Source {
+            remote_problem: Some(problem.to_owned()),
+            ..Source::default()
+        },
+        Filter::default(),
+        world::now(),
+        HOUR,
+    );
+    let text = run::snapshot(&mut app, 140, 20);
+    let footer = text.lines().last().unwrap();
+    assert!(footer.starts_with(&format!("  {problem}  ⏎ open")), "{footer}");
 }
