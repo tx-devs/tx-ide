@@ -386,8 +386,10 @@ impl Listing {
             available_hosts.push(LOCAL_HOST.to_owned());
             available_hosts.extend(host_set);
         }
+        // Only the agents listed below: the proxy of an ended one stays a view.
         let remote_targets: HashSet<String> = remote_entries
             .iter()
+            .filter(|entry| entry.agent.state != tx_core::LlmEngineState::Ended)
             .map(|entry| entry.target.clone())
             .collect();
         let mut agents: Vec<Agent> = records

@@ -857,3 +857,50 @@ fn disabled_picker_hides_its_verbs() {
         cli.ok(&["plugins"])
     );
 }
+
+/// The proxy window of a remote agent that ended is listed as a view: neither the agent's row
+/// nor the view may hide it.
+#[test]
+fn list_keeps_the_proxy_of_an_ended_remote_agent() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["picker", "remote"]);
+    cli.write_yaml("remotes:\n  rbox: { ssh: rbox.example }\n");
+    let cache_dir = cli.state().join("remotes");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("rbox.json"),
+        serde_json::json!({
+            "format": 1,
+            "host": "rbox",
+            "ssh": "rbox.example",
+            "fetched_at": 100.0,
+            "agents": [{
+                "host": "rbox",
+                "target": "rbox:worker",
+                "remote_tag": "remote:rbox",
+                "agent": {
+                    "version": 2, "id": "r1", "name": "worker", "engine": "claude",
+                    "working_directory": "/repo", "roles": [], "state": "ended",
+                    "created_at": 10.0, "last_modified_at": 10.0, "tags": []
+                },
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli.tmux(&["new-session", "-d", "-s", "worker@rbox", "sleep", "600"]);
+    for (option, value) in [
+        ("@tx-view", "1"),
+        ("@tx-view-kind", "remote"),
+        ("@tx-view-bound", "rbox:worker"),
+    ] {
+        cli.tmux(&["set-option", "-t", "=worker@rbox:", option, value]);
+    }
+
+    let feed = cli.ok(&["_list"]);
+    let names: Vec<&str> = feed
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(names, ["worker@rbox"], "{feed:?}");
+}

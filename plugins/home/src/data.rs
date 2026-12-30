@@ -165,8 +165,10 @@ pub fn context(
     let remote = tx_client::remote::read_agents(core);
     let remote_problem = tx_client::remote::problems_line(&remote.problems);
     let remote_entries = remote.agents;
+    // Only the agents listed below: the proxy of an ended one stays a view, as a local view does.
     let remote_targets: std::collections::HashSet<String> = remote_entries
         .iter()
+        .filter(|entry| entry.agent.state != LlmEngineState::Ended)
         .map(|entry| entry.target.clone())
         .collect();
     for entry in &remote_entries {

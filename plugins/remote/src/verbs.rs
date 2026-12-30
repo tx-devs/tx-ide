@@ -10,7 +10,7 @@ use tx_client::remote::{
     REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, atomic_write_bytes, cache_directory,
     ensure_artifact_watcher, extension_of, is_valid_artifact_id, parse_remote_artifact_bound,
     read_artifacts_mirror_state, remote_artifact_record_path, remote_artifacts_cache_directory,
-    remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path,
+    scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path,
     watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
 };
@@ -601,7 +601,7 @@ fn set_host_enabled(
         stop_artifact_watcher(core, host_name);
         mark_proxies_disconnected(core, host_name);
         let _ = ssh::disconnect(host_name, host);
-        remove_host_cache(&cache_directory(core), host_name);
+        crate::cache_write::remove_host_cache(&cache_directory(core), host_name);
     }
     let label = if new_enabled { "enabled" } else { "disabled" };
     let _ = writeln!(io.stdout, "{host_name}: {label}");
@@ -1161,7 +1161,7 @@ fn stop_remote_agent(
         }
         tx_core::events::now()
     };
-    let _ = tx_client::remote::mark_cached_agent_ended(core, host_name, &record.id, ended_at);
+    let _ = crate::cache_write::mark_cached_agent_ended(core, host_name, &record.id, ended_at);
     proxy::close(&Ui::from_core(core), record.id.as_str());
     Ok(0)
 }

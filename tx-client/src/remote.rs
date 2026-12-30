@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use tx_core::{Agent, AgentId, TxCore, validate_remote_name};
+use tx_core::{Agent, TxCore, validate_remote_name};
 
 use crate::background;
 use crate::tmux::Ui;
@@ -313,36 +313,6 @@ pub fn read_fresh_remote_agent_artifacts_cache(
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Atomically writes `<directory>/<host>.json`.
-pub fn write_host_cache(directory: &Path, cache: &HostCache) -> io::Result<()> {
-    let encoded = serde_json::to_vec_pretty(cache)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    atomic_write_bytes(&host_cache_path(directory, &cache.host), &encoded)
-}
-
-/// Atomically writes `<directory>/<host>-timeline.json`.
-pub fn write_host_timeline_cache(
-    directory: &Path,
-    host: &str,
-    payload: &serde_json::Value,
-) -> io::Result<()> {
-    let mut payload = payload.clone();
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("format".to_owned(), CACHE_FORMAT.into());
-    }
-    let encoded = serde_json::to_vec(&payload)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    atomic_write_bytes(&host_timeline_cache_path(directory, host), &encoded)
-}
-
-/// Removes `<directory>/<host>.json`, `<directory>/<host>-timeline.json`, and the per-host
-/// artifact mirror directory `<directory>/<host>/` when a host is disabled or removed.
-pub fn remove_host_cache(directory: &Path, host: &str) {
-    let _ = std::fs::remove_file(host_cache_path(directory, host));
-    let _ = std::fs::remove_file(host_timeline_cache_path(directory, host));
-    let _ = std::fs::remove_dir_all(directory.join(host));
-}
-
 /// Writes `destination` in one step, with the directories it needs: a reader sees the old content or
 /// the new, never a part.
 pub fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -364,75 +334,6 @@ pub fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
-}
-
-/// Upserts one live remote agent into `<cache>/remotes/<host>.json` atomically. Without the file
-/// it starts one; a file it can't read ([`parse_host_cache`]) is left as it is and reported as
-/// [`io::ErrorKind::InvalidData`], since one agent must not replace the host's others: the caller
-/// refreshes the host whole.
-pub fn upsert_host_cache_agent(
-    core: &TxCore,
-    host_name: &str,
-    ssh: &str,
-    remote_tag: &str,
-    agent: Agent,
-) -> io::Result<()> {
-    let directory = cache_directory(core);
-    let mut cache = match std::fs::read(host_cache_path(&directory, host_name)) {
-        Ok(bytes) => parse_host_cache(&bytes)
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => HostCache {
-            format: CACHE_FORMAT,
-            host: host_name.to_owned(),
-            ssh: ssh.to_owned(),
-            fetched_at: tx_core::events::now(),
-            agents: Vec::new(),
-        },
-        Err(error) => return Err(error),
-    };
-    cache.fetched_at = tx_core::events::now();
-    let entry = CachedRemoteAgent {
-        host: host_name.to_owned(),
-        target: format!("{host_name}:{}", agent.name),
-        remote_tag: remote_tag.to_owned(),
-        agent,
-    };
-    if let Some(existing) = cache
-        .agents
-        .iter_mut()
-        .find(|candidate| candidate.agent.id == entry.agent.id)
-    {
-        *existing = entry;
-    } else {
-        cache.agents.push(entry);
-    }
-    write_host_cache(&directory, &cache)
-}
-
-/// Marks a cached remote agent as ended in `<cache>/remotes/<host>.json` when present so picker
-/// reloads and timeline refreshes reflect an explicit stop without waiting for the next sync.
-pub fn mark_cached_agent_ended(
-    core: &TxCore,
-    host_name: &str,
-    agent_id: &AgentId,
-    ended_at: f64,
-) -> io::Result<()> {
-    let Some(mut cache) = read_host_cache(core, host_name) else {
-        return Ok(());
-    };
-    let Some(entry) = cache
-        .agents
-        .iter_mut()
-        .find(|candidate| candidate.agent.id == *agent_id)
-    else {
-        return Ok(());
-    };
-    entry.agent.state = tx_core::LlmEngineState::Ended;
-    entry.agent.ended_at = Some(ended_at);
-    entry.agent.last_modified_at = ended_at;
-    entry.agent.waiting_on = None;
-    cache.fetched_at = tx_core::events::now();
-    write_host_cache(&cache_directory(core), &cache)
 }
 
 /// Reads `<cache>/remotes/<host>/artifacts-state.json` if present and valid.
@@ -1381,29 +1282,6 @@ mod tests {
     }
 
     #[test]
-    fn host_cache_round_trips_atomically() {
-        let temporary = tempfile::tempdir().unwrap();
-        let cache = HostCache {
-            format: CACHE_FORMAT,
-            host: "studio".to_owned(),
-            ssh: "studio.sokowirowka.dev".to_owned(),
-            fetched_at: 1234.5,
-            agents: vec![CachedRemoteAgent {
-                host: "studio".to_owned(),
-                target: "studio:fidget-neon".to_owned(),
-                remote_tag: "remote:studio".to_owned(),
-                agent: sample_agent("agent-1", "fidget-neon", &["fidget"]),
-            }],
-        };
-        write_host_cache(temporary.path(), &cache).unwrap();
-        let raw = std::fs::read(host_cache_path(temporary.path(), "studio")).unwrap();
-        let restored: HostCache = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(restored, cache);
-        remove_host_cache(temporary.path(), "studio");
-        assert!(!host_cache_path(temporary.path(), "studio").exists());
-    }
-
-    #[test]
     fn remote_artifact_bound_round_trips_and_validates() {
         let bound = remote_artifact_bound("vps-wiktor", "b41aa300-e43c-4070-894b-ccb02af41f4c");
         assert_eq!(
@@ -1420,6 +1298,13 @@ mod tests {
             parse_remote_artifact_bound("remote-artifact:vps-wiktor:../etc/passwd"),
             None
         );
+    }
+
+    /// Writes `cache` where the remote plugin would.
+    fn write_test_cache(core: &TxCore, cache: &HostCache) {
+        let path = host_cache_path(&cache_directory(core), &cache.host);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(cache).unwrap()).unwrap();
     }
 
     fn test_core(temporary: &tempfile::TempDir, host: &str) -> TxCore {
@@ -1459,19 +1344,35 @@ mod tests {
         }
         ui.set_session_option("worker@vps", REMOTE_AGENT_ID_OPTION, "a1")
             .unwrap();
-        let synced = |id: &str, name: &str| {
-            let agent = sample_agent(id, name, &[]);
-            upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", agent).unwrap();
+        let synced = |agents: &[(&str, &str)]| {
+            let agents = agents
+                .iter()
+                .map(|(id, name)| CachedRemoteAgent {
+                    host: "vps".to_owned(),
+                    target: format!("vps:{name}"),
+                    remote_tag: "remote:vps".to_owned(),
+                    agent: sample_agent(id, name, &[]),
+                })
+                .collect();
+            write_test_cache(
+                &core,
+                &HostCache {
+                    format: CACHE_FORMAT,
+                    host: "vps".to_owned(),
+                    ssh: "example.host".to_owned(),
+                    fetched_at: 100.0,
+                    agents,
+                },
+            );
         };
         let reused = Ok("worker@vps".to_owned());
 
         // Nothing synced yet, then the proxy's own agent under the name.
         assert_eq!(ensure_proxy(&core, &ui, "vps:worker"), reused);
-        synced("a1", "worker");
+        synced(&[("a1", "worker")]);
         assert_eq!(ensure_proxy(&core, &ui, "vps:worker"), reused);
 
-        synced("a1", "renamed");
-        synced("a2", "worker");
+        synced(&[("a1", "renamed"), ("a2", "worker")]);
         // Left to `tx remote open`, which this core has no plugin for.
         assert_eq!(
             ensure_proxy(&core, &ui, "vps:worker"),
@@ -1511,8 +1412,8 @@ mod tests {
                 },
             ],
         };
-        write_host_cache(&cache_directory(&core), &host_cache).unwrap();
-        let mut state = RemoteArtifactsMirrorState {
+        write_test_cache(&core, &host_cache);
+        let state = RemoteArtifactsMirrorState {
             synced_at: 100.0,
             agent_names: BTreeMap::from([("agent-old".to_owned(), "planner".to_owned())]),
             full_synced: true,
@@ -1590,58 +1491,5 @@ mod tests {
         .unwrap();
         let after_archive = read_mirrored_agent_artifacts(&core, "vps", "worker").unwrap();
         assert!(after_archive.artifacts.is_empty());
-
-        // Removing host cache cleans up the entire per-host mirror directory.
-        state.synced_agents.insert("worker".to_owned());
-        write_artifacts_mirror_state(&core, "vps", &state).unwrap();
-        remove_host_cache(&cache_directory(&core), "vps");
-        assert!(!host_directory(&core, "vps").exists());
-    }
-
-    #[test]
-    fn an_upsert_starts_a_missing_cache_and_leaves_one_it_cannot_read() {
-        let temporary = tempfile::tempdir().unwrap();
-        let core = test_core(&temporary, "vps");
-        let path = host_cache_path(&cache_directory(&core), "vps");
-        let upsert = |id: &str, name: &str| {
-            let agent = sample_agent(id, name, &[]);
-            upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", agent)
-        };
-
-        upsert("a1", "worker").unwrap();
-        let started = read_host_cache(&core, "vps").unwrap();
-        assert_eq!(started.format, CACHE_FORMAT);
-        assert_eq!(started.agents.len(), 1);
-
-        for unreadable in [
-            br#"{"host": "vps", "agents": ["#.to_vec(),
-            serde_json::to_vec(&serde_json::json!({
-                "format": CACHE_FORMAT + 1,
-                "host": "vps",
-                "agents": { "another": "shape" },
-            }))
-            .unwrap(),
-        ] {
-            std::fs::write(&path, &unreadable).unwrap();
-            let error = upsert("a2", "other").unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(std::fs::read(&path).unwrap(), unreadable);
-        }
-    }
-
-    #[test]
-    fn mark_cached_agent_ended_updates_state_and_ended_at() {
-        let temporary = tempfile::tempdir().unwrap();
-        let core = test_core(&temporary, "vps");
-        let agent = sample_agent("agent-1", "worker", &["dev"]);
-        upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", agent.clone()).unwrap();
-
-        mark_cached_agent_ended(&core, "vps", &agent.id, 999.0).unwrap();
-        let cache = read_host_cache(&core, "vps").unwrap();
-        assert_eq!(cache.agents.len(), 1);
-        assert_eq!(cache.agents[0].agent.state, tx_core::LlmEngineState::Ended);
-        assert_eq!(cache.agents[0].agent.ended_at, Some(999.0));
-        assert_eq!(cache.agents[0].agent.last_modified_at, 999.0);
-        assert!(cache.agents[0].agent.waiting_on.is_none());
     }
 }
