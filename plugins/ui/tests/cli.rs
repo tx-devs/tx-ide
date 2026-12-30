@@ -34,13 +34,10 @@ fn updated(ui_lines: &[&str]) -> String {
     out
 }
 
-/// The shell every `ui attach` of this suite runs its panes with: one that reads no start-up file,
-/// so the runner's own shell (and the user's files behind it) never takes part.
-const SUITE_SHELL: &str = "/bin/dash";
-
 fn attach_command(cli: &Cli) -> String {
     format!(
-        "env SHELL={SUITE_SHELL} {} {} ui attach",
+        "env SHELL={} {} {} ui attach",
+        tx_tests::suite_shell(),
         tx_tests::tx_bin().display(),
         cli.arguments()
     )
@@ -145,7 +142,7 @@ fn the_server_ui_attach_starts_holds_what_the_caller_of_tx_held() {
     cli.run(
         &["ui", "attach"],
         &[
-            ("SHELL", SUITE_SHELL),
+            ("SHELL", tx_tests::suite_shell()),
             ("TMUX", "/tmp/not-the-core.sock,1,0"),
             ("TX_APPNAME", "tx-ide"),
         ],
@@ -169,7 +166,7 @@ fn ui_attach_inside_another_tmux_says_its_prefix_wins() {
     let output = cli.run(
         &["ui", "attach"],
         &[
-            ("SHELL", SUITE_SHELL),
+            ("SHELL", tx_tests::suite_shell()),
             ("TMUX", "/tmp/not-the-core.sock,1,0"),
         ],
         "",
@@ -205,7 +202,7 @@ fn ui_attach_inside_the_core_switches_the_client() {
     let inside = format!("{},1,0", cli.sock().display());
     let output = cli.run(
         &["ui", "attach"],
-        &[("SHELL", SUITE_SHELL), ("TMUX", &inside)],
+        &[("SHELL", tx_tests::suite_shell()), ("TMUX", &inside)],
         "",
     );
     assert_eq!(
@@ -522,4 +519,71 @@ fn show_session_from_nested_remote_proxy_keeps_home_view_intact() {
         "target@vps did not land in hosting_pane"
     );
     cli.tmux(&["kill-server"]);
+}
+
+/// A directory with an executable `name` that appends its arguments, one a line, to `log`.
+fn shim(cli: &Cli, name: &str, log: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = cli.dir.path().join(format!("bin-{name}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join(name);
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn with_no_command_set_a_hop_under_wayland_takes_the_compositors_own() {
+    let cli = Cli::with_plugins(&["ui"]);
+    let asked = cli.dir.path().join("asked");
+    let path = format!(
+        "{}:{}",
+        shim(&cli, "swaymsg", &asked).display(),
+        std::env::var("PATH").unwrap()
+    );
+    let sway = [
+        ("PATH", path.as_str()),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("SWAYSOCK", "/run/user/1000/sway-ipc.sock"),
+    ];
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &sway, "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "focus\noutput\nleft\n"
+    );
+}
+
+#[test]
+fn a_hop_past_the_outer_edge_runs_the_command_set_for_its_direction() {
+    let cli = Cli::with_plugins(&["ui"]);
+    let hopped = cli.dir.path().join("hopped");
+    cli.write_yaml(&format!(
+        "plugins:\n  ui:\n    settings:\n      screen_hop:\n        left: \"echo left >> '{0}'\"\n        right: \"echo nothing here >&2; exit 3\"\n",
+        hopped.display()
+    ));
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &[], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read_to_string(&hopped).unwrap(), "left\n");
+    // A failing command is said, with what it said; the hop itself is not an error.
+    let output = cli.run(&["_focus-adjacent-screen", "R", "%0"], &[], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "screen hop: echo nothing here >&2; exit 3: exit status: 3: nothing here\n"
+    );
+    // A direction with no command takes the built-in hop, which has nothing to say here.
+    cli.write_yaml("plugins:\n  ui:\n    settings:\n      screen_hop: { left: null }\n");
+    assert_eq!(cli.ok(&["_focus-adjacent-screen", "L", "%0"]), "");
+    // A misspelt direction is refused like any unknown setting.
+    cli.write_yaml("plugins:\n  ui:\n    settings:\n      screen_hop: { lfet: x }\n");
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &[], "");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown field `lfet`"),
+        "{output:?}"
+    );
 }

@@ -171,7 +171,9 @@ engine it has a verb for the server itself:
   (`ffmpeg` and `uv` with Homebrew; the model server, `mlx-vlm`, with uv, in an environment of
   its own), downloads the speech model (0.6 GB), has the server transcribe a second of silence,
   and says which line turns the keys on. It shows each command that installs something as it
-  runs it. Run again, it does what is left.
+  runs it. Run again, it does what is left. Off macOS the model server must run on another
+  machine (`settings.base_url`), and `setup` only checks the recorder: an `ffmpeg` from the
+  system's packages that reads PulseAudio (Gentoo builds it so with `USE=pulseaudio`).
 - `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
   (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
   Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
@@ -240,8 +242,10 @@ engine it has a verb for the server itself:
   while another speech model in use (Nativ's own dictation) is swapped with this one on demand.
   An utterance is two minutes at most, the server's limit. Nothing is written to disk.
 
-  The recorder is `ffmpeg`, on `settings.microphone`: `:default`, or
-  `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
+  The recorder is `ffmpeg`, on `settings.microphone` (unset: the system's default input). On
+  macOS it reads avfoundation: `:default`, or `:<index>` from `ffmpeg -f avfoundation
+  -list_devices true -i ""`; elsewhere PulseAudio, which PipeWire serves too: `default`, or a
+  source's name from `pactl list short sources`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
   from. A recording is kept in memory, is a file in the run directory
@@ -476,7 +480,7 @@ and place. A key is blue when a tx plugin binds it (the owners come from `<data>
 grey when tmux or the user's own tmux.conf does, and dark when it is free; in the base mode a dot
 says the shifted key is bound too. Pressing a key, or clicking it, shows how to press it after
 the prefix, its description (the bind's `-N` note, else its command) and its owner. Tab switches
-the mode (base, shift, control, option), Shift-Tab the keyboard (mac, windows), which renames the
+the mode (base, shift, control, option), Shift-Tab the keyboard (mac, pc), which renames the
 modifiers and the keystrokes; Esc closes it. A plugin describes its keys by binding them with
 `bind -N "<what it does>"`. Tier `ui` (it requires `ui`); its program is `tx-keymap`.
 
@@ -497,7 +501,9 @@ them all back. Settings: `finished` (`own`, the default; `all`; `none`), `messag
 status-line message, default on), `desktop` (`waiting`, the default: a desktop notification for
 a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `command`. The
 desktop notification is the terminal's own, the escape sequence OSC 9 written to the terminal
-client, so it needs no helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm.
+client, so it needs no helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm. When
+none of these is attached, a server started in a Linux desktop session, Wayland or X11, with
+`notify-send` (libnotify) on PATH shows it on that desktop, also while you are attached over ssh.
 For any other terminal, or a phone, set `command`: it is run by `sh` instead, with one JSON line
 on standard input, `{"id":…,"name":…,"need":"waiting"|"finished","text":…}`. Tier `ui` (it
 requires `ui`); its program is `tx-attention`.
@@ -515,7 +521,8 @@ stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bun
 
 **`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
 model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
-keychain and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
+keychain on macOS, and elsewhere, or when the keychain has no login, from
+`~/.claude/.credentials.json` (under `CLAUDE_CONFIG_DIR` when set), and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
 refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
 usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
 used". Readings are cached under the plugin's data directory, so the screen draws at once and

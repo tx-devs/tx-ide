@@ -154,6 +154,20 @@ pub(crate) fn is_no_server(stderr: &str) -> bool {
             && stderr.ends_with("(No such file or directory)"))
 }
 
+/// Why `socket` cannot be a server's although tmux said none runs there: something else (a
+/// directory, a file) holds its path. tmux 3.8 reports that as `no server running on`; earlier
+/// releases as `error connecting to … (Socket operation on non-socket)`.
+fn non_socket(socket: &Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = std::fs::metadata(socket).ok()?.file_type();
+    (!file_type.is_socket()).then(|| {
+        format!(
+            "error connecting to {} (Socket operation on non-socket)",
+            socket.display()
+        )
+    })
+}
+
 /// The server quit while answering (`exit-empty` after the last session ended): it has no
 /// sessions, same as no server.
 pub fn server_quit(stderr: &str) -> bool {
@@ -246,6 +260,16 @@ impl Tmux {
             })
     }
 
+    /// What tmux said when a call failed. "No server" is kept only where one could be: when
+    /// something other than a socket holds the path, no caller may read it as "all gone".
+    fn failure(&self, output: &std::process::Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if is_no_server(&stderr) {
+            return non_socket(&self.socket).unwrap_or(stderr);
+        }
+        stderr
+    }
+
     /// A call that must succeed.
     pub(crate) fn run(&self, args: &[OsString]) -> Result<String, TmuxError> {
         let output = self.output(args)?;
@@ -256,7 +280,7 @@ impl Tmux {
                     .map(|arg| arg.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(" "),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                stderr: self.failure(&output),
             });
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -476,7 +500,7 @@ impl Tmux {
         if output.status.success() {
             return LiveTable::parse(&String::from_utf8_lossy(&output.stdout));
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stderr = self.failure(&output);
         if is_no_server(&stderr) || server_quit(&stderr) {
             return Ok(LiveTable::default());
         }
@@ -671,6 +695,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tmux = tmux_failing_with(dir.path(), "server exited unexpectedly");
         assert!(!tmux.kill_session("=view").unwrap());
+    }
+
+    /// tmux 3.8 on Linux says `no server running` also when a directory or a file holds the
+    /// socket's path. That is no answer about the sessions, so nothing reads as gone.
+    #[test]
+    fn a_path_held_by_something_else_is_not_read_as_no_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = tmux_failing_with(dir.path(), "no server running on s");
+        assert!(tmux.list_live().unwrap().is_empty(), "nothing at the path");
+        assert!(!tmux.kill_session("=view").unwrap(), "nothing at the path");
+
+        let refused = |held_by: &str| {
+            let error = tmux.list_live().unwrap_err();
+            assert!(
+                matches!(&error, TmuxError::InspectionFailed { stderr }
+                    if stderr.ends_with("(Socket operation on non-socket)")),
+                "{held_by}: {error}"
+            );
+            let error = tmux.kill_session("=view").unwrap_err();
+            assert!(
+                matches!(&error, TmuxError::Failed { stderr, .. }
+                    if stderr.ends_with("(Socket operation on non-socket)")),
+                "{held_by}: {error}"
+            );
+        };
+        std::fs::create_dir(tmux.socket()).unwrap();
+        refused("a directory");
+        std::fs::remove_dir(tmux.socket()).unwrap();
+        std::fs::write(tmux.socket(), "").unwrap();
+        refused("a file");
     }
 
     #[test]

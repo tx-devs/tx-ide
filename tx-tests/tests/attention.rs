@@ -323,3 +323,44 @@ fn the_fragment_shows_the_marks_and_looking_takes_a_finished_one_back() {
     let status = cli.tmux_out(&["display-message", "-p", "#{E:status-left}"]);
     assert!(!status.contains("finished"), "{status:?}");
 }
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS notifies through the terminal")]
+fn on_a_linux_desktop_the_desktop_itself_shows_who_needs_the_operator() {
+    tx_tests::require_tmux!();
+    for display in [("WAYLAND_DISPLAY", "wayland-test"), ("DISPLAY", ":9")] {
+        let cli = Cli::new();
+        let sent = cli.dir.path().join("sent");
+        // A notify-send that writes down what it was asked to show.
+        let path = cli.shim_path(&[(
+            "notify-send",
+            &format!("printf '%s\\n' \"$@\" >> '{}'", sent.display()),
+        )]);
+        let id = cli.create("a");
+        cli.works(&id);
+        let in_a_desktop_session = [
+            ("TX_SESSION_ID", id.as_str()),
+            display,
+            ("PATH", path.as_str()),
+        ];
+        let output = cli.txi(
+            &["hook", "PermissionRequest"],
+            &in_a_desktop_session,
+            QUESTION,
+        );
+        assert!(output.status.success(), "{display:?}: {output:?}");
+        assert!(
+            cli.wait_for(5, || sent.exists()),
+            "{display:?}: notify-send never ran"
+        );
+        let mut said = String::new();
+        cli.wait_for(5, || {
+            said = std::fs::read_to_string(&sent).unwrap();
+            said.ends_with("a needs you\n")
+        });
+        assert_eq!(
+            said, "--app-name\ntx-ide\n--\ntx\na needs you\n",
+            "{display:?}"
+        );
+    }
+}
