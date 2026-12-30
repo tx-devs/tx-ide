@@ -229,6 +229,15 @@ fn traced(cli: &Cli, args: &[&str]) -> (String, String) {
     )
 }
 
+/// The lines of `trace` for the `ui` plugin's programs: other shipped plugins have updaters too.
+fn ui_lines(trace: &str) -> String {
+    trace
+        .lines()
+        .filter(|line| line.split('\t').nth(1) == Some("ui"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 #[test]
 fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program() {
     let cli = Cli::new();
@@ -263,7 +272,7 @@ fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program
     assert_eq!(trace, format!("verb\tui\t{}\n", program.display()));
     let (out, trace) = traced(&cli, &["update"]);
     assert_eq!(out, updated(&[&cli.conf().display().to_string()]));
-    assert_eq!(trace, format!("update\tui\t{}\n", program.display()));
+    assert_eq!(ui_lines(&trace), format!("update\tui\t{}\n", program.display()));
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
         expected_conf(&cli),
@@ -698,7 +707,7 @@ fn disabling_ui_gives_the_config_back_to_core() {
     let (out, trace) = traced(&cli, &["update"]);
     assert_eq!(out, updated(&[RESET]), "no server runs: nothing to restart");
     assert_eq!(
-        trace,
+        ui_lines(&trace),
         format!(
             "update\tui\t{}\n",
             tx_tests::shipped().join("ui/bin/tx-ui").display()
