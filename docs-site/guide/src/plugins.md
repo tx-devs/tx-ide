@@ -380,6 +380,10 @@ and p opens it in a full-screen popup titled with its tags and owner. Tier `core
 
 **`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
 binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it (the shipped Neovim config also binds `q` and `<M-q>`).
+In the file an artifact view opened, a question names the artifact (`artifact <id> ("title")`)
+and quotes the line, where elsewhere it gives the file's path and the word under the cursor; it
+goes first to the view's `@tx-artifact-owner`, else to its parent. Any plugin that opens a view
+can set the two options, `@tx-artifact-ref` and `@tx-artifact-owner`; `artifacts` and `remote` do.
 The runtime includes focus and return helpers for the operator’s own diffview.nvim
 installation. Turning off tour leaves these features available. Changes affect new editors.
 

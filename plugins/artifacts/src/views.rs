@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use tx_client::tmux::Ui;
-use tx_client::views::{self, View, ViewKind, ViewRequest, sanitize};
+use tx_client::views::{self, ARTIFACT_REFERENCE_OPTION, View, ViewKind, ViewRequest, sanitize};
 use tx_core::{Agent, AgentId, VerbError};
 
 use crate::artifact::{Artifact, USER_ACTOR};
@@ -149,6 +149,11 @@ pub fn open(
         },
     )
     .map_err(failed)?;
+    if kind == ViewKind::Editor {
+        let reference = views::artifact_reference(&artifact.id, artifact.title.as_deref());
+        ui.set_session_option(&view.name, ARTIFACT_REFERENCE_OPTION, &reference)
+            .map_err(failed)?;
+    }
     if let Some(cleanup) = opened.cleanup {
         artifacts
             .record_cleanup(&artifact.id, &view.name, cleanup)

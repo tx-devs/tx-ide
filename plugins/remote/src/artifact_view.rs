@@ -8,8 +8,8 @@ use std::process::Stdio;
 use tx_client::remote::{REMOTE_PROXY_VERB, remote_artifact_bound};
 use tx_client::tmux::Ui;
 use tx_client::views::{
-    self, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, View, ViewKind,
-    ViewRequest, sanitize,
+    self, ARTIFACT_OWNER_OPTION, ARTIFACT_REFERENCE_OPTION, REMOTE_ARTIFACT_OWNER_OPTION,
+    REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, View, ViewKind, ViewRequest, sanitize,
 };
 use tx_core::{TxCore, VerbError};
 
@@ -175,8 +175,15 @@ pub fn open(
         },
     )
     .map_err(failed)?;
-    ui.set_session_option(&view.name, REMOTE_ARTIFACT_OWNER_OPTION, &owner)
-        .map_err(failed)?;
+    let reference = views::artifact_reference(&artifact.id, artifact.title.as_deref());
+    for (option, value) in [
+        (REMOTE_ARTIFACT_OWNER_OPTION, owner.as_str()),
+        (ARTIFACT_OWNER_OPTION, owner.as_str()),
+        (ARTIFACT_REFERENCE_OPTION, reference.as_str()),
+    ] {
+        ui.set_session_option(&view.name, option, value)
+            .map_err(failed)?;
+    }
     Ok(view)
 }
 

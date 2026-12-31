@@ -25,6 +25,20 @@ pub const REMOTE_STATE_OPTION: &str = "@tx-remote-state";
 pub const REMOTE_TAG_OPTION: &str = "@tx-remote-tag";
 /// Controlling remote agent (`<host>:<agent>`) on a local view displaying a remote artifact.
 pub const REMOTE_ARTIFACT_OWNER_OPTION: &str = "@tx-remote-artifact-owner";
+/// The target a question asked in an artifact view goes to first, when it isn't the view's parent
+/// (`<host>:<agent>` for a remote artifact).
+pub const ARTIFACT_OWNER_OPTION: &str = "@tx-artifact-owner";
+/// How a question asked in the file an artifact view opened names it ([`artifact_reference`]).
+pub const ARTIFACT_REFERENCE_OPTION: &str = "@tx-artifact-ref";
+
+/// `artifact <id> ("<title>")`, or `artifact <id>` without a title: the location of a question, in
+/// words the agent asked can look up wherever the file is.
+pub fn artifact_reference(artifact_id: &str, title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("artifact {artifact_id} ({title:?})"),
+        None => format!("artifact {artifact_id}"),
+    }
+}
 
 /// The home screen and tutor offer a pane that the picker can replace.
 /// Saved layouts keep their programs when a user selects another process.
