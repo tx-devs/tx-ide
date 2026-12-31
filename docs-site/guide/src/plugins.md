@@ -35,7 +35,7 @@ internal helpers used by keys, hooks and popups.
 |  | `engine-neywa` | extra | `tx-engine-neywa` |
 |  | `harness-tx` | core | Resources only |
 |  | `tune` | ui | `tx-tune` |
-| Connections and setup | `remote` | ui | `tx-remote` |
+| Connections and setup | `remote` | extra | `tx-remote` |
 |  | `setup` | core | `tx-setup` |
 |  | `switch` | ui | `tx-switch` |
 |  | `keymap` | ui | `tx-keymap` |

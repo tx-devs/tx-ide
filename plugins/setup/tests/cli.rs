@@ -484,3 +484,102 @@ fn an_upgrade_migrates_renamed_ide_preset_and_plugin_id_to_ui() {
     assert_eq!(run.stderr, "");
     assert_eq!(sandbox.selection(), selected(Some("ide"), &["labels"]));
 }
+
+const REMOTES: &str = "remotes:\n  studio:\n    ssh: studio.example\n";
+const REMOTE_ADDED: &str = "tx setup: remote added: config.yaml names hosts under remotes:\n";
+
+/// [`Sandbox::new`] plus `remote`, of tier `extra`, and `config.yaml` as `config`.
+fn with_remote(config: Option<&str>) -> Sandbox {
+    let sandbox = Sandbox::new();
+    sandbox.bundle("remote", "tier: extra\nrequires: [ui]\n");
+    if let Some(config) = config {
+        std::fs::create_dir_all(sandbox.path("config")).unwrap();
+        std::fs::write(sandbox.config_file(), config).unwrap();
+    }
+    sandbox
+}
+
+const ALL_AND_REMOTE: [&str; 6] = ["engine", "home", "labels", "remote", "themes", "ui"];
+
+#[test]
+fn remote_is_in_no_shipped_preset() {
+    let sandbox = with_remote(None);
+    let run = sandbox.ok(&["--list"]);
+    assert_eq!(
+        run.stdout,
+        "headless\tengine labels\nui\tengine home labels ui\nfull\tengine home labels themes ui\n"
+    );
+    assert_eq!(sandbox.ok(&[]).stdout, plugin_lines(&ALL));
+    assert_eq!(sandbox.ok(&["--plugins", "remote"]).stdout, plugin_lines(&["remote", "ui"]));
+}
+
+#[test]
+fn a_fresh_install_that_finds_remotes_in_the_config_gets_remote_from_any_preset() {
+    let sandbox = with_remote(Some(REMOTES));
+    let run = sandbox.ok(&[]);
+    assert_eq!(run.stdout, plugin_lines(&ALL_AND_REMOTE));
+    assert_eq!(run.stderr, REMOTE_ADDED);
+    assert_eq!(sandbox.selection(), selected(Some("full"), &ALL_AND_REMOTE));
+    let run = sandbox.ok(&["--preset", "headless"]);
+    assert_eq!(run.stdout, plugin_lines(&["engine", "labels", "remote", "ui"]));
+    assert_eq!(
+        run.stderr,
+        format!("{REMOTE_ADDED}tx setup: remote requires ui: added\n")
+    );
+    assert!(sandbox.ok(&["--list"]).stdout.contains("full\tengine home labels remote themes ui\n"));
+}
+
+#[test]
+fn an_upgrade_of_a_preset_keeps_remote_only_for_a_config_with_remotes() {
+    let sandbox = with_remote(None);
+    sandbox.record(Some("full"), &ALL_AND_REMOTE);
+    let run = sandbox.ok(&["--upgrade"]);
+    assert_eq!(run.stdout, plugin_lines(&ALL));
+    assert_eq!(sandbox.selection(), selected(Some("full"), &ALL));
+
+    // The operator's case: `plugins:` names others and not remote, which is no choice against it.
+    let config = format!("{REMOTES}plugins:\n  home:\n    enabled: true\n  labels: {{}}\n");
+    let sandbox = with_remote(Some(&config));
+    sandbox.record(Some("full"), &ALL_AND_REMOTE);
+    let run = sandbox.ok(&["--upgrade"]);
+    assert_eq!(run.stdout, plugin_lines(&ALL_AND_REMOTE));
+    assert_eq!(run.stderr, REMOTE_ADDED);
+    assert_eq!(sandbox.selection(), selected(Some("full"), &ALL_AND_REMOTE));
+}
+
+#[test]
+fn an_upgrade_of_a_recorded_list_keeps_it_as_it_is_whatever_the_config() {
+    let config = format!("{REMOTES}plugins:\n  home: {{}}\n");
+    for (config, plugins) in [
+        (None, &["remote", "ui"][..]),
+        (Some(config.as_str()), &["remote", "ui"]),
+        (Some(config.as_str()), &["engine", "ui"]),
+        (Some(REMOTES), &["engine"]),
+    ] {
+        let sandbox = with_remote(config);
+        sandbox.record(None, plugins);
+        let run = sandbox.ok(&["--upgrade"]);
+        assert_eq!(run.stdout, plugin_lines(plugins), "{config:?} {plugins:?}");
+        assert_eq!(run.stderr, "", "{config:?} {plugins:?}");
+        assert_eq!(sandbox.selection(), selected(None, plugins));
+    }
+}
+
+#[test]
+fn an_explicit_choice_against_remote_wins_over_remotes_in_the_config() {
+    let sandbox = with_remote(Some(REMOTES));
+    let run = sandbox.ok(&["--plugins", "engine"]);
+    assert_eq!((run.stdout, run.stderr), (plugin_lines(&["engine"]), String::new()));
+
+    let disabled = format!("{REMOTES}plugins:\n  remote:\n    enabled: false\n");
+    let sandbox = with_remote(Some(&disabled));
+    assert_eq!(sandbox.ok(&[]).stdout, plugin_lines(&ALL));
+    sandbox.record(Some("full"), &ALL_AND_REMOTE);
+    let run = sandbox.ok(&["--upgrade"]);
+    assert_eq!((run.stdout, run.stderr), (plugin_lines(&ALL), String::new()));
+
+    let sandbox = with_remote(Some(REMOTES));
+    sandbox.preset("mine", "tiers: [core]\nexclude: [remote]\n");
+    let run = sandbox.ok(&["--preset", "mine"]);
+    assert_eq!((run.stdout, run.stderr), (plugin_lines(&["engine", "labels"]), String::new()));
+}

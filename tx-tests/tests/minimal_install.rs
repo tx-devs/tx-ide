@@ -126,3 +126,40 @@ fn with_remote_the_same_cache_gives_its_rows() {
         assert!(listing.contains("studio"), "{args:?}: {listing}");
     }
 }
+
+#[test]
+fn without_remote_tx_remote_says_how_to_get_it() {
+    let cli = sandbox(&KEPT, 1);
+    let said = cli.fails(&["remote", "ls"], 2);
+    assert!(said.contains("plugin \"remote\" is not installed"), "{said}");
+    assert!(said.contains("./install --upgrade"), "{said}");
+}
+
+#[test]
+fn remote_stays_active_with_a_plugins_section_that_does_not_name_it() {
+    let cli = sandbox(&[&KEPT[..], &["remote"]].concat(), 1);
+    cli.write_yaml(&format!("{CONFIG}plugins:\n  home:\n    enabled: true\n  labels: {{}}\n"));
+    let plugins: serde_json::Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
+    let remote = plugins
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "remote")
+        .unwrap_or_else(|| panic!("no remote in {plugins}"));
+    assert_eq!(remote["status"], "active", "{remote}");
+}
+
+#[test]
+fn a_disabled_or_broken_remote_is_not_called_missing() {
+    let cli = sandbox(&[&KEPT[..], &["remote"]].concat(), 1);
+    cli.write_yaml(&format!("{CONFIG}plugins:\n  remote:\n    enabled: false\n"));
+    let said = cli.fails(&["remote", "ls"], 2);
+    assert!(said.contains("plugin \"remote\", which is disabled"), "{said}");
+    assert!(!said.contains("not installed"), "{said}");
+
+    let cli = sandbox(&KEPT, 1);
+    cli.plugin("remote", "api: 1\nid: remote\ntier: someday\n", &[]);
+    let said = cli.fails(&["remote", "ls"], 2);
+    assert!(said.contains("someday"), "{said}");
+    assert!(!said.contains("not installed"), "{said}");
+}

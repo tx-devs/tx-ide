@@ -16,11 +16,12 @@ const PRESET_EXTENSION: &str = "yaml";
 /// What an install selects when nothing says otherwise.
 pub const FULL: &str = "full";
 /// The presets that ship, in the order they are listed and the wizard's keys `1`, `2`, `3` tick
-/// them.
-pub const SHIPPED: [(&str, &[Tier]); 3] = [
-    ("headless", &[Tier::Core]),
-    ("ui", &[Tier::Core, Tier::Ui]),
-    (FULL, &[Tier::Core, Tier::Ui, Tier::Extra]),
+/// them: their tiers, and the ids they leave out.
+pub const SHIPPED: [(&str, &[Tier], &[&str]); 3] = [
+    ("headless", &[Tier::Core], &[]),
+    ("ui", &[Tier::Core, Tier::Ui], &[]),
+    // `remote` comes only with `remotes:` in config.yaml. This goes when remote leaves the repo.
+    (FULL, &[Tier::Core, Tier::Ui, Tier::Extra], &["remote"]),
 ];
 
 /// The plugins that can be installed: the `<id>/plugin.yaml` of one directory that read.
@@ -131,6 +132,9 @@ pub struct Preset {
     /// Taken out again.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Taken out by a shipped preset: unlike `exclude`, no choice against the plugin.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
 }
 
 impl Preset {
@@ -144,8 +148,8 @@ impl Preset {
     }
 
     /// The bundles this preset selects: those of its tiers and its `plugins`, without its
-    /// `exclude`. Exactly that: what a plugin requires is not added. An id under `plugins` that
-    /// is no bundle is the error.
+    /// `exclude` and `left_out`. Exactly that: what a plugin requires is not added. An id under
+    /// `plugins` that is no bundle is the error.
     pub fn resolve(&self, bundles: &Bundles) -> Result<BTreeSet<String>, String> {
         let mut selected = bundles.named(&self.plugins)?;
         for (id, manifest) in &bundles.manifests {
@@ -153,7 +157,7 @@ impl Preset {
                 selected.insert(id.clone());
             }
         }
-        for id in &self.exclude {
+        for id in self.exclude.iter().chain(&self.left_out) {
             selected.remove(id);
         }
         Ok(selected)
@@ -198,9 +202,10 @@ impl Presets {
             }
         }
         let mut presets = Vec::new();
-        for (name, tiers) in SHIPPED {
+        for (name, tiers, left_out) in SHIPPED {
             let shipped = Preset {
                 tiers: tiers.to_vec(),
+                left_out: left_out.iter().map(|id| id.to_string()).collect(),
                 ..Preset::default()
             };
             presets.push((name.to_owned(), own.remove(name).unwrap_or(shipped)));
@@ -229,11 +234,6 @@ impl Presets {
         let mut known: Vec<&str> = self.0.iter().map(|(name, _)| name.as_str()).collect();
         known.sort_unstable();
         Err(format!("no preset {name:?} (known: {})", known.join(", ")))
-    }
-
-    /// What the preset `name` selects of `bundles`.
-    pub fn resolve(&self, name: &str, bundles: &Bundles) -> Result<BTreeSet<String>, String> {
-        self.named(name)?.resolve(bundles)
     }
 }
 
@@ -286,6 +286,15 @@ mod tests {
     use super::testing::{all, bundle, set, source};
     use super::*;
 
+    /// What the preset `name` selects of `bundles`.
+    fn resolve(
+        presets: &Presets,
+        name: &str,
+        bundles: &Bundles,
+    ) -> Result<BTreeSet<String>, String> {
+        presets.named(name)?.resolve(bundles)
+    }
+
     fn presets(files: &[(&str, &str)]) -> Presets {
         let directory = tempfile::tempdir().unwrap();
         for (name, text) in files {
@@ -298,7 +307,7 @@ mod tests {
     fn the_shipped_presets_follow_the_tiers() {
         let (_directory, bundles) = source();
         let presets = Presets::read(Path::new("/nonexistent/presets")).unwrap();
-        let resolve = |name: &str| presets.resolve(name, &bundles).unwrap();
+        let resolve = |name: &str| resolve(&presets, name, &bundles).unwrap();
         assert_eq!(resolve("headless"), set(&["engine", "labels"]));
         assert_eq!(resolve("ui"), set(&["engine", "home", "labels", "ui"]));
         assert_eq!(resolve("full"), all(&bundles));
@@ -332,10 +341,10 @@ mod tests {
         assert_eq!(names, ["headless", "ui", "full", "empty", "mine"]);
         // `themes` requires `home`: a preset is exact, the requirement is not added.
         assert_eq!(
-            presets.resolve("mine", &bundles).unwrap(),
+            resolve(&presets, "mine", &bundles).unwrap(),
             set(&["labels", "themes"])
         );
-        assert_eq!(presets.resolve("empty", &bundles).unwrap(), set(&[]));
+        assert_eq!(resolve(&presets, "empty", &bundles).unwrap(), set(&[]));
     }
 
     #[test]
@@ -344,7 +353,7 @@ mod tests {
         let presets = presets(&[("ui.yaml", "plugins: [ui]\n")]);
         let names: Vec<&str> = presets.0.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["headless", "ui", "full"]);
-        assert_eq!(presets.resolve("ui", &bundles).unwrap(), set(&["ui"]));
+        assert_eq!(resolve(&presets, "ui", &bundles).unwrap(), set(&["ui"]));
     }
 
     #[test]
@@ -367,12 +376,12 @@ mod tests {
         let presets = presets(&[("full.yaml", "colour: red\n")]);
         let names: Vec<&str> = presets.0.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["headless", "ui", "full"], "still listed, shipped");
-        let error = presets.resolve("full", &bundles).unwrap_err();
+        let error = resolve(&presets, "full", &bundles).unwrap_err();
         assert!(error.contains("full.yaml: "), "{error}");
         assert!(error.contains("colour"), "{error}");
         assert!(!error.contains("skipped"), "{error}");
         assert_eq!(
-            presets.resolve("ui", &bundles).unwrap(),
+            resolve(&presets, "ui", &bundles).unwrap(),
             set(&["engine", "home", "labels", "ui"])
         );
     }
@@ -382,11 +391,11 @@ mod tests {
         let (directory, bundles) = source();
         let presets = presets(&[("mine.yaml", "plugins: [nope]\n")]);
         assert_eq!(
-            presets.resolve("x", &bundles).unwrap_err(),
+            resolve(&presets, "x", &bundles).unwrap_err(),
             "no preset \"x\" (known: full, headless, mine, ui)"
         );
         let no_plugin = format!("no plugin \"nope\" in {}", directory.path().display());
-        assert_eq!(presets.resolve("mine", &bundles).unwrap_err(), no_plugin);
+        assert_eq!(resolve(&presets, "mine", &bundles).unwrap_err(), no_plugin);
         assert_eq!(
             bundles
                 .named(&["ui".to_owned(), "nope".to_owned()])

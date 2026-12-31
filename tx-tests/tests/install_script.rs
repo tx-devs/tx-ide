@@ -197,12 +197,13 @@ fn of_tiers(tiers: &[&str]) -> Vec<String> {
 }
 
 /// Bundles whose directory holds a `Cargo.toml` (resource-only plugins such as `harness-tx` have
-/// no binary to build).
+/// no binary to build), but `remote`, which no shipped preset takes.
 fn buildable_of_tiers(tiers: &[&str]) -> Vec<String> {
     bundles()
         .into_iter()
         .filter(|(id, tier)| {
             tiers.contains(&tier.as_str())
+                && id != "remote"
                 && repository()
                     .join("plugins")
                     .join(id)
@@ -256,7 +257,7 @@ const OURS_POST: &str = "/Users/someone/.tx-ide/hooks/claude/post.sh";
 const OURS_STATUSLINE: &str = "bash /Users/someone/.tx-ide/statusline.sh";
 
 #[test]
-fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
+fn a_dry_run_names_full_and_every_bundle_but_remote_and_changes_nothing() {
     if !tools() {
         return;
     }
@@ -267,7 +268,11 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
     let every: Vec<String> = bundles().into_iter().map(|(id, _)| id).collect();
     assert!(!every.is_empty());
     for (id, tier) in bundles() {
-        assert!(reported(&output, &id, &tier), "{id} ({tier}) in:\n{output}");
+        assert_eq!(
+            reported(&output, &id, &tier),
+            id != "remote",
+            "{id} ({tier}) in:\n{output}"
+        );
     }
     assert_eq!(
         built(&output),

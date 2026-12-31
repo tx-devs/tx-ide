@@ -19,12 +19,15 @@ use std::process::ExitCode;
 use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::args::{Global, parse_global};
 use tx_core::host::bundle::Selection;
+use tx_core::host::user_config::{self, Config};
 
-use presets::{Bundles, FULL, PRESETS_DIR, Presets};
+use presets::{Bundles, FULL, PRESETS_DIR, Preset, Presets};
 
 /// What every shipped program answers by exiting 0 at once: `tx update` runs it after
 /// installing a copy.
 const PROBE: &str = "--tx-probe";
+/// The plugin a `remotes:` entry in `config.yaml` asks for.
+const REMOTE: &str = "remote";
 const USAGE: &str =
     "usage: tx setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]";
 
@@ -134,25 +137,78 @@ fn note(message: &str) {
     eprintln!("tx setup: {message}");
 }
 
+/// Whether `config.yaml` asks for `remote`: it names a host under `remotes:` and does not turn
+/// the plugin off. Leaving `remote` out of its `plugins:` is no choice against it.
+fn wants_remote(file: &Config) -> bool {
+    !file.remotes.is_empty()
+        && user_config::entries(&file.plugins)
+            .get(REMOTE)
+            .is_none_or(|entry| entry.enabled)
+}
+
+/// What `preset` selects of `bundles`. When `config.yaml` wants `remote` and the preset neither
+/// has nor excludes it, `remote` and what it requires come too, so someone with hosts keeps
+/// them: the notes say so.
+fn preset_plugins(
+    preset: &Preset,
+    bundles: &Bundles,
+    remote: bool,
+) -> Result<(BTreeSet<String>, Vec<String>), String> {
+    let mut plugins = preset.resolve(bundles)?;
+    let mut notes = Vec::new();
+    if remote
+        && bundles.manifests.contains_key(REMOTE)
+        && !plugins.contains(REMOTE)
+        && !preset.exclude.iter().any(|id| id == REMOTE)
+    {
+        plugins.insert(REMOTE.to_owned());
+        notes.push(format!("{REMOTE} added: config.yaml names hosts under remotes:"));
+        notes.extend(bundles.require(REMOTE, &mut plugins));
+    }
+    Ok((plugins, notes))
+}
+
+/// [`preset_plugins`] recorded under the preset's name, its notes said.
+fn preset_selection(
+    name: &str,
+    presets: &Presets,
+    bundles: &Bundles,
+    remote: bool,
+) -> Result<Choice, String> {
+    let (plugins, notes) = preset_plugins(presets.named(name)?, bundles, remote)?;
+    for message in &notes {
+        note(message);
+    }
+    Ok(Choice::of(Some(name), plugins))
+}
+
 /// What the preset `name` selects of `bundles`; a preset that selects no plugin is no choice.
-fn preset_choice(name: &str, presets: &Presets, bundles: &Bundles) -> Result<Choice, String> {
-    let plugins = presets.resolve(name, bundles)?;
-    if plugins.is_empty() {
+fn preset_choice(
+    name: &str,
+    presets: &Presets,
+    bundles: &Bundles,
+    remote: bool,
+) -> Result<Choice, String> {
+    let choice = preset_selection(name, presets, bundles, remote)?;
+    if choice.selection.plugins.is_empty() {
         return Err(format!(
             "preset {name:?} selects no plugin in {}",
             bundles.directory.display()
         ));
     }
-    Ok(Choice::of(Some(name), plugins))
+    Ok(choice)
 }
 
 /// The wizard's choice; `None` when the person left it.
-fn ask(bundles: &Bundles, presets: &Presets) -> Result<Option<Choice>, Failure> {
+fn ask(bundles: &Bundles, presets: &Presets, remote: bool) -> Result<Option<Choice>, Failure> {
     // A preset that names a plugin without a bundle selects nothing here: it is not offered.
     let resolved: Vec<(String, BTreeSet<String>)> = presets
         .0
         .iter()
-        .filter_map(|(name, preset)| Some((name.clone(), preset.resolve(bundles).ok()?)))
+        .filter_map(|(name, preset)| {
+            let (plugins, _) = preset_plugins(preset, bundles, remote).ok()?;
+            Some((name.clone(), plugins))
+        })
         .collect();
     let mut wizard = wizard::Wizard::new(bundles, &resolved, FULL, wizard::on_path);
     if !wizard::run(&mut wizard).map_err(failed)? {
@@ -172,9 +228,10 @@ fn upgrade(
     recorded: Option<Selection>,
     bundles: &Bundles,
     presets: &Presets,
+    remote: bool,
 ) -> Result<Choice, String> {
     let Some(recorded) = recorded else {
-        return Ok(Choice::of(Some(FULL), presets.resolve(FULL, bundles)?));
+        return preset_selection(FULL, presets, bundles, remote);
     };
     if let Some(name) = &recorded.preset {
         if let Some(message) = presets.1.get(name) {
@@ -182,13 +239,11 @@ fn upgrade(
             note(&format!(
                 "{message}: keeping the plugins of preset {name:?}"
             ));
-        } else if let Some((_, preset)) = presets.0.iter().find(|(known, _)| known == name) {
-            return Ok(Choice::of(Some(name), preset.resolve(bundles)?));
-        } else if name == "ide"
-            && let Some((_, preset)) = presets.0.iter().find(|(known, _)| known == "ui")
-        {
+        } else if presets.0.iter().any(|(known, _)| known == name) {
+            return preset_selection(name, presets, bundles, remote);
+        } else if name == "ide" && presets.0.iter().any(|(known, _)| known == "ui") {
             note("preset \"ide\" was renamed to \"ui\"");
-            return Ok(Choice::of(Some("ui"), preset.resolve(bundles)?));
+            return preset_selection("ui", presets, bundles, remote);
         } else {
             // The user removed the preset's file: that never stops an upgrade.
             note(&format!(
@@ -235,15 +290,15 @@ fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
     for message in skipped.iter().chain(&presets.skipped()) {
         note(message);
     }
+    let remote = wants_remote(
+        &tx_core::host::setup::load_config(&arguments.global, &config).map_err(failed)?,
+    );
 
     if arguments.list {
         let mut lines = Vec::new();
         for (name, preset) in &presets.0 {
-            let ids: Vec<String> = preset
-                .resolve(&bundles)
-                .map_err(Failure::Failed)?
-                .into_iter()
-                .collect();
+            let (plugins, _) = preset_plugins(preset, &bundles, remote).map_err(Failure::Failed)?;
+            let ids: Vec<String> = plugins.into_iter().collect();
             lines.push(format!("{name}\t{}", ids.join(" ")));
         }
         for line in lines {
@@ -254,7 +309,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
 
     let shipped = directories.data.join(SHIPPED_PLUGINS_DIR);
     let choice = match &arguments.mode {
-        Mode::Preset(name) => preset_choice(name, &presets, &bundles),
+        Mode::Preset(name) => preset_choice(name, &presets, &bundles, remote),
         Mode::Plugins(ids) => bundles.named(ids).map(|named| {
             let mut selected = named.clone();
             for id in &named {
@@ -266,16 +321,16 @@ fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
         }),
         Mode::Upgrade => {
             let recorded = Selection::read(&shipped).map_err(failed)?;
-            upgrade(&shipped, recorded, &bundles, &presets)
+            upgrade(&shipped, recorded, &bundles, &presets, remote)
         }
         Mode::Ask if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
-            match ask(&bundles, &presets)? {
+            match ask(&bundles, &presets, remote)? {
                 Some(choice) => Ok(choice),
                 // Left: nothing is written.
                 None => return Ok(ExitCode::FAILURE),
             }
         }
-        Mode::Ask => preset_choice(FULL, &presets, &bundles),
+        Mode::Ask => preset_choice(FULL, &presets, &bundles, remote),
     }
     .map_err(Failure::Failed)?;
 

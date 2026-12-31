@@ -124,6 +124,12 @@ fn help(global: &Global) {
     }
 }
 
+/// What `tx remote …` and `tx send <host>:<agent>` say when there is no plugin `remote`: no
+/// shipped preset takes it, and `remotes:` in `config.yaml` is what brings it.
+const REMOTE_NOT_INSTALLED: &str = "plugin \"remote\" is not installed: ./install --upgrade \
+    adds it when config.yaml names hosts under `remotes:`, unless the install recorded its own \
+    list of plugins; then name it in ./install --plugins";
+
 /// A verb that is not built in: an active plugin's, or unknown. `tx` becomes that plugin's
 /// program: its standard streams, terminal, signals and exit code are the plugin's own, and
 /// neither a plugin nor the core is set up here. When a verb belongs to a plugin that is in error
@@ -133,6 +139,17 @@ fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode,
     let Some(verb) = installation.activation.verbs.get(name) else {
         if let Some(message) = inactive_verb(&installation, name) {
             eprintln!("tx: {message}");
+            return Ok(ExitCode::from(2));
+        }
+        if name == crate::remote::REMOTE_VERB {
+            // The plugin has the verb's name; one whose manifest does not read offers no verb.
+            let remote = installation.activation.plugins.iter().find(|state| state.id == name);
+            match remote.map(|state| &state.status) {
+                Some(PluginStatus::Error(reason)) => {
+                    eprintln!("tx: plugin {name:?} is in error: {reason}")
+                }
+                _ => eprintln!("tx: {REMOTE_NOT_INSTALLED}"),
+            }
             return Ok(ExitCode::from(2));
         }
         return Err(Failure::Usage(UsageError(format!("unknown verb {name:?}"))));
