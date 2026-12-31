@@ -54,7 +54,8 @@ to inspect the prompt and grants. Definitions without COMMON and explicit role o
 can omit these instructions. Running agents pick up prompt changes on their next launch.
 
 The harness-tx plugin supplies the standard agent definitions and MCP configuration.
-The remote plugin supplies SSH connections, proxy sessions and the tx-remote skill.
+The remote plugin supplies SSH connections, proxy sessions, the tx-remote skill, and the artifacts
+of remote agents in the artifacts menu (see [Extension verbs](writing-plugins.md#extension-verbs)).
 
 ## Engines
 

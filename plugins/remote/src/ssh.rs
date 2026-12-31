@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
-use tx_client::remote::{
-    MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
-    is_valid_artifact_id, parse_artifact_summary,
-};
+use tx_client::remote::is_valid_artifact_id;
 use tx_core::config::SHIPPED_PLUGINS_DIR;
 use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, application_name, process_environment};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
 
+use crate::mirror::{
+    MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
+    parse_artifact_summary,
+};
 use crate::watch_stop;
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster

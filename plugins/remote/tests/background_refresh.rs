@@ -5,9 +5,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use tx_client::remote::{
-    self, REMOTE_ARTIFACT_WATCH_VERB, REMOTE_SYNC_VERB, REMOTE_VERB, cache_directory,
-    host_directory, unavailable_path,
+use tx_client::remote::{self, REMOTE_SYNC_VERB, REMOTE_VERB, cache_directory, host_directory};
+use tx_remote::mirror::{
+    REMOTE_ARTIFACT_WATCH_VERB, ensure_artifact_watcher, trigger_artifacts_refresh,
+    unavailable_path,
 };
 use tx_core::{
     CoreConfig, Directories, Plugin, PluginConfig, PluginError, Registry, RemoteHost, TxCore, Verb,
@@ -125,9 +126,9 @@ fn ended_programs_are_reaped() {
     let temporary = tempfile::tempdir().unwrap();
     let core = core_with_host(temporary.path(), "offline");
     for _ in 0..5 {
-        remote::ensure_artifact_watcher(&core, "offline");
+        ensure_artifact_watcher(&core, "offline");
     }
-    remote::trigger_artifacts_refresh(&core, "offline", None);
+    trigger_artifacts_refresh(&core, "offline", None);
     remote::trigger_refresh(&core);
     eventually("every program ran", || calls(temporary.path()).len() >= 8);
     eventually("no dead process is left", || dead_children() == 0);
@@ -151,7 +152,7 @@ fn a_host_that_hangs_has_one_artifacts_refresh_at_a_time() {
     let directory = temporary.path();
     let core = core_with_host(directory, "hanging");
     let refresh = || {
-        remote::trigger_artifacts_refresh(&core, "hanging", Some("worker"));
+        trigger_artifacts_refresh(&core, "hanging", Some("worker"));
     };
     let stamp = host_directory(&core, "hanging").join(".artifacts-refresh");
     refresh();
@@ -180,7 +181,7 @@ fn a_host_that_hangs_has_one_artifacts_refresh_at_a_time() {
 fn start_the_watcher() {
     if let Some(directory) = std::env::var_os("WATCHED_DIRECTORY") {
         let core = core_with_host(Path::new(&directory), "watched");
-        remote::ensure_artifact_watcher(&core, "watched");
+        ensure_artifact_watcher(&core, "watched");
     }
 }
 
@@ -191,7 +192,7 @@ fn a_watcher_outlives_the_sync_that_started_it_without_holding_the_next_one_back
     let core = core_with_host(directory, "watched");
     let this_program = std::env::current_exe().unwrap();
     std::os::unix::fs::symlink(this_program, directory.join("cache/test-program")).unwrap();
-    let refresh = || remote::trigger_artifacts_refresh(&core, "watched", None);
+    let refresh = || trigger_artifacts_refresh(&core, "watched", None);
     let stamp = host_directory(&core, "watched").join(".artifacts-refresh");
     refresh();
     // One was started from here and one by the sync.
@@ -234,7 +235,7 @@ fn a_view_starts_no_watcher_for_a_host_where_tx_cannot_run() {
     let unavailable = unavailable_path(&core, "without-tx");
     std::fs::create_dir_all(unavailable.parent().unwrap()).unwrap();
     std::fs::write(&unavailable, "tx: not found").unwrap();
-    let refresh = || remote::trigger_artifacts_refresh(&core, "without-tx", None);
+    let refresh = || trigger_artifacts_refresh(&core, "without-tx", None);
     refresh();
     settle();
     assert_eq!(calls(directory), [""; 0]);

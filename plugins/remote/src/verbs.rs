@@ -6,13 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tx_client::remote::{
-    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_OPEN_VERB,
-    REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, atomic_write_bytes, cache_directory,
-    ensure_artifact_watcher, extension_of, is_valid_artifact_id, parse_remote_artifact_bound,
-    read_artifacts_mirror_state, remote_artifact_record_path, remote_artifacts_cache_directory,
-    scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path,
-    watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
-    write_remote_agent_artifacts_cache,
+    REMOTE_PROXY_VERB, cache_directory, is_valid_artifact_id, parse_remote_artifact_bound,
 };
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -25,6 +19,14 @@ use tx_core::tmux::AGENT_PANE_OPTION;
 use tx_core::{Agent, LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::availability::{self, noted};
+use crate::mirror::{
+    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_OPEN_VERB,
+    REMOTE_ARTIFACT_WATCH_VERB, atomic_write_bytes, ensure_artifact_watcher, extension_of,
+    read_artifacts_mirror_state, remote_artifact_record_path, remote_artifacts_cache_directory,
+    scan_mirrored_artifacts_manifest, stop_artifact_watcher, unavailable_path, watch_connected_path,
+    watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
+    write_remote_agent_artifacts_cache,
+};
 use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync, watch_stop};
 
 const REMOTE_USAGE: &str = "\

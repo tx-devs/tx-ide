@@ -7,6 +7,7 @@ mod availability;
 pub mod cache_write;
 pub mod config_edit;
 pub mod control;
+pub mod mirror;
 pub mod proxy;
 pub mod ssh;
 pub mod sync;

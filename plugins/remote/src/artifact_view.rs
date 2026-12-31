@@ -5,13 +5,15 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use tx_client::remote::{FetchedRemoteArtifact, REMOTE_PROXY_VERB, remote_artifact_bound};
+use tx_client::remote::{REMOTE_PROXY_VERB, remote_artifact_bound};
 use tx_client::tmux::Ui;
 use tx_client::views::{
     self, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, View, ViewKind,
     ViewRequest, sanitize,
 };
 use tx_core::{TxCore, VerbError};
+
+use crate::mirror::FetchedRemoteArtifact;
 
 const REMOTE_RELOAD_DEBOUNCE_MS: u64 = 30;
 
@@ -107,7 +109,7 @@ pub fn open(
     tags: &[String],
     editor: &str,
 ) -> Result<View, VerbError> {
-    tx_client::remote::ensure_artifact_watcher(core, host);
+    crate::mirror::ensure_artifact_watcher(core, host);
     let name = view_name(ui, artifact);
     let bound = remote_artifact_bound(host, &artifact.id);
     let working_directory = artifact
@@ -118,7 +120,7 @@ pub fn open(
 
     if artifact.kind == "diff" {
         let remote_session =
-            tx_client::remote::open_remote_artifact_view(core, host, &artifact.id)
+            crate::mirror::open_remote_artifact_view(core, host, &artifact.id)
                 .map_err(VerbError::Failed)?;
         let proxy_argv = proxy_argv(core, host, &remote_session, &name);
         let view = views::open(

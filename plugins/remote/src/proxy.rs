@@ -621,11 +621,11 @@ fn stream_child(
     let ui = Ui::from_core(core);
     keep_when_unattached(&ui, &current_session(&ui, local_session));
     set_local_state(core, local_session, "connected");
-    tx_client::remote::ensure_artifact_watcher(core, host_name);
+    crate::mirror::ensure_artifact_watcher(core, host_name);
     if let Some(agent) = agent_name
-        && tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none()
+        && crate::mirror::read_mirrored_agent_artifacts(core, host_name, agent).is_none()
     {
-        tx_client::remote::trigger_artifacts_refresh(core, host_name, Some(agent));
+        crate::mirror::trigger_artifacts_refresh(core, host_name, Some(agent));
     }
 
     // 4. Switch SSH pipes to non-blocking for the single-threaded poll(2) loop.

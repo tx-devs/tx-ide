@@ -1,12 +1,12 @@
 //! Remembers where tx can't run, so that the background leaves such a host alone and `tx remote ls`
 //! can say why. ssh works there, so nothing about the connection tells.
 
-use tx_client::remote::{
+use tx_core::TxCore;
+
+use crate::mirror::{
     atomic_write_bytes, ensure_artifact_watcher, stop_artifact_watcher, unavailable_path,
     watch_connected_path,
 };
-use tx_core::TxCore;
-
 use crate::ssh::SshError;
 
 /// Passes on what a command on `host_name` gave, and remembers what it says about tx there. An

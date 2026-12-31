@@ -7,10 +7,8 @@ use tx_client::artifact_source::{
     SourceOwner, SourceRelated,
 };
 use tx_client::remote::{
-    RemoteAgentArtifacts, cached_agents, ensure_artifact_watcher, ensure_proxy, fetch_artifact,
-    parse_remote_artifact_bound, parse_target, proxy_session_name, read_mirrored_agent_artifacts,
-    read_mirrored_artifact, remote_artifact_bound, resolve_target, split_target,
-    sync_agent_artifacts, trigger_artifacts_refresh,
+    cached_agents, ensure_proxy, parse_remote_artifact_bound, parse_target, proxy_session_name,
+    remote_artifact_bound, resolve_target, split_target,
 };
 use tx_client::tmux::Ui;
 use tx_client::views::{
@@ -19,6 +17,10 @@ use tx_client::views::{
 use tx_core::{Agent, TxCore, Verb, VerbError, VerbIo};
 
 use crate::artifact_view;
+use crate::mirror::{
+    RemoteAgentArtifacts, ensure_artifact_watcher, fetch_artifact, read_mirrored_agent_artifacts,
+    read_mirrored_artifact, sync_agent_artifacts, trigger_artifacts_refresh,
+};
 
 pub struct ArtifactSourceMenuVerb;
 
@@ -336,7 +338,7 @@ fn agent_tags(core: &TxCore, host: &str, agent: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use tx_client::remote::RemoteArtifactSummary;
+    use crate::mirror::RemoteArtifactSummary;
 
     use super::*;
 
