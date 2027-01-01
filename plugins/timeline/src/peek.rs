@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -33,7 +33,7 @@ use tx_client::message::{
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{BADGE_OPTION, PREVIEW_CLIENT_TERM, SHOWS_OPTION, Ui};
+use tx_client::tmux::{BADGE_OPTION, PREVIEW_CLIENT_TERM, SHOWS_OPTION, SIGHT_FORMAT, Sight, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 use tx_core::host::user_config::GlyphTier;
@@ -41,12 +41,24 @@ use tx_core::host::user_config::GlyphTier;
 use crate::focus::{self, FocusEntry};
 use crate::strip;
 
-/// How often the focus observer polls `@tx-timeline-focus`.
+/// How often the focus observer asks tmux about the channel, the peek's pane and the shown one.
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How often the worker refreshes captured text for a settled live session.
+/// How often it asks while no client sees the peek: a key, focus or resize asks at once.
+const PARKED_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// The shortest time between two captures of a session whose pane keeps changing.
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(80);
+/// The longest the worker sleeps with nothing to do; the queue wakes it for any change.
+const WORKER_IDLE_WAIT: Duration = Duration::from_secs(1);
 /// Main-thread UI event poll cadence for responsive scrolling and frame updates.
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// The same while no client sees the peek: no capture comes, and events still end a poll.
+const PARKED_UI_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// What the observer asks of the shown session's pane; a different answer means it changed.
+const CHANGE_FORMAT: &str =
+    "#{pane_id} #{window_activity} #{history_size} #{cursor_x} #{cursor_y}";
+/// tmux counts activity in whole seconds, so output within a second of the last capture leaves
+/// the answer alone: a pane active this recently is captured again.
+const RECENT_ACTIVITY_SECONDS: u64 = 1;
 /// Uniform settle window after any cursor move before switching targets, resizing `SizeHolder`,
 /// or updating `@tx-shows` (coalesces both key-repeat and rapid manual taps).
 const SETTLE_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -242,6 +254,12 @@ struct SelectionQueueState {
     pending: Option<PendingSelection>,
     viewport: ViewerViewport,
     viewport_dirty: bool,
+    /// A client sees the peek's pane: while it doesn't, nothing is captured.
+    seen: bool,
+    /// The session the worker shows, whose pane the observer asks after.
+    watched: Option<String>,
+    /// The observer saw the shown pane change since the last capture.
+    content_changed: bool,
     closed: bool,
 }
 
@@ -269,6 +287,9 @@ impl SelectionQueue {
                     size_reclaim_generation: 0,
                 },
                 viewport_dirty: false,
+                seen: true,
+                watched: None,
+                content_changed: false,
                 closed: false,
             }),
             signal: Condvar::new(),
@@ -367,13 +388,49 @@ impl SelectionQueue {
         Err(Some(SETTLE_DEBOUNCE - elapsed))
     }
 
-    /// Waits up to `duration` unless a new selection, viewport change, or close arrives first.
-    fn wait_for_change(&self, duration: Duration) {
+    fn watch(&self, session: Option<String>) {
+        self.lock.lock().expect("selection queue lock").watched = session;
+    }
+
+    fn watched(&self) -> Option<String> {
+        self.lock.lock().expect("selection queue lock").watched.clone()
+    }
+
+    /// Records whether a client sees the peek; once one does again, what it shows is captured.
+    fn see(&self, seen: bool) {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        if seen && !state.seen {
+            state.content_changed = true;
+            self.signal.notify_all();
+        }
+        state.seen = seen;
+    }
+
+    fn is_seen(&self) -> bool {
+        self.lock.lock().expect("selection queue lock").seen
+    }
+
+    fn content_changed(&self) {
+        self.lock.lock().expect("selection queue lock").content_changed = true;
+        self.signal.notify_all();
+    }
+
+    fn has_changed_content(&self) -> bool {
+        self.lock.lock().expect("selection queue lock").content_changed
+    }
+
+    fn take_changed_content(&self) -> bool {
+        std::mem::take(&mut self.lock.lock().expect("selection queue lock").content_changed)
+    }
+
+    /// Waits up to `duration` unless a new selection, viewport change, or close arrives first,
+    /// or, with `on_content`, a change of the shown pane.
+    fn wait_for_change(&self, duration: Duration, on_content: bool) {
         if duration.is_zero() {
             return;
         }
         let state = self.lock.lock().expect("selection queue lock");
-        if state.closed || state.viewport_dirty {
+        if state.closed || state.viewport_dirty || (on_content && state.content_changed) {
             return;
         }
         let _ = self
@@ -545,12 +602,16 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     let queue = Arc::new(SelectionQueue::new(columns, rows));
     let (content_sender, content_receiver) = mpsc::channel();
 
-    let observer_queue = Arc::clone(&queue);
-    let observer_ui = ui.clone();
-    let observer_key = key.map(str::to_owned);
-    let observer_handle = thread::spawn(move || {
-        run_focus_observer(observer_ui, observer_key, observer_queue);
-    });
+    let observer = FocusObserver {
+        ui: ui.clone(),
+        option: focus::focus_option(key),
+        own_pane: own_pane.clone(),
+        queue: Arc::clone(&queue),
+        followed_pane: None,
+        followed_found: false,
+        last_change: None,
+    };
+    let observer_handle = thread::spawn(move || observer.run());
 
     let worker_queue = Arc::clone(&queue);
     let worker_ui = ui.clone();
@@ -604,17 +665,97 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     result
 }
 
-fn run_focus_observer(ui: Ui, key: Option<String>, queue: Arc<SelectionQueue>) {
-    loop {
-        if STOP_REQUESTED.load(Ordering::SeqCst) || queue.is_closed() {
-            break;
-        }
-        let entry = focus::read(&ui, key.as_deref());
-        queue.observe(entry, Instant::now());
-        if !queue.wait_observer(FOCUS_POLL_INTERVAL) {
-            break;
+/// Asks tmux, in one call a poll, what the timeline channel holds, whether a client sees the
+/// peek's pane, whether the timeline that wrote the channel is still there, and whether the shown
+/// pane changed.
+struct FocusObserver {
+    ui: Ui,
+    option: String,
+    own_pane: Option<String>,
+    queue: Arc<SelectionQueue>,
+    /// The pane of the timeline whose entry the channel held at the last poll.
+    followed_pane: Option<String>,
+    /// tmux has found `followed_pane` since the channel named it: the peek follows a timeline
+    /// that is there, not one that was gone before the peek started.
+    followed_found: bool,
+    /// tmux's [`CHANGE_FORMAT`] answer for the shown pane at the last poll.
+    last_change: Option<String>,
+}
+
+impl FocusObserver {
+    /// Ends the peek once the timeline it follows is gone.
+    fn run(mut self) {
+        while !STOP_REQUESTED.load(Ordering::SeqCst) && !self.queue.is_closed() {
+            if !self.poll() {
+                STOP_REQUESTED.store(true, Ordering::SeqCst);
+                break;
+            }
+            let interval = if self.queue.is_seen() {
+                FOCUS_POLL_INTERVAL
+            } else {
+                PARKED_POLL_INTERVAL
+            };
+            if !self.queue.wait_observer(interval) {
+                break;
+            }
         }
     }
+
+    /// False once tmux no longer finds the pane of the timeline the channel still names, where
+    /// it found it before.
+    fn poll(&mut self) -> bool {
+        let watched = self
+            .queue
+            .is_seen()
+            .then(|| self.queue.watched())
+            .flatten()
+            .map(|session| format!("={session}:"));
+        fn ask<'a>(commands: &mut Vec<Vec<&'a str>>, target: &'a str, format: &'a str) -> usize {
+            commands.push(vec!["display-message", "-p", "-t", target, format]);
+            commands.len() - 1
+        }
+        let mut commands = vec![vec!["show-options", "-g", "-vq", self.option.as_str()]];
+        let own_at = (self.own_pane.as_deref()).map(|pane| ask(&mut commands, pane, SIGHT_FORMAT));
+        let followed_at =
+            (self.followed_pane.as_deref()).map(|pane| ask(&mut commands, pane, "#{pane_id}"));
+        let watched_at =
+            (watched.as_deref()).map(|target| ask(&mut commands, target, CHANGE_FORMAT));
+        let batch: Vec<&[&str]> = commands.iter().map(Vec::as_slice).collect();
+        let (_, sections) = self.ui.quiet_batch(&batch);
+        let answer = |at: Option<usize>| at.map(|index| sections[index].trim());
+
+        let entry = FocusEntry::from_json_str(sections[0].trim());
+        let entry_pane = entry.as_ref().and_then(|entry| entry.pane.clone());
+        let followed = answer(followed_at).map(|found| !found.is_empty());
+        if followed == Some(false) && self.followed_found && entry_pane == self.followed_pane {
+            return false;
+        }
+        self.followed_found = entry_pane == self.followed_pane && followed == Some(true);
+        self.followed_pane = entry_pane;
+        self.queue.observe(entry, Instant::now());
+        self.queue
+            .see(answer(own_at).map_or(Sight::SHOWN, Sight::of).seen);
+        if let Some(change) = answer(watched_at) {
+            if self.last_change.as_deref() != Some(change) || recently_active(change) {
+                self.queue.content_changed();
+            }
+            self.last_change = Some(change.to_owned());
+        }
+        true
+    }
+}
+
+/// Whether tmux's [`CHANGE_FORMAT`] answer says the pane had output in the last second or so.
+fn recently_active(change: &str) -> bool {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs();
+    change
+        .split_whitespace()
+        .nth(1)
+        .and_then(|activity| activity.parse::<u64>().ok())
+        .is_some_and(|activity| now.saturating_sub(activity) <= RECENT_ACTIVITY_SECONDS)
 }
 
 struct WaitingRemote {
@@ -651,6 +792,7 @@ impl PeekWorker {
     fn run(&mut self) {
         let mut next_capture = Instant::now();
         while !STOP_REQUESTED.load(Ordering::SeqCst) && !self.queue.is_closed() {
+            self.queue.watch(self.displayed_session.clone());
             if let Some(completed) = self.poll_pending_proxy()
                 && !self.queue.is_superseded(completed.generation)
             {
@@ -696,27 +838,34 @@ impl PeekWorker {
             };
 
             let viewport_dirty = self.queue.take_viewport_dirty();
-            if let Some(session) = self.displayed_session.clone()
+            let capturing = self.displayed_session.is_some()
                 && pending_wait.is_none()
-                && self.waiting_remote.is_none()
-                && (viewport_dirty || now >= next_capture)
+                && self.waiting_remote.is_none();
+            let changed = self.queue.has_changed_content();
+            if let Some(session) = self.displayed_session.clone()
+                && capturing
+                && (viewport_dirty || (changed && now >= next_capture))
             {
+                self.queue.take_changed_content();
                 self.refresh_displayed(&session, self.displayed_generation);
                 next_capture = Instant::now() + CAPTURE_INTERVAL;
                 continue;
             }
 
-            let mut wait = CAPTURE_INTERVAL;
+            let mut wait = WORKER_IDLE_WAIT;
             if let Some(remaining) = pending_wait {
                 wait = wait.min(remaining);
             }
             if let Some(remaining) = remote_wait {
                 wait = wait.min(remaining);
             }
-            if self.displayed_session.is_some() && self.waiting_remote.is_none() {
+            if self.pending_proxy.is_some() {
+                wait = wait.min(CAPTURE_INTERVAL);
+            }
+            if capturing && changed {
                 wait = wait.min(next_capture.saturating_duration_since(Instant::now()));
             }
-            self.queue.wait_for_change(wait);
+            self.queue.wait_for_change(wait, !changed);
         }
         self.release_size_holder();
     }
@@ -1206,7 +1355,11 @@ where
     }
 
     fn poll_timeout(&self, now: Instant) -> Duration {
-        let mut timeout = UI_POLL_INTERVAL;
+        let mut timeout = if self.queue.is_seen() {
+            UI_POLL_INTERVAL
+        } else {
+            PARKED_UI_POLL_INTERVAL
+        };
         if let Some((_, message_box)) = &self.message_box
             && let Some(message_wait) = message_box.pending_timeout()
         {
@@ -1530,7 +1683,33 @@ mod tests {
             live,
             state: if live { "idle" } else { "ended" }.to_owned(),
             meta: String::new(),
+            pane: None,
         }
+    }
+
+    #[test]
+    fn a_peek_seen_again_captures_what_it_shows_at_once() {
+        let queue = SelectionQueue::new(100, 30);
+        queue.see(true);
+        assert!(!queue.has_changed_content(), "seen all along");
+        queue.see(false);
+        assert!(!queue.has_changed_content());
+        queue.see(true);
+        assert!(queue.take_changed_content());
+        assert!(!queue.has_changed_content(), "taken by the capture");
+    }
+
+    #[test]
+    fn a_pane_with_output_in_the_last_second_counts_as_changed() {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_secs();
+        let change = |activity: u64| format!("%3 {activity} 120 4 17");
+        assert!(recently_active(&change(now)));
+        assert!(recently_active(&change(now - 1)));
+        assert!(!recently_active(&change(now - 2)));
+        assert!(!recently_active(""), "tmux found no such pane");
     }
 
     #[test]
