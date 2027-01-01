@@ -37,6 +37,9 @@ const NOT_FOUND: i32 = 127;
 /// How a script says that tx can't run on the host. A status of its own (`EX_UNAVAILABLE` of
 /// sysexits), because any other program that the script misses gives [`NOT_FOUND`] too.
 const TX_UNAVAILABLE: i32 = 69;
+/// The variable through which [`instance_command`] tells the command the data directory of the
+/// instance it checked; unset for the host's own tx.
+const INSTANCE_DIRECTORY_ENV: &str = "tx_remote_instance";
 
 const LONGEST_REASON: usize = 200;
 
@@ -285,6 +288,7 @@ fn instance_command(host: &RemoteHost, command: &str) -> String {
 export {APPNAME_ENV}={appname}
 instance="${{XDG_DATA_HOME:-$HOME/.local/share}}/${APPNAME_ENV}"
 [ -d "$instance/{SHIPPED_PLUGINS_DIR}" ] || {{ echo "no tx instance '${APPNAME_ENV}' on this host (nothing installed in $instance)" >&2; exit {TX_UNAVAILABLE}; }}
+export {INSTANCE_DIRECTORY_ENV}="$instance"
 {command}"#,
         appname = shell_quote(appname),
     );
@@ -662,6 +666,11 @@ starting_children=""
 ending=""
 # KILL, because a child that has only just started can lose a TERM.
 cleanup() {{
+  # A follower still waiting for a store has its `sleep` to end too; stopped first, it can't
+  # start the next one in between.
+  for tail_pid in "$art_tail_pid" "$core_tail_pid"; do
+    [ -n "$tail_pid" ] && kill -STOP "$tail_pid" 2>/dev/null && pkill -KILL -P "$tail_pid" 2>/dev/null
+  done
   [ -n "$art_tail_pid" ] && kill -KILL "$art_tail_pid" 2>/dev/null
   [ -n "$core_tail_pid" ] && kill -KILL "$core_tail_pid" 2>/dev/null
   [ -n "$watchdog_pid" ] && kill -KILL "$watchdog_pid" 2>/dev/null
@@ -684,24 +693,19 @@ while IFS= read -r line; do
   [ -n "$line" ] && printf '%s\n' "$line" >> "$manifest"
 done
 
+# Sets `store_dir` to the host's artifact store; fails while tx has none. Run in this shell, not
+# in a `$(…)`, so a look starts no more processes than the tx calls it makes.
 discover_store_dir() {{
-  found=$("$tx_program" artifact path 2>/dev/null || true)
-  if [ -n "$found" ]; then
-    printf '%s' "$found"
-    return 0
-  fi
-  first_id=$("$tx_program" artifact ls --archived 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1; exit}}')
-  if [ -n "$first_id" ]; then
-    first_path=$("$tx_program" artifact path "$first_id" 2>/dev/null || true)
-    if [ -n "$first_path" ]; then
-      dirname "$first_path"
-      return 0
-    fi
-  fi
-  return 1
+  store_dir=$("$tx_program" artifact path 2>/dev/null)
+  [ -n "$store_dir" ] && return 0
+  first_id=$("$tx_program" artifact ls --archived 2>/dev/null | awk 'NR > 1 && $1 != "(none)" && $1 != "" {{print $1; exit}}')
+  [ -n "$first_id" ] || return 1
+  store_dir=$("$tx_program" artifact path "$first_id" 2>/dev/null)
+  store_dir=${{store_dir%/*}}
+  [ -n "$store_dir" ]
 }}
 
-store_dir=$(discover_store_dir || true)
+discover_store_dir
 
 log_file=""
 start_lines=0
@@ -894,24 +898,50 @@ fifo=$(mktemp -u "${{TMPDIR:-/tmp}}/tx-art-fifo.XXXXXX") || exit 1
 mkfifo "$fifo" || exit 1
 exec 4<>"$fifo"
 
+# The data directory of the named instance this script serves, as checked before it started;
+# empty for the host's own tx, which this script never takes for gone.
+instance_dir="${{{INSTANCE_DIRECTORY_ENV}:-}}"
+# What a follower writes to end the script once that instance is gone.
+instance_gone='tx-remote: the instance is gone'
+
+# Follows `target_path` from line `initial_lines + 1`; `tail -F` waits for a file that isn't there
+# yet. While there is no store to name the file, looks for one again after 0.25 s, then after
+# twice as long each time, up to 30 s, and ends the script once the named instance it serves is gone.
 tail_when_ready() {{
   target_path="$1"
   initial_lines="$2"
   kind="$3"
-  while [ -z "$target_path" ] || [ ! -f "$target_path" ]; do
-    if [ -z "$target_path" ]; then
-      found=$(discover_store_dir || true)
-      if [ -n "$found" ]; then
-        if [ "$kind" = "core" ]; then
-          target_path="$(dirname "$(dirname "$found")")/log.jsonl"
-        else
-          target_path="$found/.log.jsonl"
-        fi
-        initial_lines=0
-      fi
+  delay=0.25
+  waiting_pid=""
+  # The watchdog's TERM ends the wait too; the `sleep` holds none of the script's streams, so
+  # even one left over never keeps the connection open.
+  trap '[ -n "$waiting_pid" ] && kill "$waiting_pid" 2>/dev/null; exit 0' TERM
+  while [ -z "$target_path" ]; do
+    if [ -n "$instance_dir" ] && [ ! -d "$instance_dir/{SHIPPED_PLUGINS_DIR}" ]; then
+      echo "$instance_gone"
+      exit 0
     fi
-    [ -f "$target_path" ] && break
-    sleep 0.25
+    sleep "$delay" </dev/null >/dev/null 2>&1 3<&- &
+    waiting_pid=$!
+    wait "$waiting_pid"
+    waiting_pid=""
+    case "$delay" in
+      0.25) delay=0.5 ;;
+      0.5) delay=1 ;;
+      1) delay=2 ;;
+      2) delay=4 ;;
+      4) delay=8 ;;
+      8) delay=16 ;;
+      *) delay=30 ;;
+    esac
+    if discover_store_dir; then
+      if [ "$kind" = "core" ]; then
+        target_path="${{store_dir%/*/*}}/log.jsonl"
+      else
+        target_path="$store_dir/.log.jsonl"
+      fi
+      initial_lines=0
+    fi
   done
   exec tail -F -n "+$((initial_lines + 1))" "$target_path" 2>/dev/null
 }}
@@ -930,6 +960,7 @@ starting_children=""
 [ -n "$ending" ] && exit 1
 
 while IFS= read -r log_line; do
+  [ "$log_line" = "$instance_gone" ] && exit 0
   meta_part=${{log_line%%,\"msg\":*}}
   event_type=$(printf '%s\n' "$meta_part" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
   case "$event_type" in
@@ -944,7 +975,7 @@ while IFS= read -r log_line; do
       event_actor=$(printf '%s\n' "$meta_part" | sed -n 's/.*"actor":"\([^"]*\)".*/\1/p')
       event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
       [ -n "$event_id" ] || continue
-      [ -z "$store_dir" ] && store_dir=$(discover_store_dir || true)
+      [ -z "$store_dir" ] && discover_store_dir
       [ -n "$store_dir" ] || continue
       if [ -n "$event_actor" ] && [ "$event_actor" != "user" ]; then
         case "$seen_actors" in
@@ -960,7 +991,7 @@ while IFS= read -r log_line; do
     artifact-archive|artifact-purge)
       event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
       [ -n "$event_id" ] || continue
-      [ -z "$store_dir" ] && store_dir=$(discover_store_dir || true)
+      [ -z "$store_dir" ] && discover_store_dir
       [ -n "$store_dir" ] || continue
       sync_one_artifact "$event_id" 0
       ;;
@@ -1467,6 +1498,7 @@ exit "$code""#,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::Receiver;
 
     #[test]
     fn shell_quote_handles_metacharacters_and_single_quotes() {
@@ -1582,6 +1614,24 @@ mod tests {
     fn an_entry_without_an_appname_runs_its_command_unchanged() {
         let host = RemoteHost::new("example.host");
         assert_eq!(instance_command(&host, "'tx' 'ls'"), "'tx' 'ls'");
+    }
+
+    #[test]
+    fn an_entry_with_an_appname_tells_its_command_the_instance_it_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let instance = home.path().join(".local/share/work");
+        std::fs::create_dir_all(instance.join(SHIPPED_PLUGINS_DIR)).unwrap();
+        let mut host = RemoteHost::new("example.host");
+        host.appname = Some("work".to_owned());
+        let command = instance_command(&host, &format!("printf %s \"${INSTANCE_DIRECTORY_ENV}\""));
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), instance.display().to_string());
     }
 
     #[test]
@@ -1807,7 +1857,9 @@ mod tests {
         assert!(read_next_sync_event("vps", &mut bad).is_err());
     }
 
-    /// A stand-in `tx` whose data directory has a core log but no artifact store yet.
+    /// A stand-in `tx` with the data directory `directory/data`, which has a core log but no
+    /// artifact yet. It names its artifact store once `directory/store` exists, and adds a line to
+    /// `directory/looks` each time it is asked for it.
     fn write_stub_tx(directory: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1820,8 +1872,8 @@ mod tests {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n  'artifact path') echo '{}/plugins/artifacts' ;;\n  *--json) echo '[]' ;;\n  'show a1') echo '{record}' ;;\nesac\n",
-                directory.display()
+                "#!/bin/sh\ncase \"$*\" in\n  'artifact path') echo >> '{directory}/looks'; [ -e '{directory}/store' ] && echo '{directory}/data/plugins/artifacts' ;;\n  *--json) echo '[]' ;;\n  'show a1') echo '{record}' ;;\nesac\n",
+                directory = directory.display()
             ),
         )
         .unwrap();
@@ -1837,16 +1889,31 @@ mod tests {
 
     impl WatcherScript {
         fn start(shell: &[&str]) -> Self {
+            Self::spawn(shell, true)
+        }
+
+        /// On a host whose tx has no artifact store yet.
+        fn start_before_the_store(shell: &[&str]) -> Self {
+            Self::spawn(shell, false)
+        }
+
+        fn spawn(shell: &[&str], store: bool) -> Self {
             use std::os::unix::process::CommandExt;
             let directory = tempfile::tempdir().unwrap();
-            std::fs::write(directory.path().join("log.jsonl"), "").unwrap();
+            std::fs::create_dir_all(directory.path().join("data").join(SHIPPED_PLUGINS_DIR)).unwrap();
+            std::fs::write(directory.path().join("data/log.jsonl"), "").unwrap();
             std::fs::create_dir(directory.path().join("tmp")).unwrap();
+            if store {
+                std::fs::write(directory.path().join("store"), "").unwrap();
+            }
             let mut host = RemoteHost::new("example.host");
             host.tx = write_stub_tx(directory.path()).display().to_string();
             let mut script = Command::new(shell[0])
                 .args(&shell[1..])
                 .args(["-c", &build_artifact_sync_script(&host, None, true)])
                 .env("TMPDIR", directory.path().join("tmp"))
+                .env("TX_DATA_DIR", directory.path().join("data"))
+                .env(INSTANCE_DIRECTORY_ENV, directory.path().join("data"))
                 .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1860,6 +1927,13 @@ mod tests {
 
         /// The first event after the initial sync, which is an agent that ended on the host.
         fn stream_an_event(&mut self) -> ArtifactSyncEvent {
+            let events = self.synced();
+            self.end_an_agent();
+            next_event(&events)
+        }
+
+        /// The events that follow the initial sync, once it is done.
+        fn synced(&mut self) -> Receiver<ArtifactSyncEvent> {
             let mut stdout = io::BufReader::new(self.script.stdout.take().unwrap());
             let (sender, events) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -1867,18 +1941,25 @@ mod tests {
                     let _ = sender.send(event);
                 }
             });
-            let next_event = || {
-                events
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap()
-            };
-            while next_event() != ArtifactSyncEvent::Synced {}
+            while next_event(&events) != ArtifactSyncEvent::Synced {}
+            events
+        }
+
+        /// Logs on the host that the agent `a1` ended.
+        fn end_an_agent(&self) {
             std::fs::write(
-                self.directory.path().join("log.jsonl"),
+                self.directory.path().join("data/log.jsonl"),
                 "{\"type\":\"stopped\",\"id\":\"a1\",\"msg\":\"\"}\n",
             )
             .unwrap();
-            next_event()
+        }
+
+        /// How often the script asked tx for its artifact store.
+        fn looks(&self) -> usize {
+            std::fs::read_to_string(self.directory.path().join("looks"))
+                .unwrap_or_default()
+                .lines()
+                .count()
         }
 
         /// What still runs of the script, and the temporary files it left.
@@ -1900,7 +1981,12 @@ mod tests {
 
         /// [`Self::leftovers`] once there are none, or those that stay.
         fn lasting_leftovers(&mut self) -> (String, Vec<PathBuf>) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            self.leftovers_within(std::time::Duration::from_secs(5))
+        }
+
+        /// [`Self::leftovers`] once there are none, or those still there after `grace`.
+        fn leftovers_within(&mut self, grace: std::time::Duration) -> (String, Vec<PathBuf>) {
+            let deadline = std::time::Instant::now() + grace;
             loop {
                 let (running, files) = self.leftovers();
                 let clean = running.is_empty() && files.is_empty();
@@ -1917,6 +2003,90 @@ mod tests {
             // SAFETY: the script leads this process group, and is not reaped before the wait below.
             unsafe { libc::kill(-(self.script.id() as libc::pid_t), libc::SIGKILL) };
             let _ = self.script.wait();
+        }
+    }
+
+    /// The ways a host may run the watcher script that are installed here.
+    fn host_shells() -> impl Iterator<Item = &'static [&'static str]> {
+        [
+            &["/bin/sh"][..],
+            &["/bin/bash"],
+            &["/bin/dash"],
+            &["/bin/zsh", "--emulate", "sh"],
+        ]
+        .into_iter()
+        .filter(|shell| Path::new(shell[0]).exists())
+    }
+
+    fn next_event(events: &Receiver<ArtifactSyncEvent>) -> ArtifactSyncEvent {
+        events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_watcher_without_a_store_looks_for_one_less_and_less_often() {
+        let mut watcher = WatcherScript::start_before_the_store(&["sh"]);
+        let _events = watcher.synced();
+        let at_sync = watcher.looks();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let looks = watcher.looks() - at_sync;
+        // Its two followers (the core log and the artifact log) look at 0.25, 0.75, 1.75 and
+        // 3.75 s: 8 times. Looking every 0.25 s, they would have looked 32 times.
+        assert!((2..=12).contains(&looks), "{looks} looks in 4 s");
+    }
+
+    #[test]
+    fn a_watcher_follows_a_store_that_appears_later() {
+        let mut watcher = WatcherScript::start_before_the_store(&["sh"]);
+        let events = watcher.synced();
+        std::fs::write(watcher.directory.path().join("store"), "").unwrap();
+        watcher.end_an_agent();
+        let event = next_event(&events);
+        assert!(
+            matches!(&event, ArtifactSyncEvent::AgentRecord(agent) if agent.name == "worker"),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn a_watcher_without_a_store_ends_once_the_instance_is_gone() {
+        for shell in host_shells() {
+            let mut watcher = WatcherScript::start_before_the_store(shell);
+            let _events = watcher.synced();
+            std::fs::remove_dir_all(watcher.directory.path().join("data")).unwrap();
+            let (running, files) = watcher.lasting_leftovers();
+            assert!(
+                running.is_empty() && files.is_empty(),
+                "{shell:?}: {running:?} {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watcher_looking_for_a_store_leaves_nothing_behind_when_it_ends() {
+        let lose_connection = |watcher: &mut WatcherScript| drop(watcher.script.stdin.take());
+        let terminate = |watcher: &mut WatcherScript| {
+            // SAFETY: the script is a child of this test that is not reaped yet.
+            unsafe { libc::kill(watcher.script.id() as libc::pid_t, libc::SIGTERM) };
+        };
+        let endings: [(&str, &Ending); 2] = [
+            ("a lost connection", &lose_connection),
+            ("SIGTERM", &terminate),
+        ];
+        for shell in host_shells() {
+            for (ending, end) in endings {
+                let mut watcher = WatcherScript::start_before_the_store(shell);
+                let _events = watcher.synced();
+                // Past the first looks, into a 4 s wait for the next.
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                end(&mut watcher);
+                let (running, files) = watcher.leftovers_within(std::time::Duration::from_secs(1));
+                assert!(
+                    running.is_empty() && files.is_empty(),
+                    "{shell:?} after {ending}: {running:?} {files:?}"
+                );
+            }
         }
     }
 
@@ -1951,15 +2121,7 @@ mod tests {
             ("a connection lost while syncing", &lose_connection_while_syncing),
             ("SIGTERM", &terminate),
         ];
-        for shell in [
-            &["/bin/sh"][..],
-            &["/bin/bash"],
-            &["/bin/dash"],
-            &["/bin/zsh", "--emulate", "sh"],
-        ] {
-            if !Path::new(shell[0]).exists() {
-                continue;
-            }
+        for shell in host_shells() {
             for (ending, end) in endings {
                 let mut watcher = WatcherScript::start(shell);
                 end(&mut watcher);
