@@ -303,7 +303,9 @@ created: make it there first, with `tx dev create my-test` (the `dev` plugin, se
 what tx caches, watches and opens is kept per entry. Use a new entry name for another instance: a
 proxy or watcher that already runs keeps the `ssh` and `appname` it started with. `tx update` (which
 `./install --upgrade` runs) stops every watcher, so the next refresh starts one from the new build;
-with the `remote` plugin disabled or uninstalled it stops them for good. An open proxy keeps the
+with the `remote` plugin disabled or uninstalled it stops them for good. It waits up to about 1 s
+and says for each host whether the watcher ended; one from before #392 only ends at the host's next
+message, and is reported as still running. An open proxy keeps the
 binary it started with. When the host's tx has no artifact store (no `artifacts` plugin), its
 watcher looks for one again after 0.25 s, then twice as long each time, up to every 30 s: a store
 that appears after a long wait shows its artifacts here up to 30 s late. A store without any
