@@ -149,7 +149,10 @@ Three late frames in a row, an answer that cannot be read, another protocol vers
 provider that ends make it **broken**: its program is killed, the footer says
 `backdrop off: <why>`, and the home stays plain with no `b` until the TUI next runs, when it
 tries again. While the home is parked or unfocused it sends nothing, and the provider waits in
-`read`, so idle costs nothing.
+`read`, so idle costs nothing. Parked means no client can see the home's pane: its session has no
+client, its window isn't the active one, or tmux can't find the pane at all. Until the terminal
+reports a focus change, the home counts as focused only while its pane is the active one of its
+window, so a visible home animates at once and one in a pane beside it doesn't.
 
 The home starts with the theme last chosen, kept in `<data>/plugins/home-themes/theme`, else
 with `plugins.home-themes.settings.theme` (default `koi`). `b` cycles through the themes and

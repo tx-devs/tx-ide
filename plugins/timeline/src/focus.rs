@@ -64,6 +64,8 @@ pub struct FocusEntry {
     pub live: bool,
     pub state: String,
     pub meta: String,
+    /// The tmux pane of the timeline that wrote the entry: peek ends once it is gone.
+    pub pane: Option<String>,
 }
 
 impl FocusEntry {
@@ -74,7 +76,14 @@ impl FocusEntry {
             live: lane.live,
             state: lane.state.clone(),
             meta: lane.meta.clone(),
+            pane: None,
         }
+    }
+
+    /// The same lane in the same state, whichever timeline wrote it.
+    fn same_lane_as(&self, other: &Self) -> bool {
+        (&self.name, &self.sid, self.live, &self.state, &self.meta)
+            == (&other.name, &other.sid, other.live, &other.state, &other.meta)
     }
 
     pub fn to_json_string(&self) -> String {
@@ -84,6 +93,7 @@ impl FocusEntry {
             "live": self.live,
             "state": self.state,
             "meta": self.meta,
+            "pane": self.pane,
         })
         .to_string()
     }
@@ -113,13 +123,15 @@ impl FocusEntry {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            pane: object.get("pane").and_then(Value::as_str).map(str::to_owned),
         })
     }
 }
 
 /// Whether a timeline whose cursor is on `entry` writes it to the channel. An operator's key
 /// always does; a refresh only while the channel still holds what this timeline had there
-/// (`last`), so a timeline in the background never takes it from the one in use.
+/// (`last`), so a timeline in the background never takes it from the one in use, not even by
+/// writing its own pane into the same lane.
 pub fn publishes(
     entry: &FocusEntry,
     last: Option<&FocusEntry>,
@@ -131,7 +143,7 @@ pub fn publishes(
     };
     let ours =
         last.is_some_and(|last| (&last.sid, &last.name) == (&published.sid, &published.name));
-    (operator || ours) && published != entry
+    (operator || ours) && !published.same_lane_as(entry)
 }
 
 /// Writes `entry` to the tmux server's global focus option (best effort when no server runs).
@@ -139,6 +151,17 @@ pub fn publish(ui: &Ui, key: Option<&str>, entry: &FocusEntry) {
     let option = focus_option(key);
     let value = entry.to_json_string();
     let _ = ui.run(&["set-option", "-g", &option, &value]);
+}
+
+/// The channel's entry, unless tmux can't find the pane of the timeline that wrote it: a channel
+/// whose timeline has gone is free for any other to take.
+fn read_held(ui: &Ui, key: Option<&str>) -> Option<FocusEntry> {
+    read(ui, key).filter(|entry| {
+        entry
+            .pane
+            .as_deref()
+            .is_none_or(|pane| ui.display_message("#{pane_id}", Some(pane)).is_some())
+    })
 }
 
 /// Reads the currently published focus entry for `key`, if any.
@@ -169,16 +192,24 @@ struct PublishSlot {
 pub struct FocusPublisher {
     shared: Arc<(Mutex<PublishSlot>, Condvar)>,
     worker: Option<JoinHandle<()>>,
+    /// This timeline's pane on the channel's tmux server, written into every entry.
+    pane: Option<String>,
 }
 
 impl FocusPublisher {
     pub fn spawn(tmux: Ui, key: Option<String>) -> Self {
+        let pane = tmux
+            .inside()
+            .then(|| std::env::var("TMUX_PANE").ok())
+            .flatten();
         let read_tmux = tmux.clone();
         let read_key = key.clone();
-        Self::spawn_with(
-            move || read(&read_tmux, read_key.as_deref()),
+        let mut publisher = Self::spawn_with(
+            move || read_held(&read_tmux, read_key.as_deref()),
             move |entry| publish(&tmux, key.as_deref(), entry),
-        )
+        );
+        publisher.pane = pane;
+        publisher
     }
 
     fn spawn_with<FRead, FWrite>(read_channel: FRead, write_channel: FWrite) -> Self
@@ -226,11 +257,16 @@ impl FocusPublisher {
         Self {
             shared,
             worker: Some(worker),
+            pane: None,
         }
     }
 
     /// Overwrites the single pending slot with `entry`, dropping any superseded earlier move.
     pub fn send(&self, entry: FocusEntry, operator: bool) {
+        let entry = FocusEntry {
+            pane: self.pane.clone(),
+            ..entry
+        };
         let (lock, signal) = &*self.shared;
         let mut slot = lock.lock().expect("focus publisher lock");
         let preserved_operator = slot.pending.as_ref().is_some_and(|queued| queued.operator);
@@ -286,6 +322,7 @@ mod tests {
             live: true,
             state: state.to_owned(),
             meta: String::new(),
+            pane: Some("%1".to_owned()),
         };
         let (idle, working, other) = (
             entry("a", "idle"),
@@ -298,6 +335,14 @@ mod tests {
         assert!(!publishes(&working, Some(&idle), Some(&other), false));
         assert!(publishes(&idle, Some(&idle), Some(&other), true), "a key");
         assert!(!publishes(&idle, Some(&idle), Some(&idle), true));
+        let elsewhere = FocusEntry {
+            pane: Some("%2".to_owned()),
+            ..idle.clone()
+        };
+        assert!(
+            !publishes(&elsewhere, Some(&elsewhere), Some(&idle), false),
+            "another timeline's pane on the same lane"
+        );
     }
 
     #[test]
@@ -308,9 +353,15 @@ mod tests {
             live: true,
             state: "working".to_owned(),
             meta: "claude · working · 4 msgs".to_owned(),
+            pane: Some("%7".to_owned()),
         };
         let encoded = entry.to_json_string();
         assert_eq!(FocusEntry::from_json_str(&encoded), Some(entry));
+        let older_timeline = r#"{"name":"worker","sid":"s","live":true,"state":"idle","meta":""}"#;
+        assert_eq!(
+            FocusEntry::from_json_str(older_timeline).map(|entry| entry.pane),
+            Some(None)
+        );
         assert_eq!(FocusEntry::from_json_str("not json"), None);
         assert_eq!(FocusEntry::from_json_str(r#"{"name":""}"#), None);
     }
@@ -322,6 +373,7 @@ mod tests {
             live: true,
             state: state.to_owned(),
             meta: String::new(),
+            pane: None,
         }
     }
 

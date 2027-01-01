@@ -336,6 +336,7 @@ fn peek_m_and_shift_m_send_messages_to_the_focused_agent() {
         .status
         .success()
     );
+    let _client = Client::attach(&cli, "Peek");
 
     let shows = |target: &str, text: &str| {
         let shown = cli.wait_for(10, || {
@@ -394,6 +395,193 @@ fn peek_m_and_shift_m_send_messages_to_the_focused_agent() {
             .contains("should-not-send"),
         "Enter/i must not enter live mode"
     );
+}
+
+/// A detached `Peek` session whose peek follows `worker` on the default channel, as written by
+/// the timeline in `timeline_pane` (none: a timeline build that doesn't say).
+fn start_peek(cli: &Cli, sid: &str, timeline_pane: Option<&str>) {
+    let focus_entry = serde_json::json!({
+        "name": "worker",
+        "sid": sid,
+        "live": true,
+        "state": "idle",
+        "meta": "",
+        "pane": timeline_pane,
+    })
+    .to_string();
+    assert!(
+        cli.tmux(&["set-option", "-g", "@tx-timeline-focus", &focus_entry])
+            .status
+            .success()
+    );
+    let peek_command = format!(
+        "{} {} timeline peek",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "Peek", "-x", "120", "-y", "30", &peek_command])
+            .status
+            .success()
+    );
+}
+
+fn peek_shows(cli: &Cli, text: &str, seconds: u64) -> bool {
+    cli.wait_for(seconds, || {
+        cli.tmux_out(&["capture-pane", "-p", "-t", "=Peek:"])
+            .contains(text)
+    })
+}
+
+/// A control-mode client on `session`, there until dropped.
+struct Client(std::process::Child);
+
+impl Client {
+    fn attach(cli: &Cli, session: &str) -> Self {
+        let child = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(cli.sock())
+            .args(["-C", "attach-session", "-t", &format!("={session}")])
+            .env_remove("TMUX")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_peek_nobody_sees_shows_new_output_once_a_client_sees_it() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let sid = cli.create_fake("worker");
+    start_peek(&cli, &sid, None);
+    let client = Client::attach(&cli, "Peek");
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "seen-output"]);
+    assert!(peek_shows(&cli, "seen-output", 10), "a seen peek follows its agent");
+
+    drop(client);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "unseen-output"]);
+    assert!(
+        !peek_shows(&cli, "unseen-output", 3),
+        "a peek nobody sees captures nothing"
+    );
+
+    let _client = Client::attach(&cli, "Peek");
+    assert!(
+        peek_shows(&cli, "unseen-output", 2),
+        "seen again, it catches up at once"
+    );
+}
+
+#[test]
+fn a_peek_ends_once_the_timeline_it_follows_is_gone() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let sid = cli.create_fake("worker");
+    cli.tmux(&["new-session", "-d", "-s", "Timeline", "sleep 600"]);
+    let timeline_pane = cli.tmux_out(&["display-message", "-p", "-t", "=Timeline:", "#{pane_id}"]);
+    start_peek(&cli, &sid, Some(&timeline_pane));
+    let _client = Client::attach(&cli, "Peek");
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "worker-ready"]);
+    assert!(peek_shows(&cli, "worker-ready", 10));
+    // Peek follows the timeline once a poll has found its pane: give it a few polls.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    cli.tmux(&["kill-session", "-t", "=Timeline"]);
+    let ended = cli.wait_for(5, || {
+        !cli.tmux(&["has-session", "-t", "=Peek"]).status.success()
+    });
+    assert!(ended, "the peek outlived its timeline");
+}
+
+#[test]
+fn a_peek_started_after_its_timeline_had_gone_stays() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let sid = cli.create_fake("worker");
+    cli.tmux(&["new-session", "-d", "-s", "Timeline", "sleep 600"]);
+    let timeline_pane = cli.tmux_out(&["display-message", "-p", "-t", "=Timeline:", "#{pane_id}"]);
+    cli.tmux(&["kill-session", "-t", "=Timeline"]);
+    start_peek(&cli, &sid, Some(&timeline_pane));
+    let _client = Client::attach(&cli, "Peek");
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "worker-ready"]);
+    assert!(peek_shows(&cli, "worker-ready", 10));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        cli.tmux(&["has-session", "-t", "=Peek"]).status.success(),
+        "it never followed that timeline"
+    );
+}
+
+#[test]
+fn a_timeline_writes_its_pane_into_the_channel() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    cli.create_fake("worker");
+    let _timeline = TimelineSession::start(&cli, "Timeline");
+    let timeline_pane = cli.tmux_out(&["display-message", "-p", "-t", "=Timeline:", "#{pane_id}"]);
+    let written = cli.wait_for(5, || {
+        let channel = cli.tmux_out(&["show-options", "-gvq", "@tx-timeline-focus"]);
+        serde_json::from_str::<Value>(&channel)
+            .is_ok_and(|entry| entry["pane"] == timeline_pane.as_str())
+    });
+    assert!(
+        written,
+        "{}",
+        cli.tmux_out(&["show-options", "-gvq", "@tx-timeline-focus"])
+    );
+}
+
+#[test]
+fn a_timeline_takes_the_channel_of_a_timeline_that_has_gone_and_its_peek_ends_with_it() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let sid = cli.create_fake("worker");
+    cli.tmux(&["new-session", "-d", "-s", "Gone", "sleep 600"]);
+    let gone_pane = cli.tmux_out(&["display-message", "-p", "-t", "=Gone:", "#{pane_id}"]);
+    cli.tmux(&["kill-session", "-t", "=Gone"]);
+    start_peek(&cli, &sid, Some(&gone_pane));
+    let _client = Client::attach(&cli, "Peek");
+
+    let _timeline = TimelineSession::start(&cli, "Timeline");
+    let timeline_pane = cli.tmux_out(&["display-message", "-p", "-t", "=Timeline:", "#{pane_id}"]);
+    let taken = cli.wait_for(5, || {
+        let channel = cli.tmux_out(&["show-options", "-gvq", "@tx-timeline-focus"]);
+        serde_json::from_str::<Value>(&channel)
+            .is_ok_and(|entry| entry["pane"] == timeline_pane.as_str())
+    });
+    assert!(taken, "a timeline left the dead one's channel alone");
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    cli.tmux(&["send-keys", "-t", "=Timeline:", "q"]);
+    let ended = cli.wait_for(5, || {
+        !cli.tmux(&["has-session", "-t", "=Peek"]).status.success()
+    });
+    assert!(ended, "the peek outlived the timeline it followed");
+}
+
+#[test]
+fn a_peek_stays_while_its_timeline_does_not_say_where_it_runs() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let sid = cli.create_fake("worker");
+    start_peek(&cli, &sid, None);
+    let _client = Client::attach(&cli, "Peek");
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "worker-ready"]);
+    assert!(peek_shows(&cli, "worker-ready", 10));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(cli.tmux(&["has-session", "-t", "=Peek"]).status.success());
 }
 
 struct TimelineSession<'a> {
