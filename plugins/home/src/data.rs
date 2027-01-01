@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use tx_client::tmux::Ui;
+use tx_client::tmux::{SIGHT_FORMAT, Sight, Ui};
 use tx_client::views::{self, View, ViewKind};
 use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo};
 
@@ -68,49 +68,6 @@ pub fn key_hint(plugin: &str, text: &str, table: Option<&serde_json::Value>) -> 
         keys,
         text: sentence.trim_end_matches('.').to_owned(),
     })
-}
-
-/// How many clients a pane's session has, whether its window is the active one, and whether it
-/// is its window's active pane.
-const SIGHT_FORMAT: &str = "#{session_attached} #{window_active} #{pane_active}";
-
-/// What tmux says of the home's pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sight {
-    /// A client can see the pane.
-    pub seen: bool,
-    /// It is also its window's active pane: it has the focus whenever that client does.
-    pub active: bool,
-}
-
-impl Sight {
-    /// A pane tmux is not asked about: the popup, on a client's screen as long as it runs.
-    pub const SHOWN: Self = Self {
-        seen: true,
-        active: true,
-    };
-
-    /// From tmux's answer to [`SIGHT_FORMAT`]. An answer that isn't three numbers (no such pane,
-    /// or no answer at all) is a pane nobody sees.
-    fn of(answer: &str) -> Self {
-        let numbers: Result<Vec<u32>, _> = answer.split_whitespace().map(str::parse).collect();
-        let Ok([clients, window_active, pane_active]) = numbers.as_deref() else {
-            return Self {
-                seen: false,
-                active: false,
-            };
-        };
-        let seen = *clients > 0 && *window_active == 1;
-        Self {
-            seen,
-            active: seen && *pane_active == 1,
-        }
-    }
-}
-
-/// Whether a client can see `pane`, and whether it is the active one.
-pub fn sight(ui: &Ui, pane: &str) -> Sight {
-    Sight::of(&ui.display_message(SIGHT_FORMAT, Some(pane)).unwrap_or_default())
 }
 
 /// The views, the `@tx-id` of every session (a line each) and what tmux says of `pane`, from one
@@ -516,28 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_is_unseen_without_a_client_outside_the_active_window_or_when_tmux_cannot_find_it() {
-        let seen = |answer| Sight::of(answer).seen;
-        assert!(seen("1 1 1"));
-        assert!(seen("12 1 0"));
-        assert!(!seen("0 1 1"));
-        assert!(!seen("1 0 1"));
-        assert!(!seen("0 0 0"));
-        assert!(!seen(" "), "no such pane");
-        assert!(!seen(""), "no tmux answer");
-        assert!(!seen("1 1"), "not the answer asked for");
-    }
-
-    #[test]
-    fn only_a_seen_pane_that_is_its_windows_active_one_is_active() {
-        let active = |answer| Sight::of(answer).active;
-        assert!(active("1 1 1"));
-        assert!(!active("1 1 0"), "another pane of the window has the focus");
-        assert!(!active("0 1 1"), "nobody sees it");
-        assert!(!active(""));
-    }
-
-    #[test]
     fn the_views_the_agent_ids_and_the_pane_are_asked_together() {
         if std::process::Command::new("tmux")
             .arg("-V")
@@ -579,8 +514,8 @@ mod tests {
             "no client is attached"
         );
         assert_eq!(ask_tmux(&ui, None), (listed, agent_ids, Sight::SHOWN));
-        assert_eq!(sight(&ui, &pane), unseen);
-        assert_eq!(sight(&ui, "%999"), unseen, "tmux can't find the pane");
+        assert_eq!(ui.sight(&pane), unseen);
+        assert_eq!(ui.sight("%999"), unseen, "tmux can't find the pane");
         ui.run(&["kill-server"]).unwrap();
     }
 

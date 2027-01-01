@@ -38,11 +38,11 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::prelude::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use tx_client::tmux::Ui;
+use tx_client::tmux::{Sight, Ui};
 use tx_core::{LlmEngineState, TxCore};
 
 use crate::backdrop::{self, Backdrop, Remote};
-use crate::data::{self, Sight};
+use crate::data;
 use crate::detail::detail;
 use crate::model::{Action, AssistantState, Context, GRACE, Home, Outcome, accept};
 use crate::project::ProjectCache;
@@ -167,7 +167,7 @@ fn worker(
             }
             Request::Look => {
                 let answer = Answer {
-                    sight: pane.map(|pane| data::sight(&ui, pane)),
+                    sight: pane.map(|pane| ui.sight(pane)),
                     gathered: None,
                 };
                 if replies.send(Ok(answer)).is_err() {

@@ -103,6 +103,44 @@ struct FocusTarget {
     switch: Option<String>,
 }
 
+/// How many clients a pane's session has, whether its window is the active one, and whether it
+/// is its window's active pane: what [`Sight::of`] reads.
+pub const SIGHT_FORMAT: &str = "#{session_attached} #{window_active} #{pane_active}";
+
+/// What tmux says of a pane that a screen draws in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sight {
+    /// A client can see the pane.
+    pub seen: bool,
+    /// It is also its window's active pane: it has the focus whenever that client does.
+    pub active: bool,
+}
+
+impl Sight {
+    /// A pane tmux is not asked about, such as a popup: on a client's screen as long as it runs.
+    pub const SHOWN: Self = Self {
+        seen: true,
+        active: true,
+    };
+
+    /// From tmux's answer to [`SIGHT_FORMAT`]. An answer that isn't three numbers (no such pane,
+    /// or no answer at all) is a pane nobody sees.
+    pub fn of(answer: &str) -> Self {
+        let numbers: Result<Vec<u32>, _> = answer.split_whitespace().map(str::parse).collect();
+        let Ok([clients, window_active, pane_active]) = numbers.as_deref() else {
+            return Self {
+                seen: false,
+                active: false,
+            };
+        };
+        let seen = *clients > 0 && *window_active == 1;
+        Self {
+            seen,
+            active: seen && *pane_active == 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Ui {
     socket: PathBuf,
@@ -281,6 +319,11 @@ impl Ui {
         tmux_env
             .and_then(|value| value.split(',').next())
             .is_some_and(|socket| !socket.is_empty() && Path::new(socket) == self.socket)
+    }
+
+    /// Whether a client can see `pane`, and whether it is the active one.
+    pub fn sight(&self, pane: &str) -> Sight {
+        Sight::of(&self.display_message(SIGHT_FORMAT, Some(pane)).unwrap_or_default())
     }
 
     pub fn display_message(&self, fmt: &str, target: Option<&str>) -> Option<String> {
@@ -1128,6 +1171,28 @@ fn split_batch_output(stdout: &str, separator: &str, expected: usize) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_is_unseen_without_a_client_outside_the_active_window_or_when_tmux_cannot_find_it() {
+        let seen = |answer| Sight::of(answer).seen;
+        assert!(seen("1 1 1"));
+        assert!(seen("12 1 0"));
+        assert!(!seen("0 1 1"));
+        assert!(!seen("1 0 1"));
+        assert!(!seen("0 0 0"));
+        assert!(!seen("  "), "no such pane");
+        assert!(!seen(""), "no tmux answer");
+        assert!(!seen("1 1"), "not the answer asked for");
+    }
+
+    #[test]
+    fn only_a_seen_pane_that_is_its_windows_active_one_is_active() {
+        let active = |answer| Sight::of(answer).active;
+        assert!(active("1 1 1"));
+        assert!(!active("1 1 0"), "another pane of the window has the focus");
+        assert!(!active("0 1 1"), "nobody sees it");
+        assert!(!active(""));
+    }
 
     #[test]
     fn outer_client_walks_up_nested_attachments() {
