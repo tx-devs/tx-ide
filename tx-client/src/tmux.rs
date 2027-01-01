@@ -3,10 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use tx_core::TxCore;
 use tx_core::plugin::external::PLUGIN_GIVEN_ENV;
@@ -19,6 +21,35 @@ use crate::views::{
 pub const NVIM_USER_FILE: &str = "tx.lua";
 
 const BINARY: &str = "tmux";
+
+/// tmux as this process first found it on `PATH`. On macOS every start by name tries each
+/// `PATH` entry before the one holding tmux, which costs a process id and about 0.7 ms each
+/// time; a path skips that walk. The entry is kept as found, not resolved through links, so a
+/// tmux upgraded under a running process still starts; when it has gone, or `PATH` had none,
+/// the name is started again.
+fn program() -> &'static OsStr {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    startable(FOUND.get_or_init(|| find_on_path(BINARY, std::env::var_os("PATH").as_deref())))
+}
+
+fn startable(found: &Option<PathBuf>) -> &OsStr {
+    found
+        .as_deref()
+        .filter(|path| path.is_file())
+        .map_or(OsStr::new(BINARY), Path::as_os_str)
+}
+
+/// The first executable `name` in an absolute `PATH` entry, as `execvp` would pick it.
+fn find_on_path(name: &str, search: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(search?)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        })
+}
 /// The line between two commands' output in a batched call.
 const BATCH_SEPARATOR: &str = "__TX_BATCH_SEP__";
 /// The nvim runtime directory (`<data>/nvim`, `lua/` and `plugin/`), prepended to every nvim
@@ -223,7 +254,7 @@ impl Ui {
 
     pub(crate) fn server(&self) -> tx_core::host::sessions::Server {
         tx_core::host::sessions::Server::new(
-            tx_core::tmux::Tmux::new(BINARY, &self.socket, &self.conf).withholding(&self.withheld),
+            tx_core::tmux::Tmux::new(program(), &self.socket, &self.conf).withholding(&self.withheld),
             self.nvim_runtime.clone(),
             self.nvim_user_file.clone(),
         )
@@ -271,7 +302,7 @@ impl Ui {
     /// One tmux call, not yet made: this process's environment without the withheld variables
     /// and without the one that lists them.
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(BINARY);
+        let mut command = Command::new(program());
         command
             .args(self.argv(args))
             .stdin(Stdio::null())
@@ -1171,6 +1202,44 @@ fn split_batch_output(stdout: &str, separator: &str, expected: usize) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn tmux_is_the_first_executable_one_on_path_kept_as_found() {
+        let root = tempfile::tempdir().unwrap();
+        let [empty, plain_file, linked, real] =
+            ["empty", "plain", "linked", "real"].map(|name| root.path().join(name));
+        for directory in [&empty, &plain_file, &linked, &real] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(plain_file.join("tmux"), "not executable").unwrap();
+        executable(&real.join("tmux"));
+        std::os::unix::fs::symlink(real.join("tmux"), linked.join("tmux")).unwrap();
+        let search = std::env::join_paths(["relative".into(), empty, plain_file, linked.clone(), real])
+            .unwrap();
+        assert_eq!(
+            find_on_path("tmux", Some(&search)),
+            Some(linked.join("tmux")),
+            "the link, not where it points"
+        );
+        assert_eq!(find_on_path("tmux", Some(OsStr::new(""))), None);
+        assert_eq!(find_on_path("tmux", None), None);
+    }
+
+    #[test]
+    fn tmux_is_started_by_name_when_none_was_found_or_it_has_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let found = root.path().join("tmux");
+        executable(&found);
+        assert_eq!(startable(&Some(found.clone())), found.as_os_str());
+        std::fs::remove_file(&found).unwrap();
+        assert_eq!(startable(&Some(found)), OsStr::new("tmux"));
+        assert_eq!(startable(&None), OsStr::new("tmux"));
+    }
 
     #[test]
     fn a_pane_is_unseen_without_a_client_outside_the_active_window_or_when_tmux_cannot_find_it() {
