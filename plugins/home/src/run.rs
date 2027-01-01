@@ -8,6 +8,10 @@
 //! Every queued event is handled before a frame is drawn. A frame follows a key, a resize or a
 //! reply at once; while a spinner shows or a focused backdrop animates, frames also come at its
 //! rate, never more often however many events arrive. Unfocused, the backdrop's clock stops.
+//! Until the terminal reports a focus change, the pane counts as focused while tmux says it is
+//! the active pane of a window a client sees: tmux says nothing to a pane that asks for focus
+//! reports once it has the focus, and a pane that never had it never hears that it lost it.
+//! A pane tmux can't find counts as unseen.
 //! The backdrop is another plugin's program, the one that offers [`backdrop::VERB`]: it starts
 //! with the loop, has until [`HANDSHAKE`] to answer, and once it fails home is plain until the
 //! TUI runs again.
@@ -38,7 +42,7 @@ use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, TxCore};
 
 use crate::backdrop::{self, Backdrop, Remote};
-use crate::data;
+use crate::data::{self, Sight};
 use crate::detail::detail;
 use crate::model::{Action, AssistantState, Context, GRACE, Home, Outcome, accept};
 use crate::project::ProjectCache;
@@ -88,8 +92,8 @@ struct Gathered {
 
 /// What the worker sends back for one request.
 struct Answer {
-    /// Whether a client can see the pane; `None` when tmux was not asked.
-    seen: Option<bool>,
+    /// What tmux says of the pane; `None` when it was not asked.
+    sight: Option<Sight>,
     /// `None` for a look, which gathers nothing.
     gathered: Option<Gathered>,
 }
@@ -163,7 +167,7 @@ fn worker(
             }
             Request::Look => {
                 let answer = Answer {
-                    seen: pane.map(|pane| data::seen(&ui, pane)),
+                    sight: pane.map(|pane| data::sight(&ui, pane)),
                     gathered: None,
                 };
                 if replies.send(Ok(answer)).is_err() {
@@ -172,12 +176,12 @@ fn worker(
                 continue;
             }
         };
-        let mut seen = None;
+        let mut sight = None;
         if regather {
             match data::context(core, &ui, &mut cache, Some(&context), pane) {
-                Ok((fresh, fresh_seen)) => {
+                Ok((fresh, fresh_sight)) => {
                     context = fresh;
-                    seen = Some(fresh_seen);
+                    sight = Some(fresh_sight);
                 }
                 Err(error) => {
                     let _ = replies.send(Err(error.to_string()));
@@ -190,7 +194,7 @@ fn worker(
             lookups_due: cache.is_due(),
         };
         let answer = Answer {
-            seen,
+            sight,
             gathered: Some(gathered),
         };
         if replies.send(Ok(answer)).is_err() {
@@ -207,6 +211,8 @@ struct Data<'a> {
     refreshed: Instant,
     /// No client can see the pane, as far as tmux last said and no event has said otherwise.
     parked: bool,
+    /// The pane is the active one of a window a client sees, as far as tmux last said.
+    active: bool,
     /// The detail last asked for, so a row is asked for once.
     asked: Option<String>,
     returned_from: Option<String>,
@@ -237,12 +243,14 @@ impl Data<'_> {
     /// due, unless parked or another reply is still to come.
     fn apply(&mut self, home: &mut Home, reply: Reply) -> io::Result<()> {
         self.outstanding -= 1;
-        let Answer { seen, gathered } = reply.map_err(io::Error::other)?;
-        match seen {
-            // A look brought no data; a context that says seen is fresh already.
-            Some(true) if gathered.is_none() => self.wake()?,
-            Some(seen) => self.parked = !seen,
-            None => {}
+        let Answer { sight, gathered } = reply.map_err(io::Error::other)?;
+        if let Some(sight) = sight {
+            self.active = sight.active;
+            match sight.seen {
+                // A look brought no data; a context that says seen is fresh already.
+                true if gathered.is_none() => self.wake()?,
+                seen => self.parked = !seen,
+            }
         }
         let Some(Gathered {
             mut context,
@@ -346,6 +354,7 @@ fn event_loop(
         outstanding: 0,
         refreshed: started,
         parked: false,
+        active: false,
         asked: None,
         returned_from: options.returned_from.clone(),
         warming: options.warming,
@@ -364,7 +373,8 @@ fn event_loop(
     settle(home, remote, false)?;
     // The terminal's size as last heard; the viewport follows it at the next frame.
     let mut size = terminal.get_frame().area().as_size();
-    let mut focused = true;
+    // What the last focus report said; until one comes, tmux's word (`Data::active`).
+    let mut focused: Option<bool> = None;
     let mut changed = true;
     // Whether a frame has shown a context.
     let mut painted = false;
@@ -377,7 +387,7 @@ fn event_loop(
         }
         changed |= home.expire_notice(Instant::now());
         data.request(home)?;
-        if focused && !data.parked {
+        if focused.unwrap_or(data.active) && !data.parked {
             clock.resume(Instant::now());
         } else {
             clock.pause(Instant::now());
@@ -432,11 +442,11 @@ fn event_loop(
                     continue;
                 }
                 Event::FocusLost => {
-                    focused = false;
+                    focused = Some(false);
                     continue;
                 }
                 Event::FocusGained => {
-                    focused = true;
+                    focused = Some(true);
                     changed = true;
                     continue;
                 }
@@ -469,7 +479,7 @@ fn event_loop(
                     let name = next.shown().map_or("off", |shown| shown.name.as_str());
                     home.notify(format!("theme: {name}"), Instant::now());
                     settle(home, remote, before)?;
-                    focused = true;
+                    focused = Some(true);
                     clock = Clock::new(Instant::now());
                 }
             }
@@ -635,14 +645,16 @@ mod tests {
             outstanding: 0,
             refreshed: Instant::now(),
             parked: false,
+            active: false,
             asked: None,
             returned_from: None,
             warming: false,
         };
         let mut home = Home::new(Context::default());
+        let sight = |seen| Sight { seen, active: seen };
         let context = |seen| {
             Ok(Answer {
-                seen: Some(seen),
+                sight: Some(sight(seen)),
                 gathered: Some(Gathered {
                     context: Context::default(),
                     lookups_due: true,
@@ -651,7 +663,7 @@ mod tests {
         };
         let look = |seen| {
             Ok(Answer {
-                seen: Some(seen),
+                sight: Some(sight(seen)),
                 gathered: None,
             })
         };
@@ -682,6 +694,39 @@ mod tests {
         assert!(matches!(asked.try_recv(), Ok(Request::Context)));
         data.wake().unwrap();
         assert!(asked.try_recv().is_err(), "awake already");
+    }
+
+    #[test]
+    fn a_context_says_whether_the_pane_is_the_active_one() {
+        let (requests, _asked) = channel();
+        let (_worker_replies, replies) = channel();
+        let mut data = Data {
+            requests: &requests,
+            replies: &replies,
+            outstanding: 0,
+            refreshed: Instant::now(),
+            parked: false,
+            active: false,
+            asked: None,
+            returned_from: None,
+            warming: false,
+        };
+        let mut home = Home::new(Context::default());
+        let context = |active| {
+            Ok(Answer {
+                sight: Some(Sight { seen: true, active }),
+                gathered: Some(Gathered {
+                    context: Context::default(),
+                    lookups_due: false,
+                }),
+            })
+        };
+        for active in [true, false, true] {
+            data.outstanding = 1;
+            data.apply(&mut home, context(active)).unwrap();
+            assert_eq!(data.active, active);
+            assert!(!data.parked);
+        }
     }
 
     #[test]
