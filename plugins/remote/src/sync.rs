@@ -12,13 +12,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use tx_client::remote::{
-    CACHE_FORMAT, CachedRemoteAgent, HostCache, RemoteArtifactsMirrorState,
-    artifacts_sync_lock_path, cache_directory, copy_mirrored_revision_to_current,
-    ensure_artifact_watcher, host_timeline_cache_path, is_artifact_watcher_running,
-    read_artifacts_mirror_state, read_host_cache, remove_mirrored_artifact,
-    scan_mirrored_artifacts_manifest, stop_artifact_watcher, was_just_unavailable,
-    watch_connected_path, write_artifacts_mirror_state, write_mirrored_current,
-    write_mirrored_record, write_mirrored_revision,
+    CACHE_FORMAT, CachedRemoteAgent, HostCache, cache_directory, host_timeline_cache_path,
+    read_host_cache,
 };
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
@@ -27,6 +22,13 @@ use crate::availability::noted;
 use crate::cache_write::{
     record_ended_agent, remove_host_cache, upsert_host_cache_agent, write_host_cache,
     write_host_timeline_cache,
+};
+use crate::mirror::{
+    RemoteArtifactsMirrorState, artifacts_sync_lock_path, copy_mirrored_revision_to_current,
+    ensure_artifact_watcher, is_artifact_watcher_running, read_artifacts_mirror_state,
+    remove_mirrored_artifact, scan_mirrored_artifacts_manifest, stop_artifact_watcher,
+    was_just_unavailable, watch_connected_path, write_artifacts_mirror_state,
+    write_mirrored_current, write_mirrored_record, write_mirrored_revision,
 };
 use crate::{proxy, ssh};
 

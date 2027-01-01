@@ -27,6 +27,8 @@ resource and each program. Every sandbox (`Cli::new()`) is given that root and t
 test's own plugin is a directory it writes under its `<config>/plugins/` (`Cli::plugin`): a
 manifest and shell scripts. A sandbox whose roots are replaced this way is never told about the
 shipped stamp; the tests of that warning, and of `tx update --bundles`, run on the default roots.
+`tx-tests/tests/minimal_install.rs` runs the 21 plugins tx-ide keeps (`Cli::with_plugins`) with
+a `remotes:` entry and a host cache, readable or not: no feed shows a remote row or an error.
 
 **Running from a checkout.** `tx` alone is only the built-ins: the plugins have to be laid out
 where it looks for them. Build everything, then lay the shipped plugins out as links, once:

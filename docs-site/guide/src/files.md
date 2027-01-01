@@ -147,7 +147,7 @@ only reads it. The `install` script runs both for you, `tx setup` to choose and 
 --upgrade] [--list]` chooses among the bundles of `DIR` that read (one that does not is named and
 left out) and is the only writer of `.selection`. A preset is a set of tiers and ids. Three
 ship: `headless` (the plugins of tier `core`), `ui` (`core` and `ui`) and `full` (all three
-tiers). Yours are `<config>/presets/<name>.yaml`, and one with a shipped name replaces it:
+tiers, but `remote`). Yours are `<config>/presets/<name>.yaml`, and one with a shipped name replaces it:
 
 ```yaml
 description: The IDE without the timeline and the graph
@@ -192,6 +192,17 @@ an install that recorded nothing becomes `full`. A recorded preset whose file is
 stop it: its plugins are kept as a list and `"preset": null` is recorded, and so is one whose
 file does not read (named on stderr). Only an install that recorded nothing stops at a `full.yaml`
 that does not read, as every run that implies `full` does.
+
+**`remote` and `remotes:`.** `remote` is of tier `extra`, and `full` leaves it out by id, so no
+shipped preset takes it; a preset of your own with tier `extra` does. Where a preset chooses
+(`--preset`, `full` by default, the checklist's ticks, `--upgrade` of a recorded preset, `--list`),
+a `config.yaml` that names a host under `remotes:` adds `remote` and what it requires, with
+`tx setup: remote added: config.yaml names hosts under remotes:` on stderr; the checklist starts
+with it ticked. That holds for an upgrade and for a fresh install that finds the config, so a
+reinstall keeps the hosts. An explicit choice wins: `--plugins`, an unticked row, a recorded list
+(`"preset": null`), a preset of your own that has `remote` under `exclude`, and
+`plugins: { remote: { enabled: false } }` in `config.yaml`. Leaving `remote` out of `plugins:` is no
+such choice. Without the plugin, `tx remote …` and `tx send <host>:<agent>` say how to install it.
 
 The Neovim runtime moved from ide into nvim. Run `install --upgrade` to refresh the selection.
 The ide and full presets include nvim. A recorded explicit list containing ide gains nvim

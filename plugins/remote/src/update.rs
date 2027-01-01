@@ -5,9 +5,11 @@
 
 use std::io;
 
-use tx_client::remote::{cache_directory, is_artifact_watcher_running, stop_artifact_watcher};
+use tx_client::remote::cache_directory;
 use tx_core::updates::Outcome;
 use tx_core::{TxCore, Updater, VerbError, VerbIo};
+
+use crate::mirror::{is_artifact_watcher_running, stop_artifact_watcher};
 
 pub struct RemoteUpdater;
 
@@ -56,7 +58,9 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::ExitStatusExt;
 
-    use tx_client::remote::{host_directory, watch_lock_path, watch_pid_path};
+    use tx_client::remote::host_directory;
+
+    use crate::mirror::{watch_lock_path, watch_pid_path};
 
     use super::*;
 

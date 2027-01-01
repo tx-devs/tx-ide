@@ -55,7 +55,8 @@ Which of the shipped plugins an install takes is a preset: `headless` (what an a
 without the IDE), `ui` or `full`, or one of your own, resolved and recorded by `tx setup` (see
 [Files](files.md)). On a terminal `install` shows a checklist with `full` ticked; `--preset NAME`
 or `--plugins a,b,c` chooses without asking, and `--yes`, or a run without a terminal, takes
-`full`. Only the selected plugins are built and laid out under `<data>/shipped`; `tx` and `txi`
+`full`. `remote` is in no shipped preset: a `config.yaml` with `remotes:` brings it. Only the
+selected plugins are built and laid out under `<data>/shipped`; `tx` and `txi`
 are the only programs that go on `PATH`. Nothing is written under `~/.config/tx-ide`: it is
 yours, and what you put there (`config.yaml`, `tmux.conf`, `nvim/tx.lua`) is laid over tx's
 defaults. Your `~/.config/nvim` and `~/.tmux.conf` are left alone unless you pass

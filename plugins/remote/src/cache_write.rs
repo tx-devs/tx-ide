@@ -6,10 +6,12 @@ use std::io;
 use std::path::Path;
 
 use tx_client::remote::{
-    CACHE_FORMAT, CachedRemoteAgent, HostCache, atomic_write_bytes, cache_directory,
-    host_cache_path, host_timeline_cache_path, parse_host_cache, read_host_cache,
+    CACHE_FORMAT, CachedRemoteAgent, HostCache, cache_directory, host_cache_path,
+    host_timeline_cache_path, parse_host_cache, read_host_cache,
 };
 use tx_core::{Agent, AgentId, LlmEngineState, TxCore};
+
+use crate::mirror::atomic_write_bytes;
 
 /// Atomically writes `<directory>/<host>.json`.
 pub fn write_host_cache(directory: &Path, cache: &HostCache) -> io::Result<()> {

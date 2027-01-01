@@ -17,22 +17,16 @@
 
 use std::fmt::Display;
 
-use tx_client::remote::{
-    RemoteAgentArtifacts, RemoteArtifactSummary, parse_remote_artifact_bound, proxy_session_name,
-    remote_artifact_bound,
-};
+use tx_client::artifact_source::{self as source, SourceMenu, SourceOpened};
 use tx_client::render::{
     DIM_FG_ANSI, FG_ANSI, LOCATION_W, RESET_FG, location_text, tag_ansi, tag_hex,
 };
 use tx_client::show::Show;
 use tx_client::tmux::{SHOWS_OPTION, Ui, shell_quote};
-use tx_client::views::{
-    REMOTE_AGENT_OPTION, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, View, ViewKind,
-};
+use tx_client::views::View;
 use tx_core::{Agent, AgentId, LlmEngineState, TxCore, VerbError, VerbIo};
 
 use crate::artifact::{Artifact, Kind, USER_ACTOR};
-use crate::kinds;
 use crate::picker::{self, CHROME_ROWS, HINT, Item, row_label, visible_width};
 use crate::render::{actor_label, updated_at};
 use crate::service::ArtifactService;
@@ -177,21 +171,22 @@ pub fn sections(
     out
 }
 
-/// Pure: the picker sections for a remote agent, matching [`sections`] for local agents.
-pub fn remote_sections(
-    payload: &RemoteAgentArtifacts,
+/// Pure: the picker sections for an agent of an artifact source, laid out as [`sections`] lays
+/// out a local agent's: its ARTIFACTS newest first, with the view each is open in, then its
+/// PARENT and CHILDREN with their sessions' locations.
+pub fn source_sections(
+    menu: &SourceMenu,
     views: &[View],
     locate: impl Fn(&str) -> String,
 ) -> Sections {
-    let mut artifacts: Vec<&RemoteArtifactSummary> = payload.artifacts.iter().collect();
+    let mut artifacts: Vec<&source::SourceArtifact> = menu.artifacts.iter().collect();
     artifacts.sort_by(|left, right| right.updated_at.total_cmp(&left.updated_at));
     let mut out = Sections::default();
     let mut rows = Vec::new();
     for artifact in artifacts {
-        let bound_key = remote_artifact_bound(&payload.host, &artifact.id);
         let bound_view = views
             .iter()
-            .find(|view| view.bound.as_deref() == Some(bound_key.as_str()))
+            .find(|view| view.bound.as_deref() == Some(artifact.bound.as_str()))
             .map(|view| view.name.as_str());
         let mut chips = Vec::new();
         if artifact.kind != "document" {
@@ -203,7 +198,7 @@ pub fn remote_sections(
             }
         }
         rows.push(Row {
-            name: artifact.display_name().to_owned(),
+            name: artifact.title.clone(),
             location: bound_view.map_or_else(|| "—".to_owned(), &locate),
             chips,
         });
@@ -213,50 +208,39 @@ pub fn remote_sections(
         });
     }
     if !rows.is_empty() {
-        out.sections.push(("ARTIFACTS", std::mem::take(&mut rows)));
+        out.sections.push(("ARTIFACTS", rows));
     }
-    let session_row = |session: &Agent| {
-        let proxy = proxy_session_name(&payload.host, &session.name);
-        (
-            Row {
-                name: session.name.clone(),
-                location: locate(&proxy),
-                chips: session.tags.clone(),
-            },
-            Target {
-                kind: "session",
-                id: session.name.clone(),
-            },
-        )
-    };
-    let parent: Vec<(Row, Target)> = payload
-        .agent
-        .parent_id
-        .as_ref()
-        .and_then(|parent| {
-            payload
-                .live_agents
-                .iter()
-                .find(|candidate| &candidate.id == parent)
-        })
-        .map(session_row)
-        .into_iter()
-        .collect();
-    let children: Vec<(Row, Target)> = payload
-        .live_agents
-        .iter()
-        .filter(|candidate| candidate.parent_id.as_ref() == Some(&payload.agent.id))
-        .map(session_row)
-        .collect();
-    for (title, related) in [("PARENT", parent), ("CHILDREN", children)] {
+    for (title, related) in [("PARENT", &menu.parent), ("CHILDREN", &menu.children)] {
         if related.is_empty() {
             continue;
         }
-        let (section, targets): (Vec<Row>, Vec<Target>) = related.into_iter().unzip();
-        out.targets.extend(targets);
+        let section = related
+            .iter()
+            .map(|agent| Row {
+                name: agent.label.clone(),
+                location: locate(&agent.session),
+                chips: agent.tags.clone(),
+            })
+            .collect();
+        out.targets.extend(related.iter().map(|agent| Target {
+            kind: "session",
+            id: agent.target.clone(),
+        }));
         out.sections.push((title, section));
     }
     out
+}
+
+/// What an artifact source verb answered.
+enum Answer {
+    /// Its one line of JSON.
+    Printed(String),
+    /// [`source::NOT_MINE`], or there is no provider.
+    NotMine,
+    /// [`source::NOT_OPEN`].
+    NotOpen,
+    /// The reason it gave.
+    Failed(String),
 }
 
 /// The picker's content laid out for a width; `targets` are per row.
@@ -333,28 +317,21 @@ impl Nav<'_> {
             return self.menu(&shown, client);
         }
         if let Some(view) = tx_client::views::get(&self.ui, session).map_err(failed)? {
-            if view.kind == ViewKind::Remote {
-                let target = view.bound.clone().or_else(|| {
-                    let host = self.ui.session_option(session, REMOTE_HOST_OPTION)?;
-                    let agent = self.ui.session_option(session, REMOTE_AGENT_OPTION)?;
-                    Some(format!("{host}:{agent}"))
-                });
-                let Some(target) = target else {
-                    self.ui.display_status(
-                        client,
-                        &format!("{}: remote view is missing host/agent", self.label()),
-                    );
-                    return Ok(1);
-                };
-                return self.open_remote_popup(&target, client, None, &self.label());
-            }
-            if let Some(bound) = view.bound.as_deref()
-                && parse_remote_artifact_bound(bound).is_some()
-            {
-                let owner = self
-                    .ui
-                    .session_option(session, REMOTE_ARTIFACT_OWNER_OPTION);
-                return self.back_to_remote(client, owner);
+            // A view this store has nowhere to go back from is an artifact source's: the way back
+            // from one of its artifacts, else the menu of the agent it shows.
+            let local = match view.bound.as_deref() {
+                Some(bound) => self.artifacts.require(bound).is_ok(),
+                None => view.parent_id.is_some(),
+            };
+            if !local {
+                match self.source(source::OPEN_VERB, &["--back", session])? {
+                    Answer::NotMine => {}
+                    answer => return self.back_to_source(client, answer),
+                }
+                match self.source_menu("--session", session) {
+                    Ok(None) => {}
+                    menu => return self.open_source_popup(menu, client, None, &self.label()),
+                }
             }
             let parent = view.parent_id.as_ref().map(ToString::to_string);
             let back = match &view.bound {
@@ -370,13 +347,14 @@ impl Nav<'_> {
         {
             return self.open_popup(session, &record, client, None, &self.label());
         }
-        if let Some((host, agent)) = tx_client::remote::resolve_target(self.core, session) {
-            let target = format!("{host}:{agent}");
-            return self.open_remote_popup(&target, client, None, &self.label());
+        match self.source_menu("--session", session) {
+            Ok(None) => {
+                self.ui
+                    .display_status(client, &format!("{}: not a tx session", self.label()));
+                Ok(1)
+            }
+            menu => self.open_source_popup(menu, client, None, &self.label()),
         }
-        self.ui
-            .display_status(client, &format!("{}: not a tx session", self.label()));
-        Ok(1)
     }
 
     /// `tx ui artifacts <agent> [--client <client>] [--pane <pane>] [--overlay] [--after-popup]`:
@@ -401,12 +379,11 @@ impl Nav<'_> {
             .resolve(target)
             .and_then(|id| self.core.get_agent(&id))
             .ok();
-        let remote_target = if local_record.is_none() {
-            tx_client::remote::resolve_target(self.core, target)
-        } else {
-            None
+        let source_menu = match local_record {
+            Some(_) => Ok(None),
+            None => self.source_menu("--target", target),
         };
-        if local_record.is_none() && remote_target.is_none() {
+        if local_record.is_none() && matches!(source_menu, Ok(None)) {
             let message = format!("tx ui artifacts: '{target}' is not a tx agent");
             let _ = writeln!(io.stderr, "{message}");
             if let Some(client) = client.as_deref() {
@@ -427,25 +404,24 @@ impl Nav<'_> {
             .outer_client(&client)
             .map(|(outer, _)| outer)
             .unwrap_or_else(|| client.clone());
-        if let Some((host, agent)) = remote_target {
-            let qualified = format!("{host}:{agent}");
+        if local_record.is_none() {
             if overlay {
-                return self.pick_remote_overlay(
+                return self.pick_source_overlay(
                     io,
-                    &qualified,
+                    source_menu,
                     &outer_client,
                     pane.as_deref(),
                     after_popup,
                 );
             }
-            return self.open_remote_popup(
-                &qualified,
+            return self.open_source_popup(
+                source_menu,
                 &outer_client,
                 pane.as_deref(),
                 "tx ui artifacts",
             );
         }
-        let record = local_record.expect("checked local or remote above");
+        let record = local_record.expect("checked local or source above");
         if overlay {
             return self.pick_overlay(
                 record.id.as_str(),
@@ -464,36 +440,83 @@ impl Nav<'_> {
         )
     }
 
-    fn remote_agent_artifacts(&self, target: &str) -> Result<RemoteAgentArtifacts, String> {
-        let (host, agent) = tx_client::remote::parse_target(target)?;
-        tx_client::remote::ensure_artifact_watcher(self.core, host);
-        if let Some(mirrored) =
-            tx_client::remote::read_mirrored_agent_artifacts(self.core, host, agent)
-        {
-            tx_client::remote::trigger_artifacts_refresh(self.core, host, Some(agent));
-            return Ok(mirrored);
-        }
-        tx_client::remote::sync_agent_artifacts(self.core, target)
+    /// Runs the artifact source verb `name`, its output captured: [`Answer::NotMine`] when no
+    /// plugin provides it.
+    fn source(&self, name: &str, argv: &[&str]) -> Result<Answer, VerbError> {
+        let Some(verb) = self.core.verb(name) else {
+            return Ok(Answer::NotMine);
+        };
+        let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut io = VerbIo {
+            stdin: &mut std::io::empty(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        let code = match verb.run(self.core, &mut io, &argv) {
+            Ok(code) => code,
+            Err(error) => return Ok(Answer::Failed(error.to_string())),
+        };
+        Ok(match code {
+            0 => Answer::Printed(String::from_utf8_lossy(&stdout).into_owned()),
+            source::NOT_MINE => Answer::NotMine,
+            source::NOT_OPEN => Answer::NotOpen,
+            _ => Answer::Failed(String::from_utf8_lossy(&stderr).trim().to_owned()),
+        })
     }
 
-    fn pick_remote_overlay(
+    /// The menu an artifact source gives for `--target <agent>` or `--session <session>`: `None`
+    /// when none knows it; the reason when the one that does could not list it.
+    fn source_menu(&self, flag: &str, value: &str) -> Result<Option<SourceMenu>, String> {
+        match self.source(source::MENU_VERB, &[flag, value]).map_err(|error| error.to_string())? {
+            Answer::Printed(json) => {
+                let menu: SourceMenu = serde_json::from_str(&json)
+                    .map_err(|error| format!("{}: {error}", source::MENU_VERB))?;
+                if menu.contract != source::CONTRACT {
+                    return Err(format!(
+                        "{}: contract {} is not {}",
+                        source::MENU_VERB,
+                        menu.contract,
+                        source::CONTRACT
+                    ));
+                }
+                Ok(Some(menu))
+            }
+            Answer::NotMine => Ok(None),
+            Answer::NotOpen => Err(format!("{}: nothing to list", source::MENU_VERB)),
+            Answer::Failed(reason) => Err(reason),
+        }
+    }
+
+    /// What `_artifact-source-open argv…` showed: [`Answer::Printed`] parsed.
+    fn source_open(&self, argv: &[&str]) -> Result<Result<SourceOpened, Answer>, VerbError> {
+        match self.source(source::OPEN_VERB, argv)? {
+            Answer::Printed(json) => Ok(serde_json::from_str(&json).map_err(|error| {
+                Answer::Failed(format!("{}: {error}", source::OPEN_VERB))
+            })),
+            answer => Ok(Err(answer)),
+        }
+    }
+
+    fn pick_source_overlay(
         &self,
         io: &mut VerbIo<'_>,
-        target: &str,
+        menu: Result<Option<SourceMenu>, String>,
         client: &str,
         pane: Option<&str>,
         after_popup: bool,
     ) -> Result<i32, VerbError> {
-        let payload = match self.remote_agent_artifacts(target) {
-            Ok(payload) => payload,
+        let menu = match menu {
+            Ok(Some(menu)) => menu,
+            Ok(None) => return Ok(1),
             Err(error) => {
                 let _ = writeln!(io.stderr, "{error}");
                 return Ok(1);
             }
         };
         let (_, columns) = tx_client::editor::Terminal::size();
-        let listing = self.remote_listing(&payload, columns)?;
-        let chosen = picker::pick_overlay(&payload.agent.name, &listing.header, &listing.items)
+        let listing = self.source_listing(&menu, columns)?;
+        let chosen = picker::pick_overlay(&menu.owner.label, &listing.header, &listing.items)
             .map_err(|error| failed(format!("picker: {error}")))?;
         let Some((show, index)) = chosen else {
             return Ok(CANCELLED_EXIT);
@@ -501,7 +524,7 @@ impl Nav<'_> {
         let picked = &listing.targets[index];
         let mut go_argv = vec![
             GO_VERB,
-            target,
+            &menu.owner.target,
             client,
             show.name(),
             picked.kind,
@@ -519,15 +542,16 @@ impl Nav<'_> {
         Ok(0)
     }
 
-    fn open_remote_popup(
+    fn open_source_popup(
         &self,
-        target: &str,
+        menu: Result<Option<SourceMenu>, String>,
         client: &str,
         pane: Option<&str>,
         prefix: &str,
     ) -> Result<i32, VerbError> {
-        let payload = match self.remote_agent_artifacts(target) {
-            Ok(payload) => payload,
+        let menu = match menu {
+            Ok(Some(menu)) => menu,
+            Ok(None) => return Ok(1),
             Err(error) => {
                 self.ui
                     .display_status(client, &format!("{prefix}: {error}"));
@@ -535,9 +559,9 @@ impl Nav<'_> {
             }
         };
         let (popup_client, columns, rows) = self.popup_area(client);
-        let listing = self.remote_listing(&payload, columns)?;
+        let listing = self.source_listing(&menu, columns)?;
         self.display_listing_popup(
-            target,
+            &menu.owner.target,
             client,
             pane,
             prefix,
@@ -693,26 +717,23 @@ impl Nav<'_> {
     /// popup is gone before the view is shown.
     pub fn pick(&self, session: &str, client: &str, pane: Option<&str>) -> Result<i32, VerbError> {
         let (_, columns, _) = self.popup_area(client);
-        let listing = if let Some((host, agent)) = tx_client::remote::split_target(session) {
-            let payload = match tx_client::remote::read_mirrored_agent_artifacts(
-                self.core, host, agent,
-            ) {
-                Some(cached) => cached,
-                None => match tx_client::remote::sync_agent_artifacts(self.core, session) {
-                    Ok(fetched) => fetched,
-                    Err(error) => {
-                        self.ui
-                            .display_status(client, &format!("{}: {error}", self.label()));
-                        return Ok(1);
-                    }
-                },
-            };
-            self.remote_listing(&payload, columns)?
-        } else {
-            let Some(record) = self.record(session, client) else {
+        let source_menu = match self.core.resolve(session) {
+            Ok(_) => Ok(None),
+            Err(_) => self.source_menu("--target", session),
+        };
+        let listing = match source_menu {
+            Ok(Some(menu)) => self.source_listing(&menu, columns)?,
+            Ok(None) => {
+                let Some(record) = self.record(session, client) else {
+                    return Ok(1);
+                };
+                self.listing(&record, columns)?
+            }
+            Err(error) => {
+                self.ui
+                    .display_status(client, &format!("{}: {error}", self.label()));
                 return Ok(1);
-            };
-            self.listing(&record, columns)?
+            }
         };
         let chosen = picker::pick(&listing.header, &listing.items)
             .map_err(|error| failed(format!("picker: {error}")))?;
@@ -754,21 +775,13 @@ impl Nav<'_> {
         Ok(layout_listing(format!(" {} ", record.name), computed, columns))
     }
 
-    /// The remote agent's listing laid out for a popup on a client `columns` wide.
-    fn remote_listing(
-        &self,
-        payload: &RemoteAgentArtifacts,
-        columns: usize,
-    ) -> Result<Listing, VerbError> {
+    /// An artifact source's listing laid out for a popup on a client `columns` wide.
+    fn source_listing(&self, menu: &SourceMenu, columns: usize) -> Result<Listing, VerbError> {
         let views = self.views()?;
-        let computed = remote_sections(payload, &views, |name| {
+        let computed = source_sections(menu, &views, |name| {
             location_text(&self.ui.attached_to(name))
         });
-        Ok(layout_listing(
-            format!(" {} ", payload.agent.name),
-            computed,
-            columns,
-        ))
+        Ok(layout_listing(format!(" {} ", menu.owner.label), computed, columns))
     }
 
     fn live_view(&self, artifact_id: &str) -> Result<Option<Shown>, VerbError> {
@@ -799,8 +812,38 @@ impl Nav<'_> {
         show: Show,
         artifact_id: &str,
     ) -> Result<i32, VerbError> {
-        if let Some((host, agent)) = tx_client::remote::split_target(session) {
-            return self.go_remote_artifact(host, agent, client, pane, show, artifact_id);
+        if self.core.resolve(session).is_err() {
+            let mut argv = vec![
+                "--owner",
+                session,
+                "--artifact",
+                artifact_id,
+                "--editor",
+                self.editor,
+            ];
+            if show == Show::Focus {
+                argv.push("--existing");
+            }
+            match self.source_open(&argv)? {
+                Ok(SourceOpened::Session {
+                    session: name,
+                    tags,
+                    owner,
+                }) => {
+                    let shown = Shown { name, tags };
+                    return self.show_with_owner(Some(&owner), client, pane, show, &shown);
+                }
+                Ok(SourceOpened::Browser { url }) => {
+                    return Ok(self.browser_opened(client, Ok::<_, String>(url)));
+                }
+                Err(Answer::NotOpen) => return Ok(self.not_open(client, artifact_id)),
+                Err(Answer::Failed(reason)) => {
+                    self.ui
+                        .display_status(client, &format!("{}: {reason}", self.label()));
+                    return Ok(1);
+                }
+                Err(Answer::NotMine | Answer::Printed(_)) => {}
+            }
         }
         let Some(record) = self.record(session, client) else {
             return Ok(1);
@@ -843,69 +886,6 @@ impl Nav<'_> {
         self.show(session, client, pane, show, &shown)
     }
 
-    fn go_remote_artifact(
-        &self,
-        host: &str,
-        agent: &str,
-        client: &str,
-        pane: Option<&str>,
-        show: Show,
-        artifact_id: &str,
-    ) -> Result<i32, VerbError> {
-        let bound = remote_artifact_bound(host, artifact_id);
-        tx_client::remote::ensure_artifact_watcher(self.core, host);
-        let shown = match self.live_view(&bound)? {
-            Some(shown) => {
-                tx_client::remote::trigger_artifacts_refresh(self.core, host, Some(agent));
-                shown
-            }
-            None if show == Show::Focus => return Ok(self.not_open(client, artifact_id)),
-            None => {
-                let fetched =
-                    match tx_client::remote::read_mirrored_artifact(self.core, host, artifact_id) {
-                        Some(mirrored) => {
-                            tx_client::remote::trigger_artifacts_refresh(
-                                self.core,
-                                host,
-                                Some(agent),
-                            );
-                            mirrored
-                        }
-                        None => match tx_client::remote::fetch_artifact(
-                            self.core,
-                            host,
-                            artifact_id,
-                            false,
-                        ) {
-                            Ok(fetched) => fetched,
-                            Err(error) => {
-                                self.ui
-                                    .display_status(client, &format!("{}: {error}", self.label()));
-                                return Ok(1);
-                            }
-                        },
-                    };
-                if fetched.kind == Kind::Html.name() {
-                    let url = kinds::file_url(&fetched.local_path);
-                    let opened = kinds::open_in_browser(&url).map(|()| url);
-                    return Ok(self.browser_opened(client, opened));
-                }
-                let tags = self.remote_agent_tags(host, agent);
-                views::open_remote(
-                    self.core,
-                    &self.ui,
-                    host,
-                    agent,
-                    &fetched,
-                    &tags,
-                    self.editor,
-                )?
-                .into()
-            }
-        };
-        self.show_with_owner(Some(agent), client, pane, show, &shown)
-    }
-
     /// An html artifact has no view to show: report the URL the browser was given, or why the
     /// opener failed, on the client's status line.
     fn browser_opened(&self, client: &str, opened: Result<String, impl Display>) -> i32 {
@@ -916,14 +896,6 @@ impl Nav<'_> {
         self.ui
             .display_status(client, &format!("{}: {message}", self.label()));
         code
-    }
-
-    fn remote_agent_tags(&self, host: &str, agent: &str) -> Vec<String> {
-        tx_client::remote::cached_agents(self.core)
-            .into_iter()
-            .find(|entry| entry.host == host && entry.agent.name == agent)
-            .map(|entry| entry.agent.tags)
-            .unwrap_or_default()
     }
 
     /// Open-by-convention, as `artifact open` does: runs `tx <kind> open <id> [--tag …]`
@@ -983,26 +955,28 @@ impl Nav<'_> {
         show: Show,
         target_id: &str,
     ) -> Result<i32, VerbError> {
-        if let Some((host, owner_agent)) = tx_client::remote::split_target(session) {
-            let qualified = format!("{host}:{target_id}");
+        if self.core.resolve(session).is_err() {
             if show == Show::Focus
-                && let Err(reason) = self.ui.check_focus(client, &qualified)
+                && let Err(reason) = self.ui.check_focus(client, target_id)
             {
-                return Ok(self.reported(client, &qualified, Err(reason)));
+                return Ok(self.reported(client, target_id, Err(reason)));
             }
-            let proxy = match tx_client::remote::ensure_proxy(self.core, &self.ui, &qualified) {
-                Ok(proxy) => proxy,
-                Err(error) => {
+            match self.source_open(&["--owner", session, "--session", target_id])? {
+                Ok(SourceOpened::Session {
+                    session: name,
+                    tags,
+                    owner,
+                }) => {
+                    let shown = Shown { name, tags };
+                    return self.show_with_owner(Some(&owner), client, pane, show, &shown);
+                }
+                Err(Answer::Failed(reason)) => {
                     self.ui
-                        .display_status(client, &format!("{}: {error}", self.label()));
+                        .display_status(client, &format!("{}: {reason}", self.label()));
                     return Ok(1);
                 }
-            };
-            let shown = Shown {
-                name: proxy,
-                tags: self.remote_agent_tags(host, target_id),
-            };
-            return self.show_with_owner(Some(owner_agent), client, pane, show, &shown);
+                Ok(SourceOpened::Browser { .. }) | Err(_) => {}
+            }
         }
         let Some(target) = self.running(client, target_id) else {
             return Ok(1);
@@ -1069,22 +1043,27 @@ impl Nav<'_> {
         Ok(self.reported(client, &target.name, outcome))
     }
 
-    /// The way back from a local remote-artifact view: focus or attach the remote agent proxy.
-    fn back_to_remote(&self, client: &str, owner: Option<String>) -> Result<i32, VerbError> {
-        let Some(owner) = owner else {
-            self.ui
-                .display_status(client, &format!("{}: nothing to go back to", self.label()));
-            return Ok(1);
+    /// The way back from a view an artifact source opened: focus the session of its owner, or
+    /// attach it into the pane the firing client paints into. `answer` is the source's.
+    fn back_to_source(&self, client: &str, answer: Answer) -> Result<i32, VerbError> {
+        let opened = match answer {
+            Answer::Printed(json) => serde_json::from_str::<SourceOpened>(&json)
+                .map_err(|error| format!("{}: {error}", source::OPEN_VERB)),
+            Answer::Failed(reason) => Err(reason),
+            Answer::NotMine | Answer::NotOpen => Err("nothing to go back to".to_owned()),
         };
-        let proxy = match tx_client::remote::ensure_proxy(self.core, &self.ui, &owner) {
-            Ok(proxy) => proxy,
-            Err(error) => {
+        let owner = match opened {
+            Ok(SourceOpened::Session { session, .. }) => session,
+            Ok(SourceOpened::Browser { .. }) => {
+                return Err(failed(format!("{}: a way back is a session", source::OPEN_VERB)));
+            }
+            Err(reason) => {
                 self.ui
-                    .display_status(client, &format!("{}: {error}", self.label()));
+                    .display_status(client, &format!("{}: {reason}", self.label()));
                 return Ok(1);
             }
         };
-        if self.ui.focus_session(client, &proxy).is_ok() {
+        if self.ui.focus_session(client, &owner).is_ok() {
             return Ok(0);
         }
         let Some(pane) = tm::pane_hosting_client(&self.ui, client) else {
@@ -1094,8 +1073,8 @@ impl Nav<'_> {
             );
             return Ok(1);
         };
-        let outcome = self.ui.attach_into(&pane, &proxy);
-        Ok(self.reported(client, &proxy, outcome))
+        let outcome = self.ui.attach_into(&pane, &owner);
+        Ok(self.reported(client, &owner, outcome))
     }
 
     /// Show `target` through tx-client: attach-to starts on `pane` (else the pane the firing
@@ -1460,41 +1439,38 @@ mod tests {
     }
 
     #[test]
-    fn remote_sections_lists_artifacts_parent_and_children_with_proxy_locations() {
-        let record = session("a1", "worker", json!({"parent_id": "p1"}));
-        let payload = RemoteAgentArtifacts {
-            host: "vps-wiktor".to_owned(),
-            remote_tag: "remote:vps-wiktor".to_owned(),
-            agent: record.clone(),
-            artifacts: vec![
-                RemoteArtifactSummary {
-                    id: "art-doc".to_owned(),
-                    kind: "document".to_owned(),
-                    title: Some("Plan".to_owned()),
-                    filename: "plan.md".to_owned(),
-                    updated_at: 10.0,
-                    archived: false,
-                    authors: vec!["worker".to_owned()],
-                },
-                RemoteArtifactSummary {
-                    id: "art-diff".to_owned(),
-                    kind: "diff".to_owned(),
-                    title: Some("Review".to_owned()),
-                    filename: "diff.patch".to_owned(),
-                    updated_at: 20.0,
-                    archived: false,
-                    authors: vec!["worker".to_owned(), "user".to_owned()],
-                },
-            ],
-            live_agents: vec![
-                record,
-                session("p1", "boss", json!({"tags": ["core"]})),
-                session("c1", "helper", json!({"parent_id": "a1"})),
-            ],
+    fn source_sections_lists_artifacts_parent_and_children_with_their_locations() {
+        let artifact = |id: &str, kind: &str, title: &str, updated_at: f64, authors: &[&str]| {
+            source::SourceArtifact {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                title: title.to_owned(),
+                updated_at,
+                bound: format!("elsewhere:{id}"),
+                authors: authors.iter().map(|author| (*author).to_owned()).collect(),
+            }
         };
-        let bound_diff = remote_artifact_bound("vps-wiktor", "art-diff");
-        let views = [view("Review-diff", None, Some(&bound_diff))];
-        let out = remote_sections(&payload, &views, |name| format!("at-{name}"));
+        let related = |name: &str, tags: &[&str]| source::SourceRelated {
+            target: format!("there:{name}"),
+            label: name.to_owned(),
+            session: format!("{name}-session"),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        };
+        let menu = SourceMenu {
+            contract: source::CONTRACT,
+            owner: source::SourceOwner {
+                target: "there:worker".to_owned(),
+                label: "worker".to_owned(),
+            },
+            artifacts: vec![
+                artifact("art-doc", "document", "Plan", 10.0, &["worker"]),
+                artifact("art-diff", "diff", "Review", 20.0, &["worker", "user"]),
+            ],
+            parent: vec![related("boss", &["core"])],
+            children: vec![related("helper", &[])],
+        };
+        let views = [view("Review-diff", None, Some("elsewhere:art-diff"))];
+        let out = source_sections(&menu, &views, |name| format!("at-{name}"));
         let titles: Vec<&str> = out.sections.iter().map(|(title, _)| *title).collect();
         assert_eq!(titles, ["ARTIFACTS", "PARENT", "CHILDREN"]);
         let artifacts = &out.sections[0].1;
@@ -1505,10 +1481,10 @@ mod tests {
         assert_eq!(artifacts[1].location, "—");
         assert_eq!(artifacts[1].chips, ["worker"]);
         assert_eq!(out.sections[1].1[0].name, "boss");
-        assert_eq!(out.sections[1].1[0].location, "at-boss@vps-wiktor");
+        assert_eq!(out.sections[1].1[0].location, "at-boss-session");
         assert_eq!(out.sections[1].1[0].chips, ["core"]);
         assert_eq!(out.sections[2].1[0].name, "helper");
-        assert_eq!(out.sections[2].1[0].location, "at-helper@vps-wiktor");
+        assert_eq!(out.sections[2].1[0].location, "at-helper-session");
         let kinds: Vec<(&str, &str)> = out
             .targets
             .iter()
@@ -1519,8 +1495,8 @@ mod tests {
             [
                 ("artifact", "art-diff"),
                 ("artifact", "art-doc"),
-                ("session", "boss"),
-                ("session", "helper"),
+                ("session", "there:boss"),
+                ("session", "there:helper"),
             ]
         );
     }

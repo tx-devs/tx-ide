@@ -35,7 +35,7 @@ internal helpers used by keys, hooks and popups.
 |  | `engine-neywa` | extra | `tx-engine-neywa` |
 |  | `harness-tx` | core | Resources only |
 |  | `tune` | ui | `tx-tune` |
-| Connections and setup | `remote` | ui | `tx-remote` |
+| Connections and setup | `remote` | extra | `tx-remote` |
 |  | `setup` | core | `tx-setup` |
 |  | `switch` | ui | `tx-switch` |
 |  | `keymap` | ui | `tx-keymap` |
@@ -54,7 +54,8 @@ to inspect the prompt and grants. Definitions without COMMON and explicit role o
 can omit these instructions. Running agents pick up prompt changes on their next launch.
 
 The harness-tx plugin supplies the standard agent definitions and MCP configuration.
-The remote plugin supplies SSH connections, proxy sessions and the tx-remote skill.
+The remote plugin supplies SSH connections, proxy sessions, the tx-remote skill, and the artifacts
+of remote agents in the artifacts menu (see [Extension verbs](writing-plugins.md#extension-verbs)).
 
 ## Engines
 
@@ -379,6 +380,10 @@ and p opens it in a full-screen popup titled with its tags and owner. Tier `core
 
 **`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
 binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it (the shipped Neovim config also binds `q` and `<M-q>`).
+In the file an artifact view opened, a question names the artifact (`artifact <id> ("title")`)
+and quotes the line, where elsewhere it gives the file's path and the word under the cursor; it
+goes first to the view's `@tx-artifact-owner`, else to its parent. Any plugin that opens a view
+can set the two options, `@tx-artifact-ref` and `@tx-artifact-owner`; `artifacts` and `remote` do.
 The runtime includes focus and return helpers for the operator’s own diffview.nvim
 installation. Turning off tour leaves these features available. Changes affect new editors.
 

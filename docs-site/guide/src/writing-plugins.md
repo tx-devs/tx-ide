@@ -699,6 +699,19 @@ nothing. `tx harness ls` starts no engine; `tx harness check` starts each that l
 `tx harness check --engine <kind>` starts that one; `tx create --agent` asks the engine it launches with,
 which is then the one program the create starts.
 
+## Extension verbs
+
+A plugin can leave part of its work to whichever plugin offers a verb it names: it looks the verb
+up (`core.verb(name)`), runs it with its output captured, and does without the feature when no
+plugin offers it. The provider needs nothing more than the verb, and the two plugins never depend
+on each other. Verb names are unique, so there is one provider per verb.
+
+The artifacts menu works this way for agents it can't find locally. `_artifact-source-menu
+(--target T | --session S)` lists the agent's artifacts and related agents, and
+`_artifact-source-open` shows one of them, a related agent, or the way back from a view the
+provider opened. The JSON and the exit codes (3: not mine, 4: not open) are contract 1 in
+`tx_client::artifact_source`; `remote` provides both verbs for remote agents.
+
 ## A plugin in Rust: the SDK
 
 A plugin crate keeps the in-process API: its `impl Plugin` with `register`, its `Verb`s

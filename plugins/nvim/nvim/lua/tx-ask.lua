@@ -31,14 +31,6 @@ local function non_empty_string(value)
   return type(value) == "string" and value ~= "" and value or nil
 end
 
-local function read_json_file(path)
-  if vim.fn.filereadable(path) ~= 1 then
-    return nil
-  end
-  local ok, decoded = pcall(vim.json.decode, table.concat(vim.fn.readfile(path), "\n"))
-  return ok and type(decoded) == "table" and decoded or nil
-end
-
 -- Snacks.input can return several lines; nvim_buf_set_lines rejects a newline in a line.
 local function flatten(text)
   return (vim.trim(text):gsub("%s*\n%s*", " "))
@@ -138,7 +130,7 @@ local function view_metadata()
     "-p",
     "-t",
     vim.env.TMUX_PANE,
-    "#{session_name}\t#{@tx-view}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-remote-artifact-owner}",
+    "#{session_name}\t#{@tx-view}\t#{@tx-view-parent}\t#{@tx-artifact-owner}\t#{@tx-artifact-ref}",
   }, { text = true }):wait()
   if result.code ~= 0 then
     return nil
@@ -150,44 +142,21 @@ local function view_metadata()
   return {
     session_name = fields[1],
     parent_id = non_empty_string(fields[3]),
-    bound = non_empty_string(fields[4]),
-    owner = non_empty_string(fields[5]),
+    owner = non_empty_string(fields[4]),
+    reference = non_empty_string(fields[5]),
   }
 end
 
--- Remote artifact metadata for `file`, from the hosting view's `@tx-view-bound` and sibling `.meta.json`.
-local function remote_artifact_for_file(file, metadata)
-  local meta = file ~= "" and read_json_file(vim.fn.fnamemodify(file, ":h") .. "/.meta.json") or nil
-  local meta_host = meta and non_empty_string(meta.host) or nil
-  local meta_id = meta and non_empty_string(meta.id) or nil
-  local bound_host, bound_id = (metadata and metadata.bound or ""):match("^remote%-artifact:([^:]+):(.+)$")
-  local host, artifact_id
-  if bound_host and bound_id then
-    if meta_host == bound_host and meta_id == bound_id then
-      host, artifact_id = bound_host, bound_id
-    end
-  elseif meta_host and meta_id then
-    host, artifact_id = meta_host, meta_id
-  end
-  if not host or not artifact_id then
+-- How a question names `file`: the hosting view's `@tx-artifact-ref`, when `file` is the one the
+-- view opened (its first argument), so a file opened later in the same nvim keeps its path.
+local function artifact_reference(file, metadata)
+  if not (metadata and metadata.reference) or vim.fn.argc() == 0 then
     return nil
   end
-  return {
-    host = host,
-    id = artifact_id,
-    title = meta and non_empty_string(meta.title) or nil,
-    filename = meta and non_empty_string(meta.filename) or nil,
-  }
-end
-
-local function format_remote_artifact_reference(artifact)
-  if artifact.title then
-    return ("artifact %s (%q)"):format(artifact.id, artifact.title)
+  if vim.fn.fnamemodify(vim.fn.argv(0), ":p") ~= file then
+    return nil
   end
-  if artifact.filename then
-    return ("artifact %s (%s)"):format(artifact.id, artifact.filename)
-  end
-  return ("artifact %s"):format(artifact.id)
+  return metadata.reference
 end
 
 -- Where questions come from: the tx-client view hosting this nvim, else the file they
@@ -260,17 +229,16 @@ local function send(target, label, body, on_sent)
 end
 
 -- The context line for a question: file:line plus the cursor word, or the visual
--- range plus the selected text. For a remote artifact mirror, maps to the remote
--- artifact ID (plus title/filename), line or range, and the quoted line or selection.
+-- range plus the selected text. In the file an artifact view opened, the view's reference
+-- (artifact ID and title), the line or range, and the quoted line or selection.
 local function context()
   local mode = vim.fn.mode()
   local buffer = vim.api.nvim_get_current_buf()
   local file = vim.fn.expand("%:p")
-  local remote_artifact = remote_artifact_for_file(file, view_metadata())
-  local display_file = remote_artifact
-      and ("%s:%s"):format(remote_artifact.host, remote_artifact.title or remote_artifact.filename or remote_artifact.id:sub(1, 8))
-    or vim.fn.expand("%:.")
-  local location_prefix = remote_artifact and format_remote_artifact_reference(remote_artifact) or display_file
+  local metadata = view_metadata()
+  local reference = artifact_reference(file, metadata)
+  local display_file = reference and metadata.session_name or vim.fn.expand("%:.")
+  local location_prefix = reference or display_file
   if mode:match("[vV\022]") then
     local from, to = vim.fn.getpos("v"), vim.fn.getpos(".")
     local lines = vim.fn.getregion(from, to, { type = mode })
@@ -289,7 +257,7 @@ local function context()
     }
   end
   local line = vim.fn.line(".")
-  if remote_artifact then
+  if reference then
     local quoted_line = truncate_text(vim.api.nvim_get_current_line(), MAX_QUOTED_LINE_WIDTH)
     local where = ("%s:%d"):format(location_prefix, line)
     if quoted_line ~= "" then

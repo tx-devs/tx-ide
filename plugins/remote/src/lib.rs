@@ -1,10 +1,13 @@
 //! tx-core plugin `remote`: remote agents over persistent stdio-over-SSH rendered natively in
 //! local tmux (issue #229).
 
+pub mod artifact_source;
+pub mod artifact_view;
 mod availability;
 pub mod cache_write;
 pub mod config_edit;
 pub mod control;
+pub mod mirror;
 pub mod proxy;
 pub mod ssh;
 pub mod sync;
@@ -34,6 +37,8 @@ impl Plugin for RemotePlugin {
         registry.verb(Arc::new(verbs::RemoteArtifactFetchVerb));
         registry.verb(Arc::new(verbs::RemoteArtifactOpenVerb));
         registry.verb(Arc::new(verbs::RemoteArtifactWatchVerb));
+        registry.verb(Arc::new(artifact_source::ArtifactSourceMenuVerb));
+        registry.verb(Arc::new(artifact_source::ArtifactSourceOpenVerb));
         registry.updater(Arc::new(update::RemoteUpdater));
         Ok(())
     }
