@@ -873,3 +873,76 @@ esac"#,
     );
     timeline.shows("Stopped \"rbox:rworker\"");
 }
+
+#[test]
+fn lane_numbers_setting_toggles_in_panel_and_persists_between_runs() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["timeline"]);
+    cli.create_fake("worker");
+
+    let has_numbered_worker = |screen: &str| {
+        screen
+            .lines()
+            .any(|line| line.starts_with("0 ") && line.contains("worker"))
+    };
+    let has_unnumbered_worker = |screen: &str| {
+        screen.lines().any(|line| {
+            line.contains("worker")
+                && !line
+                    .chars()
+                    .next()
+                    .is_some_and(|character| character.is_ascii_digit())
+        })
+    };
+
+    let timeline = TimelineSession::start(&cli, "TlNumbers1");
+    assert!(
+        cli.wait_for(10, || has_numbered_worker(&timeline.screen())),
+        "expected relative row number before worker by default:\n{}",
+        timeline.screen()
+    );
+
+    // Open the `C` settings panel, step to `Lane numbers`, and toggle it off.
+    timeline.press("C");
+    timeline.shows("Lane numbers");
+    timeline.press("j");
+    timeline.press("j");
+    timeline.press("j");
+    timeline.press("Space");
+
+    assert!(
+        cli.wait_for(10, || has_unnumbered_worker(&timeline.screen())),
+        "expected lane numbers hidden after toggling off:\n{}",
+        timeline.screen()
+    );
+    let configuration_text =
+        std::fs::read_to_string(cli.state().join("config.yaml")).unwrap_or_default();
+    assert!(
+        configuration_text.contains("lane_numbers: false"),
+        "expected lane_numbers: false persisted in config.yaml:\n{configuration_text}"
+    );
+
+    // Close the first run and verify a fresh run remembers `lane_numbers: false`.
+    timeline.press("Escape");
+    timeline.press("q");
+    assert!(
+        cli.wait_for(10, || !cli
+            .tmux(&["has-session", "-t", "=TlNumbers1"])
+            .status
+            .success()),
+        "first timeline session did not exit"
+    );
+
+    let second = TimelineSession::start(&cli, "TlNumbers2");
+    assert!(
+        cli.wait_for(10, || has_unnumbered_worker(&second.screen())),
+        "expected second timeline run to remember lane_numbers: false:\n{}",
+        second.screen()
+    );
+    assert!(
+        !has_numbered_worker(&second.screen()),
+        "unexpected row number on second run:\n{}",
+        second.screen()
+    );
+}
