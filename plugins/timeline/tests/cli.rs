@@ -873,3 +873,103 @@ esac"#,
     );
     timeline.shows("Stopped \"rbox:rworker\"");
 }
+
+#[test]
+fn lane_numbers_setting_toggles_in_panel_and_persists_across_runs() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["timeline"]);
+    cli.create_fake("alpha-worker");
+    cli.create_fake("beta-worker");
+
+    let timeline = TimelineSession::start(&cli, "TlNums");
+    timeline.shows("alpha-worker");
+    timeline.shows("beta-worker");
+
+    // Relative numbers start on by default.
+    assert!(
+        cli.wait_for(5, || {
+            let screen = timeline.screen();
+            screen.lines().any(|line| line.starts_with("0 "))
+                && screen.lines().any(|line| line.starts_with("1 "))
+        }),
+        "expected relative row numbers on by default:\n{}",
+        timeline.screen()
+    );
+
+    // Open `C` settings panel, step to `Lane numbers` (index 3), toggle off, and close.
+    timeline.press("C");
+    timeline.shows("Lane numbers");
+    for key in ["j", "j", "j", "Space"] {
+        timeline.press(key);
+    }
+    assert!(
+        cli.wait_for(5, || {
+            timeline
+                .screen()
+                .lines()
+                .any(|line| line.contains("Lane numbers") && line.contains("off"))
+        }),
+        "Lane numbers did not toggle off in panel:\n{}",
+        timeline.screen()
+    );
+    timeline.press("Escape");
+
+    // Numbers disappear immediately and config.yaml persists `lane_numbers: false`.
+    assert!(
+        cli.wait_for(5, || {
+            let screen = timeline.screen();
+            screen.lines().any(|line| line.starts_with("ALPHA-WORKER (1)"))
+                && screen.lines().any(|line| line.starts_with("◌ alpha-worker"))
+                && !screen.lines().any(|line| line.starts_with("0 "))
+        }),
+        "lane numbers stayed visible after toggling off:\n{}",
+        timeline.screen()
+    );
+    let saved = std::fs::read_to_string(cli.state().join("config.yaml")).unwrap_or_default();
+    assert!(
+        saved.contains("lane_numbers: false"),
+        "config.yaml did not persist lane_numbers: false:\n{saved}"
+    );
+
+    // Quit and verify a fresh run (both `--snapshot` and interactive TUI) remembers the setting.
+    timeline.press("q");
+    assert!(
+        cli.wait_for(5, || {
+            !cli.tmux(&["has-session", "-t", "=TlNums"]).status.success()
+        }),
+        "timeline did not exit on q"
+    );
+    let snapshot = cli.ok(&["timeline", "--snapshot"]);
+    assert!(
+        !snapshot.lines().any(|line| line.starts_with("0 ")),
+        "snapshot ignored persisted lane_numbers: false:\n{snapshot}"
+    );
+
+    let reopened = TimelineSession::start(&cli, "TlNums2");
+    reopened.shows("alpha-worker");
+    assert!(
+        !reopened.screen().lines().any(|line| line.starts_with("0 ")),
+        "reopened timeline did not remember lane_numbers: false:\n{}",
+        reopened.screen()
+    );
+
+    // Toggle back on in `C`: numbers return and the default override is removed from config.yaml.
+    reopened.press("C");
+    reopened.shows("Lane numbers");
+    for key in ["j", "j", "j", "Space", "Escape"] {
+        reopened.press(key);
+    }
+    assert!(
+        cli.wait_for(5, || {
+            reopened.screen().lines().any(|line| line.starts_with("0 "))
+        }),
+        "lane numbers did not return after toggling on:\n{}",
+        reopened.screen()
+    );
+    let restored = std::fs::read_to_string(cli.state().join("config.yaml")).unwrap_or_default();
+    assert!(
+        !restored.contains("lane_numbers"),
+        "default override was not removed from config.yaml:\n{restored}"
+    );
+}

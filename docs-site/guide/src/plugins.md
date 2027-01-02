@@ -404,7 +404,7 @@ agent (when no pane shows it, the timeline stays open and says so), Enter goes t
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup, `@` opens the bottom message box to `tx-assistant` carrying the selected lane's session as `<from-user session="<selected>">` (live or ended; `/` stays search), and d arms a stop of the highlighted live agent (Ctrl-Y confirms through the same shared
 guarded stop path as the picker and prefix+X; guarded sessions such as `tx-assistant`, ended lanes,
-and pasted text never stop an agent). The number left of each row is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
+and pasted text never stop an agent). The number left of each row (toggled with `lane_numbers` in `C`) is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
 the first or last row, and Esc clears it. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
 kept per `--key`. On a session, J/K past the first or last place in its group move it and the
 sessions nested under it to the group above or below: its group tag changes, and so does a
@@ -414,7 +414,7 @@ made of several records only the one that names its group changes. Remote sessio
 session attached into a pane. The peek follows the timeline you last used a key or the mouse in; on a group header it stays on the last session. Once that timeline's pane is gone, the next timeline to refresh takes over without a key. In peek, m writes a message to the session shown and M dictates one, using the same drawer and voice setting as the timeline; otherwise peek stays view-only. While no client can see its pane, peek rests: it asks tmux twice a second whether one can, and captures nothing; a key, focus or resize in it wakes it at once, and once seen again it shows the session's current state. While seen, it captures only when the pane shown has changed. Peek ends when the pane of the timeline it follows is gone. It stays when it never saw that pane (the timeline had already gone when peek started, or it is from before this change and doesn't say which pane it runs in).
 `C` opens its settings panel: the window, whether inactive live agents outside the window hide
 (`hide_inactive`), whether lanes whose agents have all ended
-hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
+hide (`hide_ended`), relative lane numbers (`lane_numbers`), left state icons (`state_marker`), engine and attached icons, optional host column, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to

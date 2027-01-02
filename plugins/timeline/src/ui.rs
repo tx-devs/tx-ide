@@ -95,7 +95,11 @@ fn compute_label_layout(app: &App, rows: &[RowItem], total_width: u16) -> LabelL
         });
     let ascii = active().glyph_tier == GlyphTier::Ascii;
     // Room for the farthest row's number, so the column stays put while the cursor moves.
-    let number_width = rows.len().saturating_sub(1).to_string().len() + 1;
+    let number_width = if app.settings.lane_numbers {
+        rows.len().saturating_sub(1).to_string().len() + 1
+    } else {
+        0
+    };
     let left_offset = number_width + if app.settings.state_marker { 2 } else { 0 };
     let want_engine = app.settings.engine_icons;
     let want_attached = any_attached;
@@ -478,7 +482,9 @@ fn draw_rows(app: &App, rows: &[RowItem], buffer: &mut Buffer, layout: &LabelLay
     let cursor_position = app.cursor_position(rows);
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
     for (position, (y, row)) in (app.row_scroll..).zip(&visible) {
-        if let Some(cursor) = cursor_position {
+        if layout.number_width > 0
+            && let Some(cursor) = cursor_position
+        {
             draw_row_number(app, buffer, *y, position.abs_diff(cursor), layout);
         }
         match row {
@@ -1316,6 +1322,53 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("2 codex-qa") && line.ends_with("│●")),
             "{without_left_state}"
+        );
+
+        // Disabling `lane_numbers` removes row numbers from headers and lanes, shifting them flush
+        // left and reclaiming the number column's width.
+        app.set_for_run("state_marker", true.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let width_with_numbers = app.geometry.label_width;
+        let canvas_with_numbers = app.geometry.canvas.width;
+        app.set_for_run("lane_numbers", false.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        assert_eq!(app.geometry.label_width + 2, width_with_numbers);
+        assert_eq!(app.geometry.canvas.width, canvas_with_numbers + 2);
+        let without_numbers = buffer_text(terminal.backend().buffer());
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("WORK (3)")),
+            "expected group header flush left:\n{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("● agy-dev") && line.ends_with("│●")),
+            "expected lane flush left with state icon:\n{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("● claude-lead")),
+            "{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("● codex-qa")),
+            "{without_numbers}"
+        );
+
+        // Disabling both `lane_numbers` and `state_marker` starts names at column 0.
+        app.set_for_run("state_marker", false.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let without_numbers_or_state = buffer_text(terminal.backend().buffer());
+        assert!(
+            without_numbers_or_state
+                .lines()
+                .any(|line| line.starts_with("agy-dev") && line.ends_with("│●")),
+            "expected lane name at column 0:\n{without_numbers_or_state}"
         );
     }
 
