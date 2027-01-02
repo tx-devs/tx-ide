@@ -95,7 +95,11 @@ fn compute_label_layout(app: &App, rows: &[RowItem], total_width: u16) -> LabelL
         });
     let ascii = active().glyph_tier == GlyphTier::Ascii;
     // Room for the farthest row's number, so the column stays put while the cursor moves.
-    let number_width = rows.len().saturating_sub(1).to_string().len() + 1;
+    let number_width = if app.settings.lane_numbers {
+        rows.len().saturating_sub(1).to_string().len() + 1
+    } else {
+        0
+    };
     let left_offset = number_width + if app.settings.state_marker { 2 } else { 0 };
     let want_engine = app.settings.engine_icons;
     let want_attached = any_attached;
@@ -478,7 +482,9 @@ fn draw_rows(app: &App, rows: &[RowItem], buffer: &mut Buffer, layout: &LabelLay
     let cursor_position = app.cursor_position(rows);
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
     for (position, (y, row)) in (app.row_scroll..).zip(&visible) {
-        if let Some(cursor) = cursor_position {
+        if layout.number_width > 0
+            && let Some(cursor) = cursor_position
+        {
             draw_row_number(app, buffer, *y, position.abs_diff(cursor), layout);
         }
         match row {
@@ -1316,6 +1322,139 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("2 codex-qa") && line.ends_with("│●")),
             "{without_left_state}"
+        );
+
+        // Disabling `lane_numbers` hides the relative number gutter and shifts rows flush left.
+        let canvas_width_with_numbers = app.geometry.canvas.width;
+        app.set_for_run("lane_numbers", false.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let without_numbers = buffer_text(terminal.backend().buffer());
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("WORK (3)")),
+            "expected flush-left group header:\n{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("agy-dev") && line.ends_with("│●")),
+            "expected flush-left agy-dev:\n{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("claude-lead") && line.ends_with("│●")),
+            "expected flush-left claude-lead:\n{without_numbers}"
+        );
+        assert!(
+            without_numbers
+                .lines()
+                .any(|line| line.starts_with("codex-qa") && line.ends_with("│●")),
+            "expected flush-left codex-qa:\n{without_numbers}"
+        );
+        assert!(
+            app.geometry.canvas.width > canvas_width_with_numbers,
+            "hiding lane numbers should reclaim horizontal width for the canvas"
+        );
+
+        // With `state_marker` back on and `lane_numbers` still off, state icons sit flush left.
+        app.set_for_run("state_marker", true.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let state_flush_left = buffer_text(terminal.backend().buffer());
+        assert!(
+            state_flush_left
+                .lines()
+                .any(|line| line.starts_with("● agy-dev")),
+            "expected state icon flush left:\n{state_flush_left}"
+        );
+
+        // Re-enabling `lane_numbers` restores the relative row numbers.
+        app.set_for_run("lane_numbers", true.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let numbers_restored = buffer_text(terminal.backend().buffer());
+        assert!(
+            numbers_restored
+                .lines()
+                .any(|line| line.starts_with("0 ● agy-dev")),
+            "expected relative row numbers restored:\n{numbers_restored}"
+        );
+    }
+
+    #[test]
+    fn disabling_lane_numbers_gives_names_more_room_in_narrow_pane() {
+        use crate::model::{Day, Group, Lane, Payload};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use tx_client::settings::Values;
+
+        let make_lane = |name: &str| Lane {
+            sid: format!("sid-{name}"),
+            name: name.into(),
+            host: None,
+            group: "work".into(),
+            tags: vec!["work".into()],
+            parent_sid: None,
+            meta: "claude · working · 1 msgs".into(),
+            metadata: Default::default(),
+            blurb: String::new(),
+            state: "working".into(),
+            waiting: false,
+            waiting_on: None,
+            sys: false,
+            guarded: false,
+            live: true,
+            attached: false,
+            kill: None,
+            a: 0.0,
+            b: 30.0,
+            segs: vec![(0.0, 30.0)],
+            fsegs: vec![(0.0, 30.0)],
+            work: vec![(10.0, 30.0)],
+            activities: Vec::new(),
+            events: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let payload = Payload {
+            epoch: 0.0,
+            t1: 30.0,
+            days: vec![Day {
+                offset: 0.0,
+                label: "Mon Dec 21".into(),
+                weekend: false,
+            }],
+            groups: vec![Group {
+                key: "work".into(),
+                cube: 210,
+            }],
+            lanes: vec![make_lane("feature-work")],
+            edges: Vec::new(),
+            remote_problem: None,
+        };
+
+        let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
+        let rows = app.rows();
+        let narrow_width = 40;
+        let with_numbers = compute_label_layout(&app, &rows, narrow_width);
+        assert!(with_numbers.number_width > 0);
+        assert!(with_numbers.name_room < "feature-work".len());
+
+        app.set_for_run("lane_numbers", false.into());
+        let without_numbers = compute_label_layout(&app, &rows, narrow_width);
+        assert_eq!(without_numbers.number_width, 0);
+        assert!(without_numbers.name_room > with_numbers.name_room);
+        assert!(without_numbers.name_room >= "feature-work".len());
+        assert!(without_numbers.label_width < with_numbers.label_width);
+
+        let mut terminal = Terminal::new(TestBackend::new(narrow_width, 10)).unwrap();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("● feature-work")),
+            "expected full name without truncation when lane_numbers is off:\n{rendered}"
         );
     }
 
